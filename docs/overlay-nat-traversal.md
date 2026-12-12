@@ -76,6 +76,66 @@ flowchart TB
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
 
+### When the LAN tier is gated: a VPN capture, or a dead own route
+
+FR-33 gates the LAN tier off when a packet to a LAN neighbour would leave
+through another interface. That is a corporate VPN's split-prefix capture
+(`crates/tunnel-core/src/overlay/path.rs:900`). Routing around a capture is
+VPN policy evasion, so the gate only reports it. The fix belongs in the VPN
+profile.
+
+The same lookup also fires when the interface's **own** prefix route is broken
+underneath it. On CORPLAP-3 (2026-10-10), AnyConnect in split-exclude listed
+the home LAN `192.168.8.0/24` as non-secured, yet the Wi-Fi's own on-link row
+carried next hop `192.168.0.1`, a gateway from a network the laptop had left.
+ARP left it `Incomplete`. Windows skipped the row, a LAN packet fell through to
+the VPN's `0.0.0.0/0`, FR-33 read "captured", and the pair relayed. An on-link
+ping answered in 1 ms. AnyConnect's own "Routing table - Original" snapshot
+already held the stale row, so a VPN reconnect does not cure it.
+
+That case is repaired, not reported
+(`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
+sample before the capture probe at `netstate.rs:1118`):
+
+```mermaid
+flowchart TD
+    A["LAN address on interface I, prefix P"] --> B{"I's own row for P:<br/>next hop set and outside P?"}
+    B -- "no (on-link, or missing)" --> N["nothing to repair<br/>(FR-33 reports any capture)"]
+    B -- "yes: dead row" --> C{"another interface routes P<br/>or anything inside it?"}
+    C -- yes --> X["a capture: stand aside<br/>(remove our halves)"]
+    C -- no --> D{"the dead next hop belongs to another interface?<br/>(its row's next hop, or inside its subnet)"}
+    D -- yes --> X
+    D -- no --> R["install P on-link as two halves (plen+1)<br/>on I, metric 0; the dead row is left as it is"]
+```
+
+| Check | Why |
+|---|---|
+| Next hop outside the prefix | A next hop has to be on-link, so this row can never carry a packet. |
+| No other interface routes the prefix (`lan_repair.rs:154`) | A VPN captures a LAN with rows of its own (Check Point's two `/25`s via its adapter). Then this is a capture, never ours to route around. |
+| The dead next hop belongs to no other interface (`lan_repair.rs:142`) | A LAN row pointed *into* a tunnel (its gateway, its subnet) is how a VPN could block a LAN it does not exclude. A stale gateway belongs to nobody. |
+| Two halves, not a replacement | They outrank the dead row by length, and nobody's row is deleted or edited. |
+| Stateless | Every sample re-derives the verdict from the table. Halves are removed when the row heals, the interface moves to another network, a capture appears, or the switch is off. A restart leaves nothing orphaned. |
+
+> ⚠️ The repair never lifts a real capture. When a capture is real, the VPN's
+> filter drops the LAN traffic too (FR-33 pktmon, 2026-09-03), so nothing could
+> pass anyway, and pretending otherwise would bring back FR-33's futile probes.
+
+Switch: `ROOMLERD_OVERLAY_LAN_ROUTE_REPAIR` / config `overlay_lan_route_repair`
+(Windows; default on; off removes the halves). Each install is one WARN line
+naming the prefix, the interface and the dead next hop.
+
+### Remote desktop is not on this cascade by default
+
+This cascade carries the overlay. A remote-desktop session is WebRTC with its
+own ICE, and unless the device allows it, that ICE stays off the overlay:
+`AccessPolicy.rc_overlay` is off by default, so the overlay's blocks and the
+derived-v6 ULA are kept out of a session's host candidates, remote candidates
+and ICE servers (`agents/roomlerd/src/rc_overlay.rs`, FR-64, #1882). With `on`,
+or `auto` when the session decides so (FR-128), a pair over the overlay is
+carried by whichever tier this page picked, and the session has no view of
+that tier. The rule, and its one gap (#3359), are in
+[remote-control.md §4.4](remote-control.md#44-whether-a-session-may-ride-the-overlay-1882).
+
 ## Phase C: the hole-punch, precisely
 
 Two facts about this codebase's WireGuard make the punch simpler than a generic
@@ -220,6 +280,14 @@ cascade's guarantees while replacing its reactive counters:
   packet itself is proof of reachability). `Q` may reorder probing among
   eligible tiers but can never delay or advance eligibility itself — locked
   by the `no_q_state_can_delay_or_advance_eligibility` test family.
+- **Availability: a gate outside both planes.** A tier is considered only if
+  the peer has a dialable candidate for it (`TierAvailability`, built from the
+  netmap candidates in `runtime/establish.rs`): a NATed peer has no public
+  tier at all. An untried tier carries no penalty, so it always reads
+  *eligible*. `roomler why` therefore shows availability as well: an
+  unavailable tier reads `—` in ELIGIBLE and `no candidate` in WHY NOT
+  (#2089). Before that, a NATed peer's `public yes 330` out-scored the relay
+  the pair was actually on, which read as the selector ignoring its best tier.
 - **Hysteresis.** Upgrades require a latched shadow-handshake probe
   (promote-on-latch); demotion happens only on a typed `DeathReason` from the
   lifecycle module; voluntary switches are ≥30 s apart per peer. The
@@ -255,8 +323,9 @@ cascade's guarantees while replacing its reactive counters:
   which is what lets the tight window judge a *fresh* initiation.
   Two bounds keep it safe: only ESTABLISHED **direct** carriers are armed, and
   the chattier addr/iface cause (a virtual adapter blinking, a lease renewal —
-  up to once per 3 s, vs. one Major per 120 s) still arms its poke on the
-  **tier** deadline. The residual hole is now dominated by netstate's own
+  up to once per 3 s for a real move and once per 60 s for a burst that moved
+  nothing, vs. at most two Majors per 120 s) still arms its poke on the **tier**
+  deadline. The residual hole is now dominated by netstate's own
   debounce (0.75 s, capped at 3 s during a signal storm), which is deliberate
   flap damping — see `MAJOR_PUBLISH_COOLDOWN`.
   ⚠️ The trade: a 2 s window judges ONE initiation where 12 s judges 2-3, so a
@@ -265,6 +334,88 @@ cascade's guarantees while replacing its reactive counters:
   re-upgrades (no strike is booked, so the tier stays eligible), while a late
   conviction is 100 % loss for its whole duration. The conviction log line
   carries `from_major=` so the field can measure whether it is ever too eager.
+- **The net-change gate (FR-65 P3).** A burst that moved nothing the snapshot
+  models (`material=false`: `netstate::diff` found no default-route move, no
+  address delta and no capture change) arms the forced poke at most once per
+  `overlay_netchange_poke_quiet_secs` (default 60 s). A material delta checks
+  the LAN set and pokes at once, whatever ran a moment before
+  (`lifecycle::netchange_action`). Before the gate, one 3 s stamp covered both,
+  so a VPN adapter gaining its address just after a no-delta burst got no
+  regather, no poke and no LAN check.
+
+  ```mermaid
+  flowchart TD
+      D[netstate delta] --> S{addr or iface signal?}
+      S -- "no: route-only" --> RW[route wave only<br/>an erased peer /32 is repaired as before]
+      S -- yes --> M{material?}
+      M -- yes --> CP[check and poke now]
+      M -- no --> F{3 s since the last check?}
+      F -- no --> N[nothing]
+      F -- yes --> Q{quiet window since the last poke?}
+      Q -- yes --> CP
+      Q -- no --> C[check only<br/>the silence trigger covers the carriers]
+  ```
+
+  What it fixed, read from production `agent_logs` over the 7 days to
+  2026-11-03: a Wi-Fi adapter's parameter notifications alone
+  (`NotifyIpInterfaceChange` with `MibParameterNotification`, one per address
+  family, no route or address signal) made a no-delta burst about 20 times a
+  minute on an idle desk. Each one force-rekeyed every direct peer: 112,684
+  pokes in a week on one host, peaking at 150 a minute. The rekeys were the
+  smaller cost. Each burst also **re-armed** a poke still in flight, and a
+  re-arm restarts its deadline, so the chatter postponed the verdict on exactly
+  the carriers that had died: 11 carriers behind a full-tunnel capture were
+  convicted at +31 s instead of +15 s.
+
+  | Replay of the gate over that week | Before | With the gate |
+  |---|---:|---:|
+  | Forced pokes, every device | 205,892 | 63,747 |
+  | Peak pokes per minute, the noisiest host | 150 | 46 |
+  | Revalidation failures that began on a poke the gate drops | 56 of 2,136 | 0 |
+  | of those, back on direct within 2 min | 37 | — |
+
+  The cost is the other 19: a carrier that dies inside the quiet window, right
+  behind a no-delta poke it answered, waits for the silence trigger instead
+  (at most `POKE_SILENCE_AFTER`, 30 s, later). The window is kept above that
+  trigger on purpose: anything longer leaves the worst case where it is and
+  only sheds pokes. `0` restores the arm exactly as it was
+  (`quiet_zero_restores_the_shared_stamp`).
+
+  The field A/B, 2026-11-03, on a Win11 lab guest with the service running as
+  SYSTEM. Flipping the uplink's IPv4 interface metric every 3 s for 180 s
+  raises the field signature: 61 interface notifications (the first dozen
+  read, every one `MibParameterNotification`) and no snapshot delta. Inside
+  that storm an IPv6 ULA added to the uplink is the material move and its
+  removal the Major; after it, one direct peer's `/32` is deleted three times
+  for the route wave.
+
+  | Same guest, same storm | 0.4.197 | With the gate |
+  |---|---:|---:|
+  | Sweeps of the direct peers in the 180 s storm | 30, one every ~5 s | 4 |
+  | Address added → its poke | 3.76 s | 2.84 s; the add came 22 s into the quiet window |
+  | Address removed (a Major) → its poke, `from_major` | 0.81 s | 0.78 s |
+  | Deleted peer `/32` → back, three times | 0.79, 0.81, 0.80 s | 0.80, 0.79, 0.79 s |
+  | Failed revalidations, LAN rebuilds | 0, 0 | 0, 0 |
+
+  Each of the gate's four sweeps is one of its rules firing: the storm's first
+  burst, the first burst after the 60 s quiet, the material add and the Major.
+  The add's poke is no later with the gate; on both builds netstate took
+  about 2.3 s to publish the add.
+
+  On the release, 2026-11-10: 7 days on 0.4.199 to 0.4.208, every device, read
+  by the census's `--rekeys` mode ([`stall-watch.md`](stall-watch.md) §7.1).
+
+  | Every device, 7 days | Before: 2026-10-27 .. 11-03 | On the release |
+  |---|---:|---:|
+  | Forced pokes | 208,210 | 75,857 |
+  | Worst minute on any device | 150 | 32 |
+  | The three busiest hosts, peak per minute | 150 / 120 / 80 | 26 / 20 / 32 |
+  | Failed revalidations, direct / relay | 1,399 / 786 | 809 / 451 |
+
+  A host whose interfaces chatter around the clock now sweeps its direct peers
+  about once a minute: the chattiest made 7,486 sweeps in 7,482 distinct
+  minutes. A host on two orgs has a gate per org runtime, so it sweeps up to
+  once a minute for each.
 - **Demote-follow (#27) — the other end.** Fast conviction on ONE end is not
   enough, because a transition's outage is `max(both ends)`, not `min`. The end
   whose network did **not** change gets no Major, so it has no fast lane at all
@@ -321,12 +472,49 @@ cascade's guarantees while replacing its reactive counters:
   registers the new conn *before* the old one drops, so a blind clear would
   unregister the LIVE consumer, and the WG and tunnel routes are independent —
   a carrier going away must not take R4's tunnel route with it.
+- **WireGuard is its whole header, never its first byte (#2002).** The mux splits each
+  inbound payload between the WG and tunnel routes with `payload_is_wg_or_disco`
+  ([`derp_frame.rs:39`](../crates/remote_control/src/derp_frame.rs#L39)), and the server's
+  relay reads the same function to decide what its tunnel shaper applies to
+  ([`modules/network/src/derp.rs:1086`](../crates/modules/network/src/derp.rs#L1086)). It
+  read the first byte only, 1..=4, and quinn **greases QUIC's fixed bit** by default
+  (RFC 9287): an end whose peer advertised the parameter clears the bit on about half of
+  what it sends, so a tunnel short header can open on any byte below 0x40. Measured over a
+  2 MiB echo between the two DERP endpoints: 1,881 of 3,761 datagrams greased, **151
+  (4.0 %) opening on a WireGuard type byte** (2.6 % on another run). Those went to boringtun, which discards
+  them, so every `quic-derp-v1` stream lost them, and they slipped past the tunnel shaper.
+  Two halves, either of which suffices between two fixed builds: the classifier takes
+  WireGuard only with its whole 4-byte header, a type and three zero bytes, which a
+  greased packet matches only if its random connection ID also opens on three zero bytes;
+  and the DERP endpoints advertise no greasing, so nobody greases toward them
+  (`derp_endpoint_config`, [`quic.rs:254`](../crates/tunnel-core/src/transport/quic.rs#L254);
+  the measurement is `quic_over_derp_never_clears_the_fixed_bit`,
+  [`quic.rs:1546`](../crates/tunnel-core/src/transport/quic.rs#L1546)).
+  ⚠️ During a rollout an old peer still advertises greasing, so a fixed build still
+  greases toward it, and the old peer still reads by the first byte: the old-to-fixed
+  direction is clean at once, the fixed-to-old one once the old end upgrades.
+- **A retired Hive frame is dropped and counted, never `Unrouted` (FR-137 S-B1).** FR-90's
+  Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
+  ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
+  peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
+  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
+  Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
+  boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
+  the relay, with a hold-down that grows to 15 minutes. The test is
+  `a_parked_hive_frame_is_dropped_and_never_unrouted`
+  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
+  the magic: past the rollback reach of the last release that compiled Hive
+  ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
 - **The counters are readable (#32).** `drop_counts()` shipped with the signal
   and was surfaced nowhere for a day, so a real 2026-08-25 transition could only
   be argued about from an absence of log lines. `NodeStatus.derp_inbound_drops`
   carries `(unrouted, backpressure)` and `roomler status` prints a `derp drops`
   line when either is non-zero — silent at zero, because a permanent zero line
   is noise, but after a transition `unrouted` is the first thing to read.
+  Since FR-148 D52 each `/derp` socket's drop line carries the same two counts,
+  its mux's own, beside the two outbound ones and with each count's move since
+  the line before ([every drop on the relay path](overlay-communication.md#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)).
   ⚠️ Cumulative since daemon start: **diff two readings**, never judge the
   absolute. ⚠️ And measure on a host whose network actually moves — the
   reference box saw zero.
@@ -391,6 +579,93 @@ carrier itself: relay-to-relay hairpin and full WG over two same-worker
 allocations both verify green. Single-relay avoids it by using one allocation;
 DERP avoids coturn entirely.
 
+**A DERP stamp moves a live TURN carrier (#2820, agent 0.4.175).** A pair's relay strategy is
+the server's per-edge stamp in its netmap row (`relay_strategy`), and the
+coordinator reads it when it **builds** a link. A healthy link never asked again,
+so a pair on TURN kept TURN after the server re-stamped it DERP, until it happened
+to churn. Two stamps make that wrong: FR-115 P4c-1's, when an org crosses its relay
+allowance (TURN is not throttled, DERP is), and P7's churn pin, which rides the
+same verdict (`fan_pair_verdicts`). `RelayCoordinator::stamp_to_derp`
+(`crates/tunnel-core/src/overlay/relay_link.rs`), asked from the keep-the-relay
+paths of `install_peers` (`maybe_probe_stamp_to_derp`,
+`crates/tunnel-core/src/overlay/runtime/establish.rs`), builds the DERP carrier
+on the live mux and **probes** it: the carrier waits in the make-before-break
+probe slot (`WgDevice::start_relay_probe`) while TURN keeps the pair's traffic,
+and `sweep_upgrade_probes` promotes it over the TURN carrier only once a
+handshake over `/derp` has latched. The one-byte permission nudge goes out over
+`/derp` first and the initiation 500 ms later, so a peer that follows us there
+(demote-follow, on any agent) has its DERP carrier up when the handshake arrives.
+A peer probing at the same moment answers on its own probe.
+⚠️ **The stamp alone is never enough to move.** It says both ends *support* DERP,
+not that the peer's `/derp` is up: the verdict and the grant both decide on
+`supports_derp`, and the measured `derp_ws_ok` rides a ~20-minute netcheck, too
+stale to gate on. Field 2026-10-26: the first version installed the DERP carrier
+straight over TURN, released the allocation the peer was dialing, and a peer whose
+`/derp` had never opened sat with no carrier for 12 minutes, where 0.4.172 kept
+the pair on TURN. Now a peer that does not answer within 15 s keeps the pair on
+TURN, and is not probed again for 10 minutes (`STAMP_PROBE_BACKOFF`).
+A node that has no `/derp` of its own open (its floor off, its STUN working) opens it
+on the stamp and probes once it registers; one that cannot hold it reports so, and the
+pair keeps TURN (#2992, [overlay-communication.md](overlay-communication.md),
+*Lazy connection*).
+⚠️ Only an installed **TURN** carrier is probed, and only on the server's stamp,
+never on a local derivation. A direct carrier, an org relay, a pair with another
+probe in flight and a pair still being established are left alone: DERP is a
+fallback tier, not a destination.
+⚠️ **There is no way back by regrade.** The promotion forgets the pair's relay state
+(`commit_stamp_derp`), as a direct promotion does. It adopts no `Derp` strategy, so
+when the stamp turns again (the org back under, the pin lapsed) the pair stays on
+DERP, the floor every fleet pair is born on, until its next re-establishment reads
+the stamp afresh. Measured both ways (field 2026-10-26): in every run one end
+probed and the other, on an older agent or not, followed the nudge. So the
+DERP→TURN regrade (`derp_regrade_due`, break-before-make) fired on the prober
+alone. That left the follower with no carrier for 18 s, and the pair back on DERP
+by demote-follow anyway.
+⚠️ The forget also clears a slot the move would otherwise leave behind. A peer that
+followed us abandoned the TURN leg, so a health sweep that runs before the probe is
+promoted can convict our TURN carrier, and on any relay death it re-requests.
+That request's slot outlived the promotion: a tracked peer is skipped by the stamp
+and the regrade alike, and a later build from it would have installed over the
+carrier the probe had just proved.
+⚠️ The move costs one direction a short window. Promoting drops the old carrier
+(`WgDevice::promote_direct_probe` replaces the peer, and the old peer's drop aborts
+its receive task), so whatever the other end still sends over TURN is lost until it
+moves too. **A probe is promoted the moment its handshake latches** (#2952): the
+latch on the receive path wakes the runtime (`PeerStats::latch_wake`, armed on every
+probe by `WgDevice::insert_probe`), which runs the same post-promote steps as the
+fallback tick. The tick (`FALLBACK_TICK`, 5 s) still sweeps, for deadlines and as
+the floor. Which direction pays depends on who probes:
+- **Both ends probe:** the two latches are about a round trip apart, and so is the
+  loss, on the later end's outbound.
+- **The peer follows:** the follower drops its TURN leg on the nudge, so the
+  **prober's** outbound is lost until its probe latches: the 500 ms the initiation
+  waits, plus a round trip. The follower's traffic flows through the probe session
+  meanwhile. An older agent always follows. Two agents with #2952 can land here too:
+  the stamp reaches both in one fan, and if one end's nudge arrives before the other
+  end has acted on its own stamp, that end follows instead of probing. Which case a
+  pair gets is that race.
+- **One end on 0.4.175–0.4.177**, which still promotes on its tick: both probe,
+  and the gap is however far that end's tick falls behind the latch, up to 5 s.
+
+Field, on two nodes holding a live TURN pair, with a ping across the move (every 200 ms
+on 2026-10-26, every 50 ms on 2026-10-27):
+
+| Build | Case | Promotions | Lost |
+|---|---|---|---|
+| published 0.4.175 (2026-10-26) | both probe, on their ticks | 2.6 s apart (`probe_ms` 1641, 4274) | 2.6 s |
+| published 0.4.177 (2026-10-27) | both probe, on their ticks | 0.73 s apart (916, 1644) | 0.70 s |
+| a tick-promoting prober (#2820 case C, 2026-10-26) | the peer follows | the prober's next tick (`probe_ms` 5002) | ≈ 5 s, from the logs (no ping that run) |
+| #2952 (2026-10-27) | both probe, at the latch (`via="latch"`) | 1.4 ms apart (503, 503) | **nothing** |
+| #2952 (2026-10-27) | one end's nudge won the race; the peer follows | the prober at its latch (504) | **0.57 s** |
+
+Sending the initiation sooner (or again, early) would shrink the follower case
+toward a round trip as well. The 500 ms exists so a follower's DERP carrier is up
+before the initiation arrives; a dropped initiation waits out boringtun's 5 s
+retransmit.
+
+The same applies to every make-before-break upgrade: a relay → direct probe was
+also promoted on the tick, and now promotes at its latch.
+
 ## Worker co-location — one pick, everywhere (invariant I6)
 
 Any two ends that must meet on a coturn worker MUST select that worker with
@@ -414,7 +689,7 @@ consolidation they share **one implementation** —
 IPv4 → sort → dedup → FNV-1a 64 of the key `% len`; `pick_index_fnv1a` for
 fixed configured lists):
 
-- **overlay broker** (`crates/api/src/ws/overlay.rs`): computes the pick
+- **overlay broker** (`crates/modules/network/src/overlay.rs`): computes the pick
   authoritatively over a 300 s-cached resolve of the worker set, appends it
   as `&pin=<ip>` to the granted TURN URLs, and hands the *same* result to
   both ends of the pair (the `pair_key` is symmetric by construction);

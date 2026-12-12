@@ -35,6 +35,8 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use roomler_ai_remote_control::models::GuiWorkerBrief;
+
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
 
 // ── Guards ──────────────────────────────────────────────────────────────
@@ -348,6 +350,95 @@ pub(crate) fn tier_coll(base: &str, tier: Tier) -> String {
     }
 }
 
+/// FR-93 P2b (AC13) — devices by desktop type and the capture arm that would
+/// serve them, from each device's own `capabilities.desktop` (its hello and
+/// heartbeat). A device that never sent one (Windows, macOS, an agent older
+/// than P2b) is not counted, so this is what the fleet SAYS. `machines.total`
+/// beside it says how many devices there are. `extra` narrows the match (a
+/// tenant), and the rest of the match is fixed.
+pub(crate) fn desktop_breakdown_pipeline(extra: Document) -> Vec<Document> {
+    let mut filter = extra;
+    filter.insert("deleted_at", Bson::Null);
+    filter.insert("capabilities.desktop", doc! { "$type": "object" });
+    vec![
+        doc! { "$match": filter },
+        doc! { "$group": {
+            "_id": {
+                "type": "$capabilities.desktop.type",
+                "capture_arm": "$capabilities.desktop.capture_arm",
+            },
+            "total": { "$sum": 1 },
+            "online": { "$sum": { "$cond": [ { "$eq": [ "$last_presence", "online" ] }, 1, 0 ] } },
+        }},
+        doc! { "$project": {
+            "_id": 0,
+            "type": "$_id.type",
+            "capture_arm": "$_id.capture_arm",
+            "total": 1,
+            "online": 1,
+        }},
+        doc! { "$sort": { "type": 1, "capture_arm": 1 } },
+    ]
+}
+
+/// FR-157 P2 (AC6) — the live Mac rows by their screen worker's word
+/// (`capabilities.gui_worker`: `state`, `reason`, `one_row`, the daemon's
+/// claim), each group with its total and how many of it are online. A Mac
+/// row with no word, an agent older than FR-157 P1, is counted as
+/// [`GuiWorkerBrief::UNKNOWN`] with `reason` and `one_row` null, because the
+/// row did not say: so the groups add up to every live Mac, and the
+/// denominator after a roll comes from the server. `online` reads the word
+/// with presence (`last_presence`), as the desktop counts do, so an offline
+/// row's last word is never counted as current. `extra` narrows the match
+/// (a tenant). Served only while `rc.gui_worker_read` is on
+/// ([`gui_workers_if_read`]).
+pub(crate) fn gui_worker_breakdown_pipeline(extra: Document) -> Vec<Document> {
+    let mut filter = extra;
+    filter.insert("deleted_at", Bson::Null);
+    // `OsKind::Macos` on the row.
+    filter.insert("os", "macos");
+    vec![
+        doc! { "$match": filter },
+        doc! { "$group": {
+            "_id": {
+                "state": { "$ifNull": [ "$capabilities.gui_worker.state", GuiWorkerBrief::UNKNOWN ] },
+                "reason": { "$ifNull": [ "$capabilities.gui_worker.reason", Bson::Null ] },
+                // A word without `one_row` says two rows; no word says nothing.
+                "one_row": { "$cond": [
+                    { "$eq": [ { "$type": "$capabilities.gui_worker" }, "object" ] },
+                    { "$ifNull": [ "$capabilities.gui_worker.one_row", false ] },
+                    Bson::Null,
+                ] },
+            },
+            "total": { "$sum": 1 },
+            "online": { "$sum": { "$cond": [ { "$eq": [ "$last_presence", "online" ] }, 1, 0 ] } },
+        }},
+        doc! { "$project": {
+            "_id": 0,
+            "state": "$_id.state",
+            "reason": "$_id.reason",
+            "one_row": "$_id.one_row",
+            "total": 1,
+            "online": 1,
+        }},
+        doc! { "$sort": { "state": 1, "reason": 1, "one_row": 1 } },
+    ]
+}
+
+/// FR-157 P2 — an overview's `gui_workers`, or `None` while
+/// `rc.gui_worker_read` is off: the overview then carries no key at all, and
+/// nothing it says changes.
+async fn gui_workers_if_read(
+    state: &Core,
+    extra: Document,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    if !state.settings.rc.gui_worker_read {
+        return Ok(None);
+    }
+    let groups = agg(state, "agents", gui_worker_breakdown_pipeline(extra)).await?;
+    Ok(Some(serde_json::Value::Array(groups)))
+}
+
 // ── Tenant endpoints ────────────────────────────────────────────────────
 
 /// GET /api/tenant/{tid}/stats/overview — ANY member. Powers the org
@@ -441,14 +532,28 @@ pub async fn tenant_overview(
         machine_series_pipeline(tid, floor_dt(86_400), Tier::Hour),
     )
     .await?;
+    // FR-93 P2b — the org's Linux desktops and the arm serving each.
+    let desktops = agg(
+        &state,
+        "agents",
+        desktop_breakdown_pipeline(doc! { "tenant_id": tid }),
+    )
+    .await?;
+    // FR-157 P2 — the org's Macs by their screen worker's word.
+    let gui_workers = gui_workers_if_read(&state, doc! { "tenant_id": tid }).await?;
 
-    Ok(Json(serde_json::json!({
+    let mut body = serde_json::json!({
         "enabled": true,
         "machines": { "online": machines_online, "total": machines_total },
         "calls": { "active": calls_active, "minutes_today": minutes_today },
         "spark_machines": spark_machines,
         "spark_minutes": minutes_rows,
-    })))
+        "desktops": desktops,
+    });
+    if let Some(groups) = gui_workers {
+        body["gui_workers"] = groups;
+    }
+    Ok(Json(body))
 }
 
 /// GET /api/tenant/{tid}/stats/machines?range= — MANAGE_AGENTS.
@@ -550,7 +655,7 @@ async fn uptime_intervals(
         vec![
             doc! { "$match": { "tenant_id": tid, "deleted_at": Bson::Null } },
             doc! { "$set": { "id": { "$toString": "$_id" } } },
-            doc! { "$project": { "_id": 0, "id": 1, "name": 1, "last_presence": 1 } },
+            doc! { "$project": { "_id": 0, "id": 1, "name": 1, "display_name": 1, "last_presence": 1 } },
             doc! { "$limit": UPTIME_MAX_AGENTS as i64 },
         ],
     )
@@ -686,6 +791,14 @@ async fn uptime_intervals(
         out.push(serde_json::json!({
             "agent_id": id,
             "name": a.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            // FR-116 D4 — additive: the admin's friendly name, null when the
+            // device has none. `name` stays the machine's name for every
+            // reader that already parses it; the web shows this first (the
+            // `HeartbeatBefore::label` rule), as the device list does.
+            "display_name": a
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty()),
             "intervals": intervals,
         }));
     }
@@ -734,7 +847,7 @@ pub async fn tenant_mesh(
 #[derive(Debug, Default)]
 pub(crate) struct BuiltMesh {
     /// One per live overlay node: `id`, `agent_id_hex`, `name`, `overlay_ip`,
-    /// `relay_home`, `status`, `last_seen_at`.
+    /// `relay_home`, `status`.
     pub nodes: Vec<serde_json::Value>,
     /// One per live agent: `id`, `name`, `display_name`, `last_presence`,
     /// `agent_version`, `relay_home`, `os`.
@@ -843,9 +956,11 @@ pub(crate) async fn build_mesh(state: &Core, tid: ObjectId) -> Result<BuiltMesh,
                     Bson::Null,
                 ]},
             }},
+            // No `last_seen_at` (#4189): nothing reads it, and it went out as
+            // bson's `{"$date": …}`. A node's `status` says whether it is live.
             doc! { "$project": {
                 "_id": 0, "id": 1, "agent_id_hex": 1, "name": 1,
-                "overlay_ip": 1, "relay_home": 1, "status": 1, "last_seen_at": 1,
+                "overlay_ip": 1, "relay_home": 1, "status": 1,
             }},
             doc! { "$limit": 500 },
         ],
@@ -1426,7 +1541,14 @@ pub async fn admin_orgs(
         "tenants",
         vec![
             doc! { "$match": { "deleted_at": Bson::Null } },
-            doc! { "$set": { "id": { "$toString": "$_id" }, "created": "$created_at" } },
+            // #4189: an RFC 3339 string, where the stored date went out as
+            // bson's `{"$date": …}`.
+            doc! { "$set": {
+                "id": { "$toString": "$_id" },
+                "created": { "$dateToString": {
+                    "date": "$created_at", "format": "%Y-%m-%dT%H:%M:%S.%LZ",
+                } },
+            } },
             doc! { "$project": { "_id": 0, "id": 1, "name": 1, "slug": 1, "created": 1 } },
             doc! { "$limit": 500 },
         ],
@@ -1479,13 +1601,24 @@ pub async fn admin_orgs(
         ],
     )
     .await?;
-    Ok(Json(serde_json::json!({
+    // FR-93 P2b — the whole fleet's Linux desktops: the denominator a field
+    // check after a roll needs, which an exec sweep (online only) cannot give.
+    let desktops = agg(&state, "agents", desktop_breakdown_pipeline(doc! {})).await?;
+    // FR-157 P2 — the whole fleet's Macs by their screen worker's word,
+    // counted as the org overview counts them; the names are read per org.
+    let gui_workers = gui_workers_if_read(&state, doc! {}).await?;
+    let mut body = serde_json::json!({
         "enabled": true,
         "tenants": tenants,
         "machines": machines,
         "members": members,
         "calls": calls,
-    })))
+        "desktops": desktops,
+    });
+    if let Some(groups) = gui_workers {
+        body["gui_workers"] = groups;
+    }
+    Ok(Json(body))
 }
 
 /// GET /api/admin/stats/machines?tenant_id&range — cross-org machine
@@ -1536,7 +1669,7 @@ mod mesh_payload_tests {
         let node = |id: &str, agent: &str, name: &str, ip: &str| {
             json!({
                 "id": id, "agent_id_hex": agent, "name": name, "overlay_ip": ip,
-                "relay_home": null, "status": "online", "last_seen_at": null,
+                "relay_home": null, "status": "online",
             })
         };
         let agent = |id: &str, name: &str, display: Option<&str>| {

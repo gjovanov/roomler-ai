@@ -21,6 +21,9 @@
 //!   latest frame (or repeats the last one on a still screen — constant frame
 //!   rate), forces a keyframe every GOP when the encoder does not keep one
 //!   itself, and hands access units to the [`FragmentedWriter`].
+//! - **free space** (FR-85 P7) — asked every `disk_check_every` on a blocking
+//!   thread, never inside the loop, which reads the last answer: a check slower
+//!   than a tick, asked inside it, was a late tick.
 //!
 //! Stop is a `watch` of [`StopReason`]; every guard (disk, duration, encoder,
 //! capture) stops through the same path, so the finalize is the same code no
@@ -28,6 +31,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -41,7 +45,9 @@ use super::folder::{self, PARTIAL_DIR, PARTIAL_SUFFIX};
 use super::mp4::{self, ColorInfo, FragmentedWriter, VideoTrack};
 use super::pacer::{Cadence, TickFifo};
 use super::pointer::PointerLayer;
-use super::sidecar::{AudioInfo, Event, Initiator, Pointer, SIDECAR_VERSION, Sidecar, StopReason};
+use super::sidecar::{
+    AudioInfo, Event, Initiator, Pointer, SIDECAR_VERSION, Sidecar, SourceSize, StopReason,
+};
 
 /// Everything a recording needs to know before its first frame.
 #[derive(Debug, Clone)]
@@ -67,6 +73,10 @@ pub struct RecordOptions {
     pub encoder_keeps_gop: bool,
     /// How long to wait for the first captured frame.
     pub first_frame_timeout: Duration,
+    /// FR-85 P7 — how often free space is checked while recording.
+    pub disk_check_every: Duration,
+    /// FR-85 P7 — what says how much room is left ([`FreeSpace`]).
+    pub free_space: FreeSpace,
 }
 
 impl RecordOptions {
@@ -83,6 +93,8 @@ impl RecordOptions {
             initiator,
             encoder_keeps_gop: false,
             first_frame_timeout: Duration::from_secs(10),
+            disk_check_every: Duration::from_secs(5),
+            free_space: FreeSpace::default(),
         }
     }
 
@@ -90,6 +102,66 @@ impl RecordOptions {
         self.staging_dir
             .clone()
             .unwrap_or_else(|| self.dest_dir.join(PARTIAL_DIR))
+    }
+}
+
+/// FR-85 P7 — what answers "how much room is left in this folder?". The real
+/// one is [`folder::available_space`]; a test hands in a slow one, to prove the
+/// paced loop never waits for it, or one that records what it was asked.
+/// #3355 — three readers ask it: the start gate and the continue gate about
+/// the staging folder, and the stop path's remux about the folder its copy goes
+/// to.
+#[derive(Clone)]
+pub struct FreeSpace(Arc<FreeSpaceFn>);
+
+type FreeSpaceFn = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+impl FreeSpace {
+    pub fn new(f: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn of(&self, dir: &Path) -> Option<u64> {
+        (self.0)(dir)
+    }
+}
+
+impl Default for FreeSpace {
+    fn default() -> Self {
+        Self::new(folder::available_space)
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpace")
+    }
+}
+
+/// FR-85 P7 — asks `free_space` about `dir` every `every`, each time on a
+/// blocking thread, and raises `low` once the answer falls below `floor`. An
+/// answer of "can't tell" stops nothing, as the check inside the loop never did.
+async fn watch_free_space(
+    free_space: FreeSpace,
+    dir: PathBuf,
+    every: Duration,
+    floor: u64,
+    low: Arc<AtomicBool>,
+) {
+    let every = every.max(Duration::from_millis(10));
+    let mut due = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        due.tick().await;
+        let (free_space, dir) = (free_space.clone(), dir.clone());
+        let free = tokio::task::spawn_blocking(move || free_space.of(&dir))
+            .await
+            .ok()
+            .flatten();
+        if free.is_some_and(|free| free < floor) {
+            low.store(true, Ordering::Release);
+            return;
+        }
     }
 }
 
@@ -107,6 +179,11 @@ pub enum RecorderEvent {
         /// FR-85 P1c — which audio is going in.
         system_audio: bool,
         microphone: bool,
+        /// #2877 — the screen's own size, when the software rung recorded
+        /// it scaled down to fit (`width`×`height` is then the recorded
+        /// size).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scaled_from: Option<SourceSize>,
     },
     Progress {
         duration_ms: u64,
@@ -337,7 +414,7 @@ pub async fn run_with_audio(
             format!("{}: {e}", opts.dest_dir.display()),
         )
     })?;
-    if let Some(free) = folder::available_space(&staging)
+    if let Some(free) = opts.free_space.of(&staging)
         && free < opts.min_free_to_start
     {
         return Err(refuse(
@@ -352,6 +429,11 @@ pub async fn run_with_audio(
     }
 
     // ── the first frame decides the size ────────────────────────────────────
+    // A capturer that could not open knows why. Waiting for a frame it will
+    // never give would only turn that into "no frame", ten seconds later.
+    if let Some(why) = capturer.unavailable() {
+        return Err(refuse(StartRefusal::NoFrame, why.detail.clone()));
+    }
     let first = tokio::time::timeout(opts.first_frame_timeout, async {
         loop {
             match capturer.next_frame().await {
@@ -382,6 +464,13 @@ pub async fn run_with_audio(
             "every encoder backend failed to open",
         ));
     }
+    // #2877 — the size actually recorded. The software rung codes a screen
+    // larger than openh264 takes at a size it does (`super::fit`), and the
+    // track, the `started` event and the sidecar must say that size, not
+    // the screen's. The display-change watch below keeps the screen's own.
+    let (rec_width, rec_height) = encoder.coded_dims().unwrap_or((width, height));
+    let scaled_from =
+        ((rec_width, rec_height) != (width, height)).then_some(SourceSize { width, height });
 
     let partial = staging.join(format!("{}{PARTIAL_SUFFIX}", opts.file_name));
     let dest = opts.dest_dir.join(&opts.file_name);
@@ -404,8 +493,8 @@ pub async fn run_with_audio(
     };
     let cadence = Cadence::new(opts.fps);
     let video = VideoTrack {
-        width,
-        height,
+        width: rec_width,
+        height: rec_height,
         fps: cadence.fps(),
         color: ColorInfo::BT601_LIMITED,
     };
@@ -454,16 +543,17 @@ pub async fn run_with_audio(
     let _ = events.send(RecorderEvent::Started {
         partial: partial.clone(),
         path: dest.clone(),
-        width,
-        height,
+        width: rec_width,
+        height: rec_height,
         fps: cadence.fps(),
         encoder: encoder_name.clone(),
         system_audio: audio_system,
         microphone: audio_microphone,
+        scaled_from,
     });
     tracing::info!(
-        width, height, fps = cadence.fps(), encoder = %encoder_name,
-        partial = %partial.display(), "recording: started"
+        width = rec_width, height = rec_height, fps = cadence.fps(), encoder = %encoder_name,
+        scaled_from = ?scaled_from, partial = %partial.display(), "recording: started"
     );
 
     // ── the pointer (FR-85 P1d) ─────────────────────────────────────────────
@@ -537,7 +627,6 @@ pub async fn run_with_audio(
     let mut frames = 0u64;
     let mut encode_errors = 0u32;
     let mut last_progress = Instant::now();
-    let mut last_disk_check = Instant::now();
     let mut events_log: Vec<Event> = Vec::new();
     // FR-85 P1c — mixed audio waits here until the first video frame is
     // written: that frame's time is audio time zero (`audio_origin`, in
@@ -549,6 +638,17 @@ pub async fn run_with_audio(
         std::collections::VecDeque::new();
     #[cfg(feature = "audio")]
     let mut audio_origin: Option<u64> = None;
+    // FR-85 P7 — free space is asked off the loop, which only reads the last
+    // answer. Asked inside it, a full disk refresh on a Mac took longer than a
+    // tick and cost the recording one every 5 s.
+    let disk_low = Arc::new(AtomicBool::new(false));
+    let disk_watch = tokio::spawn(watch_free_space(
+        opts.free_space.clone(),
+        staging.clone(),
+        opts.disk_check_every,
+        opts.min_free_to_continue,
+        disk_low.clone(),
+    ));
 
     let reason = loop {
         tokio::select! {
@@ -684,15 +784,11 @@ pub async fn run_with_audio(
                 late_ticks,
             });
         }
-        if last_disk_check.elapsed() >= Duration::from_secs(5) {
-            last_disk_check = Instant::now();
-            if folder::available_space(&staging)
-                .is_some_and(|free| free < opts.min_free_to_continue)
-            {
-                break StopReason::DiskLow;
-            }
+        if disk_low.load(Ordering::Acquire) {
+            break StopReason::DiskLow;
         }
     };
+    disk_watch.abort();
 
     // ── finalize ────────────────────────────────────────────────────────────
     let _ = cap_stop_tx.send(true);
@@ -756,12 +852,21 @@ pub async fn run_with_audio(
         fragments = stats.fragments,
         "recording: stopped — finalizing"
     );
-    let finalized = tokio::task::block_in_place(|| finalize_into_place(&partial, &dest));
+    // #3355 — the copy's room is the recorder's own probe's answer, about the
+    // folder the copy goes to.
+    let finalized = tokio::task::block_in_place(|| {
+        finalize_into_place(&partial, &dest, |d| opts.free_space.of(d))
+    });
     let (path, fragmented, bytes, duration_ms) = match finalized {
         Ok(s) => (Some(dest.clone()), false, s.bytes, s.duration_ms),
         Err(e) => {
             // Keep what exists: a fragmented MP4 still plays nearly everywhere.
-            tracing::warn!(%e, "recording: the remux failed — keeping the fragmented file");
+            // The whole chain (#3355): `%e` printed only the outermost context,
+            // "remux failed", and never the cause under it.
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "recording: the remux failed — keeping the fragmented file"
+            );
             match std::fs::rename(&partial, &dest) {
                 Ok(()) => (
                     Some(dest.clone()),
@@ -789,8 +894,8 @@ pub async fn run_with_audio(
         started_at: started_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ended_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         duration_ms,
-        width,
-        height,
+        width: rec_width,
+        height: rec_height,
         fps: cadence.fps(),
         codec: "h264".into(),
         encoder: encoder_name.clone(),
@@ -806,6 +911,7 @@ pub async fn run_with_audio(
         stop_reason: Some(reason),
         bytes,
         pointer: Some(pointer),
+        scaled_from,
     });
     if let (Some(p), Some(s)) = (&path, &sidecar)
         && let Err(e) = std::fs::write(Sidecar::path_for(p), s.to_json())
@@ -938,19 +1044,29 @@ impl Drop for PartialLock {
     }
 }
 
-/// Remux `partial` to `dest` and remove the partial on success.
-fn finalize_into_place(partial: &Path, dest: &Path) -> Result<mp4::FinalizeSummary> {
+/// Remux `partial` to `dest` and remove the partial on success. `room` answers
+/// how many bytes the copy may take in `dest`'s folder
+/// ([`mp4::finalize_with_room`]).
+fn finalize_into_place(
+    partial: &Path,
+    dest: &Path,
+    room: impl Fn(&Path) -> Option<u64>,
+) -> Result<mp4::FinalizeSummary> {
     if dest.exists() {
         return Err(anyhow!("{} already exists", dest.display()));
     }
-    let s = mp4::finalize(partial, dest)?;
+    let s = mp4::finalize_with_room(partial, dest, room)?;
     let _ = std::fs::remove_file(partial);
     Ok(s)
 }
 
 /// Finalize every partial a dead recorder left in `staging` (the boot
 /// reconciler): remux what is complete, mark it `interrupted`. Returns the
-/// finished paths. A partial with nothing recoverable is removed; one whose
+/// finished paths. Only a partial the file itself shows to be empty is removed
+/// ([`mp4::NothingRecoverable`]). One whose remux failed goes under its final
+/// name as it is, the stop path's rule, and stays for the next start only if
+/// that fails too. One whose final name is already taken is not touched: it
+/// stays in staging at this start and at every later one. One whose
 /// [`PartialLock`] is held belongs to a live recorder and is left alone.
 pub fn reconcile_partials(staging: &Path, dest_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(staging) else {
@@ -984,52 +1100,66 @@ pub fn reconcile_partials(staging: &Path, dest_dir: &Path) -> Vec<PathBuf> {
         if dest.exists() {
             continue;
         }
-        match finalize_into_place(&p, &dest) {
-            Ok(s) => {
-                let sc = Sidecar {
-                    version: SIDECAR_VERSION,
-                    file: name.clone(),
-                    initiator: Initiator::Local { user: None },
-                    started_at: String::new(),
-                    ended_at: None,
-                    duration_ms: s.duration_ms,
-                    width: 0,
-                    height: 0,
-                    fps: 0,
-                    codec: "h264".into(),
-                    encoder: String::new(),
-                    color: ColorInfo::BT601_LIMITED,
-                    audio: AudioInfo::default(),
-                    frames: s.video_samples,
-                    late_ticks: 0,
-                    events: Vec::new(),
-                    stop_reason: Some(StopReason::Interrupted),
-                    bytes: s.bytes,
-                    // Unknown: the recorder that knew is gone.
-                    pointer: None,
-                };
-                // A sidecar the dead recorder never wrote: keep an existing
-                // one's facts if there is one, only mark it interrupted.
-                let sc_path = Sidecar::path_for(&dest);
-                let sc = std::fs::read_to_string(&sc_path)
-                    .ok()
-                    .and_then(|j| serde_json::from_str::<Sidecar>(&j).ok())
-                    .map(|mut old| {
-                        old.stop_reason = Some(StopReason::Interrupted);
-                        old.duration_ms = s.duration_ms;
-                        old.bytes = s.bytes;
-                        old
-                    })
-                    .unwrap_or(sc);
-                let _ = std::fs::write(&sc_path, sc.to_json());
-                tracing::info!(file = %dest.display(), truncated = s.truncated, "recording: an interrupted recording was finalized");
-                done.push(dest);
-            }
-            Err(e) => {
+        let s = match finalize_into_place(&p, &dest, folder::available_space) {
+            Ok(s) => s,
+            Err(e) if e.is::<mp4::NothingRecoverable>() => {
                 tracing::warn!(%e, partial = %p.display(), "recording: an interrupted partial holds nothing recoverable — removing it");
                 let _ = std::fs::remove_file(&p);
+                continue;
             }
-        }
+            // ⚠️ Never removed on a failure of this attempt: the partial may
+            // hold the whole recording. Keep what exists, as the stop path does:
+            // listed, deletable and playable, and a remux that failed is not
+            // run again at every start, which on a full disk would fill the
+            // volume each time.
+            Err(e) => {
+                tracing::warn!(error = format!("{e:#}"), partial = %p.display(), "recording: an interrupted partial could not be remuxed — keeping the fragmented file");
+                if let Err(e2) = std::fs::rename(&p, &dest) {
+                    tracing::warn!(%e2, partial = %p.display(), "recording: could not even keep the fragmented file — left for the next start");
+                    continue;
+                }
+                mp4::fragmented_summary(&dest)
+            }
+        };
+        let sc = Sidecar {
+            version: SIDECAR_VERSION,
+            file: name.clone(),
+            initiator: Initiator::Local { user: None },
+            started_at: String::new(),
+            ended_at: None,
+            duration_ms: s.duration_ms,
+            width: 0,
+            height: 0,
+            fps: 0,
+            codec: "h264".into(),
+            encoder: String::new(),
+            color: ColorInfo::BT601_LIMITED,
+            audio: AudioInfo::default(),
+            frames: s.video_samples,
+            late_ticks: 0,
+            events: Vec::new(),
+            stop_reason: Some(StopReason::Interrupted),
+            bytes: s.bytes,
+            // Unknown: the recorder that knew is gone.
+            pointer: None,
+            scaled_from: None,
+        };
+        // A sidecar the dead recorder never wrote: keep an existing
+        // one's facts if there is one, only mark it interrupted.
+        let sc_path = Sidecar::path_for(&dest);
+        let sc = std::fs::read_to_string(&sc_path)
+            .ok()
+            .and_then(|j| serde_json::from_str::<Sidecar>(&j).ok())
+            .map(|mut old| {
+                old.stop_reason = Some(StopReason::Interrupted);
+                old.duration_ms = s.duration_ms;
+                old.bytes = s.bytes;
+                old
+            })
+            .unwrap_or(sc);
+        let _ = std::fs::write(&sc_path, sc.to_json());
+        tracing::info!(file = %dest.display(), truncated = s.truncated, "recording: an interrupted recording was finalized");
+        done.push(dest);
     }
     done
 }
@@ -1045,6 +1175,7 @@ mod tests {
             is_keyframe: key,
             duration_us: 0,
             qp: None,
+            discardable: false,
         }
     }
 
@@ -1082,13 +1213,13 @@ mod tests {
             height: 769,
             stride: 1368 * 4,
             pixel_format: crate::capture::PixelFormat::Bgra,
-            data: vec![0; 1368 * 4 * 769],
+            data: vec![0; 1368 * 4 * 769].into(),
             monotonic_us: 0,
             monitor: 0,
             damage: crate::capture::Damage::Unknown,
             source: None,
         };
-        let ptr = f.data.as_ptr();
+        let ptr = f.cpu().as_ptr();
         let e = even(f);
         assert_eq!((e.width, e.height), (1366, 768));
         assert_eq!(
@@ -1096,7 +1227,7 @@ mod tests {
             1368 * 4,
             "the stride still describes the source rows"
         );
-        assert_eq!(e.data.as_ptr(), ptr);
+        assert_eq!(e.cpu().as_ptr(), ptr);
     }
 
     #[test]

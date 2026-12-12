@@ -76,6 +76,12 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify(data) })
   }
 
+  // FR-162 P2 — the server's first frame on an accepted socket. The store is
+  // connected from it, not from the open.
+  simulateConnected(connectionId = 'conn-1') {
+    this.simulateMessage({ type: 'connected', user_id: 'u1', connection_id: connectionId })
+  }
+
   simulateClose() {
     this.readyState = MockWebSocket.CLOSED
     this.onclose?.()
@@ -112,6 +118,8 @@ import { useRoomStore } from '@/stores/rooms'
 import { useTenantStore } from '@/stores/tenant'
 import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useAgentStore } from '@/stores/agents'
+import { useConferenceStore } from '@/stores/conference'
+import { useSnackbar } from '@/composables/useSnackbar'
 
 describe('useWsStore', () => {
   beforeEach(() => {
@@ -136,10 +144,13 @@ describe('useWsStore', () => {
       expect(store.status).toBe('connecting')
     })
 
-    it('should transition to connected on WebSocket open', () => {
+    // FR-162 P2 — wsPageSeat.spec.ts has the rest of the page's part.
+    it("should transition to connected on the server's connected frame, not on the open", () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      expect(store.status).toBe('connecting')
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
     })
 
@@ -147,6 +158,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
 
       mockWsInstance.simulateClose()
@@ -283,13 +295,33 @@ describe('useWsStore', () => {
       expect(spy).toHaveBeenCalledWith(data)
     })
 
-    it('should increment unread for message:create in a non-current room', () => {
+    it('should route message:pin and message:unpin to messageStore.pinFromWs', () => {
+      const store = useWsStore()
+      store.connect()
+      mockWsInstance.simulateOpen()
+
+      const messageStore = useMessageStore()
+      const spy = vi.spyOn(messageStore, 'pinFromWs')
+
+      const pin = { message_id: 'm1', room_id: 'r1', pinned: true }
+      const unpin = { message_id: 'm1', room_id: 'r1', pinned: false }
+      mockWsInstance.simulateMessage({ type: 'message:pin', data: pin })
+      mockWsInstance.simulateMessage({ type: 'message:unpin', data: unpin })
+
+      expect(spy).toHaveBeenNthCalledWith(1, pin)
+      expect(spy).toHaveBeenNthCalledWith(2, unpin)
+    })
+
+    // #4395 — "a page shows this room" is `showRoom`, which the chat and call
+    // pages claim while mounted; `setCurrent` alone (the last opened room,
+    // kept after its page is left) no longer stops a count.
+    it('should increment unread for message:create in a room no page shows', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
 
       const roomStore = useRoomStore()
-      roomStore.setCurrent({ id: 'current-room' } as never)
+      roomStore.showRoom('current-room')
       const spy = vi.spyOn(roomStore, 'incrementUnread')
 
       mockWsInstance.simulateMessage({
@@ -300,13 +332,13 @@ describe('useWsStore', () => {
       expect(spy).toHaveBeenCalledWith('other-room')
     })
 
-    it('should NOT increment unread for message:create in the current room', () => {
+    it('should NOT increment unread for message:create in the room a page shows', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
 
       const roomStore = useRoomStore()
-      roomStore.setCurrent({ id: 'current-room' } as never)
+      roomStore.showRoom('current-room')
       const spy = vi.spyOn(roomStore, 'incrementUnread')
 
       mockWsInstance.simulateMessage({
@@ -315,6 +347,25 @@ describe('useWsStore', () => {
       })
 
       expect(spy).not.toHaveBeenCalled()
+    })
+
+    it('should increment unread for the last opened room once its page released it', () => {
+      const store = useWsStore()
+      store.connect()
+      mockWsInstance.simulateOpen()
+
+      const roomStore = useRoomStore()
+      roomStore.setCurrent({ id: 'current-room' } as never, 'T')
+      const release = roomStore.showRoom('current-room')
+      release()
+      const spy = vi.spyOn(roomStore, 'incrementUnread')
+
+      mockWsInstance.simulateMessage({
+        type: 'message:create',
+        data: { id: 'm1', room_id: 'current-room', content: 'hi', author_id: 'other' },
+      })
+
+      expect(spy).toHaveBeenCalledWith('current-room')
     })
 
     it('should route room:call_started to roomStore.updateRoomCallStatus', () => {
@@ -347,6 +398,81 @@ describe('useWsStore', () => {
       })
 
       expect(spy).toHaveBeenCalledWith('r1', null, 0)
+    })
+  })
+
+  // FR-115 P5 — the meeting-length cap's warning, and its end.
+  describe('meeting cap', () => {
+    function inCall(roomId: string) {
+      const leaveRoom = vi.fn()
+      vi.mocked(useConferenceStore).mockReturnValueOnce({
+        isInCall: true,
+        roomId,
+        leaveRoom,
+      } as unknown as ReturnType<typeof useConferenceStore>)
+      return leaveRoom
+    }
+
+    function connected() {
+      const store = useWsStore()
+      store.connect()
+      mockWsInstance.simulateOpen()
+    }
+
+    beforeEach(() => {
+      const snackbar = useSnackbar()
+      snackbar.hideSnackbar()
+      snackbar.state.text = ''
+    })
+
+    it('warns the participants of the capped meeting', () => {
+      connected()
+      inCall('r1')
+      mockWsInstance.simulateMessage({
+        type: 'room:call_ending_soon',
+        data: { room_id: 'r1', ends_at: Date.now() + 5 * 60_000, max_minutes: 60, plan: 'free' },
+      })
+
+      const { state } = useSnackbar()
+      expect(state.show).toBe(true)
+      expect(state.color).toBe('warning')
+      expect(state.text).toContain('This meeting ends in 5 minutes.')
+      expect(state.text).toContain('on the Free plan run up to 60 minutes')
+    })
+
+    it('says nothing to a member who is not in that meeting', () => {
+      connected()
+      inCall('r2')
+      mockWsInstance.simulateMessage({
+        type: 'room:call_ending_soon',
+        data: { room_id: 'r1', ends_at: Date.now() + 5 * 60_000, max_minutes: 60, plan: 'free' },
+      })
+
+      expect(useSnackbar().state.show).toBe(false)
+    })
+
+    it('says why when the cap ends the meeting, and leaves it', () => {
+      connected()
+      const leaveRoom = inCall('r1')
+      mockWsInstance.simulateMessage({
+        type: 'room:call_ended',
+        data: { room_id: 'r1', reason: 'plan_limit', max_minutes: 60, plan: 'free' },
+      })
+
+      expect(leaveRoom).toHaveBeenCalled()
+      const { state } = useSnackbar()
+      expect(state.show).toBe(true)
+      expect(state.color).toBe('info')
+      expect(state.text).toContain("the Free plan's 60-minute limit")
+    })
+
+    it('stays quiet when a person ended the meeting', () => {
+      connected()
+      const leaveRoom = inCall('r1')
+      mockWsInstance.simulateMessage({ type: 'room:call_ended', data: { room_id: 'r1' } })
+
+      expect(leaveRoom).toHaveBeenCalled()
+      expect(useSnackbar().state.show).toBe(false)
     })
   })
 
@@ -481,6 +607,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
 
       vi.advanceTimersByTime(30_000)
 
@@ -678,6 +805,7 @@ describe('useWsStore tenant affinity (PR-1)', () => {
     const store = useWsStore()
     store.connect()
     mockWsInstance.simulateOpen()
+    mockWsInstance.simulateConnected()
     const live = mockWsInstance
     store.setTenantAffinity(other)
     expect(mockWsInstance).toBe(live)

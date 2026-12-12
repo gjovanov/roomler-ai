@@ -15,8 +15,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clearSignedIn, markSignedIn } from '../../src/api/session.ts'
-import { enrollCommands } from '../../src/utils/enrollCommands.ts'
-import { CAPABILITIES, FALLBACK_PLANS, HERO, PILLARS } from '../../src/utils/landing.ts'
+import { LINUX_WIZARD_NEEDS, enrollCommands } from '../../src/utils/enrollCommands.ts'
+import { CAPABILITIES, DOWNLOAD, FALLBACK_PLANS, HERO, PILLARS, annualLine } from '../../src/utils/landing.ts'
 import { MAX_DESCRIPTION_CHARS, MAX_TITLE_CHARS, SITE_ORIGIN } from '../site.ts'
 import { HOME_DESCRIPTION, HOME_TITLE, priceLabel, renderHome } from '../theme/home-layout.ts'
 import type { ShellNav, SiteAssets } from '../theme/shell.ts'
@@ -123,6 +123,50 @@ describe('the static homepage', () => {
     }
   })
 
+  // FR-129 B1-s — the page is written at build time, when the server's
+  // switches cannot be known, so it ships the FR-97 D5 layout and carries the
+  // Linux and macOS buttons hidden for home.js (below), each naming its OS
+  // (B1-s2: each OS has its own switch).
+  it('ships the Linux and macOS wizard buttons hidden, in the Windows card’s markup, for home.js to show', () => {
+    const html = render()
+    // Windows: the button as always, nothing gated, nothing to swap.
+    expect(html).toContain(`<div class="home-card home-card--os" data-os="windows"><h3 class="home-card__title home-os">`)
+    expect(html).toContain(`<p><a class="btn btn--tonal" href="${SITE_ORIGIN}/api/setup/windows">`)
+    expect(html).toContain('</a></p><p class="home-muted">Or from a terminal:</p>')
+    // Linux and macOS: the same button, hidden, with the URL the switch
+    // unlocks; the label carries its wording-with-a-wizard for home.js.
+    for (const os of ['linux', 'macos']) {
+      expect(html).toContain(`<p data-wizard-unix="${os}" hidden><a class="btn btn--tonal" href="${SITE_ORIGIN}/api/setup/${os}">`)
+    }
+    expect(html.match(/data-wizard-unix/g)).toHaveLength(2)
+    expect(html.match(/<p class="home-muted" data-terminal-label data-with-wizard="Or from a terminal:">From a terminal:<\/p>/g)).toHaveLength(2)
+    // The lead ships the token wording and carries the pairing one.
+    expect(html).toContain(`<p class="home-sub" data-download-lead data-pairing-lead="${DOWNLOAD.leadPairing}">${DOWNLOAD.lead}</p>`)
+  })
+
+  // #3202 — the Linux wizard needs WebKitGTK 4.1. The line rides inside the
+  // button's own hidden <p>, so home.js shows the two together and the count
+  // of gated elements above stays two.
+  it('says what the Linux wizard needs first, inside its hidden button', () => {
+    const html = render()
+    const gated = (os: string) => html.match(new RegExp(`<p data-wizard-unix="${os}" hidden>.*?</p>`, 's'))![0]
+    expect(gated('linux')).toContain(`<small class="home-hint">${LINUX_WIZARD_NEEDS}</small><small class="home-hint home-alt">`)
+    expect(gated('macos')).not.toContain('WebKitGTK')
+    expect(html.match(/WebKitGTK/g)).toHaveLength(1)
+  })
+
+  // #3247 item 13 — /api/setup/linux is the x86_64 wizard, so the Linux card
+  // also links the ARM64 one, in the same hidden <p> as its button.
+  it('links the ARM64 Linux wizard beside the Linux button, and nowhere else', () => {
+    const html = render()
+    const gated = (os: string) => html.match(new RegExp(`<p data-wizard-unix="${os}" hidden>.*?</p>`, 's'))![0]
+    expect(gated('linux')).toMatch(
+      /<small class="home-hint home-alt"><a href="[^"]*\/api\/setup\/linux-aarch64">For ARM64 \(aarch64\)<\/a><\/small><\/p>$/,
+    )
+    expect(gated('macos')).not.toContain('linux-aarch64')
+    expect(html.match(/linux-aarch64/g)).toHaveLength(1)
+  })
+
   it('ships the fallback price table, marked up for the live refresh', () => {
     const html = render()
     for (const plan of FALLBACK_PLANS) {
@@ -159,8 +203,34 @@ describe('priceLabel', () => {
   it('matches what the SPA shows', () => {
     const plan = (price_cents: number) => ({ id: 'x', name: 'X', price_cents, features: [] })
     expect(priceLabel(plan(0))).toEqual({ amount: '$0', unit: 'forever' })
-    expect(priceLabel(plan(800))).toEqual({ amount: '$8', unit: '/user/mo' })
-    expect(priceLabel(plan(1250))).toEqual({ amount: '$12.50', unit: '/user/mo' })
+    // FR-115 — per user per month; no euro figure until EUR is on sale.
+    expect(priceLabel(plan(800))).toEqual({ amount: '$8', unit: 'per user / month' })
+    expect(priceLabel(plan(1250))).toEqual({ amount: '$12.50', unit: 'per user / month' })
+    // Once the plan lists an EUR price, the same number in both currencies.
+    const withEur = (price_cents: number) => ({
+      ...plan(price_cents),
+      prices: [
+        { interval: 'month' as const, currency: 'usd' as const, unit_amount: price_cents },
+        { interval: 'month' as const, currency: 'eur' as const, unit_amount: price_cents },
+      ],
+    })
+    expect(priceLabel(withEur(800))).toEqual({ amount: '$8', unit: '/ €8 per user / month' })
+    expect(priceLabel(withEur(1250))).toEqual({ amount: '$12.50', unit: '/ €12.50 per user / month' })
+  })
+})
+
+describe('annualLine', () => {
+  it('names a paid plan’s yearly price, and never a free plan’s (prod, 2026-10-20)', () => {
+    const yearly = (price_cents: number, unit_amount: number) => ({
+      id: 'x',
+      name: 'X',
+      price_cents,
+      features: [],
+      prices: [{ interval: 'year' as const, currency: 'usd' as const, unit_amount }],
+    })
+    expect(annualLine(yearly(800, 8000))).toBe('or $80 per user per year (two months free)')
+    expect(annualLine(yearly(0, 0))).toBeNull()
+    expect(annualLine({ id: 'x', name: 'X', price_cents: 800, features: [] })).toBeNull()
   })
 })
 
@@ -335,10 +405,57 @@ describe('home.js — live prices', () => {
     await settle()
     const card = doc.querySelector('[data-plan="pro"]')!
     expect(card.querySelector('[data-price]')!.textContent).toBe('$12.50')
-    expect(card.querySelector('[data-unit]')!.textContent).toBe('/user/mo')
+    // No EUR price from this server: no euro figure (FR-115).
+    expect(card.querySelector('[data-unit]')!.textContent).toBe('per user / month')
     const items = [...card.querySelectorAll('[data-features] li')]
     expect(items.map((li) => li.textContent)).toEqual(['Alpha', '<b>Beta</b>']) // text, never markup
     expect(items.every((li) => li.querySelector('svg'))).toBe(true)
+    // No annual price from this server: the yearly line stays hidden.
+    expect((card.querySelector('[data-annual]') as HTMLElement).hidden).toBe(true)
+  })
+
+  it('shows the yearly line when the server sells annual (FR-115)', async () => {
+    const plans = [
+      {
+        id: 'pro',
+        name: 'Pro',
+        price_cents: 800,
+        features: ['Alpha'],
+        prices: [
+          { interval: 'month', currency: 'usd', unit_amount: 800 },
+          { interval: 'year', currency: 'usd', unit_amount: 8000 },
+          { interval: 'year', currency: 'eur', unit_amount: 8000 },
+        ],
+      },
+    ]
+    const { doc } = runHomeJs({ '/api/capabilities': SAAS, '/api/stripe/plans': { ok: true, body: plans } })
+    await settle()
+    const annual = doc.querySelector('[data-plan="pro"] [data-annual]') as HTMLElement
+    expect(annual.hidden).toBe(false)
+    expect(annual.textContent).toBe('or $80 / €80 per user per year (two months free)')
+    // EUR on sale: the monthly label carries the euro figure too.
+    expect(doc.querySelector('[data-plan="pro"] [data-unit]')!.textContent).toBe('/ €8 per user / month')
+  })
+
+  it('never offers the free plan by the year (prod, 2026-10-20: "or $0 per user per year")', async () => {
+    const plans = [
+      {
+        id: 'free',
+        name: 'Free',
+        price_cents: 0,
+        features: ['Alpha'],
+        prices: [
+          { interval: 'month', currency: 'usd', unit_amount: 0 },
+          { interval: 'year', currency: 'usd', unit_amount: 0 },
+        ],
+      },
+    ]
+    const { doc } = runHomeJs({ '/api/capabilities': SAAS, '/api/stripe/plans': { ok: true, body: plans } })
+    await settle()
+    const annual = doc.querySelector('[data-plan="free"] [data-annual]') as HTMLElement
+    expect(annual.hidden).toBe(true)
+    expect(annual.textContent).toBe('')
+    expect(doc.querySelector('[data-plan="free"] [data-unit]')!.textContent).toBe('forever')
   })
 
   it('keeps the fallback table when the answer is unusable', async () => {
@@ -348,5 +465,140 @@ describe('home.js — live prices', () => {
       await settle()
       expect(doc.querySelector('[data-plans]')!.innerHTML).toBe(before)
     }
+  })
+})
+
+// FR-129 B1-s — `/api/setup/features`: the Linux and macOS "Roomler Setup"
+// buttons and the pairing lead, failing CLOSED (the page as built) on anything
+// but a JSON `true`.
+describe('home.js — the install switches (FR-129 B1-s)', () => {
+  const base = { '/api/capabilities': SAAS, '/api/stripe/plans': PLANS_404 }
+  const ALL_ON = {
+    pairing: true,
+    wizard_linux_daemon: true,
+    wizard_macos_daemon: true,
+    wizard_unix_daemon: true,
+    wizard_pairing: true,
+  }
+  const FEATURES_ON = { ok: true, body: ALL_ON }
+  /** A split server with Linux on alone (FR-129 B1-s2): `wizard_unix_daemon`,
+   *  the key wizards released before the split read for both OSes, stays off. */
+  const LINUX_ONLY = { ...ALL_ON, wizard_macos_daemon: false, wizard_unix_daemon: false, wizard_pairing: false }
+  const button = (doc: Document, os: string) => doc.querySelector(`[data-os="${os}"] [data-wizard-unix]`) as HTMLElement
+  const label = (doc: Document, os: string) => doc.querySelector(`[data-os="${os}"] .home-muted`)!.textContent
+  const lead = (doc: Document) => doc.querySelector('[data-download-lead]')!.textContent
+
+  it('asks the server with no credentials', async () => {
+    const run = runHomeJs({ ...base, '/api/setup/features': FEATURES_ON })
+    await settle()
+    expect(run.fetch).toHaveBeenCalledWith('/api/setup/features', { credentials: 'omit' })
+  })
+
+  it('shows the Linux and macOS buttons, in the Windows card’s layout, and the pairing lead once the server says so', async () => {
+    const { doc } = runHomeJs({ ...base, '/api/setup/features': FEATURES_ON })
+    await settle()
+    for (const os of ['linux', 'macos']) {
+      expect(button(doc, os).hidden, os).toBe(false)
+      expect(button(doc, os).querySelector('a')!.getAttribute('href')).toBe(`${SITE_ORIGIN}/api/setup/${os}`)
+      expect(button(doc, os).querySelector('a')!.textContent).toBe('Roomler Setup')
+      // The button sits above the terminal form, as on the Windows card.
+      expect(button(doc, os).nextElementSibling).toBe(doc.querySelector(`[data-os="${os}"] .home-muted`))
+      expect(label(doc, os)).toBe('Or from a terminal:')
+    }
+    expect(label(doc, 'windows')).toBe('Or from a terminal:')
+    expect(lead(doc)).toBe(DOWNLOAD.leadPairing)
+  })
+
+  it('reads each switch on its own, and the lead needs both pairing switches', async () => {
+    const DAEMONS_OFF = { wizard_linux_daemon: false, wizard_macos_daemon: false, wizard_unix_daemon: false }
+    // The buttons off, the lead on.
+    const a = runHomeJs({ ...base, '/api/setup/features': { ok: true, body: { ...ALL_ON, ...DAEMONS_OFF } } })
+    await settle()
+    expect(button(a.doc, 'linux').hidden).toBe(true)
+    expect(button(a.doc, 'macos').hidden).toBe(true)
+    expect(label(a.doc, 'linux')).toBe('From a terminal:')
+    expect(lead(a.doc)).toBe(DOWNLOAD.leadPairing)
+
+    // The buttons on; the released wizard pairs but this server does not.
+    const b = runHomeJs({ ...base, '/api/setup/features': { ok: true, body: { ...ALL_ON, pairing: false } } })
+    await settle()
+    expect(button(b.doc, 'macos').hidden).toBe(false)
+    expect(label(b.doc, 'macos')).toBe('Or from a terminal:')
+    expect(lead(b.doc)).toBe(DOWNLOAD.lead)
+
+    // The buttons on; this server pairs but the released wizard does not —
+    // the shipped default of `pairing`, and the lead must keep the token.
+    const c = runHomeJs({ ...base, '/api/setup/features': { ok: true, body: { ...ALL_ON, wizard_pairing: false } } })
+    await settle()
+    expect(button(c.doc, 'linux').hidden).toBe(false)
+    expect(lead(c.doc)).toBe(DOWNLOAD.lead)
+  })
+
+  // FR-129 B1-s2 — Linux goes live without macOS.
+  it('shows each OS’s button on that OS’s own switch: Linux on alone leaves the Mac’s hidden', async () => {
+    const { doc } = runHomeJs({ ...base, '/api/setup/features': { ok: true, body: LINUX_ONLY } })
+    await settle()
+    expect(button(doc, 'linux').hidden).toBe(false)
+    expect(label(doc, 'linux')).toBe('Or from a terminal:')
+    expect(button(doc, 'macos').hidden).toBe(true)
+    expect(label(doc, 'macos')).toBe('From a terminal:')
+
+    const mac = runHomeJs({
+      ...base,
+      '/api/setup/features': { ok: true, body: { ...LINUX_ONLY, wizard_linux_daemon: false, wizard_macos_daemon: true } },
+    })
+    await settle()
+    expect(button(mac.doc, 'linux').hidden).toBe(true)
+    expect(label(mac.doc, 'linux')).toBe('From a terminal:')
+    expect(button(mac.doc, 'macos').hidden).toBe(false)
+    expect(label(mac.doc, 'macos')).toBe('Or from a terminal:')
+  })
+
+  it('shows both buttons on an older server’s answer, which has wizard_unix_daemon alone', async () => {
+    const { doc } = runHomeJs({
+      ...base,
+      '/api/setup/features': { ok: true, body: { pairing: true, wizard_unix_daemon: true, wizard_pairing: false } },
+    })
+    await settle()
+    for (const os of ['linux', 'macos']) {
+      expect(button(doc, os).hidden, os).toBe(false)
+      expect(label(doc, os), os).toBe('Or from a terminal:')
+    }
+  })
+
+  it.each([
+    ['an older server (404)', { ok: false, status: 404 }],
+    ['a server without the fleet module (503)', { ok: false, status: 503 }],
+    ['unreachable', new Error('offline')],
+    [
+      'saying every switch is off',
+      {
+        ok: true,
+        body: { pairing: false, wizard_linux_daemon: false, wizard_macos_daemon: false, wizard_unix_daemon: false, wizard_pairing: false },
+      },
+    ],
+    [
+      'saying the server pairs but the released wizard does neither (the shipped default)',
+      {
+        ok: true,
+        body: { pairing: true, wizard_linux_daemon: false, wizard_macos_daemon: false, wizard_unix_daemon: false, wizard_pairing: false },
+      },
+    ],
+    [
+      'sending strings, not booleans',
+      {
+        ok: true,
+        body: { pairing: 'true', wizard_linux_daemon: 'true', wizard_macos_daemon: 'true', wizard_unix_daemon: 'true', wizard_pairing: 'true' },
+      },
+    ],
+    ['sending no object', { ok: true, body: null }],
+    ['sending an array', { ok: true, body: [true, true] }],
+  ] as Array<[string, Answer]>)('fails CLOSED — the page exactly as built — with the endpoint %s', async (_, answer) => {
+    const before = new DOMParser().parseFromString(render(), 'text/html').querySelector('#download')!.innerHTML
+    const { doc } = runHomeJs({ ...base, '/api/setup/features': answer })
+    await settle()
+    expect(doc.querySelector('#download')!.innerHTML).toBe(before)
+    expect(button(doc, 'linux').hidden).toBe(true)
+    expect(lead(doc)).toBe(DOWNLOAD.lead)
   })
 })

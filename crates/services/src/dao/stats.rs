@@ -14,10 +14,22 @@
 //! could ("healthy if any pod reached it", matching the load poller's
 //! fail-open philosophy).
 
+use std::collections::HashMap;
+
 use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use mongodb::{Collection, Database};
 
 use super::base::DaoResult;
+
+/// A `$sum` as bytes, whatever numeric type Mongo returns it as.
+fn bytes_of(v: Option<&Bson>) -> u64 {
+    match v {
+        Some(Bson::Int64(n)) => (*n).max(0) as u64,
+        Some(Bson::Int32(n)) => (*n).max(0) as u64,
+        Some(Bson::Double(n)) if n.is_finite() && *n > 0.0 => *n as u64,
+        _ => 0,
+    }
+}
 
 pub const STATS_RELAY: &str = "stats_relay";
 pub const STATS_MACHINE: &str = "stats_machine";
@@ -50,6 +62,9 @@ pub const STATS_USAGE_1H: &str = "stats_usage_1h";
 pub const STATS_USAGE_1D: &str = "stats_usage_1d";
 pub const CALL_SESSIONS: &str = "call_sessions";
 pub const STATS_META: &str = "stats_meta";
+/// FR-162 — one document per pod, process and hour: how many sockets each
+/// role's identities held at most. Counts, and no identity.
+pub const STATS_SOCKETS: &str = "stats_sockets";
 
 /// Raw-sample bucket widths (seconds).
 pub const RELAY_BUCKET_SECS: i64 = 30;
@@ -183,6 +198,55 @@ impl StatsDao {
             },
         )
         .await
+    }
+
+    /// FR-115 P4a — month-to-date relayed bytes (`derp_bytes`) per org, for
+    /// one org or for all of them: the hourly tier for the completed hours,
+    /// the raw tier for the open one. The rollup recomputes its open bucket,
+    /// so reading the hourly tier up to this hour's start and the raw tier
+    /// from it counts every byte once. The throttle's job and the org's
+    /// analytics page both read this (`crate::relay_allowance`), and both
+    /// pass the same `count_turn` (P4c-0: `turn_bytes` count too), so what an
+    /// org is shown is what it is throttled by.
+    pub async fn relay_month_to_date(
+        &self,
+        tenant: Option<ObjectId>,
+        now: DateTime,
+        count_turn: bool,
+    ) -> DaoResult<HashMap<ObjectId, u64>> {
+        use futures::TryStreamExt;
+
+        let start = crate::relay_allowance::month_start(now);
+        let hour = DateTime::from_millis(now.timestamp_millis() / 3_600_000 * 3_600_000);
+        let meter = if count_turn {
+            Bson::Document(doc! { "$in": [
+                Meter::DerpBytes.as_str(),
+                Meter::TurnBytes.as_str(),
+            ] })
+        } else {
+            Bson::String(Meter::DerpBytes.as_str().to_string())
+        };
+        let mut out: HashMap<ObjectId, u64> = HashMap::new();
+        for (coll, ts) in [
+            (STATS_USAGE_1H, doc! { "$gte": start, "$lt": hour }),
+            (STATS_USAGE, doc! { "$gte": hour }),
+        ] {
+            let mut filter = doc! { "meter": meter.clone(), "ts": ts };
+            if let Some(t) = tenant {
+                filter.insert("tenant_id", t);
+            }
+            let pipeline = vec![
+                doc! { "$match": filter },
+                doc! { "$group": { "_id": "$tenant_id", "total": { "$sum": "$value" } } },
+            ];
+            let mut cursor = self.coll(coll).aggregate(pipeline).await?;
+            while let Some(row) = cursor.try_next().await? {
+                if let Ok(t) = row.get_object_id("_id") {
+                    *out.entry(t).or_default() += bytes_of(row.get("total"));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Successful poll → full `$set` (overwrites a failure-only bucket).
@@ -323,6 +387,14 @@ impl StatsDao {
         .await
     }
 
+    /// FR-162 — one pod's hour of its socket table, whole. `id` names the
+    /// pod, the process and the hour, so each is written by one process only
+    /// and a second write of the same hour replaces the first.
+    pub async fn put_socket_hour(&self, id: &str, hour: Document) -> DaoResult<()> {
+        self.upsert(STATS_SOCKETS, doc! { "_id": id }, doc! { "$set": hour })
+            .await
+    }
+
     /// Presence transition ledger entry. The caller (`note_transition`)
     /// already won the `agents.last_presence` CAS, so this is
     /// exactly-once across pods by construction.
@@ -391,6 +463,28 @@ impl StatsDao {
         Ok(r.modified_count > 0)
     }
 
+    /// Close every open call of a room that was deleted. The room's
+    /// `current_call_id` went with its document, and so did its org for the
+    /// pod that finds the room gone on its own (`conference`'s reconcile), so
+    /// the call is found by its room alone, an id no other org's room has:
+    /// among the open calls (the `ended_at` index). The `ended_at: null`
+    /// filter leaves a call another closer reached first as it is. Returns
+    /// how many this caller closed.
+    pub async fn close_call_sessions_of_room(
+        &self,
+        room_id: ObjectId,
+        reason: &str,
+    ) -> DaoResult<u64> {
+        let r = self
+            .coll(CALL_SESSIONS)
+            .update_many(
+                doc! { "room_id": room_id, "ended_at": Bson::Null },
+                doc! { "$set": { "ended_at": DateTime::now(), "end_reason": reason } },
+            )
+            .await?;
+        Ok(r.modified_count)
+    }
+
     /// The call's accounting window: `(started_at, ended_at)`.
     pub async fn call_window(
         &self,
@@ -455,7 +549,9 @@ impl StatsDao {
     }
 }
 
-fn is_dup_key(e: &mongodb::error::Error) -> bool {
+/// E11000 — the concurrent-first-insert signal every claim-first writer in
+/// this crate reads (the stats upserts here, FR-102's digest claim).
+pub(crate) fn is_dup_key(e: &mongodb::error::Error) -> bool {
     match &*e.kind {
         mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(we)) => {
             we.code == 11000

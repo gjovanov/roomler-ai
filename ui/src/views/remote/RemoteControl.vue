@@ -1,7 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container fluid class="pa-0 remote-control-wrapper">
+  <v-container
+    fluid
+    class="pa-0 remote-control-wrapper"
+    :class="{ 'rc-immersive': immersive, 'rc-chrome-revealed': immersive && chromeRevealed }"
+    :style="immersive ? { '--rc-tb-h': `${toolbarHeight}px` } : undefined"
+  >
     <!-- ============================================================
          Toolbar Row 1: primary controls — Back / Title / status /
          Ctrl-Alt-Del / Connect-Disconnect / Fullscreen. Designed to
@@ -12,15 +17,22 @@
          Low-Latency, clipboard send/get, file upload) moved to
          Row 2 below; on `<md` Row 2 collapses into the bottom-sheet.
          ============================================================ -->
-    <v-toolbar density="compact" color="surface" class="px-2 rc-toolbar-primary">
+    <v-toolbar
+      density="compact"
+      color="surface"
+      class="px-2 rc-toolbar-primary"
+      :class="{ 'rc-tb-split': sessionToolsOnStrip }"
+      @pointerdown.capture="onChromeTouched"
+    >
       <v-btn
         icon="mdi-arrow-left"
         variant="text"
-        :to="{ name: 'devices', params: { tenantId } }"
-        aria-label="Back to Agents"
+        class="rc-tb-back"
+        :to="isExternal ? { name: 'connect' } : { name: 'devices', params: { tenantId } }"
+        :aria-label="isExternal ? 'Back to Connect' : 'Back to Devices'"
       />
       <v-toolbar-title class="d-flex align-center text-truncate">
-        <v-icon :color="statusColor" size="small" class="mr-2 flex-shrink-0">
+        <v-icon :color="statusColor" size="small" class="mr-2 flex-shrink-0 rc-tb-dot">
           mdi-circle
         </v-icon>
         <!-- FR-26 — the admin-set display name wins, as it does on /devices
@@ -28,7 +40,10 @@
              the mapping stays visible, unless the viewer hides it with "Hide
              device name when a display name is set" — ONE preference, shared
              with the Devices grid (Settings › Display carries it here). -->
-        <span class="text-truncate">{{ agent?.display_name || agent?.name || 'Agent' }}</span>
+        <!-- FR-52 P4e — an outsider knows the device by its connect code
+             only; its name and OS are its organization's to show. -->
+        <span v-if="isExternal" class="text-truncate">{{ externalCode || 'Device' }}</span>
+        <span v-else class="text-truncate">{{ agent?.display_name || agent?.name || 'Device' }}</span>
         <!-- OS + version subtitle hidden on phone-sized viewports;
              they're useful context on a desktop but on mobile they
              push Connect/Disconnect off the right edge. -->
@@ -36,16 +51,23 @@
           <template v-if="secondaryDeviceName(agent, hideDeviceName)">
             {{ agent.name }} ·
           </template>
-          {{ agent.os }} · {{ agent.agent_version || '—' }}
+          {{ agent.os }} · {{ reportedVersion(agent.agent_version) ?? VERSION_NOT_REPORTED }}
         </span>
       </v-toolbar-title>
       <v-spacer />
+      <!-- FR-116 P5c — while a session runs, its state and every tool ride
+           their own row under the toolbar (#rc-tb-strip), at every width, so
+           this row keeps the device's name, Disconnect and Fullscreen. In one
+           row the tools overflowed it: the name was squeezed to 96 px on a
+           phone ("FR-…" at 360 px) and to 0 px on a 1300 px desktop, and the
+           state chips went past the edge or shrank to stubs. -->
+      <Teleport defer to="#rc-tb-strip" :disabled="!sessionToolsOnStrip">
       <v-chip
         v-if="rc.phase.value !== 'idle'"
         size="small"
         :color="phaseColor"
         variant="flat"
-        class="mr-2"
+        class="mr-2 rc-tb-status"
       >
         <template v-if="rc.phase.value === 'reconnecting'">
           Reconnecting (attempt {{ rc.reconnectAttempt.value }})…
@@ -57,6 +79,23 @@
           {{ degradedLabel }}
         </template>
         <template v-else>{{ rc.phase.value }}</template>
+      </v-chip>
+      <!-- FR-100 P2a — the device proved the identity key this browser knows
+           for it, or one it met for the first time and now remembers. An
+           answer the device did not sign is said so, not hidden: the session
+           runs, but nothing vouched for the device. A refused answer never
+           gets here; the error view says why. -->
+      <v-chip
+        v-if="rc.phase.value === 'connected' && peerAuthBadgeShown"
+        size="small"
+        :color="peerAuthBadgeShown.color"
+        variant="tonal"
+        :prepend-icon="peerAuthBadgeShown.icon"
+        :class="peerAuthBadgeShown.color === 'warning' ? 'mr-2 rc-tb-status' : 'mr-2 d-none d-sm-inline-flex'"
+        :title="peerAuthBadgeShown.title"
+        data-testid="rc-peer-auth"
+      >
+        {{ peerAuthBadgeShown.label }}
       </v-chip>
       <!-- Host-locked indicator. Shown only during a live session
            when the agent has signalled (via the rc:host_locked
@@ -74,8 +113,8 @@
         color="warning"
         variant="flat"
         prepend-icon="mdi-lock"
-        class="mr-2"
-        title="The remote host is on the lock screen — input is suppressed."
+        class="mr-2 rc-tb-status"
+        :title="hostLockedChipTitle(rc.hostLockedInput.value)"
       >
         Host locked
       </v-chip>
@@ -94,7 +133,7 @@
         variant="flat"
         prepend-icon="mdi-shield-account"
         class="mr-2"
-        :title="`Agent thread is bound to ${rc.currentDesktop.value} — type the host's password to unlock`"
+        :title="`roomlerd's thread is bound to ${rc.currentDesktop.value} — type the host's password to unlock`"
       >
         On {{ rc.currentDesktop.value }}
       </v-chip>
@@ -217,12 +256,24 @@
            has no spare width on phones; the resolution pill still carries the
            `relay-limited (native …)` cue. Shown once media is flowing. -->
       <div
-        v-if="rc.phase.value === 'connected' && rc.hasMedia.value && (statsCodecLabel || rc.vp9_444Active.value || rc.hevcActive.value)"
+        v-if="rc.phase.value === 'connected' && rc.hasMedia.value && (statsCodecLabel || rc.dcActive.value)"
         class="stats-readout d-none d-md-flex mr-2"
         role="status"
         aria-live="polite"
       >
         <span v-if="metrics.codec" class="stats-pill">{{ statsCodecLabel }}</span>
+        <!-- FR-93 P2 — the Linux capture arm, under the codec toggle: DRM and
+             mutter capture without asking anyone, and the operator can see
+             that they did. Absent on Windows, macOS and older agents. -->
+        <span v-if="metrics.codec && statsCaptureLabel" class="stats-pill">{{ statsCaptureLabel }}</span>
+        <!-- FR-135 R2 — the steps this session took down from what it set out to
+             run: the last one here, all of them on hover. -->
+        <span
+          v-if="metrics.codec && statsLadderLabel"
+          class="stats-pill"
+          data-testid="rc-media-ladder"
+          :title="statsLadderTitle"
+        >{{ statsLadderLabel }}</span>
         <span v-if="metrics.bitrate" class="stats-pill">{{ statsBitrateLabel }}</span>
         <span v-if="metrics.fps" class="stats-pill">{{ statsFpsLabel }}</span>
         <span v-if="metrics.resolution && statsResolutionLabel" class="stats-pill">{{ statsResolutionLabel }}</span>
@@ -280,48 +331,192 @@
            browser sees it, so expose an explicit toolbar button that
            emits the equivalent key sequence over the input DC.
            Visible at every viewport during a session — emergency-
-           recovery action, must not hide behind an extra tap. -->
+           recovery action, must not hide behind an extra tap.
+           FR-97 P0c — gone where the device says the chord means nothing
+           on its OS (a Mac), and its title carries what the keys can and
+           cannot do there. -->
       <v-btn
-        v-if="rc.phase.value === 'connected'"
+        v-if="rc.phase.value === 'connected' && sasOffered"
         icon
         variant="text"
         size="small"
         class="mr-1"
         aria-label="Send Ctrl+Alt+Del to remote"
-        title="Send Ctrl+Alt+Del (Ctrl+Alt+End over the viewer does the same)"
+        :title="sasTitle"
+        data-testid="rc-ctrl-alt-del"
         @click="rc.sendCtrlAltDel()"
       >
         <v-icon>mdi-keyboard-outline</v-icon>
       </v-btn>
+      <!-- FR-109 — relative mouse: Pointer Lock for an app that captures the
+           pointer (a 3D viewport, a game camera). Offered only where the
+           agent advertises `mouse-rel`; Esc releases the mouse. -->
+      <v-btn
+        v-if="rc.phase.value === 'connected' && relativeMouseOffered"
+        icon
+        variant="text"
+        size="small"
+        class="mr-1"
+        :color="rc.relativeMouse.value ? 'primary' : undefined"
+        aria-label="Relative mouse for 3D apps and games"
+        title="Relative mouse: for 3D apps and games that capture the pointer. Esc releases the mouse."
+        data-testid="rc-relative-mouse"
+        @click="onRelativeMouse"
+      >
+        <v-icon>mdi-cursor-move</v-icon>
+      </v-btn>
+      <!-- FR-111 P2 — on a touch screen: the finger is the pointer (direct),
+           or the screen is a trackpad that moves the pointer. Hidden where
+           there is no touch, and under the `roomler-rc-touch=legacy` switch. -->
+      <v-btn
+        v-if="rc.phase.value === 'connected' && touchModeOffered"
+        icon
+        variant="text"
+        size="small"
+        class="mr-1"
+        :color="rc.touchMode.value === 'trackpad' ? 'primary' : undefined"
+        :aria-label="rc.touchMode.value === 'trackpad' ? 'Touch: trackpad (tap to use direct touch)' : 'Touch: direct (tap to use a trackpad)'"
+        :title="rc.touchMode.value === 'trackpad'
+          ? 'Trackpad: a finger moves the pointer; tap to click, hold then move to drag. Tap for direct touch.'
+          : 'Direct touch: the finger is the pointer. Tap to use the screen as a trackpad.'"
+        data-testid="rc-touch-mode"
+        @click="toggleTouchMode"
+      >
+        <v-icon>{{ rc.touchMode.value === 'trackpad' ? 'mdi-gesture-swipe' : 'mdi-gesture-tap' }}</v-icon>
+      </v-btn>
+      <!-- FR-111 P3 — on-screen controls over the stage: off, or a built-in
+           preset. Chosen per device and remembered in this browser. -->
+      <v-menu v-if="rc.phase.value === 'connected' && touchModeOffered" location="bottom">
+        <template #activator="{ props: menuProps }">
+          <v-btn
+            v-bind="menuProps"
+            icon
+            variant="text"
+            size="small"
+            class="mr-1"
+            :color="touchControlsPreset ? 'primary' : undefined"
+            :aria-label="touchControlsPreset ? `On-screen controls: ${touchControlsPreset.name}` : 'On-screen controls: off'"
+            :title="touchControlsPreset ? `On-screen controls: ${touchControlsPreset.name}` : 'On-screen controls'"
+            data-testid="rc-touch-controls-menu"
+          >
+            <v-icon>mdi-gamepad-variant-outline</v-icon>
+          </v-btn>
+        </template>
+        <v-list density="compact">
+          <v-list-item
+            :active="!touchControlsPreset"
+            title="Off"
+            data-testid="rc-touch-controls-off"
+            @click="setTouchControls(null)"
+          />
+          <v-list-item
+            v-for="p in BUILTIN_PRESETS"
+            :key="p.id"
+            :active="touchControlsPreset?.id === p.id"
+            :title="p.name"
+            :data-testid="`rc-touch-controls-${p.id}`"
+            @click="setTouchControls(p.id)"
+          />
+          <!-- FR-111 P4 — the org's own presets, under their own heading. -->
+          <template v-if="orgTouchList.length">
+            <v-list-subheader>Your organization</v-list-subheader>
+            <v-list-item
+              v-for="p in orgTouchList"
+              :key="p.id"
+              :active="touchControlsPreset?.id === p.id"
+              :title="p.name"
+              :data-testid="`rc-touch-controls-${p.id}`"
+              @click="setTouchControls(p.id)"
+            />
+          </template>
+          <!-- FR-111 P4b-2 — this member's own, kept in this browser. -->
+          <template v-if="myTouchPresets.length">
+            <v-list-subheader>This browser</v-list-subheader>
+            <v-list-item
+              v-for="p in myTouchPresets"
+              :key="p.id"
+              :active="touchControlsPreset?.id === p.id"
+              :title="p.name"
+              :data-testid="`rc-touch-controls-${p.id}`"
+              @click="setTouchControls(p.id)"
+            />
+          </template>
+          <v-divider />
+          <v-list-item
+            title="Edit layouts…"
+            prepend-icon="mdi-pencil-outline"
+            data-testid="rc-touch-controls-edit"
+            @click="touchEditorOpen = true"
+          />
+        </v-list>
+      </v-menu>
+      <!-- FR-111 P4b-2 — the layout editor: the built-ins (copied, never
+           changed), this member's own in this browser, the org's (changed by
+           an org admin). The keyboard types into it, never into the host. -->
+      <v-dialog v-model="touchEditorOpen" max-width="960" :fullscreen="mobile" scrollable>
+        <TouchPresetEditor
+          v-if="touchEditorOpen"
+          :builtins="BUILTIN_PRESETS"
+          :mine="myTouchPresets"
+          :org="orgTouchList"
+          :can-publish="canPublishTouch"
+          :publish="publishTouchPreset"
+          :delete-org="deleteOrgTouchPreset"
+          :ctrl-is-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
+          @save-mine="saveMyTouchPreset"
+          @delete-mine="deleteMyTouchPreset"
+          @close="touchEditorOpen = false"
+        />
+      </v-dialog>
       <!-- rc.199 — clipboard send / get: frequent connected-session
            actions, kept on the toolbar (not the Settings panel) at
-           every viewport. Relocated here from the retired Row 2. -->
-      <v-btn
-        v-if="rc.phase.value === 'connected'"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :loading="clipboardBusy"
-        aria-label="Send my clipboard to the remote host"
-        title="Send my clipboard → remote"
-        @click="onSendClipboard"
+           every viewport. Relocated here from the retired Row 2.
+           Absent when the grant has no CLIPBOARD: the channel they need
+           was closed at `rc:session.created` (dropClipboardChannel). -->
+      <!-- FR-120 P1b — refused, each greys out and says why on a tap (the
+           span takes the tap a disabled button does not). -->
+      <span
+        v-if="rc.phase.value === 'connected' && rc.clipboardGranted.value"
+        class="d-inline-flex"
+        data-testid="rc-clipboard-send-wrap"
+        @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
       >
-        <v-icon>mdi-content-paste</v-icon>
-      </v-btn>
-      <v-btn
-        v-if="rc.phase.value === 'connected'"
-        icon
-        variant="text"
-        size="small"
-        class="mr-1"
-        :loading="clipboardBusy"
-        aria-label="Get the remote host's clipboard"
-        title="Get remote clipboard → me"
-        @click="onGetClipboard"
+        <v-btn
+          icon
+          variant="text"
+          size="small"
+          class="mr-1"
+          :loading="clipboardBusy"
+          :disabled="!!clipboardRefusal"
+          aria-label="Send my clipboard to the remote host"
+          :title="clipboardRefusal ?? 'Send my clipboard → remote'"
+          data-testid="rc-clipboard-send"
+          @click="onSendClipboard"
+        >
+          <v-icon>mdi-content-paste</v-icon>
+        </v-btn>
+      </span>
+      <span
+        v-if="rc.phase.value === 'connected' && rc.clipboardGranted.value"
+        class="d-inline-flex"
+        data-testid="rc-clipboard-get-wrap"
+        @click="clipboardRefusal && explainRefusal(clipboardRefusal)"
       >
-        <v-icon>mdi-content-copy</v-icon>
-      </v-btn>
+        <v-btn
+          icon
+          variant="text"
+          size="small"
+          class="mr-1"
+          :loading="clipboardBusy"
+          :disabled="!!clipboardRefusal"
+          aria-label="Get the remote host's clipboard"
+          :title="clipboardRefusal ?? 'Get remote clipboard → me'"
+          data-testid="rc-clipboard-get"
+          @click="onGetClipboard"
+        >
+          <v-icon>mdi-content-copy</v-icon>
+        </v-btn>
+      </span>
       <!-- FR-85 P3c — record the remote screen. The recording is made and kept
            on the device (a banner shows there while it runs); the menu starts
            and stops it and downloads what this controller recorded. Offered
@@ -352,6 +547,16 @@
         <v-icon start size="x-small">mdi-record</v-icon>
         REC · reconnecting
       </v-chip>
+      <!-- FR-92 — keep busy. The device owns the state; the menu renders
+           `rc:keep-busy.state` and asks for changes. -->
+      <KeepBusyMenu
+        v-if="rc.phase.value === 'connected' && (agentSupportsKeepBusy || rc.keepBusy.value)"
+        :state="rc.keepBusy.value"
+        :can-control="rc.inputGranted.value"
+        :agent-id="agentId"
+        :default-pattern="orgKeepBusyDefault"
+        @set="rc.setKeepBusy"
+      />
       <v-menu
         v-if="rc.phase.value === 'connected' && rc.recordGranted.value"
         :close-on-content-click="false"
@@ -390,6 +595,13 @@
             </div>
             <div v-else-if="rec.state.value === 'pending_consent'" class="text-body-2">
               Waiting for the person at the device to allow it…
+            </div>
+            <div
+              v-else-if="rec.state.value === 'announcing'"
+              class="text-body-2"
+              data-testid="rc-record-announcing"
+            >
+              Telling the person at the device first…
             </div>
             <div v-else>
               <!-- #1760 — where the device says computer audio cannot go into
@@ -511,9 +723,48 @@
         v-else-if="rc.phase.value === 'connected' && showsRecordRefusal(rc.recordRefused.value)"
         :title="`Recording unavailable: ${describeRecordReason(rc.recordRefused.value)}`"
         data-testid="rc-record-refused"
+        @click="explainRefusal(`Recording unavailable: ${describeRecordReason(rc.recordRefused.value)}`)"
       >
         <v-btn icon variant="text" size="small" class="mr-1" disabled aria-label="Recording unavailable">
           <v-icon>mdi-record-circle-outline</v-icon>
+        </v-btn>
+      </span>
+      <!-- FR-99 P1c — privacy mode. A toggle on a grant that holds PRIVACY:
+           the device puts the curtain up after its own gates and says why
+           when it does not. A disabled control explains the server's strip
+           reason; nothing shows where no curtain could ever be. -->
+      <!-- FR-120 P1b — not ready, it greys out and says why on a tap. -->
+      <span
+        v-if="rc.phase.value === 'connected' && rc.privacyGranted.value"
+        class="d-inline-flex"
+        data-testid="rc-privacy-wrap"
+        @click="!rc.privacy.ready.value && explainRefusal(privacyTitle)"
+      >
+        <v-btn
+          icon
+          variant="text"
+          size="small"
+          class="mr-1"
+          :color="rc.privacy.on.value ? 'primary' : undefined"
+          :loading="rc.privacy.pending.value"
+          :disabled="!rc.privacy.ready.value"
+          :aria-pressed="rc.privacy.on.value"
+          :aria-label="rc.privacy.on.value ? 'Uncover the device screen' : 'Cover the device screen'"
+          :title="privacyTitle"
+          data-testid="rc-privacy-btn"
+          @click="rc.privacy.set(!rc.privacy.on.value)"
+        >
+          <v-icon>{{ rc.privacy.on.value ? 'mdi-eye-off' : 'mdi-eye-off-outline' }}</v-icon>
+        </v-btn>
+      </span>
+      <span
+        v-else-if="rc.phase.value === 'connected' && showsPrivacyRefusal(rc.privacyRefused.value)"
+        :title="`Privacy mode unavailable: ${describePrivacyReason(rc.privacyRefused.value)}`"
+        data-testid="rc-privacy-refused"
+        @click="explainRefusal(`Privacy mode unavailable: ${describePrivacyReason(rc.privacyRefused.value)}`)"
+      >
+        <v-btn icon variant="text" size="small" class="mr-1" disabled aria-label="Privacy mode unavailable">
+          <v-icon>mdi-eye-off-outline</v-icon>
         </v-btn>
       </span>
       <!-- Transfers chip — in-progress uploads/downloads popover.
@@ -550,7 +801,7 @@
             <v-icon v-else>mdi-swap-vertical-circle-outline</v-icon>
           </v-btn>
         </template>
-        <v-card min-width="380" max-width="460">
+        <v-card min-width="min(380px, calc(100vw - 24px))" max-width="460">
           <v-toolbar density="compact" color="primary">
             <v-icon class="ml-3">mdi-swap-vertical-circle-outline</v-icon>
             <v-toolbar-title>Transfers</v-toolbar-title>
@@ -571,6 +822,13 @@
               </v-list-item-title>
               <v-list-item-subtitle>
                 <span class="text-caption">{{ transferStatusLabel(t) }}</span>
+                <!-- FR-120 P1b — a failed transfer says why, as text: the
+                     error was only its icon's `title`. -->
+                <span
+                  v-if="t.status === 'error' && t.error"
+                  class="d-block text-caption text-error text-wrap"
+                  data-testid="rc-transfer-error"
+                >{{ t.error }}</span>
                 <v-progress-linear
                   v-if="
                     t.status === 'running' ||
@@ -630,12 +888,14 @@
       >
         Unmute
       </v-btn>
+      </Teleport>
       <v-btn
         v-if="rc.phase.value === 'idle' || rc.phase.value === 'closed' || rc.phase.value === 'error'"
         data-tour="viewer-connect"
         color="primary"
         variant="flat"
         prepend-icon="mdi-play"
+        class="rc-tb-session"
         :disabled="!canConnect"
         @click="startSession"
       >
@@ -646,9 +906,12 @@
         color="error"
         variant="flat"
         prepend-icon="mdi-stop"
+        class="rc-tb-session"
+        aria-label="Disconnect"
         @click="leave()"
       >
-        Disconnect
+        <!-- Icon-only on a phone, where the row has no room for the word. -->
+        <span class="d-none d-sm-inline">Disconnect</span>
       </v-btn>
       <!-- Fullscreen: gated on (a) connected session AND (b) the
            document supports the Fullscreen API. iOS Safari only
@@ -661,7 +924,7 @@
         icon
         variant="text"
         size="small"
-        class="ml-1"
+        class="ml-1 rc-tb-fullscreen"
         :aria-label="isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'"
         :title="isFullscreen ? 'Exit fullscreen (hold Esc)' : fullscreenButtonTooltip"
         @click="toggleFullscreen"
@@ -669,6 +932,46 @@
         <v-icon>{{ isFullscreen ? 'mdi-fullscreen-exit' : 'mdi-fullscreen' }}</v-icon>
       </v-btn>
     </v-toolbar>
+    <!-- FR-116 P5c — a running session's row: state chips first, then the
+         tools, scrolling sideways. Empty and hidden otherwise. -->
+    <div
+      v-show="sessionToolsOnStrip"
+      id="rc-tb-strip"
+      class="rc-tb-strip"
+      data-testid="rc-tb-strip"
+      @pointerdown.capture="onChromeTouched"
+    />
+
+    <!-- FR-125 — immersive: the toolbar and the strip above are an overlay
+         out of view, and this tab slides them down over the stage. Over it,
+         not beside it: the stage keeps its size, so nothing re-sends
+         rc:resolution. 48 × 36 px of hit area (FR-120's D1), a 44 × 18 px tab. -->
+    <button
+      v-if="immersive && !chromeRevealed"
+      type="button"
+      class="rc-pulltab"
+      aria-label="Show the toolbar"
+      data-testid="rc-pulltab"
+      @click="revealChrome"
+    >
+      <span class="rc-pulltab-tab"><v-icon size="14">mdi-chevron-down</v-icon></span>
+    </button>
+    <!-- FR-125 P3 — once, where the browser can fullscreen the stage. -->
+    <v-chip
+      v-if="fullscreenChipShown"
+      class="rc-fullscreen-chip"
+      color="surface"
+      variant="elevated"
+      size="small"
+      prepend-icon="mdi-fullscreen"
+      closable
+      close-label="Not now"
+      data-testid="rc-fullscreen-chip"
+      @click="fullscreenFromChip"
+      @click:close="closeFullscreenChip"
+    >
+      Full screen
+    </v-chip>
 
     <!-- File input (hidden); shared between Row 2 inline upload
          button and the bottom-sheet upload button. `multiple`
@@ -694,8 +997,16 @@
       rounded="lg"
       border
       class="ma-2 ma-md-3 remote-stage-card flex-grow-1 d-flex"
+      @pointerdown.capture="onStageTouchedWhileRevealed"
     >
     <div class="remote-stage">
+      <!-- An overlay along the top of the stage. As flex siblings of the
+           picture in a ROW flexbox these alerts were 32 px strips beside it at
+           every width — text, icon and close invisible — and each one's
+           coming and going resized the frame, which re-sent rc:resolution
+           (and rebuilt the agent's encoder) in Fit mode. Here the frame keeps
+           its size; only the alerts themselves take a click. -->
+      <div class="rc-stage-alerts">
       <v-alert
         v-if="rc.error.value"
         type="error"
@@ -719,6 +1030,46 @@
       >
         {{ rc.notice.value }}
       </v-alert>
+
+      <!-- FR-93 P1 — the agent says this session's mouse and keyboard will not
+           reach the whole desktop. An injector that reaches nothing does not
+           fail, so before this a GNOME Wayland session looked interactive and
+           did nothing. Only for a session that HAS input: a view-only grant
+           is already its own state. -->
+      <v-alert
+        v-if="rc.inputReach.value && rc.inputGranted.value && rc.phase.value === 'connected'
+          && rc.inputReach.value !== dismissedInputReach"
+        type="warning"
+        variant="tonal"
+        density="comfortable"
+        class="ma-4"
+        closable
+        data-testid="rc-input-reach"
+        @click:close="dismissedInputReach = rc.inputReach.value"
+      >
+        <strong>{{ rc.inputReach.value.reach === 'xwayland_only'
+          ? 'Your mouse and keyboard reach only some apps on this device.'
+          : 'Your mouse and keyboard do not reach this device’s desktop.' }}</strong>
+        {{ asSentence(rc.inputReach.value.reason) }}
+      </v-alert>
+
+      <!-- FR-101 P4b-2b — the device's idle limit is about to end this session
+           (`rc:idle`): no input from here and no change on its screen for a
+           while. Any input sent from here withdraws it at once; the device
+           withdraws it too when its screen comes alive. -->
+      <v-alert
+        v-if="idleLeft !== null && rc.phase.value === 'connected'"
+        type="warning"
+        variant="tonal"
+        density="comfortable"
+        class="ma-4"
+        data-testid="rc-idle-warning"
+      >
+        <strong>No activity for a while.</strong>
+        This session ends in {{ idleLeft }} s. Move the mouse or press a key over the remote
+        screen to keep it.
+      </v-alert>
+      </div>
 
       <div v-if="rc.phase.value === 'idle' || rc.phase.value === 'closed'" class="empty-state">
         <!-- FR-27 P10 - the person at the device ended the session. Said in
@@ -751,17 +1102,29 @@
             Click <strong>Connect</strong> to start a remote-control session.
           </p>
         </template>
+        <!-- FR-102 P9b — after a session of 30 s or more, at most once a day:
+             a thumb and optional reason chips, dismissible, never a dialog.
+             Mounted here and in the error ending below — two branches of this
+             one v-if chain, so at most one ever renders (locked by
+             `rcRatingMount.spec.ts`). -->
+        <session-rating-prompt
+          v-if="ratingPending"
+          :status="ratingStatus"
+          class="mt-3"
+          @submit="submitRating"
+          @dismiss="dismissRating"
+        />
         <p v-if="agent && !agent.is_online" class="text-caption text-medium-emphasis">
-          This agent is currently offline. The session will fail until the agent
+          This device is currently offline. The session will fail until the device
           reconnects.
         </p>
-        <!-- Not offered right after the person at the device ended the session:
-             their Disconnect is an explicit "stop", and the next step offered is
-             Reconnect, which asks them again. Break-glass stays available from a
-             fresh page, with its reason, audit and owner notice (operator,
-             2026-10-10). -->
+        <!-- Not offered right after the person at the device ended the session
+             (their Disconnect is an explicit "stop"; Reconnect asks them again),
+             nor ever to an outsider, who has no break-glass (#3258): see
+             `offersBreakGlass`. A member keeps it on a fresh page, with its
+             reason, audit and owner notice (operator, 2026-10-10). -->
         <v-btn
-          v-if="rc.endedBy.value !== 'host'"
+          v-if="offersBreakGlass({ external: isExternal, endedBy: rc.endedBy.value })"
           variant="text"
           size="small"
           color="warning"
@@ -771,7 +1134,9 @@
           data-testid="rc-force-control"
           @click="forceDialogOpen = true"
         >
-          Force control (admin break-glass)
+          <!-- FR-116 D6 — the label cannot wrap, and whole it ran 2 px past a
+               360 px screen; the dialog behind it says what break-glass is. -->
+          Force control<span class="d-none d-sm-inline">&nbsp;(admin break-glass)</span>
         </v-btn>
 
         <!-- Phase 5 — admin break-glass. Starts the session skipping the device's
@@ -813,6 +1178,64 @@
         </v-dialog>
       </div>
 
+      <!-- FR-93 P5j — the computer said it was going to sleep, and this viewer
+           is redialling it. Before, every attempt read "Requesting session…" or
+           "Connection lost" for as long as the computer slept. -->
+      <div
+        v-else-if="asleepWhileRedialling"
+        class="empty-state"
+        data-testid="rc-host-asleep"
+      >
+        <v-icon size="72" color="info">mdi-sleep</v-icon>
+        <p class="text-body-1 mt-3">{{ mediaWaitingCopy('host_sleep').title }}</p>
+        <p v-if="asleepWhileRedialling.hint" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
+          {{ asleepWhileRedialling.hint }}
+        </p>
+        <p class="text-caption text-medium-emphasis mt-2">
+          <template v-if="rc.phase.value === 'reconnecting'">
+            Reconnecting by itself once it is back (attempt {{ rc.reconnectAttempt.value }})…
+          </template>
+          <template v-else>{{ phaseLabel }}</template>
+        </p>
+        <v-btn variant="tonal" size="small" class="mt-3" @click="leave()">
+          Cancel
+        </v-btn>
+      </div>
+
+      <!-- FR-135 R2 — and a page with no picture keeps saying why while the
+           watchdog re-creates the session. With the words only on the connected
+           stage, every redial read "Connection lost", which is false (the device
+           answered) and, from the fourth attempt, lasts minutes. -->
+      <div
+        v-else-if="noPictureWhileRedialling"
+        class="empty-state"
+        :data-testid="noPictureWhileRedialling.testId"
+      >
+        <v-icon size="72" :color="noPictureWhileRedialling.iconColor">mdi-video-off</v-icon>
+        <p class="text-body-1 mt-3">{{ noPictureWhileRedialling.title }}</p>
+        <p v-if="noPictureWhileRedialling.body" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
+          {{ noPictureWhileRedialling.body }}
+        </p>
+        <p v-if="noPictureWhileRedialling.code" class="text-caption text-medium-emphasis mt-2">
+          Reported by the device as
+          <code>{{ noPictureWhileRedialling.code }}</code>.
+          <span v-if="noPictureWhileRedialling.detail">{{ noPictureWhileRedialling.detail }}</span>
+        </p>
+        <p class="text-caption text-medium-emphasis mt-2">
+          <template v-if="rc.phase.value === 'reconnecting'">
+            Trying again by itself (attempt {{ rc.reconnectAttempt.value }})…
+          </template>
+          <template v-else>{{ phaseLabel }}</template>
+        </p>
+        <p v-if="agent && !agent.is_online" class="text-caption text-warning">
+          The device currently reports offline — retries continue until it
+          returns.
+        </p>
+        <v-btn variant="tonal" size="small" class="mt-3" @click="leave()">
+          Cancel
+        </v-btn>
+      </div>
+
       <div
         v-else-if="['requesting', 'awaiting_consent', 'negotiating'].includes(rc.phase.value)"
         class="empty-state"
@@ -847,6 +1270,16 @@
         <p v-if="rc.error.value" class="text-caption text-medium-emphasis">
           {{ rc.error.value }}
         </p>
+        <!-- FR-102 P9b — a failed attempt of 30 s or more is worth asking
+             about too ("couldn't connect" is a chip). The other branch of the
+             chain above; never both. -->
+        <session-rating-prompt
+          v-if="ratingPending"
+          :status="ratingStatus"
+          class="mt-3"
+          @submit="submitRating"
+          @dismiss="dismissRating"
+        />
         <v-btn
           color="primary"
           variant="flat"
@@ -858,6 +1291,23 @@
         >
           Try again
         </v-btn>
+        <!-- FR-100 P2a — the device answered with another key than the one
+             this browser knows. Trusting it is the person's call, made here
+             and nowhere else: it pins that one key, and the next answer must
+             still prove it. -->
+        <v-btn
+          v-if="rc.peerAuth.value?.verdict.kind === 'key-changed'"
+          color="warning"
+          variant="tonal"
+          size="small"
+          class="mt-3"
+          prepend-icon="mdi-key-change"
+          :disabled="!canConnect"
+          data-testid="rc-peer-auth-trust"
+          @click="trustNewKeyAndConnect"
+        >
+          Trust the new key and connect
+        </v-btn>
       </div>
 
       <div
@@ -865,8 +1315,9 @@
         ref="stageEl"
         class="video-frame"
         :class="[`scale-${rc.scaleMode.value}`, { 'drag-over': isDragOver }]"
-        :style="{ cursor: remoteCursorCss ?? 'none' }"
+        :style="{ cursor: remoteCursorCss ?? 'none', touchAction: stageTouchActionCss }"
         tabindex="0"
+        @scroll.passive="onStageScroll"
         @pointermove="onStagePointerMove"
         @pointerleave="cursorVisible = false"
         @pointerenter="cursorVisible = true"
@@ -882,7 +1333,7 @@
              math hang off `rc.mediaIntrinsicW/H` which the composable
              keeps in sync either way. -->
         <video
-          v-show="!isWebCodecsRender && !isVp9_444Render && !isHevcRender"
+          v-show="!isWebCodecsRender && !isDcRender"
           ref="videoEl"
           autoplay
           playsinline
@@ -915,33 +1366,20 @@
           :class="`scale-${rc.scaleMode.value}`"
           :style="videoScaleStyle"
         />
-        <!-- Phase Y.4 render path: canvas fed by the VP9-444 worker
+        <!-- Phase Y.4 render path: canvas fed by the data-channel worker
              over a `video-bytes` DataChannel (no WebRTC video track,
-             no RTCRtpScriptTransform). Mounts when the composable's
-             `vp9_444Active` flag flips true (DC opened + worker
-             initialised). The composable's watcher transfers control
-             of this canvas to the worker via `transferControlToOffscreen`,
-             replacing the synthetic OffscreenCanvas it started with.
-             Same scale classes + style as the video for layout
-             parity. -->
+             no RTCRtpScriptTransform), one for every codec there since
+             FR-135 R3 (rc.80 gave HEVC a canvas of its own). Mounts when
+             the composable's `dcActive` flag flips true (DC opened +
+             worker initialised). The composable's watcher transfers
+             control of this canvas to the worker via
+             `transferControlToOffscreen`, replacing the synthetic
+             OffscreenCanvas it started with. Same scale classes + style
+             as the video for layout parity. -->
         <canvas
-          v-if="isVp9_444Render"
-          :ref="bindVp9_444Canvas"
-          class="remote-video vp9-444-canvas"
-          :class="`scale-${rc.scaleMode.value}`"
-          :style="videoScaleStyle"
-        />
-        <!-- rc.80 render path: canvas fed by the HEVC worker over the
-             same `video-bytes` DataChannel (no WebRTC video track).
-             Mounts when the composable's `hevcActive` flag flips
-             true. Same `transferControlToOffscreen` wiring as the
-             VP9-444 path — the composable's watcher swaps the
-             synthetic OffscreenCanvas the worker started with for
-             this visible element. -->
-        <canvas
-          v-if="isHevcRender"
-          :ref="bindHevcCanvas"
-          class="remote-video hevc-canvas"
+          v-if="isDcRender"
+          :ref="bindDcCanvas"
+          class="remote-video dc-canvas"
           :class="`scale-${rc.scaleMode.value}`"
           :style="videoScaleStyle"
         />
@@ -956,23 +1394,61 @@
         <div v-if="rc.mediaUnavailable.value" class="no-media-overlay">
           <v-icon size="72" color="warning">mdi-monitor-off</v-icon>
           <p class="text-body-1 mt-3">This device cannot capture its screen.</p>
+          <!-- #3164 — the agent's sentence, except the one every agent up to
+               0.4.188 sends for a Mac's Screen Recording, which said "then
+               reconnect" (macOS applies the grant to a restarted agent only). -->
           <p v-if="rc.mediaUnavailable.value.hint" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
-            {{ rc.mediaUnavailable.value.hint }}
+            {{ mediaUnavailableHint(rc.mediaUnavailable.value.code, rc.mediaUnavailable.value.hint) }}
           </p>
           <p class="text-caption text-medium-emphasis mt-2">
             Reported by the device as
             <code>{{ rc.mediaUnavailable.value.code }}</code>.
             <span v-if="rc.mediaUnavailable.value.detail">{{ rc.mediaUnavailable.value.detail }}</span>
           </p>
-          <p class="text-caption text-medium-emphasis mt-1">
-            Remote shell, file transfer and the other channels are unaffected.
+          <!-- #3786 — what still works without a picture is the agent's to say, in the hint above:
+               only it knows its OS and install. A fixed line here said file transfer was unaffected,
+               under a hint saying otherwise (a Linux system install, nobody at its screen: #3711). -->
+        </div>
+        <!-- FR-93 P2d-2 — the host is asking the person at its screen to share
+             it. Before this the canvas stayed blank and the viewer re-created
+             the session every 10 s, so the session the person answered for was
+             rarely the one on screen. -->
+        <div v-else-if="rc.mediaWaiting.value" class="no-media-overlay" data-testid="rc-media-waiting">
+          <v-icon size="72" color="info">mdi-timer-sand</v-icon>
+          <!-- FR-93 P5b — worded by what the host waits for: a dialog, or
+               (screen_unlock) GNOME's lock screen, where no request ends. -->
+          <p class="text-body-1 mt-3">{{ mediaWaitingCopy(rc.mediaWaiting.value.for).title }}</p>
+          <p v-if="rc.mediaWaiting.value.hint" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
+            {{ rc.mediaWaiting.value.hint }}
           </p>
+          <p v-if="mediaWaitingCopy(rc.mediaWaiting.value.for).showsDeadline" class="text-caption text-medium-emphasis mt-2">
+            If nobody answers, the request ends at {{ mediaWaitingEnds }}.
+          </p>
+        </div>
+        <!-- FR-135 R2 — the device said why it stopped its video, or it said
+             nothing and no picture ever came, and the page knows what it was
+             promised. Before this the page stayed black and re-created the
+             session every 10 s, with the reason only in the host's log. The
+             stage above carries the same words through the re-create. -->
+        <div v-else-if="noPicture" class="no-media-overlay" :data-testid="noPicture.testId">
+          <v-icon size="72" :color="noPicture.iconColor">mdi-video-off</v-icon>
+          <p class="text-body-1 mt-3">{{ noPicture.title }}</p>
+          <p v-if="noPicture.body" class="text-body-2 text-medium-emphasis mt-2 mx-auto no-media-hint">
+            {{ noPicture.body }}
+          </p>
+          <p v-if="noPicture.code" class="text-caption text-medium-emphasis mt-2">
+            Reported by the device as
+            <code>{{ noPicture.code }}</code>.
+            <span v-if="noPicture.detail">{{ noPicture.detail }}</span>
+          </p>
+          <!-- An external session takes no retry: the watchdog ends it instead. -->
+          <p v-if="!isExternal" class="text-caption text-medium-emphasis mt-1">This page keeps trying.</p>
         </div>
         <div v-else-if="!rc.hasMedia.value" class="no-media-overlay">
           <v-icon size="72" color="grey-lighten-1">mdi-video-off</v-icon>
-          <p class="text-body-1 mt-3">Connected — waiting for agent to publish a video track.</p>
+          <p class="text-body-1 mt-3">Connected — waiting for roomlerd to publish a video track.</p>
           <p class="text-caption text-medium-emphasis mt-1">
-            The agent needs to be built with the media feature
+            roomlerd needs to be built with the media feature
             (<code>--features media</code>) to send video.
             Input events flow as soon as the input channel is open.
           </p>
@@ -1018,6 +1494,17 @@
           <div class="cursor-arrow" />
           <div class="cursor-chip ghost-chip">{{ g.name }}</div>
         </div>
+        <!-- FR-111 P3 — the on-screen controls. Inside the stage, which is
+             the fullscreen element, so they stay in fullscreen. A touch on a
+             control stays with it; a touch anywhere else reaches the stage. -->
+        <TouchControls
+          v-if="touchControlsPreset"
+          :preset="touchControlsPreset"
+          :sink="rc.touchControlsSink"
+          :scroll-x="stageScroll.x"
+          :scroll-y="stageScroll.y"
+          :ctrl-is-cmd="rc.hostIsMac.value && rc.ctrlAsCmd.value"
+        />
         <!-- Keyboard-lock affordances. Plain divs INSIDE the fullscreen
              element (.video-frame) — Vuetify snackbars teleport to
              <body>, which is invisible in fullscreen. pointer-events:
@@ -1034,6 +1521,28 @@
         >
           <v-icon size="x-small" class="mr-1">mdi-keyboard-variant</v-icon>
           <span>remote keys</span>
+        </div>
+        <!-- FR-109 — relative mode is on and the pointer is hidden: say how
+             to get it back. Under Keyboard Lock Esc reaches the host, so the
+             browser wants it held. -->
+        <div
+          v-if="rc.relativeMouse.value"
+          class="relative-mouse-hint"
+          data-testid="rc-relative-mouse-hint"
+        >
+          <v-icon size="x-small" class="mr-1">mdi-cursor-move</v-icon>
+          <span>{{ (rc.relativeMouseAuto.value ? 'The host hid its cursor, so the mouse is relative' : 'Relative mouse')
+            + (rc.keyboardLockActive.value ? ': hold Esc to release it' : ': Esc releases it') }}</span>
+        </div>
+        <!-- FR-111 decision 4 — two fingers are panning a zoomed picture, so
+             say why the host did not scroll. -->
+        <div
+          v-if="touchPanHint"
+          class="relative-mouse-hint"
+          data-testid="rc-touch-pan-hint"
+        >
+          <v-icon size="x-small" class="mr-1">mdi-gesture-swipe</v-icon>
+          <span>Two fingers move the zoomed picture; zoom out to scroll the host</span>
         </div>
       </div>
     </div>
@@ -1052,14 +1561,14 @@
                explanation instead. -->
           <div class="text-caption text-medium-emphasis mb-3">
             <template v-if="nativeSourceLabel">
-              Agent native source: <strong>{{ nativeSourceLabel }}</strong>.
+              Host native source: <strong>{{ nativeSourceLabel }}</strong>.
               Values above this are capped to native — the capture
               backend cannot upscale.
             </template>
             <template v-else>
-              Agent's native dimensions haven't been observed yet — they
+              The host's native dimensions haven't been observed yet — they
               show up after the first decoded frame. Values larger than
-              the agent's panel resolution will be silently capped.
+              the host's panel resolution will be silently capped.
             </template>
           </div>
           <div class="d-flex align-center mb-3">
@@ -1116,7 +1625,7 @@
           >
             <v-icon size="small" class="mr-1">mdi-alert-circle-outline</v-icon>
             {{ customResolutionW }} × {{ customResolutionH }} exceeds native
-            {{ nativeSourceLabel }}. The agent will cap at native — applying
+            {{ nativeSourceLabel }}. roomlerd will cap at native — applying
             this value is equivalent to picking "Original resolution".
           </div>
         </v-card-text>
@@ -1143,8 +1652,14 @@
          (fullscreen, Ctrl-Alt-Del, clipboard, disconnect, the stats
          badge) stay on the toolbar; everything configurable lives here,
          grouped: Video (host encode) / Display (viewer) / Session.
+         FR-120: "phones" is `settingsFullscreen`, not `mobile` (< 1280 px).
          ============================================================ -->
-    <v-dialog v-model="settingsOpen" :fullscreen="mobile" :max-width="mobile ? undefined : 560" scrollable>
+    <v-dialog
+      v-model="settingsOpen"
+      :fullscreen="settingsFullscreen"
+      :max-width="settingsFullscreen ? undefined : 560"
+      scrollable
+    >
       <v-card class="rc-settings-card">
         <v-toolbar density="comfortable" color="surface">
           <v-icon class="ml-3">mdi-tune-variant</v-icon>
@@ -1157,7 +1672,10 @@
         <!-- FR-26 — four tabs instead of one long scroll. The dialog is
              fullscreen on a phone, where ~8 stacked buttons plus three
              sections meant the Session tools were below two screenfuls. -->
-        <v-tabs v-model="settingsTab" density="comfortable" color="primary" grow>
+        <!-- show-arrows: Vuetify hides the slide arrows below 1280 px unless
+             asked, and four icon tabs need ~480 px — the Session tab sat 6 px
+             into view on a 360 px phone. -->
+        <v-tabs v-model="settingsTab" density="comfortable" color="primary" grow show-arrows>
           <v-tab value="video" prepend-icon="mdi-video-outline">Video</v-tab>
           <v-tab value="display" prepend-icon="mdi-monitor-screenshot">Display</v-tab>
           <v-tab value="metrics" prepend-icon="mdi-speedometer">Metrics</v-tab>
@@ -1205,6 +1723,15 @@
               data-testid="rc-picker-chroma"
             />
           </div>
+          <!-- FR-135 R13 — the session runs something other than the pick:
+               say what, and why, instead of a console line. -->
+          <div
+            v-if="rankNoteText"
+            class="text-caption text-medium-emphasis mt-n2 mb-4 ml-1"
+            data-testid="rc-rank-note"
+          >
+            {{ rankNoteText }}
+          </div>
           <v-select
             v-model="resolutionPresetValue"
             :items="resolutionOptions"
@@ -1232,6 +1759,38 @@
             <v-btn value="smoother" size="small" class="flex-grow-1">Smoother</v-btn>
           </v-btn-toggle>
           <div class="text-caption text-medium-emphasis mb-2 ml-1">{{ priorityHint }}</div>
+          <!-- FR-119 P1 — the frame rate, offered only by an agent that can be
+               asked (`fps-high` in its video caps). It answers in rc:video-info:
+               what the stream runs at, and why not when it refused an ask. -->
+          <v-select
+            v-if="frameRateOffered"
+            v-model="frameRatePick"
+            :items="frameRateItems"
+            item-title="title"
+            item-value="value"
+            density="comfortable"
+            variant="outlined"
+            hide-details="auto"
+            prepend-inner-icon="mdi-speedometer"
+            label="Frame rate"
+            :hint="frameRateHint"
+            persistent-hint
+            class="mt-3 mb-2"
+            data-testid="rc-picker-fps"
+          />
+          <!-- FR-119 P2b-17b — the agent refused the ask as unproven and can be
+               asked to trial it again (`fps-retry` in its video caps). -->
+          <v-btn
+            v-if="frameRateRetryable"
+            size="small"
+            variant="text"
+            prepend-icon="mdi-refresh"
+            class="mb-2"
+            data-testid="rc-fps-retry"
+            @click="retryFrameRate"
+          >
+            {{ frameRateRetryLabel }}
+          </v-btn>
 
           </v-tabs-window-item>
 
@@ -1279,6 +1838,24 @@
           >
             1:1 Match host display — {{ displayMatchOn ? 'ON' : 'OFF' }}
           </v-btn>
+          <!-- FR-120 P1b — a disabled control says why, as text: a disabled
+               v-btn takes no pointer events, so its `title` reached no one
+               (and a finger never). The same caption follows every disabled
+               control in this panel. -->
+          <div
+            v-if="!agentSupportsDisplayMatch"
+            class="text-caption text-medium-emphasis mt-1 ml-1"
+            data-testid="rc-display-match-why"
+          >
+            {{ displayMatchTooltip }}
+          </div>
+          <div
+            v-if="displayMatchSaid"
+            class="text-caption text-medium-emphasis mt-1 ml-1"
+            data-testid="rc-display-match-said"
+          >
+            {{ displayMatchSaid }}
+          </div>
           <div class="text-caption text-medium-emphasis mb-1 ml-1 mt-4">Text sharpening (FSR)</div>
           <v-btn-toggle
             v-model="sharpen"
@@ -1302,6 +1879,18 @@
             label="Hide device name when a display name is set"
             messages="The same setting as on the Devices page"
           />
+          <!-- FR-125 — the mode's kill switch, offered where a finger is the
+               pointer; remembered per browser. -->
+          <v-checkbox
+            v-if="coarsePointer"
+            v-model="immersiveSetting"
+            density="compact"
+            hide-details="auto"
+            class="mt-2"
+            label="Immersive when sideways on a phone"
+            messages="The bars step aside and the remote desktop takes the whole screen; the tab at the top brings them back"
+            data-testid="rc-immersive-setting"
+          />
 
           </v-tabs-window-item>
 
@@ -1313,55 +1902,58 @@
             <v-icon size="small" color="primary">mdi-speedometer</v-icon>
             <span class="text-subtitle-2 font-weight-medium">Quality metrics</span>
           </div>
+          <!-- The toolbar readout is md and up (d-none d-md-flex), so on a phone
+               the values under each item below are the only readout. -->
           <div class="text-caption text-medium-emphasis mb-2 ml-1">
-            Shown in the toolbar while a session is connected.
+            Shown in the toolbar while a session is connected, on wider screens;
+            the live value is under each item here.
           </div>
           <v-checkbox
             v-model="metrics.codec"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Codec, transport and decoder"
             :messages="statsCodecLabel || 'e.g. AV1 4:2:0 HW (av1_qsv) · direct · dec HW · FSR'"
           />
           <v-checkbox
             v-model="metrics.bitrate"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Bitrate"
             :messages="statsBitrateLabel || 'e.g. 1.8 Mbps'"
           />
           <v-checkbox
             v-model="metrics.fps"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Frame rate"
             :messages="statsFpsLabel || 'e.g. 13 fps'"
           />
           <v-checkbox
             v-model="metrics.resolution"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Resolution"
             :messages="statsResolutionLabel || 'e.g. 2880×1800'"
           />
           <v-checkbox
             v-model="metrics.scale"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Display scale (1:1 check)"
             :messages="statsScaleLabel || 'e.g. shown at 1.05× — 1:1 pixels when the host renders at your window size'"
           />
           <v-checkbox
             v-model="metrics.age"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Frame age (end to end)"
-            :messages="statsAgeLabel || 'e.g. ~4 ms — needs agent 0.4.9+'"
+            :messages="statsAgeLabel || 'e.g. ~4 ms — needs roomlerd 0.4.9+'"
           />
           <v-checkbox
             v-model="metrics.paint"
             density="compact"
-            hide-details
+            hide-details="auto"
             label="Pipeline diagnostics"
             messages="paint / forward / decode milliseconds — for chasing an fps ceiling"
           />
@@ -1385,6 +1977,13 @@
           >
             Receive host audio — {{ audioOn ? 'ON' : 'OFF' }}
           </v-btn>
+          <div
+            v-if="sessionLive || !agentSupportsAudio"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-audio-why"
+          >
+            {{ audioTooltip }}
+          </div>
           <!-- loopback-TURN corp-relay assist (browser half; default-OFF).
                Surfaces the localStorage opt-in as a one-click toggle so the
                UDP-blocked-corp field test doesn't need DevTools. The agent
@@ -1402,23 +2001,71 @@
           >
             Corp relay assist — {{ localRelayOn ? 'ON' : 'OFF' }}
           </v-btn>
+          <div
+            v-if="sessionLive"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-local-relay-why"
+          >
+            {{ localRelayTooltip }}
+          </div>
+          <!-- FR-121 — which of your devices this browser runs on, so the
+               server hands their relays over and the browser never asks for
+               the local-network permission. Next Connect, like the switch.
+               P3b (#2774) — more than one: a computer can run several agents
+               (Windows and WSL), each with its own relay and its own path. -->
+          <v-select
+            v-if="localRelayOn"
+            v-model="thisDevicesPick"
+            :items="thisDeviceItems"
+            :disabled="sessionLive"
+            label="This browser runs on"
+            placeholder="Not set — look for a relay on this computer"
+            persistent-placeholder
+            multiple
+            chips
+            closable-chips
+            density="compact"
+            variant="outlined"
+            hide-details
+            class="mb-2"
+            data-testid="rc-this-device"
+          />
+          <div
+            v-if="localRelayRefusedText"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-local-relay-refused"
+          >
+            {{ localRelayRefusedText }}
+          </div>
           <!-- Clipboard auto-sync (v2). Live-effective (not gated on
                sessionLive) — the composable subscribes/unsubscribes on
                flip. Old agents: local→remote still auto-pushes; the
-               remote→local half needs the events cap (tooltip says so). -->
+               remote→local half needs the events cap (tooltip says so).
+               Absent when the grant has no CLIPBOARD: there is no
+               channel for it to sync over (dropClipboardChannel). -->
           <v-btn
+            v-if="rc.clipboardGranted.value"
             block
             variant="tonal"
             :color="clipboardAutoSyncOn ? 'primary' : undefined"
             :prepend-icon="
               clipboardAutoSyncOn ? 'mdi-clipboard-flow' : 'mdi-clipboard-off-outline'
             "
-            :title="clipboardAutoSyncTooltip"
+            :disabled="!!clipboardRefusal"
+            :title="clipboardRefusal ?? clipboardAutoSyncTooltip"
             class="mb-2"
+            data-testid="rc-clipboard-autosync"
             @click="toggleClipboardAutoSync"
           >
             Clipboard auto-sync — {{ clipboardAutoSyncOn ? 'ON' : 'OFF' }}
           </v-btn>
+          <div
+            v-if="rc.clipboardGranted.value && clipboardRefusal"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-clipboard-autosync-why"
+          >
+            {{ clipboardRefusal }}
+          </div>
           <!-- FR-13 (#789): mac hosts only — Ctrl chords translate to Cmd
                (copy/paste work); switch OFF to send literal Ctrl for
                terminal work (SIGINT etc). -->
@@ -1460,7 +2107,10 @@
               variant="tonal"
               prepend-icon="mdi-upload"
               :loading="uploadBusy"
+              :disabled="!!filesRefusal"
+              :title="filesRefusal ?? undefined"
               class="mb-2"
+              data-testid="rc-files-upload"
               @click="fileInput?.click()"
             >
               Upload file → remote
@@ -1469,19 +2119,28 @@
               block
               variant="tonal"
               prepend-icon="mdi-folder-open"
-              :disabled="!agentSupportsBrowse"
+              :disabled="!agentSupportsBrowse || !!filesRefusal"
               :title="
-                agentSupportsBrowse
+                filesRefusal ??
+                (agentSupportsBrowse
                   ? 'Browse remote files (download)'
                   : isLegacyFileDc
-                    ? 'Browse needs agent 0.3.0+ — upgrade host agent'
-                    : 'Browse disabled by host config'
+                    ? 'Browse needs roomlerd 0.3.0+ — update it on the host'
+                    : 'Browse disabled by host config')
               "
               class="mb-2"
+              data-testid="rc-files-browse"
               @click="filesDrawer = true; settingsOpen = false"
             >
               Browse remote files
             </v-btn>
+            <div
+              v-if="filesWhy"
+              class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+              data-testid="rc-files-why"
+            >
+              {{ filesWhy }}
+            </div>
             <!-- FR-56 AC10 — never disabled: a host that cannot serve the
                  feature says WHY in the dialog (`unavailable.reason`), and a
                  greyed button with no tooltip was the one place that reason
@@ -1496,7 +2155,7 @@
               :title="
                 agentAppsCaps.includes('list')
                   ? 'List, focus or launch apps on the controlled host'
-                  : 'Remote apps were not available when this agent announced itself — open to see why'
+                  : 'Remote apps were not available when roomlerd on this device announced itself — open to see why'
               "
               class="mb-2"
               @click="openAppsDialog(); settingsOpen = false"
@@ -1510,7 +2169,7 @@
               class="mb-2"
               @click="openAgentLogDialog(); settingsOpen = false"
             >
-              Agent logs
+              Daemon logs
             </v-btn>
           </template>
           </v-tabs-window-item>
@@ -1540,11 +2199,12 @@
             size="small"
             :loading="rc.appsLoading.value"
             title="Refresh"
+            aria-label="Refresh"
             @click="refreshAppsSafe"
           >
             <v-icon>mdi-refresh</v-icon>
           </v-btn>
-          <v-btn icon size="small" title="Close" @click="appsDialog = false">
+          <v-btn icon size="small" title="Close" aria-label="Close" @click="appsDialog = false">
             <v-icon>mdi-close</v-icon>
           </v-btn>
         </v-toolbar>
@@ -1623,7 +2283,7 @@
                 v-for="t in rc.appsCoverage.value.missing_tools"
                 :key="t.tool"
               >
-                <strong>{{ t.tool }}</strong> is not installed on the agent
+                <strong>{{ t.tool }}</strong> is not installed on the
                 host — {{ t.blocks }} ({{ t.install }})
               </div>
             </v-alert>
@@ -1646,14 +2306,17 @@
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="agentLogDialog" max-width="980" scrollable>
+    <!-- FR-120 P3 — full screen on a phone. There the line count and the
+         log's path ride the toolbar's second row: in one row the select and
+         three buttons left the title 0 px. -->
+    <v-dialog v-model="agentLogDialog" max-width="980" scrollable :fullscreen="dialogFullscreen">
       <v-card>
-        <v-toolbar density="compact" color="primary">
+        <v-toolbar density="compact" color="primary" :extended="dialogFullscreen">
           <v-icon class="ml-4">mdi-file-document-outline</v-icon>
           <v-toolbar-title>
-            Agent log
+            Daemon log
             <span
-              v-if="rc.agentLogs.value?.path"
+              v-if="!dialogFullscreen && rc.agentLogs.value?.path"
               class="ml-2 text-caption text-truncate"
               :title="rc.agentLogs.value.path"
             >
@@ -1662,8 +2325,9 @@
           </v-toolbar-title>
           <v-spacer />
           <v-select
+            v-if="!dialogFullscreen"
             v-model="agentLogLines"
-            :items="[100, 200, 500, 1000, 2000, 5000]"
+            :items="AGENT_LOG_LINE_CHOICES"
             density="compact"
             hide-details
             variant="outlined"
@@ -1677,6 +2341,7 @@
             variant="text"
             :loading="rc.agentLogsLoading.value"
             title="Refresh"
+            aria-label="Refresh"
             @click="refreshAgentLog"
           >
             <v-icon>mdi-refresh</v-icon>
@@ -1685,6 +2350,7 @@
             icon
             variant="text"
             title="Copy to clipboard"
+            aria-label="Copy to clipboard"
             :disabled="!rc.agentLogs.value?.lines?.length"
             @click="copyAgentLog"
           >
@@ -1694,12 +2360,33 @@
             icon
             variant="text"
             title="Close"
+            aria-label="Close"
             @click="agentLogDialog = false"
           >
             <v-icon>mdi-close</v-icon>
           </v-btn>
+          <template v-if="dialogFullscreen" #extension>
+            <div class="d-flex align-center ga-3 px-4 w-100" style="min-width: 0">
+              <v-select
+                v-model="agentLogLines"
+                :items="AGENT_LOG_LINE_CHOICES"
+                density="compact"
+                hide-details
+                variant="outlined"
+                style="max-width: 120px; flex: none;"
+                label="Lines"
+                @update:model-value="refreshAgentLog"
+              />
+              <span
+                v-if="rc.agentLogs.value?.path"
+                class="text-caption text-truncate"
+                style="min-width: 0"
+                data-testid="rc-agent-log-path"
+              >{{ rc.agentLogs.value.path }}</span>
+            </div>
+          </template>
         </v-toolbar>
-        <v-card-text class="pa-0" style="max-height: 70vh; overflow: auto;">
+        <v-card-text class="pa-0" :style="dialogFullscreen ? 'overflow: auto;' : 'max-height: 70vh; overflow: auto;'">
           <div
             v-if="rc.agentLogs.value?.ok === false"
             class="pa-3 text-error text-caption"
@@ -1736,7 +2423,7 @@
     <v-navigation-drawer
       v-model="filesDrawer"
       location="right"
-      width="420"
+      :width="xs ? displayWidth : 420"
       temporary
       class="files-drawer"
       :class="{ 'drawer-drag-over': isDrawerDragOver }"
@@ -1750,10 +2437,12 @@
         <v-icon class="ml-4">mdi-folder-open</v-icon>
         <v-toolbar-title>Remote files</v-toolbar-title>
         <v-spacer />
-        <v-btn icon variant="text" :disabled="dirLoading" title="Refresh" @click="navigateTo(currentDirPath)">
+        <!-- FR-120 P1b — every icon button here is named (`aria-label`), not
+             only titled: a title is a mouse's, and a screen reader's last resort. -->
+        <v-btn icon variant="text" :disabled="dirLoading" title="Refresh" aria-label="Refresh" @click="navigateTo(currentDirPath)">
           <v-icon>mdi-refresh</v-icon>
         </v-btn>
-        <v-btn icon variant="text" title="Close" @click="filesDrawer = false">
+        <v-btn icon variant="text" title="Close" aria-label="Close" @click="filesDrawer = false">
           <v-icon>mdi-close</v-icon>
         </v-btn>
       </v-toolbar>
@@ -1764,6 +2453,7 @@
           size="small"
           :disabled="isRootsView || dirLoading"
           title="Parent directory"
+          aria-label="Parent directory"
           @click="navigateTo(currentParent || '')"
         >
           <v-icon>mdi-arrow-up</v-icon>
@@ -1774,6 +2464,7 @@
           size="small"
           :disabled="dirLoading"
           title="Upload staging folder (rc.22 ESET-evasive staging — partials live here mid-upload)"
+          aria-label="Upload staging folder"
           @click="navigateTo(STAGING_PATH)"
         >
           <v-icon>mdi-package-variant-closed</v-icon>
@@ -1784,10 +2475,28 @@
           size="small"
           :disabled="dirLoading"
           title="Drives / roots"
+          aria-label="Drives and roots"
           @click="navigateTo('')"
         >
           <v-icon>mdi-monitor</v-icon>
         </v-btn>
+        <!-- FR-116 P5b — a touch screen has nothing to drop onto the drawer:
+             this uploads INTO the folder on screen, by the same path as a
+             drop or a paste. -->
+        <v-btn
+          v-if="filesTouchOnly"
+          icon
+          variant="text"
+          size="small"
+          :disabled="dirLoading || drawerUploadDestPath() === undefined"
+          title="Upload here"
+          aria-label="Upload here"
+          data-testid="files-upload-here"
+          @click="drawerFileInput?.click()"
+        >
+          <v-icon>mdi-upload</v-icon>
+        </v-btn>
+        <input ref="drawerFileInput" type="file" multiple hidden @change="onDrawerFilePicked" />
         <v-text-field
           v-model="dirPathInput"
           density="compact"
@@ -1800,6 +2509,9 @@
       <v-divider />
       <div v-if="dirError" class="pa-3 text-error text-caption">
         {{ dirError }}
+      </div>
+      <div v-else-if="dirCapped" class="pa-3 text-caption text-medium-emphasis" data-testid="files-capped">
+        {{ dirEntries.length.toLocaleString() }} of this folder's entries are shown; it holds more.
       </div>
       <v-progress-linear v-if="dirLoading" indeterminate />
       <v-list density="compact" class="pa-0">
@@ -1820,20 +2532,28 @@
             {{ formatFileSize(entry.size) }}
           </v-list-item-subtitle>
           <template #append>
+            <!-- FR-116 P5b — into a folder by a tap: a double-tap is not a
+                 dependable double-click on a touch screen, and a single tap
+                 selects (as a click does). -->
+            <v-btn
+              v-if="entry.is_dir && filesTouchOnly"
+              icon
+              size="x-small"
+              variant="text"
+              :title="`Open ${entry.name}`"
+              :aria-label="`Open ${entry.name}`"
+              data-testid="files-open-folder"
+              @click.stop="onEntryDblClick(entry)"
+            >
+              <v-icon>mdi-chevron-right</v-icon>
+            </v-btn>
             <v-btn
               icon
               size="x-small"
               variant="text"
               :disabled="entry.is_dir ? !agentSupportsFolderDownload : !agentSupportsDownload"
-              :title="
-                entry.is_dir
-                  ? agentSupportsFolderDownload
-                    ? `Download ${entry.name} as zip (Chrome/Edge only)`
-                    : 'Folder download needs agent 0.3.0+'
-                  : agentSupportsDownload
-                    ? `Download ${entry.name}`
-                    : 'Download needs agent 0.3.0+'
-              "
+              :title="downloadLabel(entry)"
+              :aria-label="downloadLabel(entry)"
               @click.stop="downloadEntry(entry)"
             >
               <v-icon>{{ entry.is_dir ? 'mdi-folder-zip' : 'mdi-download' }}</v-icon>
@@ -1867,53 +2587,138 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { takeExternalSession } from '@/composables/useExternalLogin'
 import { useAgentStore, type Agent } from '@/stores/agents'
 import { useAuthStore } from '@/stores/auth'
+import { peerAuthBadge } from '@/utils/peerAuth'
+import { VERSION_NOT_REPORTED, reportedVersion } from '@/utils/deviceVersion'
+import { claimRcResume, notifyRcReloadSurface, registerRcReloadSurface } from '@/utils/staleBuildWatch'
+import type { RcReloadSurface } from '@/utils/staleBuildPolicy'
 import {
   useRemoteControl,
   nextDirPath,
+  isRootsRequest,
   isKeyboardLockSupported,
   diagHudEnabled,
   storedMetricToggles,
   displayScale,
   persistMetricToggles,
   remoteCursorCssFor,
+  remoteCursorMapping,
+  watchRemoteCursorPaint,
+  type RcCursorMapping,
   type RcScaleMode,
   type RcResolutionSetting,
   type RcPriority,
   resolutionCapAnnotation,
+  pathWord,
   resolutionOverrideHint,
   codecLabelFromDecoderConfig,
+  captureArmLabel,
+  mediaWaitingCopy,
+  idleSecondsLeft,
+  hostLockedChipTitle,
+  awaitingConsentLabel,
+  drawerPasteFiles,
+  uploadOutcomeMessage,
+  isTransferCancelled,
+  thisDevicesFromPick,
 } from '@/composables/useRemoteControl'
+import { offersBreakGlass } from '@/composables/breakGlass'
+import { createLatest } from '@/composables/remoteDirListing'
 import {
   PICKER_CHROMAS,
   PICKER_CODECS,
-  cellAvailability,
   cellsFromCaps,
   choiceFromPicker,
   chromaSelectable,
   codecSelectable,
   pickerFromChoice,
-  rememberedCellFailures,
+  rtpTrackEncodeHw,
   type Availability,
   type PickerChroma,
   type PickerCodec,
 } from '@/composables/videoCells'
 import { useI18n } from 'vue-i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import {
   describeRecordReason,
   showsRecordRefusal,
   type RemoteRecordingItem,
 } from '@/composables/useRemoteRecording'
+import { describePrivacyReason, showsPrivacyRefusal } from '@/composables/usePrivacyMode'
+import {
+  agentOffersFrameRateRetry,
+  agentOffersHighRefresh,
+  frameRateCanRetry,
+  frameRateSummary,
+  type FrameRate,
+} from '@/composables/frameRate'
+import { describeMediaStep, mediaLadderLabel, noPictureWords } from '@/composables/mediaPlan'
+import { featureRefusal, summarizeRefusals } from '@/composables/useSessionFeatures'
 import { useDisplay } from 'vuetify'
 import MobileKeyboard from '@/components/remote/MobileKeyboard.vue'
+import KeepBusyMenu from '@/components/remote/KeepBusyMenu.vue'
+import TouchControls from '@/components/remote/TouchControls.vue'
+import TouchPresetEditor from '@/components/remote/TouchPresetEditor.vue'
+import { readMyPresets, writeMyPresets } from '@/composables/touchPresetEdit'
+import { useTenantStore } from '@/stores/tenant'
+import { canManageOrgSettings } from '@/utils/permissions'
+import type { KeepBusyPattern } from '@/composables/keepBusy'
+import { displayMatchSummary } from '@/composables/displayMatch'
+import { agentSupportsRelativeMouse, relativeMouseSwitchedOff } from '@/composables/relativeMouse'
+import { agentSendsSas } from '@/composables/ctrlAltDel'
+import { mediaUnavailableHint } from '@/composables/macPermissionHint'
+import { pictureOverflows, stageTouchAction } from '@/composables/touchInput'
+import {
+  BUILTIN_PRESETS,
+  CONTROLS_STORAGE_PREFIX,
+  orgPresets,
+  presetById,
+  readControlsPreset,
+  type TouchPreset,
+} from '@/composables/touchControls'
+import {
+  IMMERSIVE_CHROME_HIDE_MS,
+  dismissFullscreenChip,
+  isPhoneSideways,
+  readFullscreenChipDismissed,
+  readImmersiveSetting,
+  setImmersiveViewer,
+  writeImmersiveSetting,
+} from '@/composables/useImmersiveViewer'
 import { secondaryDeviceName, useHideDeviceName } from '@/composables/useHideDeviceName'
+import { asSentence } from '@/utils/sentence'
+import { hostOffers, hostReason, hostSpeaks } from '@/utils/hostUnavailable'
+import { useCapabilitiesStore } from '@/stores/capabilities'
+import { api } from '@/api/client'
+import SessionRatingPrompt from '@/components/remote/SessionRatingPrompt.vue'
+import {
+  createRatingTracker,
+  markPrompted,
+  ratingPath,
+  readLastPromptDay,
+  shouldOfferRating,
+  storageOrNull,
+  utcDay,
+  type Rating,
+  type RatingReason,
+} from '@/composables/rcSessionRating'
 
 const route = useRoute()
+const router = useRouter()
 const tenantId = computed(() => route.params.tenantId as string)
 const agentId = computed(() => route.params.agentId as string)
+
+// FR-52 P4e — the EXTERNAL viewer: someone outside the device's organization,
+// on a session their `/connect` login opened. Fixed at setup, never reactive:
+// the composable is built for one mode and must not switch under a session.
+// There is no tenant and no agent row to load — an outsider can read neither —
+// so the agent stays null and the viewer runs on its baseline capabilities.
+const isExternal = route.name === 'connect-session'
+const externalCode = typeof route.query.code === 'string' ? route.query.code : ''
 
 const agentStore = useAgentStore()
 const authStore = useAuthStore()
@@ -1926,16 +2731,148 @@ const hideDeviceName = useHideDeviceName(() => `${authStore.user?.id ?? 'anon'}:
 // resumable upload pump. Agent doc is populated on mount;
 // useRemoteControl's `supportsResume` computed reactively
 // flips when the load lands.
-const rc = useRemoteControl(agent)
+// FR-100 P2a — the user id is what the device's signature over its answer
+// names, so the page asks for one only once it knows who is signed in.
+const rc = useRemoteControl(agent, {
+  external: isExternal,
+  userId: () => authStore.user?.id ?? null,
+  // FR-121 — the probe pairs this browser only with the person's own device.
+  ownsDevice: (id) =>
+    agentStore.agents.some((a) => a.id === id && a.owner_user_id === authStore.user?.id),
+})
 const { t } = useI18n()
-const { showSuccess, showError } = useSnackbar()
+const { showSuccess, showError, showSnackbar } = useSnackbar()
+/** FR-120 P1b — a greyed toolbar control's reason, on a tap. A disabled v-btn takes no
+ *  pointer events, so the tap lands on the span around it, which says why: its `title`
+ *  reached a mouse only. */
+function explainRefusal(why: string | null | undefined): void {
+  if (why) showSnackbar(why, 'info', 6000)
+}
 // rc.199 — Vuetify viewport helper; drives the Settings dialog's
 // fullscreen-on-phone behaviour so one panel serves every viewport.
-const { mobile } = useDisplay()
+const { mobile, xs, width: displayWidth, height: displayHeight } = useDisplay()
+// FR-120 — Settings covers the screen on a PHONE, as rc.199 meant: below
+// 600 px wide, or below 600 px tall (a phone held sideways, where the 560 px
+// card would be squeezed into ~340 px of height). It was bound to `mobile`,
+// which in this app means narrower than 1280 px, so a tablet or a laptop
+// window lost the stage behind the panel too; the card leaves the stage in
+// view while a setting changes.
+const settingsFullscreen = computed(() => xs.value || displayHeight.value < 600)
+// FR-120 P3 — the agent log dialog covers the screen below 600 px. (Not the
+// stage's fullscreen: that is `isFullscreen`.)
+const { fullscreen: dialogFullscreen } = useResponsiveDialog()
+// FR-116 P5c — while a session runs, its state chips and tools move to their
+// own row (#rc-tb-strip), at every width: in the toolbar's one row they
+// overflowed it, which pinned the device's name at its 96 px minimum on a
+// phone ("FR-…" at 360 px) and at 0 px on a 1300 px desktop with the drawer
+// open, and squeezed the state chips and the stats to stubs. Connect's phases
+// (idle, closed, error) keep the one row.
+const sessionToolsOnStrip = computed(() => !['idle', 'closed', 'error'].includes(rc.phase.value))
 // rc.199 — the single grouped Settings panel (gear button opens it at every
 // viewport, replacing the desktop inline Row 2 + the mobile bottom-sheet).
 const settingsOpen = ref(false)
+// FR-93 P1 — the input-reach warning the operator closed, by identity: the
+// next session's verdict is a new object, so it shows again.
+const dismissedInputReach = ref<object | null>(null)
 const clipboardBusy = ref(false)
+
+// FR-125 P1 — immersive landscape on phones. While a session runs on a touch
+// page held sideways and under 500 px tall, the app bar, the toolbar and the
+// tools strip step aside and the stage takes the whole page. The toolbar and
+// the strip become an overlay out of view, still mounted: the strip is the
+// session tools' Teleport target, and the toolbar holds live state. The
+// pull-tab slides them back down OVER the stage, which keeps its size, so
+// nothing re-sends rc:resolution. Measured on production before it: the bars
+// left the remote desktop 146–254 px on a phone held sideways, and every
+// built-in touch preset ran off the top.
+const coarsePointer = (() => {
+  try {
+    return globalThis.matchMedia?.('(pointer: coarse)').matches === true
+  } catch {
+    return false
+  }
+})()
+// The setting is the kill switch (FR-125 §3.4): on unless this browser turned
+// it off; holding the phone upright or ending the session also leaves the mode.
+const immersiveSetting = ref(readImmersiveSetting())
+watch(immersiveSetting, (on) => writeImmersiveSetting(on))
+const immersive = computed(
+  () =>
+    rc.phase.value === 'connected' &&
+    immersiveSetting.value &&
+    isPhoneSideways(coarsePointer, displayWidth.value, displayHeight.value),
+)
+const chromeRevealed = ref(false)
+// Revealed, the strip sits under the toolbar: the toolbar's own height, read
+// when it is revealed (a compact v-toolbar is 48 px).
+const toolbarHeight = ref(48)
+let chromeHideTimer: ReturnType<typeof setTimeout> | null = null
+function clearChromeHide() {
+  if (chromeHideTimer !== null) {
+    clearTimeout(chromeHideTimer)
+    chromeHideTimer = null
+  }
+}
+/** D2 — the revealed toolbar hides again after a few seconds without a touch
+ *  inside it. A dialog or a menu opened from it (an active Vuetify overlay —
+ *  Settings, the files drawer, the touch presets' menu) keeps it up until that
+ *  closes. */
+function armChromeHide() {
+  clearChromeHide()
+  chromeHideTimer = setTimeout(() => {
+    chromeHideTimer = null
+    if (globalThis.document?.querySelector('.v-overlay--active')) armChromeHide()
+    else chromeRevealed.value = false
+  }, IMMERSIVE_CHROME_HIDE_MS)
+}
+function revealChrome() {
+  const tb = globalThis.document?.querySelector<HTMLElement>('.rc-toolbar-primary')
+  if (tb && tb.offsetHeight > 0) toolbarHeight.value = tb.offsetHeight
+  chromeRevealed.value = true
+  armChromeHide()
+}
+function hideChrome() {
+  clearChromeHide()
+  chromeRevealed.value = false
+}
+function onChromeTouched() {
+  if (immersive.value && chromeRevealed.value) armChromeHide()
+}
+/** A tap on the stage while the toolbar is down puts it away; the tap itself
+ *  still reaches the remote desktop. */
+function onStageTouchedWhileRevealed() {
+  if (immersive.value && chromeRevealed.value) hideChrome()
+}
+watch(
+  immersive,
+  (on) => {
+    setImmersiveViewer(on)
+    if (!on) hideChrome()
+  },
+  { immediate: true },
+)
+// FR-125 P3 — where the browser can fullscreen the stage (Android's Chrome),
+// the mode offers it once: it also hides the browser's own bar, which nothing
+// a page does otherwise can. Used or closed, it is gone for this browser.
+// `fullscreenEnabled` and `isFullscreen` are declared further down; the
+// computed reads them only once the page runs.
+const fullscreenChipDismissed = ref(readFullscreenChipDismissed())
+const fullscreenChipShown = computed(
+  () => immersive.value && fullscreenEnabled.value && !isFullscreen.value && !fullscreenChipDismissed.value,
+)
+function closeFullscreenChip() {
+  fullscreenChipDismissed.value = true
+  dismissFullscreenChip()
+}
+function fullscreenFromChip() {
+  closeFullscreenChip()
+  toggleFullscreen()
+}
+onBeforeUnmount(() => {
+  clearChromeHide()
+  // No other page may start without the app bar.
+  setImmersiveViewer(false)
+})
 
 // FR-85 P3c — recording the remote screen (docs/recording.md §10). The file is
 // made and kept on the device; this starts and stops it and downloads it.
@@ -1947,6 +2884,76 @@ const recRunning = computed(() => rec.state.value === 'recording')
 watch(rec.audioUnavailable, (why) => {
   if (why) recAudio.value = false
 })
+// FR-99 P1c — privacy mode. The control's title says what it does and, after a
+// refusal, why it was refused; the device's word decides whether it shows on.
+const privacyTitle = computed(() => {
+  if (rc.privacy.on.value) {
+    // FR-99 P4 — what the curtain did to the device's speakers, when it says.
+    const sound =
+      rc.privacy.hostMuted.value === true
+        ? ' Its speakers are muted too.'
+        : rc.privacy.hostMuted.value === false
+          ? " Its speakers couldn't be muted."
+          : ''
+    return `Privacy mode is on: the person at the device sees a notice instead of the screen.${sound} Click to turn it off.`
+  }
+  const why = describePrivacyReason(rc.privacy.reason.value)
+  return why
+    ? `Privacy mode is off: ${why}`
+    : "Privacy mode: cover the device's screen while you work"
+})
+// A refusal, or the curtain coming down unasked (the owner switched privacy
+// mode off), is said out loud: the icon alone changes too quietly.
+watch(
+  () => [rc.privacy.reason.value, rc.privacy.on.value] as const,
+  ([why, on]) => {
+    if (why && !on && why !== 'session_ended') {
+      showError(`Privacy mode: ${describePrivacyReason(why)}`)
+    }
+  },
+)
+// FR-101 P2c — what the session policy took out of this session, per control:
+// the reason in words, or null when the feature is there. Each greyed control
+// carries its own reason in its title.
+const filesRefusal = computed(() => featureRefusal(rc.featuresRefused.value, 'files'))
+// FR-97 P0c — the device's own "not here" (`AgentCaps.unavailable`) greys the
+// same controls. The session's refusal speaks first: it is about this session,
+// the device's about the host.
+const clipboardRefusal = computed(
+  () =>
+    featureRefusal(rc.featuresRefused.value, 'clipboard') ??
+    hostReason(agent.value?.capabilities, 'clipboard'),
+)
+const audioRefusal = computed(() => featureRefusal(rc.featuresRefused.value, 'audio'))
+// FR-97 P0c — the button types three ordinary keys. A Mac gives the chord no
+// meaning (`not-applicable`, so no button); Windows and Linux say what the
+// keys reach there. FR-97 P4a — a Windows host that can send the real secure
+// attention sequence advertises `sas`, and the button sends that instead.
+const sasOffered = computed(() => hostOffers(agent.value?.capabilities, 'sas'))
+const sasTitle = computed(() => {
+  const base = 'Send Ctrl+Alt+Del (Ctrl+Alt+End over the viewer does the same).'
+  if (agentSendsSas(agent.value?.capabilities?.input)) {
+    return `${base} The host sends the real one, which reaches the Windows lock and sign-in screens.`
+  }
+  const why = hostReason(agent.value?.capabilities, 'sas')
+  return why ? `${base} ${why}` : base
+})
+// Said once as the session starts, so nobody has to find out by clicking.
+watch(
+  () => rc.featuresRefused.value,
+  (refused) => {
+    const summary = summarizeRefusals(refused)
+    if (summary) showSnackbar(summary, 'info', 8000)
+  },
+)
+// FR-97 P3c-1 — the device says this session carries no sound, and why. Said
+// once as it arrives; the audio control keeps the reason in its title.
+watch(
+  () => rc.audioUnavailable.value,
+  (reason) => {
+    if (reason) showSnackbar(reason.hint || 'This host sends no sound in this session.', 'warning', 10000)
+  },
+)
 // FR-85 P3b-3 — a deliberate Disconnect ends a recording first: to the device
 // a hang-up and the reconnect ladder's retry look the same, and a retry is
 // what it keeps a recording running for.
@@ -1980,6 +2987,11 @@ async function onDownloadRecording(it: RemoteRecordingItem) {
 // success/failure. Fire-and-forget — the agent doesn't ack writes.
 async function onSendClipboard() {
   if (clipboardBusy.value) return
+  // FR-101 P2c — the session policy took the clipboard out of this session.
+  if (clipboardRefusal.value) {
+    showError(clipboardRefusal.value)
+    return
+  }
   clipboardBusy.value = true
   try {
     const ok = await rc.sendClipboardToAgent()
@@ -1999,6 +3011,11 @@ async function onSendClipboard() {
 // anchors the `navigator.clipboard.write*` user-gesture permission.
 async function onGetClipboard() {
   if (clipboardBusy.value) return
+  // FR-101 P2c — likewise.
+  if (clipboardRefusal.value) {
+    showError(clipboardRefusal.value)
+    return
+  }
   clipboardBusy.value = true
   try {
     const content = await rc.getAgentClipboardRich()
@@ -2086,7 +3103,10 @@ watch(
     if (phase !== 'connected') mobileKeyboardOpen.value = false
   },
 )
-const uploadBusy = ref(false)
+// A count, not a flag (#2929): a drop while an upload runs now queues behind
+// it, and the first of the two to finish must not stop the spinner.
+const uploadsInFlight = ref(0)
+const uploadBusy = computed(() => uploadsInFlight.value > 0)
 // Visual cue when a draggable item is hovering the stage. Toggled on
 // dragenter/dragover (true) + drop/dragleave (false). The
 // `.prevent.stop` modifiers on the v-on bindings are what actually
@@ -2119,6 +3139,12 @@ function onStageDragLeave(ev: DragEvent) {
 async function onStageDrop(ev: DragEvent) {
   isDragOver.value = false
   if (!ev.dataTransfer) return
+  // FR-101 P2c — the session policy took file transfer out of this session:
+  // say why, rather than starting an upload the device refuses.
+  if (filesRefusal.value) {
+    showError(filesRefusal.value)
+    return
+  }
   // Iterate `items` (NOT `files`) so we can use `webkitGetAsEntry()`
   // to detect + recursively walk dropped folders. File-DC v2.1
   // (0.3.0+): folder uploads extend `files:begin` with a `rel_path`
@@ -2219,6 +3245,8 @@ const agentLogDialog = ref(false)
 // composable default; keeps the reply payload well under
 // webrtc-rs's SCTP max_message_size (~64 KiB).
 const agentLogLines = ref(200)
+/** The counts offered: in the toolbar from 600 px, in its second row below. */
+const AGENT_LOG_LINE_CHOICES = [100, 200, 500, 1000, 2000, 5000]
 const agentLogPreEl = ref<HTMLElement | null>(null)
 
 // rc.NEXT — remote app selection & launch (virtual-desktop hosts).
@@ -2275,7 +3303,7 @@ async function refreshAgentLog() {
     await nextTick()
     scrollAgentLogToBottom()
   } catch (e) {
-    showError(`Failed to fetch agent log: ${e instanceof Error ? e.message : String(e)}`)
+    showError(`Failed to fetch the daemon log: ${e instanceof Error ? e.message : String(e)}`)
   }
 }
 
@@ -2289,7 +3317,7 @@ async function copyAgentLog() {
   if (!lines || lines.length === 0) return
   try {
     await navigator.clipboard.writeText(lines.join('\n'))
-    showSuccess('Agent log copied to clipboard')
+    showSuccess('Daemon log copied to clipboard')
   } catch (e) {
     showError(`Copy failed: ${e instanceof Error ? e.message : String(e)}`)
   }
@@ -2299,39 +3327,53 @@ async function copyAgentLog() {
 const filesDrawer = ref(false)
 const dirLoading = ref(false)
 const dirError = ref<string | null>(null)
+// The folder held more entries than the agent lists (#4121).
+const dirCapped = ref(false)
 const dirEntries = ref<{ name: string; is_dir: boolean; size: number | null; mtime_unix: number | null }[]>([])
 const currentDirPath = ref('')
 const currentParent = ref<string | null>(null)
 // Distinct from `currentParent === null`. The agent's roots listing
 // returns `parent: null`, but so does any *real* path whose
 // `Path::parent()` is None — e.g. on Windows, `canonicalize("C:\\")`
-// returns `\\?\C:\` whose parent is None. Without this flag the
-// drawer treated `\\?\C:\` as a roots view and dbl-clicking `dev`
-// shipped just `"dev"` to the agent, which failed with
-// "canonicalising dev". Field repro 2026-05-09.
+// returns `\\?\C:\` whose parent is None, and so does `/` on Unix.
+// Without this flag the drawer treated `\\?\C:\` as a roots view and
+// dbl-clicking `dev` shipped just `"dev"` to the agent, which failed
+// with "canonicalising dev". Field repro 2026-05-09. Set from the
+// REQUEST (`isRootsRequest`: the empty path or `~`), and `/` is not one
+// (#2870): it is the Unix root directory, listed like any other.
 const isRootsView = ref(false)
 const dirPathInput = ref('')
 const selectedDirEntries = ref<Set<string>>(new Set())
 let lastSelectedDirIndex: number | null = null
+// Which navigation's answer may still change the drawer (#4121).
+const dirNavigations = createLatest()
 
 async function navigateTo(path: string) {
+  const isCurrent = dirNavigations.begin()
   dirLoading.value = true
   dirError.value = null
   selectedDirEntries.value = new Set()
   lastSelectedDirIndex = null
-  const requestingRoots = path === '' || path === '~' || path === '/'
+  // #2870 — `/` is a directory, not the roots view: counting it as roots
+  // here (and the agent answering it with the roots list) is what made the
+  // roots view's `/` entry on a Mac or Linux host lead nowhere.
+  const requestingRoots = isRootsRequest(path)
   try {
     const listing = await rc.listDir(path)
+    if (!isCurrent()) return
     currentDirPath.value = listing.path
     currentParent.value = listing.parent
     isRootsView.value = requestingRoots
     dirPathInput.value = listing.path
     dirEntries.value = listing.entries
+    dirCapped.value = listing.capped === true
   } catch (e) {
+    if (!isCurrent()) return
     dirError.value = (e as Error).message
     dirEntries.value = []
+    dirCapped.value = false
   } finally {
-    dirLoading.value = false
+    if (isCurrent()) dirLoading.value = false
   }
 }
 
@@ -2393,6 +3435,17 @@ function formatFileSize(bytes: number | null): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
+/** A row's download button, named (title and `aria-label` both): what it downloads, or
+ *  why it cannot (FR-120 P1b — an icon button with only a `title` had no name). */
+function downloadLabel(entry: { name: string; is_dir: boolean }): string {
+  if (entry.is_dir) {
+    return agentSupportsFolderDownload.value
+      ? `Download ${entry.name} as zip (Chrome/Edge only)`
+      : 'Folder download needs roomlerd 0.3.0+'
+  }
+  return agentSupportsDownload.value ? `Download ${entry.name}` : 'Download needs roomlerd 0.3.0+'
+}
+
 async function downloadEntry(entry: { name: string; is_dir: boolean }) {
   // Reuse `nextDirPath`'s separator logic via a small wrapper:
   // for file entries the helper returns null (it's "next dir to
@@ -2415,7 +3468,9 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
       showSuccess(`Downloaded ${r.name} (${formatFileSize(r.bytes)})`)
     }
   } catch (e) {
-    showError(`Download failed: ${(e as Error).message}`)
+    // #3726 — the Transfers row's Cancel, which the person chose.
+    if (isTransferCancelled(e)) showSnackbar(`Download cancelled: ${entry.is_dir ? `${entry.name}.zip` : entry.name}`, 'info', 4000)
+    else showError(`Download failed: ${(e as Error).message}`)
   }
 }
 
@@ -2424,26 +3479,21 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
 // only fire on the focused element — so unless the operator clicked
 // into the drawer first, the handler never ran (Field repro rc.15
 // 2026-05-07). Moving to window scope makes the handler robust to
-// focus state. The viewer's separate composable-side onPaste fires
-// first; it only acts when `pendingCtrlV` is set (Ctrl+V over the
-// viewer specifically), so this drawer handler kicks in for every
-// other paste-with-files when the drawer is open.
+// focus state. It is one of TWO window `paste` listeners: the
+// composable's `onPaste` takes the paste that follows a deferred Ctrl+V
+// over the viewer. This one is registered at mount, before `attachInput`
+// registers that one, so it runs FIRST — and with the drawer open a
+// files Ctrl+V used to upload twice, here and again from `onPaste` into
+// the default folder (#2910). One owner per paste now:
+// `drawerPasteFiles` steps aside on a paste already consumed, and
+// `routeDeferredPaste` answers `taken` for one this handler consumed.
 function onWindowPasteForDrawer(ev: ClipboardEvent) {
-  if (!filesDrawer.value) return
-  const dt = ev.clipboardData
-  if (!dt || !dt.files || dt.files.length === 0) return
-  // Don't intercept paste into form inputs (e.g. the path-input
-  // field at the top of the drawer).
-  const target = ev.target as Element | null
-  if (target) {
-    const tag = target.tagName
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return
-    if ((target as HTMLElement).isContentEditable) return
-  }
+  // Not the drawer's: shut, no files, a form input's own paste (the
+  // path field at the top of the drawer), or already consumed.
+  const files = drawerPasteFiles(ev, filesDrawer.value)
+  if (!files) return
   ev.preventDefault()
   ev.stopPropagation()
-  const files: File[] = []
-  for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
   // Drawer-scope paste honours the current dir as the upload target
   // (file-DC v2.2 path-targeted upload). When the drawer is at the
   // roots view (currentDirPath = "Drives" / "/"), we skip dest_path
@@ -2457,6 +3507,39 @@ function onWindowPasteForDrawer(ev: ClipboardEvent) {
 // drawer root) shows the operator they're aiming at the drawer's
 // current dir. Drops on the viewer keep going to Downloads.
 const isDrawerDragOver = ref(false)
+/** FR-116 P5b — the drawer's touch affordances (open a folder by a tap,
+ *  upload here) are for screens whose pointer cannot hover: a phone or a
+ *  tablet, where a double-click and a drop are not dependable. Not
+ *  `touchModeOffered`, which also holds on a touchscreen LAPTOP — that one
+ *  has a mouse, so its drawer keeps the desktop's. */
+const filesTouchOnly = (() => {
+  try {
+    return globalThis.matchMedia?.('(hover: none)').matches === true
+  } catch {
+    return false
+  }
+})()
+const drawerFileInput = ref<HTMLInputElement | null>(null)
+
+// FR-116 P5b — "Upload here": the same refusal and the same destination as a
+// drop on the drawer or a paste into it.
+async function onDrawerFilePicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const list = input?.files
+  if (!list || list.length === 0) return
+  try {
+    if (filesRefusal.value) {
+      showError(filesRefusal.value)
+      return
+    }
+    const files: File[] = []
+    for (let i = 0; i < list.length; i++) files.push(list[i])
+    await uploadMany(files, drawerUploadDestPath())
+  } finally {
+    if (input) input.value = '' // allow re-picking the same file(s)
+  }
+}
+
 function drawerUploadDestPath(): string | undefined {
   // Only return a dest_path when the drawer is on a real directory
   // (not the roots view which shows drive letters). Root labels are
@@ -2486,6 +3569,11 @@ function onDrawerDragLeave(ev: DragEvent) {
 async function onDrawerDrop(ev: DragEvent) {
   isDrawerDragOver.value = false
   if (!ev.dataTransfer) return
+  // FR-101 P2c — likewise.
+  if (filesRefusal.value) {
+    showError(filesRefusal.value)
+    return
+  }
   // Mirror the viewer's onStageDrop logic (files + walked folders),
   // but route through `uploadMany` with the drawer's current dir as
   // the dest_path option.
@@ -2583,32 +3671,18 @@ async function uploadMany(
   destPath?: string
 ) {
   if (items.length === 0) return
-  uploadBusy.value = true
+  uploadsInFlight.value++
   try {
     const results = await rc.uploadFiles(items, destPath ? { destPath } : undefined)
-    const ok = results.filter((r) => r.ok).length
-    const failed = results.filter((r) => !r.ok)
-    if (failed.length === 0) {
-      showSuccess(
-        ok === 1
-          ? `Uploaded ${results[0].name}`
-          : `Uploaded ${ok} files`
-      )
-    } else if (ok === 0) {
-      const first = failed[0] as { name: string; error: string }
-      showError(
-        failed.length === 1
-          ? `Upload failed: ${first.error}`
-          : `${failed.length} uploads failed (first: ${first.name} — ${first.error})`
-      )
-    } else {
-      const first = failed[0] as { name: string; error: string }
-      showError(
-        `Uploaded ${ok}/${items.length} — ${failed.length} failed (e.g. ${first.name}: ${first.error})`
-      )
-    }
+    // #2930 — a file the host put somewhere else is a warning, not "Uploaded".
+    const said = uploadOutcomeMessage(results, items.length, destPath)
+    if (said.level === 'success') showSuccess(said.text)
+    else if (said.level === 'warning') showSnackbar(said.text, 'warning', 10000)
+    // #3726 — a Cancel the person chose, said as one.
+    else if (said.level === 'info') showSnackbar(said.text, 'info', 4000)
+    else showError(said.text)
   } finally {
-    uploadBusy.value = false
+    uploadsInFlight.value--
   }
 }
 
@@ -2659,8 +3733,9 @@ const isWebCodecsRender = computed<boolean>(() => rc.webcodecsActive.value)
 
 // FR-77 — what the AGENT can encode is read through the ONE cell derivation
 // (`cellsFromCaps`: the agent's `video_cells`, or the legacy fields for an
-// older agent) inside `cellAvail` below; the per-codec computeds this used to
-// carry are gone with the single-axis picker.
+// older agent) inside the composable's `cellVerdicts`, which `cellAvail` below
+// binds; the per-codec computeds this used to carry are gone with the
+// single-axis picker.
 // Opt-in "receive host audio" toggle. Same "takes effect on next
 // Connect" shape as the transport toggles above (the recvonly audio
 // transceiver + `audio_enabled` request flag are fixed at offer time),
@@ -2692,8 +3767,22 @@ const agentSupportsAudio = computed<boolean>(() => {
   return (agentAudioCaps.value ?? []).includes('opus')
 })
 const audioTooltip = computed<string>(() => {
+  // FR-101 P2c — the session policy took audio out of this session, whatever
+  // the toggle says.
+  if (sessionLive.value && audioRefusal.value) return audioRefusal.value
+  // FR-97 P3c-1 — the device's own word on this session's silence.
+  const silent = rc.audioUnavailable.value
+  if (sessionLive.value && silent) {
+    const said = silent.hint || 'This host sends no sound in this session.'
+    return silent.detail ? `${said} (${silent.detail})` : said
+  }
   if (!agentSupportsAudio.value) {
-    return 'This agent does not advertise audio support (needs an agent built with the audio feature) — receive-audio unavailable'
+    // FR-97 P0c — the device says why, where it knows (no capture backend on
+    // its OS); an older agent leaves only the build to blame.
+    return (
+      hostReason(agent.value?.capabilities, 'audio') ??
+      'roomlerd on this device does not advertise audio support (it needs a build with the audio feature) — receive-audio unavailable'
+    )
   }
   if (sessionLive.value) {
     return audioOn.value
@@ -2719,12 +3808,54 @@ const localRelayTooltip = computed<string>(() => {
     return 'Corp relay assist — disconnect to change (takes effect on next Connect)'
   }
   return localRelayOn.value
-    ? 'Corp relay assist ON — when a direct path can\'t form (UDP-blocked corporate network), relay through this device\'s local agent over the overlay instead of the capped far relay. Takes effect on next Connect.'
-    : 'Corp relay assist OFF — click to relay through this device\'s local agent when direct fails (needs an enrolled agent with an overlay on this machine). Takes effect on next Connect.'
+    ? 'Corp relay assist ON — when a direct path can\'t form (UDP-blocked corporate network), relay through this device\'s own roomlerd over the overlay instead of the capped far relay. Takes effect on next Connect.'
+    : 'Corp relay assist OFF — click to relay through this device\'s own roomlerd when direct fails (needs roomlerd enrolled with an overlay on this machine). Takes effect on next Connect.'
 })
 function toggleLocalRelay() {
   rc.setLocalRelayEnabled(!localRelayOn.value)
 }
+
+// FR-121 — "This browser runs on": the signed-in person's own devices that
+// report their loopback relay (`local-relay`), or none of them. Named, the
+// server hands their relays over and the browser never fetches 127.0.0.1, so
+// Chrome's local-network permission is never asked. Per browser, and like the
+// switch above it takes effect on the next Connect. A probe that finds relays
+// naming the person's devices fills them in by itself. P3b (#2774) — every
+// device on this computer, not one: a computer can run several agents.
+const thisDeviceItems = computed(() => {
+  const me = authStore.user?.id
+  const own = agentStore.agents
+    .filter(
+      (a) => a.owner_user_id === me && (a.capabilities?.rpc ?? []).includes('local-relay'),
+    )
+    .map((a) => ({ title: a.display_name || a.name, value: a.id }))
+  return [
+    { title: 'Not set — look for a relay on this computer', value: '' },
+    { title: 'None of my devices', value: 'none' },
+    ...own,
+  ]
+})
+const thisDevicesPick = computed<string[]>({
+  get: () => {
+    const v = rc.thisDevices.value
+    return v === null ? [] : v === 'none' ? ['none'] : [...v]
+  },
+  set: (next) => rc.setThisDevices(thisDevicesFromPick(thisDevicesPick.value, next)),
+})
+const localRelayRefusedText = computed<string | null>(() => {
+  const why = rc.localRelayRefused.value
+  if (why === null) return null
+  const reasons: Record<string, string> = {
+    not_your_device: 'that device is not yours',
+    other_network: 'that device is in another organization',
+    device_offline: 'that device is offline, or reports no relay',
+    // FR-128 — also `auto` on an agent too old to decide it, which reads as off.
+    rc_overlay_off:
+      'this device does not let remote desktop use the mesh (rc_overlay off, or auto on a roomlerd that predates it)',
+    same_device: 'you are viewing the device this browser runs on',
+  }
+  return `The local relay was not used: ${reasons[why] ?? why}.`
+})
 
 // ── Clipboard auto-sync (v2) — Settings toggle + blocked-permission hint ──
 // Live-effective (no reconnect needed): the composable's watcher
@@ -2734,12 +3865,16 @@ const clipboardAutoSyncTooltip = computed<string>(() => {
   if (!clipboardAutoSyncOn.value) {
     return 'Clipboard auto-sync OFF — use the toolbar buttons to send/get the clipboard manually.'
   }
-  const base =
-    'Clipboard auto-sync ON — text and images you copy on either side sync automatically while this tab is focused. Turn off to use the manual toolbar buttons only.'
+  // FR-97 P0c — a host whose watcher does not report copied images says so,
+  // so the tooltip stops promising them.
+  const images = hostReason(agent.value?.capabilities, 'clipboard-image-events')
+  const base = images
+    ? `Clipboard auto-sync ON — text you copy on either side, and images you copy here, sync automatically while this tab is focused. ${images} Turn off to use the manual toolbar buttons only.`
+    : 'Clipboard auto-sync ON — text and images you copy on either side sync automatically while this tab is focused. Turn off to use the manual toolbar buttons only.'
   return rc.supportsClipboardEvents.value
     ? base
     : base +
-        ' This agent is older — remote→local auto-sync needs an agent upgrade; local→remote still syncs.'
+        ' roomlerd on this device is older — remote→local auto-sync needs a roomlerd update; local→remote still syncs.'
 })
 function toggleClipboardAutoSync() {
   rc.setClipboardAutoSyncEnabled(!clipboardAutoSyncOn.value)
@@ -2760,6 +3895,230 @@ watch(
 
 // ── rc.227 — remote keyboard-layout chip + manual picker ──
 const agentLayoutCaps = computed<string[]>(() => agent.value?.capabilities?.layout ?? [])
+// FR-92 — the agent can run keep busy here and its owner allows it. Equality,
+// never a prefix match. An org deny keeps the word: the menu then shows the
+// control disabled with the device's own reason.
+const agentSupportsKeepBusy = computed<boolean>(
+  () => agent.value?.capabilities?.input?.includes('keep-busy') ?? false,
+)
+// FR-109 — relative mouse, offered only to an agent that advertises
+// `mouse-rel` (equality: an older agent cannot parse `mouse_rel`), and only
+// while this browser has not switched it off.
+const relativeMouseOffered = computed<boolean>(() => {
+  let storage: Storage | null = null
+  try {
+    storage = globalThis.localStorage
+  } catch {
+    /* blocked site data: not switched off */
+  }
+  return agentSupportsRelativeMouse(agent.value?.capabilities?.input)
+    && !relativeMouseSwitchedOff(storage)
+})
+watch(relativeMouseOffered, (offered) => rc.setRelativeMouseAllowed(offered), { immediate: true })
+// FR-111 — every touch on the picture belongs to the viewer. Without
+// `touch-action: none` a touch browser takes a drag over as a pan, and the
+// press already on the host is never let go. `roomler-rc-touch=legacy` gives
+// the stage back to the browser; read once, like the other kill switches.
+const stageTouchActionCss = (() => {
+  let storage: Storage | null = null
+  try {
+    storage = globalThis.localStorage
+  } catch {
+    /* blocked site data: not switched off */
+  }
+  return stageTouchAction(storage)
+})()
+/** FR-111 P2 — the touch-mode control, only where a finger can reach the
+ *  stage and the gestures are on (not under the `legacy` switch). */
+const touchModeOffered = (() => {
+  if (stageTouchActionCss !== 'none') return false
+  try {
+    return (
+      (globalThis.navigator?.maxTouchPoints ?? 0) > 0 ||
+      globalThis.matchMedia?.('(pointer: coarse)').matches === true
+    )
+  } catch {
+    return false
+  }
+})()
+/** FR-120 P1b — a tap switches the touch mode and says how the new one works: the
+ *  gestures were only the button's `title`, which a finger never sees, and a finger is
+ *  the one thing this control is offered to. */
+const TOUCH_MODE_HELP = {
+  trackpad: 'Trackpad: a finger moves the pointer; tap to click, hold then move to drag.',
+  direct: 'Direct touch: the finger is the pointer.',
+} as const
+function toggleTouchMode(): void {
+  const next = rc.touchMode.value === 'trackpad' ? 'direct' : 'trackpad'
+  rc.setTouchMode(next)
+  showSnackbar(TOUCH_MODE_HELP[next], 'info', 5000)
+}
+/** FR-111 P3 — the on-screen controls: off, or a built-in preset, chosen per
+ *  device and remembered in this browser. Offered where the touch mode is. */
+const touchControlsId = ref<string | null>(null)
+watch(agentId, (id) => {
+  let storage: Storage | null = null
+  try {
+    storage = globalThis.localStorage
+  } catch {
+    /* blocked site data: off */
+  }
+  touchControlsId.value = id ? readControlsPreset(storage, id) : null
+}, { immediate: true })
+/** FR-111 P4 — the org's presets, offered beside the built-ins: fetched once
+ *  the session connects on a device that offers the controls at all. */
+const orgTouchList = computed(() => orgPresets(agentStore.orgTouchPresets))
+watch(
+  () => rc.phase.value === 'connected' && touchModeOffered,
+  (offer) => {
+    if (offer) void agentStore.fetchOrgTouchPresets(tenantId.value)
+  },
+  { immediate: true },
+)
+/** FR-111 P4b-2 — a member's own layouts, kept in this browser (open
+ *  decision 6), per user. */
+const myTouchPresets = ref<TouchPreset[]>([])
+function myPresetsStorage(): Storage | null {
+  try {
+    return globalThis.localStorage
+  } catch {
+    return null
+  }
+}
+watch(
+  () => authStore.user?.id ?? null,
+  (uid) => {
+    myTouchPresets.value = uid ? readMyPresets(myPresetsStorage(), uid) : []
+  },
+  { immediate: true },
+)
+/** Every preset beside the built-ins: the org's, then this member's own. */
+const extraTouchPresets = computed(() => [...orgTouchList.value, ...myTouchPresets.value])
+const touchControlsPreset = computed(() =>
+  touchModeOffered ? presetById(touchControlsId.value, extraTouchPresets.value) : null,
+)
+function setTouchControls(id: string | null) {
+  touchControlsId.value = presetById(id, extraTouchPresets.value)?.id ?? null
+  try {
+    globalThis.localStorage.setItem(CONTROLS_STORAGE_PREFIX + agentId.value, touchControlsId.value ?? 'off')
+  } catch {
+    /* blocked site data: this tab only */
+  }
+}
+
+/** FR-111 P4b-2 — the layout editor. While it is open the keyboard types into
+ *  it, never into the host (`keyboardPaused`). */
+const touchEditorOpen = ref(false)
+const canPublishTouch = ref(false)
+watch(touchEditorOpen, async (open) => {
+  rc.keyboardPaused.value = open
+  if (!open) return
+  try {
+    const tenants = useTenantStore()
+    await tenants.ensureMyMembership(tenantId.value)
+    canPublishTouch.value = canManageOrgSettings(tenants.myPermissions, tenants.isOwner)
+  } catch {
+    canPublishTouch.value = false
+  }
+})
+onBeforeUnmount(() => {
+  rc.keyboardPaused.value = false
+})
+function saveMyTouchPreset(p: TouchPreset) {
+  const uid = authStore.user?.id
+  if (!uid) return
+  const next = myTouchPresets.value.some((m) => m.id === p.id)
+    ? myTouchPresets.value.map((m) => (m.id === p.id ? p : m))
+    : [...myTouchPresets.value, p]
+  myTouchPresets.value = next
+  writeMyPresets(myPresetsStorage(), uid, next)
+}
+function deleteMyTouchPreset(id: string) {
+  const uid = authStore.user?.id
+  if (!uid) return
+  myTouchPresets.value = myTouchPresets.value.filter((m) => m.id !== id)
+  writeMyPresets(myPresetsStorage(), uid, myTouchPresets.value)
+  if (touchControlsId.value === id) setTouchControls(null)
+}
+function publishTouchPreset(body: { name: string; controls: unknown[] }, serverId: string | null) {
+  return agentStore.saveOrgTouchPreset(tenantId.value, body, serverId)
+}
+function deleteOrgTouchPreset(serverId: string) {
+  return agentStore.deleteOrgTouchPreset(tenantId.value, serverId)
+}
+/** The stage's scroll offsets, so the overlay stays over the part of the
+ *  stage on screen when a zoomed picture scrolls. */
+const stageScroll = ref({ x: 0, y: 0 })
+function onStageScroll(ev: Event) {
+  const el = ev.currentTarget as HTMLElement
+  stageScroll.value = { x: el.scrollLeft, y: el.scrollTop }
+}
+// No scroll event fires when a reconnect mounts a fresh stage or a zoom mode
+// that does not scroll takes over, so read the offsets again then.
+watch([stageEl, () => rc.scaleMode.value], () => {
+  void nextTick(() => {
+    const el = stageEl.value
+    stageScroll.value = { x: el?.scrollLeft ?? 0, y: el?.scrollTop ?? 0 }
+  })
+})
+/** FR-111 — a pinch zooms the viewer's own picture (nothing reaches the host),
+ *  around the point between the fingers, so what they were over stays under
+ *  them. It switches to Custom zoom, starting from the size the picture is
+ *  shown at, and the stage (which scrolls in Custom zoom) follows the point. */
+function onPinchZoom(factor: number, cx: number, cy: number) {
+  const el = stageEl.value as HTMLElement | null
+  const w = videoIntrinsicW.value
+  if (!el || !Number.isFinite(w) || w <= 0) return
+  const shown = Array.from(el.querySelectorAll<HTMLElement>('.remote-video'))
+    .map((m) => m.getBoundingClientRect())
+    .find((r) => r.width > 0)
+  if (!shown) return
+  const from = rc.scaleMode.value === 'custom' ? rc.scaleCustomPercent.value : (shown.width / w) * 100
+  if (rc.scaleMode.value !== 'custom') rc.setScaleMode('custom')
+  rc.setScaleCustomPercent(from * factor)
+  const ratio = rc.scaleCustomPercent.value / from
+  const stage = el.getBoundingClientRect()
+  const ox = cx - stage.left
+  const oy = cy - stage.top
+  const px = el.scrollLeft + ox
+  const py = el.scrollTop + oy
+  void nextTick(() => {
+    el.scrollLeft = px * ratio - ox
+    el.scrollTop = py * ratio - oy
+  })
+}
+/** FR-111 decision 4 (operator, 2026-10-17) — while the picture is larger than
+ *  the stage (zoomed past it; the stage scrolls in Custom zoom), two fingers
+ *  moving together pan it instead of scrolling the host, and a one-line hint
+ *  says so. Once it fits, they scroll the host again. */
+const touchPanHint = ref(false)
+let touchPanHintTimer: ReturnType<typeof setTimeout> | null = null
+function onTwoFingerScroll(dx: number, dy: number): boolean {
+  const el = stageEl.value as HTMLElement | null
+  if (!el || !pictureOverflows(el)) return false
+  el.scrollLeft += dx
+  el.scrollTop += dy
+  touchPanHint.value = true
+  if (touchPanHintTimer) clearTimeout(touchPanHintTimer)
+  touchPanHintTimer = setTimeout(() => {
+    touchPanHint.value = false
+  }, 2500)
+  return true
+}
+/** FR-109 — the toolbar control: a click is the gesture Pointer Lock needs.
+ *  Once locked the pointer is hidden, so leaving is Esc (the browser's own
+ *  rule); a click while locked leaves too, for a lock the page still sees. */
+async function onRelativeMouse() {
+  if (rc.relativeMouse.value) {
+    rc.exitRelativeMouse()
+    return
+  }
+  await rc.enterRelativeMouse()
+}
+// FR-92 P8 — the org's default pattern, for a device this person has no
+// remembered choice on. Read once per viewer open; any member may read it,
+// and a failure means circle (the store never throws here).
+const orgKeepBusyDefault = ref<KeepBusyPattern | null>(null)
 /** Pretty layout label via Intl.DisplayNames ("bg-BG" → "Bulgarian
  *  (Bulgaria)" in the viewer's language); raw tag on failure (the
  *  agent falls back to a hex LANGID for layouts the OS can't name). */
@@ -2793,27 +4152,22 @@ const codecChoice = rc.codecChoice
 // `vp9_444Supported`); an unsupported choice is disabled with the reason as a
 // subtitle. `props` is spread onto the v-list-item Vuetify renders.
 // FR-77 — the validity matrix behind the two dropdowns: the agent's cells
-// (one derivation for new and old agents) crossed with this browser's decode
-// probes and the decode failures remembered for this device. 4:2:0 cells stay
-// optimistic until the device record arrives (the rc.190 contract — the agent
-// falls back when it cannot honour a pick); every 4:4:4 cell demands proof
-// from both ends, because a chroma mismatch is a black screen.
-const cellAvail = computed<Availability>(() =>
-  cellAvailability({
-    cells: cellsFromCaps(agent.value?.capabilities),
-    capsLoaded: !!agent.value?.capabilities,
-    browser: {
-      av1: rc.av1Supported.value,
-      hevc: rc.hevcSupported.value,
-      hevcRext: rc.hevcRextSupported.value,
-      h264High444: rc.h264High444Supported.value,
-      vp9: rc.vp9_444Supported.value,
-    },
-    failed: agent.value?.id
-      ? rememberedCellFailures(agent.value.id, globalThis.navigator?.userAgent ?? '')
-      : new Set<string>(),
-  }),
-)
+// (one derivation for new and old agents) crossed with what this browser
+// decodes and the decode failures remembered for this device. 4:2:0 cells stay
+// optimistic until the device record arrives; every 4:4:4 cell demands proof
+// from both ends, because a chroma mismatch is a black screen. FR-135 R13 —
+// the composable builds it from the same rows connect picks from (`rankRows`),
+// so a cell offered here is a cell connect runs.
+const cellAvail = computed<Availability>(() => rc.cellVerdicts.value)
+/** FR-135 R13 — what the last connect runs instead of the pick, and why. */
+const rankNoteText = computed(() => {
+  const n = rc.rankNote.value
+  if (!n) return ''
+  const ran = n.transport === 'webrtc'
+    ? t('remote.codec.videoTrack')
+    : `${t(`remote.codec.codecs.${n.codec}`)} · ${t(`remote.codec.chromas.${n.chroma}`)}`
+  return t('remote.codec.rankNote', { ran, reason: t(`remote.codec.reason.${n.reason}`) })
+})
 /** The codec axis, written through to the stored choice with the chroma
  *  axis left as it is (and vice versa), so both persist per agent exactly as
  *  the single choice did. */
@@ -2857,6 +4211,38 @@ const priority = computed<RcPriority>({
   get: () => rc.priority.value,
   set: (v: RcPriority) => rc.setPriority(v),
 })
+
+// FR-119 P1 — the frame-rate picker, for an agent advertising `fps-high` only.
+const frameRateOffered = computed(() => agentOffersHighRefresh(agent.value?.capabilities?.video))
+const frameRateItems = computed(() =>
+  rc.frameRateChoices.value.map((o) => ({
+    title: `${o.fps} fps`,
+    value: o.fps,
+    props: { disabled: !o.enabled, subtitle: o.why ?? undefined },
+  })),
+)
+const frameRatePick = computed<FrameRate>({
+  get: () => rc.frameRate.value,
+  set: (v: FrameRate) => rc.setFrameRate(v),
+})
+const frameRateHint = computed(
+  () =>
+    frameRateSummary(rc.frameRateAnswer.value) ??
+    'Above 60 only where this device has shown it can sustain it',
+)
+// FR-119 P2b-17b — "try again" for an ask the agent refused as unproven.
+const frameRateRetryable = computed(() =>
+  frameRateCanRetry(
+    rc.frameRateAnswer.value,
+    agentOffersFrameRateRetry(agent.value?.capabilities?.video),
+  ),
+)
+const frameRateRetryLabel = computed(
+  () => `Try ${rc.frameRateAnswer.value?.asked ?? ''} fps again`,
+)
+function retryFrameRate() {
+  rc.setFrameRate(rc.frameRate.value, true)
+}
 const priorityOptions = [
   {
     title: 'Balanced',
@@ -2907,10 +4293,10 @@ const resolutionSettingHint = computed<string>(() => {
   // lifts it, ahead of the native-dims note.
   const { w, h } = decodedDims.value
   const override = resolutionOverrideHint(rc.videoInfo.value, w, h)
-  if (override) return `${override} Agent native ${native}.`
+  if (override) return `${override} Host native ${native}.`
   return customTargetExceedsNative.value
-    ? `Agent native ${native} — custom target exceeds this; capped at native`
-    : `Agent native ${native}`
+    ? `Host native ${native} — custom target exceeds this; capped at native`
+    : `Host native ${native}`
 })
 
 /** Bind callback for the webcodecs canvas ref. Vue calls this with
@@ -2921,27 +4307,21 @@ function bindWebcodecsCanvas(el: Element | unknown) {
 }
 
 // Phase Y.4 view-side render gate. Flips true when the composable
-// has opened the `video-bytes` DC AND spun up the VP9-444 worker
-// (Y.3 sets `vp9_444Active` in `startVp9_444Path()`). Drives the
-// template `<canvas>` swap below — the legacy `<video>` element
-// stays hidden in this mode because the agent doesn't ship a
-// WebRTC video track when the negotiated transport is
-// `data-channel-vp9-444`.
-const isVp9_444Render = computed<boolean>(() => rc.vp9_444Active.value)
-/** Bind callback for the VP9-444 canvas. The composable's watcher
- *  on `vp9_444CanvasEl` transfers OffscreenCanvas control to the
+// has opened the `video-bytes` DC AND spun up the data-channel worker
+// (`dcActive`, set in `startDcPath()`), on any codec that rides the
+// channel. Drives the template `<canvas>` swap below — the legacy
+// `<video>` element stays hidden in this mode because the agent
+// doesn't ship a WebRTC video track when the negotiated transport is
+// a data-channel one.
+const isDcRender = computed<boolean>(() => rc.dcActive.value)
+/** Bind callback for the data-channel canvas. The composable's watcher
+ *  on `dcCanvasEl` transfers OffscreenCanvas control to the
  *  worker as soon as we set the ref, replacing the synthetic
  *  OffscreenCanvas the worker started with so decoded frames land
  *  on the visible element. */
-function bindVp9_444Canvas(el: Element | unknown) {
-  rc.vp9_444CanvasEl.value = (el as HTMLCanvasElement | null) ?? null
+function bindDcCanvas(el: Element | unknown) {
+  rc.dcCanvasEl.value = (el as HTMLCanvasElement | null) ?? null
 }
-
-// rc.80 — HEVC over DataChannel render gate. Flips true when the
-// composable's `media_pump_hevc_dc` peer-side counterpart has opened
-// the DC + spun up the HEVC worker. Drives the template's HEVC
-// canvas mount.
-const isHevcRender = computed<boolean>(() => rc.hevcActive.value)
 
 // P1 — per-hop diagnostics pill (opt-in localStorage roomler-rc-diag-hud=1).
 // Read once at mount: flipping the flag is a reload-scoped A/B, matching the
@@ -2967,16 +4347,11 @@ const diagLabel = computed(() => {
   const rtt = d.probeRttMs !== null ? ` · rtt ${Math.round(d.probeRttMs)}` : ''
   return (
     `paint ${hop(d.paint)} · fwd ${hop(d.fwd)} · dec ${hop(d.decode)}${age}${rtt}`
-    + ` · gap ${d.outGapMaxMs} · q ${d.queue} · drop ${d.droppedTotal}`
+    + ` · gap ${d.outGapMaxMs} · q ${d.queue} · backlog ${d.backlogMs}/${d.backlogMaxMs}`
+    + ` · drop ${d.droppedTotal}`
     + ` · long ${d.longTasksPerSec}/${d.longTaskMsPerSec}ms · ${d.ctxMode}${render}`
   )
 })
-/** Bind callback for the HEVC canvas. Same `transferControlToOffscreen`
- *  pattern as the VP9-444 canvas — composable's `hevcCanvasEl`
- *  watcher fires once the ref lands. */
-function bindHevcCanvas(el: Element | unknown) {
-  rc.hevcCanvasEl.value = (el as HTMLCanvasElement | null) ?? null
-}
 
 // Fullscreen toggle. Drives the stage element into/out of the browser's
 // Fullscreen API. `isFullscreen` tracks the real DOM state via the
@@ -3117,10 +4492,10 @@ const resolutionPresetValue = computed<string>({
 const resolutionButtonTitle = computed(() => {
   const s = rc.resolution.value
   const native = nativeSourceLabel.value
-  const nativeHint = native ? ` — agent native ${native}` : ''
-  if (s.mode === 'original') return `Agent streams at native monitor resolution${nativeHint}`
+  const nativeHint = native ? ` — host native ${native}` : ''
+  if (s.mode === 'original') return `The host streams at native monitor resolution${nativeHint}`
   if (s.mode === 'fit') {
-    return `Agent downscales to fit local viewport (currently ${s.width ?? '?'} × ${s.height ?? '?'})${nativeHint}`
+    return `The host downscales to fit local viewport (currently ${s.width ?? '?'} × ${s.height ?? '?'})${nativeHint}`
   }
   const capped = customTargetExceedsNative.value
     ? ` — exceeds native ${native}, will be capped at native (no upscale)`
@@ -3143,22 +4518,16 @@ const resolutionButtonTitle = computed(() => {
 const nativeSourceW = computed<number>(() => {
   const vi = rc.videoInfo.value
   if ((vi?.native_w ?? 0) > 0) return vi!.native_w
-  if (rc.hevcActive.value && rc.hevcStats.value.width > 0) {
-    return rc.hevcStats.value.width
-  }
-  if (rc.vp9_444Active.value && rc.vp9_444Stats.value.width > 0) {
-    return rc.vp9_444Stats.value.width
+  if (rc.dcActive.value && rc.dcStats.value.width > 0) {
+    return rc.dcStats.value.width
   }
   return rc.mediaIntrinsicW.value || 0
 })
 const nativeSourceH = computed<number>(() => {
   const vi = rc.videoInfo.value
   if ((vi?.native_h ?? 0) > 0) return vi!.native_h
-  if (rc.hevcActive.value && rc.hevcStats.value.height > 0) {
-    return rc.hevcStats.value.height
-  }
-  if (rc.vp9_444Active.value && rc.vp9_444Stats.value.height > 0) {
-    return rc.vp9_444Stats.value.height
+  if (rc.dcActive.value && rc.dcStats.value.height > 0) {
+    return rc.dcStats.value.height
   }
   return rc.mediaIntrinsicH.value || 0
 })
@@ -3246,14 +4615,35 @@ function applyFitResolution() {
 // invasive), persisted per-agent, Windows hosts only (v1).
 const DISPLAY_MATCH_STORAGE_PREFIX = 'roomler-rc-display-match.v2:'
 const displayMatchOn = ref(false)
+// FR-97 P3e-2 — the device's own word, not its OS: a host whose display
+// cannot be switched says so (`AgentCaps.unavailable['display-match']`), with
+// why. Until P3e-2 this gated on Windows, which hid a Linux virtual desktop
+// that could switch, and now hides nothing that can. An agent from before
+// FR-97 P0c carries no `unavailable` map at all, and keeps rc.191's gate.
+const displayMatchUnavailable = computed<string | null>(() =>
+  hostReason(agent.value?.capabilities, 'display-match'),
+)
 const agentSupportsDisplayMatch = computed<boolean>(() => {
-  // Gate on OS — old agents just ignore the unknown control message, so
-  // there's no version gate needed (harmless no-op there).
-  return (agent.value?.os ?? '').toLowerCase().startsWith('win')
+  if (!hostSpeaks(agent.value?.capabilities)) {
+    return (agent.value?.os ?? '').toLowerCase().startsWith('win')
+  }
+  return displayMatchUnavailable.value === null
 })
+/** FR-108 — what the device answered this session's request, in one line;
+ *  null when it said nothing (an agent before FR-108, or no request yet). */
+const displayMatchSaid = computed<string | null>(() =>
+  displayMatchOn.value ? displayMatchSummary(rc.displayMatchState.value) : null,
+)
 const displayMatchTooltip = computed<string>(() => {
   if (!agentSupportsDisplayMatch.value) {
-    return 'Match remote display is available for Windows hosts only (v1)'
+    return displayMatchUnavailable.value
+      ? `Match remote display — ${displayMatchUnavailable.value}`
+      : 'Match remote display — roomlerd on this device is too old to say whether its display can be switched'
+  }
+  // FR-108 — the device decides (its owner's setting, and whether someone is
+  // using the screen); say what it answered when it has.
+  if (displayMatchSaid.value) {
+    return `Match remote display ON — ${displayMatchSaid.value}. Click to turn it off.`
   }
   return displayMatchOn.value
     ? 'Match remote display ON — the host switched its display mode to fit this window (restored on disconnect). Sharpest text.'
@@ -3383,7 +4773,7 @@ const statsCodecLabel = computed(() => {
   // replaces the hardcoded "VP9 4:4:4 SW" that lied when the agent
   // actually ran vp9_qsv HW at 4:2:0.
   const vi = rc.videoInfo.value
-  if (vi && (rc.vp9_444Active.value || rc.hevcActive.value)) {
+  if (vi && rc.dcActive.value) {
     const codecName = vi.codec.toLowerCase() === 'h265'
       ? 'H.265'
       : vi.codec.toLowerCase() === 'h264'
@@ -3395,21 +4785,17 @@ const statsCodecLabel = computed(() => {
     const hw = vi.hardware ? 'HW' : 'SW'
     const enc = vi.encoder ? ` (${vi.encoder})` : ''
     // Relay-escape — show WHICH ICE path this session took ("relay" =
-    // TURN-relayed → bitrate-clamped + extra RTT; "direct" = P2P). The
-    // agent re-sends video-info when the path changes mid-session, so
-    // this suffix flips live. Empty from agents older than the field.
-    // FR-33 P3 — when the agent can NAME the relay's cause (a VPN captures
-    // its host's LAN and this viewer sits inside that prefix), say so on
-    // the pill: the whole point is that a relay on a same-LAN pair is never
-    // again hunted as an encoder regression.
-    const path =
-      vi.transport === 'relay'
-        ? vi.transport_reason === 'lan-captured'
-          ? " · relay · VPN captures the host's LAN"
-          : ' · relay'
-        : vi.transport === 'direct'
-          ? ' · direct'
-          : ''
+    // TURN-relayed → bitrate-clamped + extra RTT; "direct" = P2P).
+    // FR-148 AC33 — the word is the carrier the agent records, reconciled
+    // with this viewer's own leg (`rc:carrier`), once the agent sends it;
+    // the agent sends it again at each change. From an agent older than
+    // that the word is today's: `rc:video-info`'s `transport`, re-sent when
+    // the path changes mid-session, and empty from agents older than the
+    // field. FR-33 P3 — when the agent can NAME the relay's cause (a VPN
+    // captures its host's LAN and this viewer sits inside that prefix), say
+    // so on the pill: the whole point is that a relay on a same-LAN pair is
+    // never again hunted as an encoder regression.
+    const path = pathWord(rc.sessionCarrier.value, vi)
     // rc.190 — the VIEWER half of the HW×HW story: whether THIS browser
     // decodes the session's codec on fixed-function silicon
     // (MediaCapabilities smooth+powerEfficient at transport-pick time).
@@ -3440,7 +4826,7 @@ const statsCodecLabel = computed(() => {
   // reported "VP9 4:4:4" and the operator went looking at the codec picker
   // instead of the capture failure (field, 2026-09-08). A pill must not name
   // a codec nobody told it.
-  if (rc.vp9_444Active.value || rc.hevcActive.value) {
+  if (rc.dcActive.value) {
     return codecLabelFromDecoderConfig(rc.dcDecoderCodec.value)
   }
   const raw = rc.stats.value.codec
@@ -3451,23 +4837,20 @@ const statsCodecLabel = computed(() => {
   const display = lower
     .replace(/^h(\d{3})$/, (_m, n) => `H.${n}`)
     .toUpperCase()
-  // Guess HW/SW from the agent's caps if available; default to SW
-  // (the safe assumption — reporting HW when uncertain would
-  // mislead the operator about latency expectations).
-  const enc = agent.value?.capabilities?.hw_encoders ?? []
-  const hasHw = enc.some(
-    (e) => e.toLowerCase().includes(lower) && e.toLowerCase().includes('-hw'),
-  )
+  // HW/SW from the device's cells that serve the track (FR-135 R13,
+  // `rtpTrackEncodeHw`: the track's H.264 is Media Foundation, then OpenH264,
+  // never an FFmpeg cell); SW for a codec it has no hardware cell for, or one
+  // the stats name that is no cell (the safe assumption: reporting HW when
+  // uncertain would mislead the operator about latency expectations).
+  const hasHw = rtpTrackEncodeHw(cellsFromCaps(agent.value?.capabilities), lower)
   return `${display} ${hasHw ? 'HW' : 'SW'}`
 })
 const statsBitrateLabel = computed(() => {
-  // VP9-444 + rc.80 HEVC read from the worker-emitted stats since
+  // A data-channel session reads the worker-emitted stats since
   // there's no RTP track means getStats() has nothing for video.
-  const bps = rc.hevcActive.value
-    ? rc.hevcStats.value.bitrateBps
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.bitrateBps
-      : rc.stats.value.bitrate_bps
+  const bps = rc.dcActive.value
+    ? rc.dcStats.value.bitrateBps
+    : rc.stats.value.bitrate_bps
   if (bps <= 0) return '— bps'
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`
   return `${Math.round(bps / 1_000)} kbps`
@@ -3476,36 +4859,35 @@ const statsBitrateLabel = computed(() => {
  *  window), measured against the agent's clock via the rc:clock probe.
  *  Covers encode-output → send queue → network → decode → paint; the
  *  agent-side capture+encode (~10–15 ms) sits before the stamp. */
+/** FR-93 P2 — which Linux arm captures this session, and whether anyone at
+ *  the screen was asked. `''` (no pill) for Windows, macOS and older agents. */
+const statsCaptureLabel = computed(() => captureArmLabel(rc.videoInfo.value))
+const statsLadderLabel = computed(() => mediaLadderLabel(rc.mediaPlan.value?.ladder ?? []))
+const statsLadderTitle = computed(() => (rc.mediaPlan.value?.ladder ?? []).map(describeMediaStep).join('\n'))
 const statsAgeLabel = computed(() => {
   const age = rc.decodeDiag.value?.age
   if (!age || age.n <= 0) return ''
   return `~${Math.round(age.avgMs)} ms`
 })
 const statsFpsLabel = computed(() => {
-  const fps = rc.hevcActive.value
-    ? rc.hevcStats.value.fps
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.fps
-      : rc.stats.value.fps
+  const fps = rc.dcActive.value
+    ? rc.dcStats.value.fps
+    : rc.stats.value.fps
   if (fps <= 0) return '— fps'
   return `${Math.round(fps)} fps`
 })
 /** rc.35 — source resolution pill. Shown on every render path that
- *  exposes intrinsic dims (VP9-444 worker emits them in `stats`;
+ *  exposes intrinsic dims (the data-channel worker emits them in `stats`;
  *  WebRTC/WebCodecs paths set `mediaIntrinsicW/H` from `first-frame`
  *  or `<video>.onresize`). Useful when verifying that rc:resolution
  *  / auto-downscale / DPI flips landed at the dims you expect. */
 const statsResolutionLabel = computed(() => {
-  const w = rc.hevcActive.value
-    ? rc.hevcStats.value.width
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.width
-      : rc.mediaIntrinsicW.value
-  const h = rc.hevcActive.value
-    ? rc.hevcStats.value.height
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.height
-      : rc.mediaIntrinsicH.value
+  const w = rc.dcActive.value
+    ? rc.dcStats.value.width
+    : rc.mediaIntrinsicW.value
+  const h = rc.dcActive.value
+    ? rc.dcStats.value.height
+    : rc.mediaIntrinsicH.value
   if (!w || !h) return ''
   const base = `${w}×${h}`
   // rc.199 — the "why is Original blurry?" answer. The agent reports its
@@ -3524,16 +4906,12 @@ const statsResolutionLabel = computed(() => {
 /** FR-70 P1 — the decoded frame size, for the Resolution setting's
  *  override hint (same source as the pill above). */
 const decodedDims = computed(() => {
-  const w = rc.hevcActive.value
-    ? rc.hevcStats.value.width
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.width
-      : rc.mediaIntrinsicW.value
-  const h = rc.hevcActive.value
-    ? rc.hevcStats.value.height
-    : rc.vp9_444Active.value
-      ? rc.vp9_444Stats.value.height
-      : rc.mediaIntrinsicH.value
+  const w = rc.dcActive.value
+    ? rc.dcStats.value.width
+    : rc.mediaIntrinsicW.value
+  const h = rc.dcActive.value
+    ? rc.dcStats.value.height
+    : rc.mediaIntrinsicH.value
   return { w, h }
 })
 /** FR-74 P4 — screen pixels per remote pixel, from the decoded frame, the
@@ -3592,10 +4970,9 @@ const remoteCursorSize = computed(() => {
 
 // Translate agent-source pixels → viewer-local pixels using the
 // same letterbox correction the pointer input uses, so the cursor
-// lands at the exact spot on the video. `agent.value` comes from
-// load step below and carries the agent's native resolution via
-// its capability payload (the displays list); we fall back to the
-// video element's intrinsic size otherwise.
+// lands at the exact spot on the video. `cursorMapping()` reads the
+// stage's measured box and the decoded frame's size, both reactive,
+// so a resize moves the drawn pointer with no new `cursor:pos`.
 const remoteCursorX = computed(() => {
   const pos = rc.cursor.value.pos
   if (!pos) return 0
@@ -3615,68 +4992,25 @@ const remoteCursorY = computed(() => {
 
 /** Map an agent-source pixel coordinate to the logical coordinate
  *  space of `.video-frame` (which the cursor canvas + synthetic
- *  badge are positioned inside). Scale-mode aware:
- *
- *  - `adaptive`: `<video>` fills the frame with `object-fit: contain`.
- *    Use the original letterbox math to find the scale factor + any
- *    letterbox padding.
- *  - `original`: video at intrinsic 1:1, anchored to the frame's
- *    top-left (flex: flex-start). Scale = 1, no offsets. If the frame
- *    is scrolled the transform stays in logical space → visually
- *    tracks the content.
- *  - `custom`: scale = `scalePercent / 100`, no offsets (same flex
- *    anchor). */
-function cursorMapping(): { sx: number; sy: number; offsetX: number; offsetY: number } {
-  const stage = stageEl.value
-  const video = videoEl.value
-  // Source dimensions: in VP9-444 / WebCodecs render modes the
-  // `<video>` is hidden + unfed (videoWidth=0), so the agent's encode
-  // resolution we cached from the worker's `first-frame` message is
-  // the only ground truth for source pixel size.
-  const useIntrinsic = rc.vp9_444Active.value || rc.webcodecsActive.value || rc.hevcActive.value
-  const srcW = useIntrinsic
-    ? rc.mediaIntrinsicW.value
-    : (video?.videoWidth ?? 0)
-  const srcH = useIntrinsic
-    ? rc.mediaIntrinsicH.value
-    : (video?.videoHeight ?? 0)
-  if (!stage || !srcW || !srcH) {
-    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
-  }
-  if (rc.scaleMode.value === 'original') {
-    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
-  }
-  if (rc.scaleMode.value === 'custom') {
-    const pct = rc.scaleCustomPercent.value / 100
-    return { sx: pct, sy: pct, offsetX: 0, offsetY: 0 }
-  }
-  // Adaptive: the video fills the frame with object-fit: contain,
-  // producing letterbox bars on the axis where aspect ratios disagree.
-  const fw = stage.clientWidth
-  const fh = stage.clientHeight
-  const vAR = srcW / srcH
-  const fAR = fw / fh
-  let visibleW: number
-  let visibleH: number
-  let offsetX: number
-  let offsetY: number
-  if (vAR > fAR) {
-    visibleW = fw
-    visibleH = fw / vAR
-    offsetX = 0
-    offsetY = (fh - visibleH) / 2
-  } else {
-    visibleW = fh * vAR
-    visibleH = fh
-    offsetX = (fw - visibleW) / 2
-    offsetY = 0
-  }
-  return {
-    sx: visibleW / srcW,
-    sy: visibleH / srcH,
-    offsetX,
-    offsetY,
-  }
+ *  badge are positioned inside), per scale mode
+ *  (`remoteCursorMapping`). #4679 — on every render path the sizes
+ *  are the view's reactive copies: the stage's CSS box (`stageCss`,
+ *  measured by the stage's ResizeObserver) and the decoded frame's
+ *  size (`rc.mediaIntrinsicW/H`: the worker's `first-frame` on the
+ *  data-channel and WebCodecs paths, the `<video>` element's
+ *  `loadedmetadata` / `resize` on its own path). A layout change
+ *  then re-places the drawn pointer by itself; reading the page's
+ *  sizes left it where the last `cursor:pos` put it. */
+function cursorMapping(): RcCursorMapping {
+  if (!stageEl.value) return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  return remoteCursorMapping({
+    stageW: stageCss.value.w,
+    stageH: stageCss.value.h,
+    frameW: rc.mediaIntrinsicW.value,
+    frameH: rc.mediaIntrinsicH.value,
+    mode: rc.scaleMode.value,
+    customPct: rc.scaleCustomPercent.value,
+  })
 }
 
 // ── P6 — multi-user rail + ghost cursors ─────────────────────────
@@ -3719,24 +5053,11 @@ const ghostCursors = computed(() => {
 })
 
 // Paint the current cursor shape onto the canvas every time the
-// shape or pos changes. drawImage is cheap (O(cursor pixels), ≤32×32
-// for classic cursors) so we don't need an explicit RAF loop.
-watch(
-  () => {
-    const p = rc.cursor.value.pos
-    return [p?.id ?? null, cursorCanvas.value] as const
-  },
-  ([id, canvas]) => {
-    if (!canvas || id == null) return
-    const shape = rc.cursor.value.shapes.get(id)
-    if (!shape) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-    ctx.drawImage(shape.bitmap, 0, 0)
-  },
-  { immediate: false },
-)
+// shape, the pos or the canvas's size changes, after the render has
+// sized the canvas (#4679, `watchRemoteCursorPaint`). drawImage is
+// cheap (O(cursor pixels), ≤32×32 for classic cursors) so we don't
+// need an explicit RAF loop.
+watchRemoteCursorPaint(rc.cursor, cursorCanvas, remoteCursorSize)
 
 let detachInput: (() => void) | null = null
 
@@ -3781,6 +5102,56 @@ const phaseColor = computed(() => {
     default: return 'info'
   }
 })
+// FR-93 P2d-2 — when the host's dialog gives up, as a time of day on this
+// browser's clock (the deadline was set here, at receipt). A time rather than a
+// countdown, so the overlay needs no timer of its own.
+// FR-93 P5j — the sleep notice the composable keeps through a redial, while one
+// is in flight, over the attempt's own phase. A request to a sleeping computer
+// sits in awaiting_consent until it wakes, the server waiting for an answer the
+// computer cannot give (the lab, 0.4.142: 38 s of "Waiting for the agent to
+// allow the connection…"). An error, or a session that connects, ends it.
+const asleepWhileRedialling = computed(() => {
+  const w = rc.mediaWaiting.value
+  if (w?.for !== 'host_sleep') return null
+  return ['reconnecting', 'requesting', 'awaiting_consent', 'negotiating'].includes(rc.phase.value) ? w : null
+})
+// FR-135 R2 — what this page says about having no picture, on the connected stage
+// and through a redial. The composable keeps it across a re-create, and the first
+// frame ends it.
+const noPicture = computed(() =>
+  noPictureWords(rc.mediaStop.value, rc.mediaSilent.value, rc.mediaPlan.value, rc.mediaDataArrived.value),
+)
+const noPictureWhileRedialling = computed(() =>
+  ['reconnecting', 'requesting', 'awaiting_consent', 'negotiating'].includes(rc.phase.value) ? noPicture.value : null,
+)
+const mediaWaitingEnds = computed(() => {
+  const w = rc.mediaWaiting.value
+  return w ? new Date(w.deadlineMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
+})
+// FR-101 P4b-2b — the device's idle countdown. Unlike the overlay above, a
+// warning of a minute at most reads as seconds, so it gets a ticker, running
+// only while a warning stands.
+const idleNowMs = ref(Date.now())
+let idleTicker: ReturnType<typeof setInterval> | null = null
+watch(
+  () => rc.idleEndsAt.value,
+  (at) => {
+    if (at !== null && idleTicker === null) {
+      idleNowMs.value = Date.now()
+      idleTicker = setInterval(() => {
+        idleNowMs.value = Date.now()
+      }, 500)
+    } else if (at === null && idleTicker !== null) {
+      clearInterval(idleTicker)
+      idleTicker = null
+    }
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => {
+  if (idleTicker !== null) clearInterval(idleTicker)
+})
+const idleLeft = computed(() => idleSecondsLeft(rc.idleEndsAt.value, idleNowMs.value))
 // S3 — human wording for the sub-connected health states.
 const degradedLabel = computed(() => {
   // FR-80 — when the host has told us it cannot capture, say THAT instead of
@@ -3788,6 +5159,9 @@ const degradedLabel = computed(() => {
   // an operator reading "video stalled" has no idea the fix is a permission
   // on the far machine.
   if (rc.mediaUnavailable.value) return 'connected · no screen capture'
+  // FR-93 P2d-2 — not "video stalled": the host said why there is no video yet
+  // (P5b: in its own words, a dialog or a locked screen).
+  if (rc.mediaWaiting.value) return `connected · ${mediaWaitingCopy(rc.mediaWaiting.value.for).status}`
   switch (rc.degraded.value) {
     case 'transport_unstable': return 'connected · unstable link'
     case 'media_stalled': return 'connected · video stalled'
@@ -3800,7 +5174,7 @@ const phaseLabel = computed(() => {
     case 'requesting': return 'Requesting session…'
     case 'awaiting_consent': return rc.hostLocked.value
       ? 'That device is locked. Someone needs to unlock it on the machine, then approve the request there — you have 5 minutes.'
-      : 'Waiting for the agent to allow the connection…'
+      : awaitingConsentLabel(rc.consentAsks.value)
     case 'negotiating': return 'Negotiating the peer connection…'
     default: return ''
   }
@@ -3902,6 +5276,13 @@ const agentSupportsFolderDownload = computed(() =>
 // to render a "agent doesn't support download — upgrade to 0.3.0+"
 // hint when the operator opens the drawer.
 const isLegacyFileDc = computed(() => agentFilesCaps.value.length === 0)
+/** FR-120 P1b — why Upload and Browse are greyed, said under them: the session's refusal
+ *  covers both; else Browse's own reason. Null when both work. */
+const filesWhy = computed<string | null>(() => {
+  if (filesRefusal.value) return filesRefusal.value
+  if (agentSupportsBrowse.value) return null
+  return isLegacyFileDc.value ? 'Browse needs roomlerd 0.3.0+ — update it on the host' : 'Browse disabled by host config'
+})
 
 // #1631 — the device this view is for, wherever it lives: the cached page
 // (the nav's live view over the store) first, else the single-device GET,
@@ -3923,9 +5304,11 @@ function saysNoSuchDevice(e: unknown): boolean {
 }
 
 async function loadAgent() {
-  if (!agentStore.agents.length) {
-    await agentStore.fetchAgents(tenantId.value)
-  }
+  // FR-52 P4e — an outsider has no tenant to list devices from.
+  if (isExternal) return
+  // #4257 — this org's devices, waited for while their fetch is in flight, so
+  // the view holds the store's own row (a list of another org's is not empty).
+  await agentStore.ensureAgents(tenantId.value)
   try {
     agent.value = await resolveAgent()
   } catch (e) {
@@ -3942,6 +5325,7 @@ async function loadAgent() {
 const AGENT_STATUS_POLL_MS = 300_000
 let agentStatusTimer: ReturnType<typeof setInterval> | null = null
 async function refreshAgentStatus() {
+  if (isExternal) return
   try {
     // `fetchAgents` swallows its own errors into an EMPTY list, so the old
     // `find(...) || null` here nulled the device on every transient blip and
@@ -3962,7 +5346,72 @@ watch(
   },
 )
 
+// FR-102 P9b — the post-session rating. The tracker follows the attempt
+// (request → terminal phase); every gate in `shouldOfferRating` fails toward
+// not prompting; the day is recorded when the prompt is SHOWN, so a dismissal
+// counts; a new Connect withdraws the prompt without posting anything. The
+// server is the authority on who may rate what (a party, once per session,
+// not before 30 s) — this only decides whether to ask.
+const capabilitiesStore = useCapabilitiesStore()
+const ratingTracker = createRatingTracker()
+const ratingPending = ref<{ tenantId: string; sessionId: string } | null>(null)
+const ratingStatus = ref<'ask' | 'sent'>('ask')
+watch(
+  () => rc.sessionId.value,
+  (id) => ratingTracker.onSession(id),
+)
+watch(
+  () => rc.phase.value,
+  (next, prev) => {
+    if (next === 'requesting') ratingPending.value = null
+    const ended = ratingTracker.onPhase(prev, next)
+    if (!ended || !ended.sessionId) return
+    const storage = storageOrNull()
+    const nowMs = Date.now()
+    const offer = shouldOfferRating({
+      enabled: capabilitiesStore.feature('session_feedback'),
+      sessionId: ended.sessionId,
+      requestedAtMs: ended.requestedAtMs,
+      endedAtMs: nowMs,
+      lastPromptDay: readLastPromptDay(storage),
+      storageUsable: storage !== null,
+    })
+    if (!offer) return
+    // The day could not be recorded → "once a day" could not be kept → no prompt.
+    if (!markPrompted(storage, utcDay(nowMs))) return
+    ratingStatus.value = 'ask'
+    ratingPending.value = { tenantId: tenantId.value, sessionId: ended.sessionId }
+  },
+)
+async function submitRating(rating: Rating, reasons: RatingReason[]) {
+  const p = ratingPending.value
+  if (!p) return
+  ratingStatus.value = 'sent'
+  try {
+    await api.post(ratingPath(p.tenantId, p.sessionId), { rating, reasons })
+  } catch (e) {
+    // A refusal (already rated, the switch off) or a blip: the thanks line
+    // stays, nothing else happens. The server has what it accepts.
+    console.warn('[rc] session rating not stored', e)
+  }
+}
+function dismissRating() {
+  ratingPending.value = null
+}
+
 function startSession() {
+  // FR-52 P4e — an external session starts from the login `/connect` handed
+  // over, once. With none (a reload, or Connect after the session ended) the
+  // only way in is the password again.
+  if (isExternal) {
+    const auth = takeExternalSession()
+    if (!auth) {
+      void router.replace({ name: 'connect', query: externalCode ? { code: externalCode } : {} })
+      return
+    }
+    void rc.connectExternal(auth)
+    return
+  }
   if (!agent.value) return
   // Surface Chrome's clipboard-read permission prompt UNDER the
   // Connect click gesture (auto-sync's later background reads can't
@@ -3975,6 +5424,68 @@ function startSession() {
   // PR-1: thread the agent's org so the pre-flight keys the signalling
   // socket to the right pod even when this view is hosted cross-org.
   rc.connect(agent.value.id, undefined, false, tenantId.value)
+}
+
+// #3582 — the one time this page connects without a click. A reload for a new
+// build that took over a session's redial (its session already cut, its next
+// one about to be opened by the ladder) left the args that redial would have
+// used; this load resumes it once, through the redial's own ladder
+// (`resumeAfterReload`), so a device still restarting is retried as the redial
+// would have retried it, and the device decides consent as it would have for
+// the redial. `claimRcResume` refuses an intent older than a minute, one
+// recorded for another page or another person, and any page but the first
+// this load rendered; the intent is gone from storage either way. Never for
+// an external session: none is ever handed over (`utils/staleBuildWatch.ts`).
+let viewUnmounted = false
+watch(
+  () => rc.phase.value,
+  () => notifyRcReloadSurface(),
+)
+/** The signed-in person's id: the shell fetches it as this page loads its device. */
+function signedInUserId(timeoutMs: number): Promise<string | null> {
+  const now = authStore.user?.id
+  if (now) return Promise.resolve(now)
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const stop = watch(
+      () => authStore.user?.id,
+      (id) => {
+        if (!id) return
+        if (timer !== null) clearTimeout(timer)
+        stop()
+        resolve(id)
+      },
+    )
+    timer = setTimeout(() => {
+      stop()
+      resolve(null)
+    }, timeoutMs)
+  })
+}
+async function resumeAfterNewBuild() {
+  if (isExternal || viewUnmounted) return
+  const userId = await signedInUserId(10_000)
+  if (viewUnmounted) return
+  const args = claimRcResume({ agentId: agentId.value, tenantId: tenantId.value ?? null, path: location.pathname, userId })
+  if (!args || agent.value?.id !== args.agentId || rc.phase.value !== 'idle') return
+  rc.resumeAfterReload(args)
+}
+// What the page asks of a reload: the viewer's own reading, and the rating
+// prompt a session's end leaves on the page, which a reload would wipe.
+const reloadSurface: RcReloadSurface = {
+  ...rc.reloadSurface,
+  state: () => {
+    const s = rc.reloadSurface.state()
+    return { ...s, hold: s.hold || ratingPending.value !== null }
+  },
+}
+
+// FR-100 P2a — the toolbar's word on the device's identity key, and the one
+// way to accept a key that changed: the person's click, then a fresh attempt
+// that must prove it.
+const peerAuthBadgeShown = computed(() => peerAuthBadge(rc.peerAuth.value))
+function trustNewKeyAndConnect() {
+  if (rc.trustPeerAuthKey()) startSession()
 }
 
 // Phase 5 — admin break-glass. The reason is stashed on the composable and rides
@@ -4032,11 +5543,14 @@ watch(
       }
       const rvfc = elWithRvfc.requestVideoFrameCallback
       if (typeof rvfc === 'function') {
-        const tick = () => {
+        const tick = (now: number) => {
           if (!videoEl.value) {
             rvfcHandle = null
             return
           }
+          // FR-138 — a frame presented: the `<video>` path's half of the
+          // picture's gap across a held session's cut (`rc.resume`).
+          rc.notePaint(now)
           if (videoEl.value.paused) {
             videoEl.value.play().catch(() => { /* autoplay gating — ignore */ })
           }
@@ -4104,6 +5618,8 @@ watch(
   ([phase, el]) => {
     if (phase === 'connected' && el && !detachInput) {
       detachInput = rc.attachInput(el as HTMLElement, {
+        onPinchZoom,
+        onTwoFingerScroll,
         // Phase 5: when the operator hits Ctrl+V over the viewer
         // with files in their OS clipboard, route to the upload
         // pipeline. The composable suppresses the Ctrl+V keystroke
@@ -4115,7 +5631,11 @@ watch(
               ? `Uploading ${files[0].name}…`
               : `Uploading ${files.length} files…`
           )
-          void uploadMany(files)
+          // With the drawer open its directory is the destination,
+          // whichever listener took the paste (#2910): the drawer's
+          // handler leaves a paste into the soft keyboard's textarea
+          // (a form input) to this one.
+          void uploadMany(files, filesDrawer.value ? drawerUploadDestPath() : undefined)
         },
         // rc.18: anchor focus on the viewer wrapper itself. The
         // composable's onPointerEnter blurs whatever was focused
@@ -4159,9 +5679,18 @@ watch(
   },
 )
 
+let unregisterReloadSurface: (() => void) | null = null
 onMounted(() => {
-  void loadAgent()
+  // #3582 — a reload for a new build reads this viewer's session, and may take
+  // over its redial; the load after it may resume that session, once.
+  unregisterReloadSurface = registerRcReloadSurface(reloadSurface)
+  void loadAgent().then(resumeAfterNewBuild)
+  void agentStore.fetchKeepBusyDefaultPattern(tenantId.value).then((p) => {
+    orgKeepBusyDefault.value = p
+  })
   agentStatusTimer = setInterval(() => void refreshAgentStatus(), AGENT_STATUS_POLL_MS)
+  // FR-52 P4e — the login on `/connect` WAS the gesture: start at once.
+  if (isExternal) startSession()
   // P6 — ghost-cursor staleness ticker (cheap; drives the 5 s fade).
   ghostTicker = setInterval(() => { ghostNow.value = Date.now() }, 1000)
   document.addEventListener('fullscreenchange', onFullscreenChange)
@@ -4174,6 +5703,9 @@ onMounted(() => {
   window.addEventListener('keydown', onWindowKeyDownForDrawer)
 })
 onBeforeUnmount(() => {
+  viewUnmounted = true
+  unregisterReloadSurface?.()
+  unregisterReloadSurface = null
   if (agentStatusTimer !== null) {
     clearInterval(agentStatusTimer)
     agentStatusTimer = null
@@ -4222,9 +5754,96 @@ onBeforeUnmount(() => {
 .remote-control-wrapper :deep(.rc-toolbar-primary .v-toolbar__content) {
   overflow-x: auto;
 }
+/* FR-116 — below 960 px (a phone either way up, a portrait tablet) a
+   connected session's toolbar holds more than the row. On a 360 px phone: ~600 px of
+   tools in ~344 px. The title is `flex: 1 1 0`, so it was the first thing to
+   go (0 px: no device name, no status dot), the status chips shrank to empty
+   coloured stubs, and Disconnect started off-screen. Now Back, the device's
+   name, Disconnect (and Fullscreen) and the session's state come FIRST (flex
+   order) and keep their size; every other tool follows and the row scrolls
+   as before. Disconnect goes before the chips so a long state never pushes
+   it out of view. */
+@media (max-width: 959.98px) {
+  .remote-control-wrapper :deep(.rc-toolbar-primary .v-toolbar__content > *) {
+    order: 10;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .rc-tb-back) {
+    order: 0;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .v-toolbar-title) {
+    order: 1;
+    flex: 0 1 auto !important;
+    min-width: 96px !important;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .rc-tb-session) {
+    order: 2;
+    flex-shrink: 0;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .rc-tb-fullscreen) {
+    order: 3;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .rc-tb-status) {
+    order: 4;
+    flex-shrink: 0;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary .v-chip) {
+    flex-shrink: 0;
+  }
+  /* FR-116 P5c — while the session's tools ride #rc-tb-strip, this row holds
+     only Back, the name, Disconnect and Fullscreen: the actions go right. */
+  .remote-control-wrapper :deep(.rc-toolbar-primary.rc-tb-split .v-spacer) {
+    order: 1;
+  }
+}
+@media (max-width: 599.98px) {
+  /* FR-116 P5c — on a phone the name gets the room: Vuetify's 20 px title
+     inset, the online dot (a running session's phase chip, on the strip,
+     says more) and Disconnect's 64 px minimum (its word is hidden here) go. */
+  .remote-control-wrapper :deep(.rc-toolbar-primary.rc-tb-split .v-toolbar-title) {
+    margin-inline-start: 8px;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary.rc-tb-split .rc-tb-dot) {
+    display: none;
+  }
+  .remote-control-wrapper :deep(.rc-toolbar-primary.rc-tb-split .rc-tb-session) {
+    min-width: 48px;
+    padding: 0 12px;
+  }
+}
 .remote-control-wrapper :deep(.rc-toolbar-primary .v-toolbar-title) {
   flex-shrink: 1;
   min-width: 0;
+}
+/* FR-116 P5c — a running session's own row (`sessionToolsOnStrip`): the
+   state chips first, then every tool, scrolling sideways. */
+.rc-tb-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  min-height: 44px;
+  padding: 0 8px;
+  background: rgb(var(--v-theme-surface));
+  border-top: thin solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.rc-tb-strip > :deep(*) {
+  flex-shrink: 0;
+}
+/* From 960 px the stats readout rides the strip too, after the tools and in
+   the room they leave: whole pills only (one that does not fit wraps to a
+   second line, clipped), so a long codec label never pushes a tool out of
+   view, which at 1300 px it did. */
+.rc-tb-strip > .stats-readout {
+  order: 1;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  max-height: 22px;
+  overflow: hidden;
+}
+.rc-tb-strip > .stats-readout .stats-pill {
+  white-space: nowrap;
 }
 /* The card wrapping `.remote-stage` provides Material elevation +
    rounded corners + theme-aware border. `overflow: hidden` clips
@@ -4236,6 +5855,95 @@ onBeforeUnmount(() => {
   min-height: 0;
   background: #0b0b0b;
 }
+/* FR-125 — immersive landscape on phones (`immersive`): the stage takes the
+   whole page, and the toolbar and the strip become an overlay above it, out of
+   view (and out of the tab order) until the pull-tab slides them down. Over the
+   stage, never beside it: the stage keeps its size, so nothing re-sends
+   rc:resolution. The card's margin, border, corners and shadow go too: 8 px of
+   margin a side is 4 % of a 390 px page. Vuetify's utility classes are
+   !important, hence the !important here. */
+.remote-control-wrapper.rc-immersive {
+  position: relative;
+  overflow: hidden;
+}
+.rc-immersive > .rc-toolbar-primary,
+.rc-immersive > .rc-tb-strip {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  visibility: hidden;
+  transition:
+    transform 160ms ease-out,
+    visibility 0s linear 160ms;
+}
+.rc-immersive > .rc-toolbar-primary {
+  top: 0;
+  transform: translateY(-100%);
+}
+.rc-immersive > .rc-tb-strip {
+  top: var(--rc-tb-h, 48px);
+  transform: translateY(calc(-100% - var(--rc-tb-h, 48px)));
+}
+.rc-immersive.rc-chrome-revealed > .rc-toolbar-primary,
+.rc-immersive.rc-chrome-revealed > .rc-tb-strip {
+  visibility: visible;
+  transform: none;
+  transition:
+    transform 160ms ease-out,
+    visibility 0s;
+}
+.rc-immersive > .remote-stage-card {
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+/* Above the stage and the touch overlay (z-index 20), below the revealed
+   toolbar. The button is the 48 × 36 px hit area (FR-120's D1); the tab is
+   what shows. */
+.rc-pulltab {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  width: 48px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  cursor: pointer;
+}
+/* The tab sits on whatever the remote desktop shows at its top edge — a dark
+   panel as often as a light title bar — so it is a surface-coloured pill with a
+   shadow, like the full-screen chip: a translucent dark tab vanished against a
+   GNOME top panel in the first field run. */
+.rc-pulltab-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 18px;
+  border-radius: 0 0 10px 10px;
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.35),
+    0 0 0 1px rgba(0, 0, 0, 0.12);
+}
+.rc-pulltab:focus-visible .rc-pulltab-tab {
+  outline: 2px solid rgb(var(--v-theme-primary));
+}
+.rc-fullscreen-chip {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 25;
+}
 .remote-stage {
   flex: 1;
   display: flex;
@@ -4243,6 +5951,17 @@ onBeforeUnmount(() => {
   justify-content: stretch;
   background: #0b0b0b;
   position: relative;
+}
+.rc-stage-alerts {
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: 31; /* above the stage's pills (30) */
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+}
+.rc-stage-alerts > * {
+  pointer-events: auto;
 }
 .empty-state {
   margin: auto;
@@ -4350,8 +6069,7 @@ onBeforeUnmount(() => {
  * browsers without the hint fall back silently to `auto` (bilinear).
  * For pixel-perfect 1:1 viewing, switch the scale mode to Original. */
 .remote-video.webcodecs-canvas,
-.remote-video.vp9-444-canvas,
-.remote-video.hevc-canvas {
+.remote-video.dc-canvas {
   image-rendering: high-quality;
 }
 .remote-video.scale-adaptive {
@@ -4483,6 +6201,24 @@ onBeforeUnmount(() => {
   padding: 4px 8px;
   border-radius: 999px;
   opacity: 0.45;
+  pointer-events: none;
+  z-index: 30;
+}
+/* FR-109 — bottom centre, clear of the keyboard-lock toast (top centre) and
+   pill (top right); never takes a click meant for the remote. */
+.relative-mouse-hint {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  background: rgba(0, 0, 0, 0.6);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
+  line-height: 1.3;
+  padding: 4px 10px;
+  border-radius: 999px;
   pointer-events: none;
   z-index: 30;
 }

@@ -37,6 +37,12 @@ use super::sidecar::{Initiator, SIDECAR_SUFFIX, Sidecar};
 /// (the first frame, the encoder open, a folder probe). The child's own
 /// first-frame timeout is 10 s, so a healthy refusal always arrives first.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// FR-97 P2f-3 — how long `start` keeps waiting once the recorder says macOS
+/// is asking the person about the microphone (`{"ev":"asking"}`). It is the
+/// recorder's own window ([`super::mic_permission::ASK_WINDOW`]) plus the
+/// first frame after an answer, so the recorder's own words (allowed, refused
+/// or unanswered) always arrive before this deadline.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(150);
 /// How long `stop` waits for the file to be final — the remux of a long
 /// recording copies every byte once.
 const STOP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -132,6 +138,8 @@ pub struct RecordingManager {
     child_env: Vec<(String, String)>,
     /// [`START_TIMEOUT`], unless a test shortens it.
     start_timeout: Duration,
+    /// [`ASK_TIMEOUT`], unless a test shortens it (FR-97 P2f-3).
+    ask_timeout: Duration,
     /// FR-85 P3 — the initiator of the most recent start when it was REMOTE
     /// (`None` for a local one). Meaningful only while the state is active.
     remote: StdMutex<Option<RemoteInitiator>>,
@@ -146,6 +154,10 @@ pub struct RecordingManager {
     /// ms ([`GRACE_POLL`]). A test lengthens it to put a second recording
     /// between two looks, which the grace must never stop.
     grace_poll_ms: AtomicU64,
+    /// #3830 (tests) — decide as a Linux root daemon whose console lookup is
+    /// this stand-in ([`launch::unix::StandIn`]).
+    #[cfg(all(test, target_os = "linux"))]
+    console_stand_in: Option<launch::unix::StandIn>,
 }
 
 /// FR-85 P3b-3 — how often the grace looks at a detached recording.
@@ -159,6 +171,9 @@ pub const REATTACH_GRACE: Duration = Duration::from_secs(60);
 
 impl RecordingManager {
     pub fn new(exe: PathBuf, config_path: PathBuf) -> Self {
+        // #3830 — a Linux system install starts its first console lookup now,
+        // off the async runtime, so the first status already has an answer.
+        launch::prime();
         Self {
             exe,
             config_path,
@@ -169,11 +184,22 @@ impl RecordingManager {
             where_cache: StdMutex::new(None),
             child_env: Vec::new(),
             start_timeout: START_TIMEOUT,
+            ask_timeout: ASK_TIMEOUT,
             remote: StdMutex::new(None),
             unattended_dir: None,
             reattach_grace: REATTACH_GRACE,
             grace_poll_ms: AtomicU64::new(GRACE_POLL.as_millis() as u64),
+            #[cfg(all(test, target_os = "linux"))]
+            console_stand_in: None,
         }
+    }
+
+    /// #3830 — decide as a Linux root daemon whose console lookup is
+    /// `stand_in`: the tests that hold a lookup up.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_console_stand_in(mut self, stand_in: launch::unix::StandIn) -> Self {
+        self.console_stand_in = Some(stand_in);
+        self
     }
 
     /// FR-85 P3b-3 — how often the grace looks at a detached recording.
@@ -220,7 +246,7 @@ impl RecordingManager {
     }
 
     /// FR-85 P1f — the identity a REMOTE recording starts under: as
-    /// [`Self::identity`], except that a service with nobody signed in
+    /// [`Self::identity_now`], except that a service with nobody signed in
     /// records as itself ([`Identity::Unattended`]) instead of refusing.
     /// Never for a local recording: that needs someone at the device to ask
     /// for it. The kill switch still answers first.
@@ -228,8 +254,12 @@ impl RecordingManager {
     /// ⚠️ Only [`Refusal::NoConsoleUser`] is "nobody". A login screen
     /// ([`Refusal::LoginScreen`], decision 6) stays refused: someone may be
     /// standing at it, and an unattended recording shows them nothing.
-    pub fn identity_remote(&self) -> Result<Identity, Refusal> {
-        match self.identity() {
+    ///
+    /// #3830 — what is known now, never a wait: only what the device
+    /// advertises reads it. A start decides afresh
+    /// ([`Self::identity_remote_fresh`]).
+    fn identity_remote_now(&self) -> Result<Identity, Refusal> {
+        match self.identity_now() {
             Err(Refusal::NoConsoleUser) => Ok(Identity::Unattended),
             other => other,
         }
@@ -243,8 +273,16 @@ impl RecordingManager {
     /// viewer hides the Record control without it (P3c-2), so a device at its
     /// sign-in screen would show no control and no reason at all. A start
     /// there is refused by name instead ("… once someone signs in").
+    ///
+    /// #3830 — so can a device whose console lookup has not answered yet:
+    /// what it can do does not come and go with logind, and a start is
+    /// refused by name ([`Refusal::NotKnownYet`]). Never a wait: the
+    /// heartbeat reads it on an async worker.
     pub fn available_remote(&self) -> bool {
-        matches!(self.identity_remote(), Ok(_) | Err(Refusal::LoginScreen))
+        matches!(
+            self.identity_remote_now(),
+            Ok(_) | Err(Refusal::LoginScreen | Refusal::NotKnownYet)
+        )
     }
 
     /// FR-85 P1f — point the unattended folder somewhere else (a test's
@@ -274,7 +312,7 @@ impl RecordingManager {
     /// be recorded (decision 6) but what was made stays its controller's.
     pub async fn remote_places(&self) -> Vec<(PathBuf, Identity)> {
         let mut out = Vec::new();
-        if let Ok(identity) = self.identity()
+        if let Ok(identity) = self.identity().await
             && let Ok(choice) = self.folder_choice().await
         {
             out.push((choice.dir, identity));
@@ -318,32 +356,73 @@ impl RecordingManager {
     /// Read afresh each time: a person signs in and out. The kill switch
     /// comes first, so it answers every path — a local start, a remote one,
     /// what the device advertises, and the listing.
-    pub fn identity(&self) -> Result<Identity, Refusal> {
-        self.identity_with(false)
+    ///
+    /// #3830 — what is DECIDED on: a local start, the folder, acting as the
+    /// person. On a Linux system install who is signed in is at most 5 s
+    /// old, or asked off the async runtime and waited for 3 s at most; no
+    /// answer in that time is [`Refusal::NotKnownYet`] ([`launch::decide`]).
+    pub async fn identity(&self) -> Result<Identity, Refusal> {
+        if let Some(decided) = self.decided_already() {
+            return decided;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(stand_in) = &self.console_stand_in {
+            return stand_in.decide().await;
+        }
+        launch::decide().await
     }
 
-    /// `fresh`: who is signed in, asked of the system now ([`launch::decide_fresh`]).
-    fn identity_with(&self, fresh: bool) -> Result<Identity, Refusal> {
-        if self.switched_off {
-            return Err(Refusal::SwitchedOff);
+    /// #3830 — [`Self::identity`] from what is known NOW, never waiting on
+    /// the system: on a Linux system install, the console lookup's last
+    /// answer, however old, and [`Refusal::NotKnownYet`] before the first
+    /// ([`launch::decide_now`]). For what is SHOWN: the state's `available`,
+    /// what the device advertises. The tray polls it, and the heartbeat reads
+    /// it, on async workers.
+    pub fn identity_now(&self) -> Result<Identity, Refusal> {
+        if let Some(decided) = self.decided_already() {
+            return decided;
         }
-        let overridden = *self
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(stand_in) = &self.console_stand_in {
+            return stand_in.decide_now();
+        }
+        launch::decide_now()
+    }
+
+    /// Who is signed in, asked of the system now ([`launch::decide_fresh`]).
+    async fn identity_fresh(&self) -> Result<Identity, Refusal> {
+        if let Some(decided) = self.decided_already() {
+            return decided;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(stand_in) = &self.console_stand_in {
+            return stand_in.decide_fresh().await;
+        }
+        launch::decide_fresh().await
+    }
+
+    /// What answers before any fact: the kill switch, then a test's override.
+    fn decided_already(&self) -> Option<Result<Identity, Refusal>> {
+        if self.switched_off {
+            return Some(Err(Refusal::SwitchedOff));
+        }
+        *self
             .identity_override
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        overridden.unwrap_or_else(if fresh {
-            launch::decide_fresh
-        } else {
-            launch::decide
-        })
+            .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// FR-85 P1f — [`Self::identity_remote`], asking the system afresh who is
-    /// signed in: what an unattended start is decided on, what the launch
-    /// re-checks, and what the watch over a running one reads. A cached
-    /// "nobody" read twice is one observation, not two.
-    pub fn identity_remote_fresh(&self) -> Result<Identity, Refusal> {
-        match self.identity_with(true) {
+    /// FR-85 P1f — the identity a REMOTE recording starts under, asking the
+    /// system afresh who is signed in: what an unattended start is decided
+    /// on, what the launch re-checks, and what the watch over a running one
+    /// reads. A cached "nobody" read twice is one observation, not two.
+    ///
+    /// #3830 — off the async runtime, through the console lookup's one lookup
+    /// in flight, 3 s at most. No answer in time is
+    /// [`Refusal::NotKnownYet`]: NOT CONFIRMED, never "nobody", so a start
+    /// is refused and the watch over an unattended recording stops it.
+    pub async fn identity_remote_fresh(&self) -> Result<Identity, Refusal> {
+        match self.identity_fresh().await {
             Err(Refusal::NoConsoleUser) => Ok(Identity::Unattended),
             other => other,
         }
@@ -358,9 +437,9 @@ impl RecordingManager {
 
     /// Can this daemon record at all (FR-85 P3 advertises remote recording
     /// only where it can)? `false` for SYSTEM with nobody signed in, and for
-    /// root.
+    /// root. #3830 — from what is known now, never a wait.
     pub fn available(&self) -> bool {
-        self.identity().is_ok()
+        self.identity_now().is_ok()
     }
 
     /// FR-85 P3 — the session a REMOTE recording in progress belongs to.
@@ -376,6 +455,13 @@ impl RecordingManager {
     /// missing it is stopped rather than left to start later, unseen.
     pub fn with_start_timeout(mut self, start_timeout: Duration) -> Self {
         self.start_timeout = start_timeout;
+        self
+    }
+
+    /// Shorten the deadline that follows a microphone question — for the
+    /// test that proves even a question nobody answers ends the start.
+    pub fn with_ask_timeout(mut self, ask_timeout: Duration) -> Self {
+        self.ask_timeout = ask_timeout;
         self
     }
 
@@ -435,7 +521,8 @@ impl RecordingManager {
 
     fn snapshot(&self) -> RecordingState {
         let mut s = self.state.lock().map(|s| s.clone()).unwrap_or_default();
-        let identity = self.identity();
+        // #3830 — never a wait: the tray polls this on an async worker.
+        let identity = self.identity_now();
         s.available = identity.is_ok();
         s.unavailable_reason = identity.err().map(|r| r.message().to_string());
         // #1760 — the same capability the remote gates read, told ahead of
@@ -453,13 +540,28 @@ impl RecordingManager {
     /// the capability probe does, or the gate would be a courtesy.
     fn child_env(&self) -> Vec<(String, String)> {
         let mut env = tunnel_core::env::config_fallbacks_for_child();
+        // #3267 — and a cell this host learned kills its process: a recorder
+        // opens the same drivers from the same cascade.
+        env.extend(crate::encode::cells::learned_for_child());
         env.extend(self.child_env.iter().cloned());
+        // FR-97 P2f-1b — a supervised Mac's GUI worker was started by the ROOT
+        // daemon, which stays its recorder's responsible process unless the
+        // recorder is started as its own (P2f-2, `launch`), and macOS never
+        // asks the person about a microphone for root: tell such a recorder,
+        // so its microphone refuses by name instead of recording silence
+        // (`super::mic_permission`).
+        if crate::supervision::current() == Some(crate::supervision::Supervision::MacosSupervisor)
+            && !launch::recorder_owns_its_permissions()
+        {
+            env.push((super::mic_permission::SUPERVISED_ENV.into(), "1".into()));
+        }
         env
     }
 
     /// The configured folder, if any (read fresh — `record_dir` is live).
     fn configured_dir(&self) -> Option<PathBuf> {
-        roomler_node_core::config::load(&self.config_path)
+        // FR-155 P3b — a read writes nothing.
+        roomler_node_core::config::load_without_writing(&self.config_path)
             .ok()
             .and_then(|c| c.record_dir)
             .map(PathBuf::from)
@@ -512,6 +614,7 @@ impl RecordingManager {
             Some((initiator, decided)) => {
                 let now = self
                     .identity_remote_fresh()
+                    .await
                     .map_err(StartError::Unavailable)?;
                 if now != decided {
                     return Err(StartError::Failed(
@@ -522,7 +625,10 @@ impl RecordingManager {
                 }
                 (Some(initiator), now)
             }
-            None => (None, self.identity().map_err(StartError::Unavailable)?),
+            None => (
+                None,
+                self.identity().await.map_err(StartError::Unavailable)?,
+            ),
         };
         let mut guard = self.active.lock().await;
         if let Some(a) = guard.as_ref()
@@ -537,6 +643,18 @@ impl RecordingManager {
         if let Some(mut old) = guard.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), old.child.wait()).await;
         }
+        // #3467 — the display is this recording's from now until the recorder
+        // has stopped: a mode a session switched goes back before the
+        // recorder opens its capture, so it records the display's own mode,
+        // and display match answers `recording` meanwhile. Let go on a start
+        // that goes no further than here, else by the reader task below.
+        let hold = tokio::task::spawn_blocking(crate::display_match::hold_for_recording)
+            .await
+            .map_err(|e| {
+                StartError::Failed(format!(
+                    "the display could not be held for the recording: {e}"
+                ))
+            })?;
 
         let mut args: Vec<OsString> = vec![
             "record".into(),
@@ -577,8 +695,21 @@ impl RecordingManager {
             args.push(format!("--remote-user-id={}", r.controller_user_id.to_hex()).into());
             args.push(format!("--remote-user-name={}", r.controller_name).into());
         }
-        let launched = match launch::spawn(identity, &self.exe, &args, &self.child_env()) {
-            Ok(l) => l,
+        // #3830 — never on an async worker: launching as the person finds
+        // their session with `loginctl` and their account through NSS on a
+        // Linux system install, and either can hang. No timeout around it: a
+        // recorder spawned after its caller gave up would run with nothing
+        // holding it.
+        let (exe, env) = (self.exe.clone(), self.child_env());
+        let launched =
+            tokio::task::spawn_blocking(move || launch::spawn(identity, &exe, &args, &env)).await;
+        let launched = match launched {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                return Err(StartError::Failed(format!(
+                    "could not launch the recorder: {e}"
+                )));
+            }
             Err(e) => {
                 return Err(StartError::Failed(format!(
                     "could not launch the recorder: {e}"
@@ -605,12 +736,17 @@ impl RecordingManager {
         }
         let (ended_tx, ended_rx) = watch::channel(false);
         let (started_tx, mut started_rx) = watch::channel(false);
+        // FR-97 P2f-3 — the recorder says a person is being asked a question.
+        let (asking_tx, mut asking_rx) = watch::channel(false);
         let state = self.state.clone();
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             let mut reported_end = false;
             // This recorder's own mark in RECORDING: added once, removed once.
             let mut counted = false;
+            // #3467 — its hold on the display, let go once it has stopped (the
+            // file is final then), or when its stdout closes, whichever is first.
+            let mut hold = Some(hold);
             while let Ok(Some(line)) = lines.next_line().await {
                 let Some(ev) = parse_event_line(&line) else {
                     continue;
@@ -618,6 +754,13 @@ impl RecordingManager {
                 let mut finished = false;
                 if let Ok(mut s) = state.lock() {
                     finished = apply_event(&mut s, &ev);
+                }
+                if ev["ev"] == "asking" {
+                    tracing::info!(
+                        what = ev["what"].as_str().unwrap_or("?"),
+                        "recording: the recorder is asking the person; the start waits for the answer"
+                    );
+                    let _ = asking_tx.send(true);
                 }
                 if ev["ev"] == "started" && !counted {
                     counted = true;
@@ -629,9 +772,12 @@ impl RecordingManager {
                     if std::mem::take(&mut counted) {
                         RECORDING.fetch_sub(1, Ordering::Relaxed);
                     }
+                    // Before `ended`: a stop answers with the display let go.
+                    drop(hold.take());
                     let _ = ended_tx.send(true);
                 }
             }
+            drop(hold);
             // stdout closed: whatever it said last, the child is done. One
             // that never said how it ended (a crash, bad arguments, a binary
             // without the recorder, a kill) must not leave the state claiming
@@ -667,13 +813,33 @@ impl RecordingManager {
         drop(guard);
 
         let mut ended_rx = ended_rx;
-        let outcome = tokio::time::timeout(self.start_timeout, async {
+        // FR-97 P2f-3 — a question the recorder puts to the person (macOS's
+        // microphone question) extends the deadline ONCE, to `ask_timeout`
+        // from the moment it was asked. Nothing else extends it: a recorder
+        // stuck in an encoder open is still stopped at `start_timeout`.
+        let first = tokio::time::timeout(self.start_timeout, async {
             tokio::select! {
-                _ = started_rx.wait_for(|s| *s) => {}
-                _ = ended_rx.wait_for(|e| *e) => {}
+                _ = started_rx.wait_for(|s| *s) => false,
+                _ = ended_rx.wait_for(|e| *e) => false,
+                // `Err` = the reader is gone (the child exited): not a question.
+                asked = asking_rx.wait_for(|a| *a) => asked.is_ok(),
             }
         })
         .await;
+        let asked = matches!(first, Ok(true));
+        let outcome = match first {
+            Ok(true) => {
+                tokio::time::timeout(self.ask_timeout, async {
+                    tokio::select! {
+                        _ = started_rx.wait_for(|s| *s) => {}
+                        _ = ended_rx.wait_for(|e| *e) => {}
+                    }
+                })
+                .await
+            }
+            Ok(false) => Ok(()),
+            Err(elapsed) => Err(elapsed),
+        };
         let snap = self.snapshot();
         match outcome {
             Ok(()) if snap.active => {
@@ -724,6 +890,14 @@ impl RecordingManager {
                 // (Its RECORDING mark, if it got that far, went with its
                 // reader task when the kill closed its stdout.)
                 *guard = None;
+                let waited = if asked {
+                    format!(
+                        "within {} s of asking the person a question",
+                        self.ask_timeout.as_secs_f32()
+                    )
+                } else {
+                    format!("within {} s", self.start_timeout.as_secs_f32())
+                };
                 if let Ok(mut s) = self.state.lock() {
                     s.active = false;
                     s.remote_controller = None;
@@ -733,14 +907,12 @@ impl RecordingManager {
                         bytes: 0,
                         duration_ms: 0,
                         detail: Some(format!(
-                            "the recorder did not start within {} s and was stopped",
-                            self.start_timeout.as_secs_f32()
+                            "the recorder did not start {waited} and was stopped"
                         )),
                     });
                 }
                 Err(StartError::Failed(format!(
-                    "the recorder did not start within {} s — it was stopped",
-                    self.start_timeout.as_secs_f32()
+                    "the recorder did not start {waited} — it was stopped"
                 )))
             }
         }
@@ -807,7 +979,7 @@ impl RecordingManager {
     /// daemon's own answer would be SYSTEM's Videos folder, and its write
     /// probe would pass where the person's would not.
     async fn folder_choice(&self) -> Result<folder::FolderChoice, String> {
-        let identity = self.identity().map_err(|r| r.message().to_string())?;
+        let identity = self.identity().await.map_err(|r| r.message().to_string())?;
         let configured = self.configured_dir();
         if identity == Identity::Inherit {
             return tokio::task::spawn_blocking(move || folder::resolve(configured.as_deref()))
@@ -861,8 +1033,13 @@ impl RecordingManager {
         if let Some(dir) = configured {
             args.extend(["--out".into(), dir.into()]);
         }
-        let launched = launch::spawn(identity, &self.exe, &args, &self.child_env())
-            .map_err(|e| format!("could not ask the recorder for its folder: {e}"))?;
+        // #3830 — off the async runtime, as a start's launch is.
+        let (exe, env) = (self.exe.clone(), self.child_env());
+        let launched =
+            tokio::task::spawn_blocking(move || launch::spawn(identity, &exe, &args, &env))
+                .await
+                .map_err(|e| format!("could not ask the recorder for its folder: {e}"))?
+                .map_err(|e| format!("could not ask the recorder for its folder: {e}"))?;
         let launch::Launched {
             stdin,
             stdout,
@@ -916,7 +1093,7 @@ impl RecordingManager {
         &self,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Option<R> {
-        let identity = self.identity().ok()?;
+        let identity = self.identity().await.ok()?;
         self.as_identity(identity, f).await
     }
 
@@ -1143,6 +1320,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #3280 — a local recording's child opens the same encoders a session does, so
+    /// a later caps try gives way to it, with no session in the registry.
+    #[test]
+    fn a_recording_holds_a_later_caps_try_back() {
+        let live =
+            crate::signaling::live_on_this_host(crate::rc_sessions::RcSessionRegistry::new());
+        RECORDING.fetch_add(1, Ordering::Relaxed);
+        let while_recording = live();
+        RECORDING.fetch_sub(1, Ordering::Relaxed);
+        assert!(while_recording);
+    }
+
     #[test]
     fn events_fold_into_the_state_and_mark_the_end() {
         let mut s = RecordingState::default();
@@ -1230,6 +1419,7 @@ mod tests {
             stop_reason: Some(super::super::sidecar::StopReason::Requested),
             bytes: 20,
             pointer: None,
+            scaled_from: None,
         };
         std::fs::write(Sidecar::path_for(&b), sc.to_json()).unwrap();
         std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();

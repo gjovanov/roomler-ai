@@ -29,14 +29,44 @@
  * instead).
  */
 
-type InitCanvasMessage = { type: 'init-canvas'; canvas: OffscreenCanvas }
+import { epochNowMs } from './rc-hop-stats'
+import { createBenchSampler } from './rc-bench-sampler'
+import { createDecoderColorSpace, frameColorSpace, rcDecoderConfig } from './rc-decoder-config'
+import {
+  clockCalPong,
+  normalizeSkewMs,
+  toPageEpochMs,
+  type ClockCalMessage,
+  type ClockCalPing,
+} from './rc-clock-cal'
+import { PAINT_GAP_CLOSED, PAINT_GAP_MARK, PAINT_GAP_MARKED, createPaintGapMark } from './rc-paint-gap'
+
+/** `bench` — FR-16 L4 bench mode, set only when the knob is on AND the
+ *  agent advertised `bench`: sample the probe marker while a probe is armed. */
+type InitCanvasMessage = { type: 'init-canvas'; canvas: OffscreenCanvas; bench?: boolean }
+/** FR-16 L4 — the main thread just sent bench probe `seq`. */
+type BenchArmMessage = { type: 'bench-arm'; seq: number }
+/** FR-138 — the page started to hold its session (`rc-paint-gap.ts`). */
+type PaintGapMarkMessage = { type: typeof PAINT_GAP_MARK }
 type CloseMessage = { type: 'close' }
-type IncomingMessage = InitCanvasMessage | CloseMessage
+type IncomingMessage =
+  | InitCanvasMessage
+  | BenchArmMessage
+  | ClockCalPing
+  | ClockCalMessage
+  | PaintGapMarkMessage
+  | CloseMessage
 
 interface RTCTransformerLike {
   readable: ReadableStream<unknown>
   writable: WritableStream<unknown>
-  options?: { codec?: string }
+  /** The composable's `new RTCRtpScriptTransform(worker, options)`.
+   *  `colorSpace` — FR-130 P2: tell the decoder the colour space the agent
+   *  converted with (set S; `rc-decoder-config.ts`), resolved per session by
+   *  the composable (`sessionColorSpace`). It rides the options rather than
+   *  `init-canvas` because this transform can start, and configure the
+   *  decoder, before the canvas arrives. Absent/false configures as before. */
+  options?: { codec?: string; colorSpace?: boolean }
 }
 
 interface RTCTransformEventLike {
@@ -55,6 +85,17 @@ const workerScope = self as unknown as {
   postMessage: (msg: unknown) => void
 }
 
+/** FR-16 L4 — reads the bench probe off painted frames, only while armed. */
+const bench = createBenchSampler({ post: (m) => workerScope.postMessage(m), now: epochNowMs })
+/** #3566 — this worker's clock less the page's, ms, as the page measured it when
+ *  it started the worker (`clock-cal`, `rc-clock-cal.ts`). The page times a bench
+ *  probe from its own clock, so a paint stamp goes back through it. 0 until it
+ *  arrives, and for a session that measures none: the stamp of before. */
+let pageSkewMs = 0
+/** FR-138 — the gap in the painted frames across a held session's cut. Says
+ *  nothing unless the page marks a cut. */
+const paintGap = createPaintGapMark()
+
 let canvas: OffscreenCanvas | null = null
 let ctx: OffscreenCanvasRenderingContext2D | null = null
 let decoder: VideoDecoder | null = null
@@ -62,13 +103,56 @@ let configured = false
 let framesDecoded = 0
 let framesReceived = 0
 let framesFedToDecoder = 0
+/** The codec string this transform decodes, for the `colorspace-dropped` line. */
+let activeCodecString = ''
+
+/** FR-130 P2 — the session's decoder colour space, and its one fallback: a
+ *  browser that refuses it gets the config without it (one console line on
+ *  the main thread, from `colorspace-dropped`). */
+const decoderColorSpace = createDecoderColorSpace((stage, error) =>
+  workerScope.postMessage({
+    type: 'colorspace-dropped',
+    stage,
+    codec: activeCodecString,
+    error: extractErrorMessage(error),
+  }),
+)
+/** FR-130 P2 — set when the decoder was rebuilt without the colour space. A
+ *  new decoder takes a key frame first, so until one arrives the deltas go on
+ *  to the default path undecoded, and the agent is asked for one. */
+let awaitingKeyAfterRebuild = false
+let lastKeyframeReqMs = 0
+
+/** Ask the agent (the composable → `rc:keyframe` on the control channel) for
+ *  a key frame; debounced like the data-channel worker's resync request.
+ *  `now` skips the debounce, for the once-a-session rebuild: early in a
+ *  worker's life the debounce would swallow it (the clock starts at the
+ *  worker's creation). */
+function requestKeyframe(opts: { now?: boolean } = {}): void {
+  const now = performance.now()
+  if (!opts.now && now - lastKeyframeReqMs < 250) return
+  lastKeyframeReqMs = now
+  workerScope.postMessage({ type: 'request-keyframe' })
+}
 
 workerScope.onmessage = (e) => {
   const msg = e.data
   if (!msg) return
-  if (msg.type === 'init-canvas') {
+  if (msg.type === 'clock-cal-ping') {
+    // #3566 — answered first, and stamped on arrival.
+    workerScope.postMessage(clockCalPong(msg.seq, epochNowMs()))
+  } else if (msg.type === 'init-canvas') {
     canvas = msg.canvas
     ctx = canvas.getContext('2d')
+    if (typeof msg.bench === 'boolean') bench.setEnabled(msg.bench)
+  } else if (msg.type === 'bench-arm') {
+    bench.arm(msg.seq)
+  } else if (msg.type === 'clock-cal') {
+    pageSkewMs = normalizeSkewMs(msg.skewMs)
+  } else if (msg.type === PAINT_GAP_MARK) {
+    // FR-138 — the page holds its session from here: when this worker last
+    // painted, and the gap at the first frame it paints next.
+    workerScope.postMessage({ type: PAINT_GAP_MARKED, sinceMs: paintGap.mark(performance.now()) })
   } else if (msg.type === 'close') {
     try {
       decoder?.close()
@@ -80,6 +164,9 @@ workerScope.onmessage = (e) => {
     ctx = null
     configured = false
     framesDecoded = 0
+    awaitingKeyAfterRebuild = false
+    pageSkewMs = 0
+    paintGap.reset()
   }
 }
 
@@ -87,26 +174,82 @@ workerScope.onrtctransform = async (event) => {
   const transformer = event.transformer
   const codec = transformer.options?.codec ?? 'h264'
   const codecString = codecMimeForShort(codec)
+  activeCodecString = codecString
+  // FR-130 P2 — set before the decoder is configured below.
+  decoderColorSpace.setWanted(transformer.options?.colorSpace === true)
+  /** The config the decoder was last configured from, without its colour
+   *  space: what a rebuild configures again. */
+  let configuredBase: VideoDecoderConfig | null = null
 
-  decoder = new VideoDecoder({
-    output: (frame) => {
-      framesDecoded++
-      paintFrame(frame)
-      if (framesDecoded === 1) {
+  function makeDecoder(): VideoDecoder {
+    return new VideoDecoder({
+      output: (frame) => {
+        framesDecoded++
+        // Snapshot before paint closes the frame (a closed one reports 0).
+        const firstDims = framesDecoded === 1 ? { w: frame.displayWidth, h: frame.displayHeight } : null
+        // FR-130 P2 — and the colour space the decoder says it produced.
+        const colorSpace = firstDims ? frameColorSpace(frame) : null
+        // FR-16 L4 — a clone for the probe read; null unless a probe is armed.
+        const benchClone = bench.take(frame)
+        const drew = paintFrame(frame)
+        // FR-138 — the first frame painted after a held session's cut.
+        const gapClosed = drew ? paintGap.painted(performance.now()) : null
+        if (gapClosed) workerScope.postMessage({ type: PAINT_GAP_CLOSED, gapMs: gapClosed.gapMs })
+        // #3566 — on the page's clock, which times the probe.
+        if (benchClone) bench.settle(benchClone, toPageEpochMs(epochNowMs(), pageSkewMs))
+        if (firstDims) {
+          workerScope.postMessage({
+            type: 'first-frame',
+            width: firstDims.w,
+            height: firstDims.h,
+            colorSpace,
+          })
+        }
+      },
+      error: (err) => {
+        // FR-130 P2 — a decoder told the colour space that fails before its
+        // first frame gets one more try without it, so a browser that
+        // refuses the member or a value in it keeps this path. Any other
+        // error is reported as before (the composable falls back to <video>).
+        if (decoderColorSpace.retryAfterError(err, framesDecoded)) {
+          rebuildWithoutColorSpace()
+          return
+        }
         workerScope.postMessage({
-          type: 'first-frame',
-          width: frame.displayWidth,
-          height: frame.displayHeight,
+          type: 'decoder-error',
+          error: extractErrorMessage(err),
         })
-      }
-    },
-    error: (err) => {
+      },
+    })
+  }
+
+  /** FR-130 P2 — an error closes a VideoDecoder: start a new one, configured
+   *  without the colour space (`decoderColorSpace` has dropped it), and wait
+   *  for a key frame. */
+  function rebuildWithoutColorSpace(): void {
+    try {
+      decoder?.close()
+    } catch {
+      /* already closed by its error */
+    }
+    decoder = makeDecoder()
+    configured = false
+    const base = configuredBase ?? ({ codec: codecString, optimizeForLatency: true } as VideoDecoderConfig)
+    try {
+      decoderColorSpace.configure(decoder, (colorSpace) => rcDecoderConfig(base, colorSpace))
+      configured = true
+    } catch (err) {
       workerScope.postMessage({
-        type: 'decoder-error',
+        type: 'decoder-configure-error',
+        codec: codecString,
         error: extractErrorMessage(err),
       })
-    },
-  })
+    }
+    awaitingKeyAfterRebuild = true
+    requestKeyframe({ now: true })
+  }
+
+  decoder = makeDecoder()
 
   // Try the "latency-first" config first, then fall back to a plain
   // config. Some Chrome builds reject `optimizeForLatency: true` for
@@ -132,8 +275,13 @@ workerScope.onrtctransform = async (event) => {
     }
   }
   const toUse = picked ?? configs[0]!
+  // FR-130 P2 — the probes above stay codec-only; the colour space joins only
+  // the config configure() takes, and a configure() that throws on it goes
+  // again without it (`rc-decoder-config.ts`).
+  let applied: VideoDecoderConfig | null = null
   try {
-    decoder.configure(toUse)
+    applied = decoderColorSpace.configure(decoder, (colorSpace) => rcDecoderConfig(toUse, colorSpace))
+    configuredBase = toUse
     configured = true
   } catch (err) {
     workerScope.postMessage({
@@ -149,6 +297,8 @@ workerScope.onrtctransform = async (event) => {
     codecString,
     configured,
     pickedConfig: picked ? 'with-optimize-for-latency' : 'fallback',
+    // FR-130 P2 — the colour space configure() took, or null.
+    colorSpace: applied?.colorSpace ?? null,
   })
 
   // Watchdog: if 3 seconds pass after onrtctransform fires and no
@@ -229,16 +379,29 @@ workerScope.onrtctransform = async (event) => {
             return
           }
           if (!configured) {
+            const lazyBase = {
+              codec: codecString,
+              optimizeForLatency: true,
+            } as VideoDecoderConfig
             try {
-              decoder.configure({
-                codec: codecString,
-                optimizeForLatency: true,
-              } as VideoDecoderConfig)
+              // FR-130 P2 — through the colour-space helper, like the first try.
+              decoderColorSpace.configure(decoder, (colorSpace) => rcDecoderConfig(lazyBase, colorSpace))
+              configuredBase = lazyBase
               configured = true
             } catch {
               controller.enqueue(value)
               return
             }
+          }
+          // FR-130 P2 — a rebuilt decoder takes a key frame first; until one
+          // arrives, the deltas still go on to the default path below.
+          if (awaitingKeyAfterRebuild) {
+            if (encFrame.type !== 'key') {
+              requestKeyframe()
+              controller.enqueue(value)
+              return
+            }
+            awaitingKeyAfterRebuild = false
           }
           try {
             const chunk = new EncodedVideoChunk({
@@ -267,17 +430,20 @@ workerScope.onrtctransform = async (event) => {
   })
 }
 
-function paintFrame(frame: VideoFrame): void {
+/** Paint `frame` and close it; `true` when it reached the canvas. */
+function paintFrame(frame: VideoFrame): boolean {
   if (!canvas || !ctx) {
     frame.close()
-    return
+    return false
   }
   try {
     if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth
     if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight
     ctx.drawImage(frame, 0, 0)
+    return true
   } catch {
     /* canvas vanished mid-teardown */
+    return false
   } finally {
     frame.close()
   }
@@ -307,8 +473,9 @@ export function codecMimeForShort(short: string): string {
       // rc.94 — Level 5.1 (`L153`), not L3.1 (`L93`). L3.1 maxes at
       // ~1280×720; desktops at 1920×1200 / 1440p / 4K exceed it and the
       // HW HEVC decoder renders black. L5.1 (up to 4K@64) is a declared
-      // MAX, so smaller streams still decode. Matches rc-hevc-worker's
-      // DEFAULT_HEVC_CODEC + the isHevcDecodeSupported probe.
+      // MAX, so smaller streams still decode. Matches the composable's
+      // HEVC_MAIN_CODEC_STRING, which the data-channel worker is given and
+      // the isHevcDecodeSupported probe asks about.
       return 'hev1.1.6.L153.B0'
     case 'av1':
       return 'av01.0.08M.08'

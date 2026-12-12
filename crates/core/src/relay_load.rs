@@ -94,12 +94,6 @@ struct Agg {
     coturn_sessions: f64,
     derp_registrations: f64,
     uptime_s: f64,
-    /// FR-20 B — the PoP's CUMULATIVE relayed bytes per overlay network.
-    /// Volume, so summed across a region's endpoints like the `net_*` pair.
-    /// Absent from the payload ⇒ this PoP predates the field and the region is
-    /// simply **not monitored** — which is why it stays an empty map rather
-    /// than a zero: a zero would be indistinguishable from "relayed nothing".
-    per_network: std::collections::HashMap<String, u64>,
 }
 
 impl Agg {
@@ -135,13 +129,6 @@ impl Agg {
         self.allocations += body["coturn"]["allocations"].as_f64().unwrap_or(0.0);
         self.coturn_sessions += body["coturn"]["sessions"].as_f64().unwrap_or(0.0);
         self.derp_registrations += f("derp_registrations");
-        if let Some(map) = body["per_network"].as_object() {
-            for (network, v) in map {
-                if let Some(n) = v.as_u64() {
-                    *self.per_network.entry(network.clone()).or_insert(0) += n;
-                }
-            }
-        }
     }
 }
 
@@ -161,17 +148,435 @@ fn region_stats_urls(spec: &roomler_ai_remote_control::turn_creds::RelayRegionSp
         .collect()
 }
 
+/// FR-115 P4a-2 — does this `/stats` body come from a derp-relay that takes
+/// the allowance push? Only one that reports the set it holds (`allowance`,
+/// an object, since P4a-2) does. A central worker's host exporter, or a PoP
+/// from before P4a-2, has nothing to verify a set with and answers the
+/// `POST` 405, so it is never sent one.
+fn takes_allowance_push(body: &serde_json::Value) -> bool {
+    body.get("allowance")
+        .is_some_and(serde_json::Value::is_object)
+}
+
+/// Each region's endpoints that are in `set`: those whose last answered `GET`
+/// took the push ([`takes_allowance_push`]), or keep coturn's totals
+/// ([`keeps_turn_usage`]). A region left with none is dropped.
+fn endpoints_in(
+    targets: &[(String, Vec<String>)],
+    takers: &std::collections::HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    targets
+        .iter()
+        .map(|(region, urls)| {
+            let urls: Vec<String> = urls
+                .iter()
+                .filter(|u| takers.contains(*u))
+                .cloned()
+                .collect();
+            (region.clone(), urls)
+        })
+        .filter(|(_, urls)| !urls.is_empty())
+        .collect()
+}
+
+/// FR-115 P4b-2 — does this `/stats` body come from a derp-relay that keeps
+/// coturn's totals for the API to pull? Only one whose coturn publishes to the
+/// PoP's own Redis reports `turn_usage` (an object). Every other endpoint is
+/// never pulled.
+fn keeps_turn_usage(body: &serde_json::Value) -> bool {
+    body.get("turn_usage")
+        .is_some_and(serde_json::Value::is_object)
+}
+
+/// The pull for one endpoint: its `/stats` path plus `/turn-usage` (under the
+/// prefix every PoP's nginx already proxies), after the cursor this pod holds
+/// for it.
+fn turn_usage_url(stats_url: &str, cursor: Option<&(String, u64)>) -> String {
+    let base = format!("{}/turn-usage", stats_url.trim_end_matches('/'));
+    match cursor {
+        Some((boot, after)) => format!("{base}?boot={boot}&after={after}"),
+        None => base,
+    }
+}
+
+/// FR-115 P4a-2 — the push of the over-allowance set to the PoPs, on the
+/// poll the API already makes (`POST` to the same `/stats`; the `GET` is
+/// unchanged). The set is the one the throttle's job publishes in Redis
+/// (`roomler_ai_services::relay_allowance::set_key`), signed with the DERP
+/// ticket key the PoP already verifies tickets with, so the PoP stays DB-free
+/// and secret-free.
+///
+/// Every way this can fail leaves the PoPs throttling NOTHING: a PoP keeps a
+/// set three polls after it arrives and then lets it lapse, so a stopped
+/// push and an unreachable PoP both fail open. An empty or absent set is
+/// pushed too: that is how the API's kill switch reaches a PoP within one poll.
+///
+/// It goes only to endpoints whose last `GET /stats` reported an
+/// `allowance` ([`takes_allowance_push`]). A region's `stats_urls` may name
+/// what is not a derp-relay at all (the central coturn workers' host
+/// exporters), and those, like a PoP from before P4a-2, answer the `POST`
+/// 405 on every poll.
+pub struct AllowancePush {
+    redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+    key: String,
+    signer: roomler_ai_remote_control::derp_ticket::DerpTicketSigner,
+}
+
+impl AllowancePush {
+    /// `None` without a usable ticket key: no PoP could verify a set.
+    pub fn new(
+        settings: &roomler_ai_config::RelaySettings,
+        redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+        db_name: &str,
+    ) -> Option<Self> {
+        let private_b64 = settings.derp_ticket_private_key.as_deref()?;
+        match roomler_ai_remote_control::derp_ticket::DerpTicketSigner::from_pkcs8_b64(private_b64)
+        {
+            Ok(signer) => Some(Self {
+                redis,
+                key: roomler_ai_services::relay_allowance::set_key(db_name),
+                signer,
+            }),
+            Err(e) => {
+                warn!(%e, "relay allowance push: no usable ticket key; PoPs will not throttle");
+                None
+            }
+        }
+    }
+
+    /// Sign the current set and `POST` it to every endpoint at once (one dead
+    /// PoP must not stretch the tick by its timeout per endpoint).
+    async fn push(&self, client: &reqwest::Client, targets: &[(String, Vec<String>)], ttl: u64) {
+        let raw = match self.redis.kv_get(&self.key).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                // Unreadable: push nothing, rather than an empty set over the
+                // one another pod just pushed. The PoPs lapse on their own.
+                debug!(%e, "relay allowance push: the set is unreadable; skipping this poll");
+                return;
+            }
+        };
+        // Absent = nobody is over (the job deletes an empty set); a set that
+        // does not parse is treated the same way, which fails open.
+        let set: std::collections::BTreeMap<String, u64> = raw
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        let token = match self.signer.sign_allowance_set(set, ttl) {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(%e, "relay allowance push: signing failed");
+                return;
+            }
+        };
+        let token = &token;
+        let pushes = targets.iter().flat_map(|(region, urls)| {
+            urls.iter().map(move |url| {
+                let req = client
+                    .post(url)
+                    .header("content-type", "application/jwt")
+                    .body(token.clone());
+                async move { (region, url, req.send().await) }
+            })
+        });
+        for (region, url, res) in futures::future::join_all(pushes).await {
+            match res {
+                Ok(r) if r.status().is_success() => {}
+                // An older PoP answers 405: it has no throttle to feed.
+                Ok(r) => {
+                    debug!(%region, %url, status = %r.status(), "relay allowance push: refused")
+                }
+                Err(e) => debug!(%region, %url, %e, "relay allowance push: failed"),
+            }
+        }
+    }
+}
+
+/// The most pages one endpoint is read in one poll; the rest wait for the next.
+const TURN_USAGE_PAGES_PER_POLL: usize = 10;
+
+/// FR-115 P4b-2 — TURN bytes from the regional PoPs' coturn. Each PoP's
+/// `derp-relay` keeps the per-allocation totals its coturn publishes to the
+/// PoP's own Redis. On its `/stats` poll, every pod pulls them from each PoP
+/// that reports `turn_usage` ([`keeps_turn_usage`]), after the cursor it
+/// holds, and books each through [`crate::turn_bytes::record`]: once across
+/// pods (the PoP's region is in the claim), and never guessed.
+///
+/// Why a pull of the totals themselves, not a per-org counter on `/stats`:
+/// every pod polls every PoP, and a cumulative counter diffed by two pods is
+/// booked twice (#2763). And unlike `/stats` the pull is not public, because
+/// the usernames name orgs and principals: each request is signed with the
+/// ticket key for that PoP's region (`derp_ticket::sign_turn_usage_request`),
+/// which the PoP checks with the public key it already holds.
+///
+/// Every failure under-reports and nothing is retried. The claim makes a
+/// re-read harmless (a pod that restarts reads the PoP's whole hour again, and
+/// books only what no pod has), but a failed bucket write is dropped.
+pub struct TurnUsagePull {
+    redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+    stats: Arc<StatsDao>,
+    db_name: String,
+    signer: roomler_ai_remote_control::derp_ticket::DerpTicketSigner,
+}
+
+/// One page of a PoP's kept totals, as `derp-relay` answers it.
+#[derive(serde::Deserialize)]
+struct TurnUsagePage {
+    boot: String,
+    totals: Vec<PulledTotal>,
+    #[serde(default)]
+    more: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PulledTotal {
+    seq: u64,
+    ch: String,
+    p: String,
+}
+
+impl TurnUsagePull {
+    /// `None` without a usable ticket key: no PoP would answer a pull.
+    pub fn new(
+        settings: &roomler_ai_config::RelaySettings,
+        redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+        stats: Arc<StatsDao>,
+        db_name: &str,
+    ) -> Option<Self> {
+        let private_b64 = settings.derp_ticket_private_key.as_deref()?;
+        match roomler_ai_remote_control::derp_ticket::DerpTicketSigner::from_pkcs8_b64(private_b64)
+        {
+            Ok(signer) => Some(Self {
+                redis,
+                stats,
+                db_name: db_name.to_string(),
+                signer,
+            }),
+            Err(e) => {
+                warn!(%e, "turn usage pull: no usable ticket key; PoP TURN bytes are not attributed");
+                None
+            }
+        }
+    }
+
+    /// Read one endpoint's totals after `cursor`, a page at a time, and book
+    /// them. The cursor advances past every total READ.
+    async fn pull(
+        &self,
+        client: &reqwest::Client,
+        region: &str,
+        stats_url: &str,
+        cursor: &mut Option<(String, u64)>,
+    ) {
+        for _ in 0..TURN_USAGE_PAGES_PER_POLL {
+            let token = match self.signer.sign_turn_usage_request(region) {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(%e, "turn usage pull: signing failed");
+                    return;
+                }
+            };
+            let url = turn_usage_url(stats_url, cursor.as_ref());
+            let page = match client.get(&url).bearer_auth(&token).send().await {
+                Ok(r) if r.status().is_success() => match r.json::<TurnUsagePage>().await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        debug!(%region, %stats_url, %e, "turn usage pull: bad body");
+                        return;
+                    }
+                },
+                Ok(r) => {
+                    debug!(%region, %stats_url, status = %r.status(), "turn usage pull: refused");
+                    return;
+                }
+                Err(e) => {
+                    debug!(%region, %stats_url, %e, "turn usage pull: failed");
+                    return;
+                }
+            };
+            for t in &page.totals {
+                let Some(r) = roomler_ai_remote_control::turn_stats::parse(&t.ch, &t.p) else {
+                    continue;
+                };
+                use crate::turn_bytes::{Outcome, Source};
+                match crate::turn_bytes::record(
+                    &self.redis,
+                    &self.stats,
+                    &self.db_name,
+                    Source::Pop(region),
+                    &r,
+                )
+                .await
+                {
+                    Outcome::Unattributed => info!(
+                        %region,
+                        username = %r.username,
+                        bytes = r.sentb,
+                        "turn usage pull: a username naming no org (unattributed, never guessed)"
+                    ),
+                    Outcome::Failed(e) => {
+                        warn!(%region, %e, "turn usage pull: not recorded (under-reports)")
+                    }
+                    Outcome::Booked(_) | Outcome::AlreadyBooked | Outcome::Nothing => {}
+                }
+            }
+            if let Some(last) = page.totals.last() {
+                *cursor = Some((page.boot.clone(), last.seq));
+            }
+            if !page.more {
+                return;
+            }
+        }
+    }
+}
+
+/// How long a PoP's per-network baseline outlives its last sample: long, so a
+/// PoP the API cannot reach for days still books everything it relayed
+/// meanwhile, by its unchanged process's counter.
+const NETWORK_BASELINE_TTL_SECS: u64 = 7 * 86_400;
+
+/// FR-20 B, exact (#2763) — what books a PoP's relayed bytes to the network's
+/// tenant, once across pods. Every pod polls every PoP, and a cumulative
+/// counter that each pod diffs against its own last sample is booked once PER
+/// POD. So the baseline lives in Redis, one per (region, endpoint, network),
+/// and only the pod whose sample advances it books the difference
+/// (`RedisPubSub::advance_baseline`).
+///
+/// ⚠ A stats URL must name ONE process. Behind a load balancer the boots
+/// alternate, every sample starts a new baseline, and nothing is booked.
+pub struct PopNetworkBytes {
+    /// Resolves an overlay network id to its tenant.
+    networks: Arc<roomler_ai_services::dao::overlay_network::OverlayNetworkDao>,
+    redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+    db_name: String,
+    /// Endpoints already warned about for reporting bytes with no `boot`.
+    warned: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl PopNetworkBytes {
+    pub fn new(
+        networks: Arc<roomler_ai_services::dao::overlay_network::OverlayNetworkDao>,
+        redis: Arc<crate::ws::redis_pubsub::RedisPubSub>,
+        db_name: &str,
+    ) -> Self {
+        Self {
+            networks,
+            redis,
+            db_name: db_name.to_string(),
+            warned: Default::default(),
+        }
+    }
+
+    fn key(&self, region: &str, url: &str, network: &str) -> String {
+        format!(
+            "roomler:pop_net_baseline:{}:{region}:{url}:{network}",
+            self.db_name
+        )
+    }
+}
+
+/// One endpoint's per-network byte counters, with the process (`boot`) they
+/// belong to. `None` when it reports none (a PoP from before FR-20 B is not
+/// monitored, which is not the same as "relayed nothing"), or reports them
+/// without a `boot`, which would leave a restart indistinguishable from a
+/// stale sample.
+fn network_counters(body: &serde_json::Value) -> Option<(&str, Vec<(&str, u64)>)> {
+    let map = body["per_network"].as_object()?;
+    let boot = body["boot"].as_str().filter(|b| !b.is_empty())?;
+    let counters = map
+        .iter()
+        .filter_map(|(network, v)| Some((network.as_str(), v.as_u64()?)))
+        .collect();
+    Some((boot, counters))
+}
+
+/// FR-20 B, exact (#2763) — book one endpoint's relayed bytes per network,
+/// once across pods: each counter advances the shared baseline, and only
+/// what it advanced by is booked, to the network's tenant.
+async fn book_network_bytes(
+    stats: &StatsDao,
+    pop: &PopNetworkBytes,
+    region: &str,
+    url: &str,
+    body: &serde_json::Value,
+) {
+    let Some((boot, counters)) = network_counters(body) else {
+        // A derp-relay from before #2763: its bytes go unbooked until it is
+        // updated. Said once per endpoint, so the gap is not silent.
+        if body["per_network"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+            && pop
+                .warned
+                .lock()
+                .is_ok_and(|mut w| w.insert(url.to_string()))
+        {
+            warn!(%region, %url, "fr-20: PoP reports bytes without a boot; not booked until it is updated (#2763)");
+        }
+        return;
+    };
+    for (network, cumulative) in counters {
+        let key = pop.key(region, url, network);
+        let delta = match pop
+            .redis
+            .advance_baseline(&key, boot, cumulative, NETWORK_BASELINE_TTL_SECS)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                debug!(%region, %e, "fr-20: baseline unavailable; not booked (under-reports)");
+                continue;
+            }
+        };
+        if delta == 0 {
+            continue;
+        }
+        let Ok(nid) = bson::oid::ObjectId::parse_str(network) else {
+            continue;
+        };
+        match pop.networks.base.find_by_id(nid).await {
+            Ok(n) => {
+                if let Err(e) = stats
+                    .add_usage(
+                        n.tenant_id,
+                        roomler_ai_services::dao::stats::Meter::DerpBytes,
+                        unix_now(),
+                        delta as i64,
+                    )
+                    .await
+                {
+                    debug!(%region, %e, "fr-20: PoP usage bucket write failed");
+                }
+            }
+            // Unresolvable ⇒ logged and dropped. An unattributed byte must
+            // never become a wrongly attributed one.
+            Err(_) => debug!(
+                %region, %network,
+                "fr-20: PoP bytes for an unknown network — unattributed"
+            ),
+        }
+    }
+}
+
 /// Spawn the poller. No-op (never spawns) when regions are disabled or none
 /// exposes a `/stats` endpoint, or when `relay.stats_poll_secs` is 0.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_poller(
     turn_map: Arc<TurnMap>,
     load: RelayLoadMap,
     settings: &roomler_ai_config::RelaySettings,
     stats: Option<Arc<StatsDao>>,
-    // FR-20 B — resolves an overlay network id to its tenant so PoP-relayed
-    // bytes can be attributed. `None` ⇒ metering off; the load poller itself
-    // is unaffected.
-    networks: Option<Arc<roomler_ai_services::dao::overlay_network::OverlayNetworkDao>>,
+    // FR-20 B — books PoP-relayed bytes to the network's tenant, once across
+    // pods (#2763). `None` ⇒ not booked: metering is off, or there is no
+    // Redis to share the baselines, which would otherwise book them once per
+    // pod. The load poller itself is unaffected.
+    pop_bytes: Option<PopNetworkBytes>,
+    // FR-115 P4a-2 — `None` ⇒ no push, and so no PoP throttles (fail open).
+    allowance_push: Option<AllowancePush>,
+    // FR-115 P4b-2 — `None` ⇒ the PoPs' TURN bytes are not attributed.
+    turn_pull: Option<TurnUsagePull>,
+    // FR-155 P1e — `None` ⇒ the token rotation is off: no relay is told a
+    // floor, and none holds a live set.
+    relay_floors: Option<Arc<crate::relay_floors::RelayFloors>>,
 ) {
     let poll_secs = settings.stats_poll_secs;
     let busy_load = settings.busy_load;
@@ -209,10 +614,16 @@ pub fn spawn_poller(
         // across samples.
         let mut prev_tx: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut prev_rx: HashMap<String, (u64, Instant)> = HashMap::new();
-        // FR-20 B — (region, network) → the last CUMULATIVE byte total seen.
-        // The PoP counters never reset except on restart, so what we bill is
-        // the diff between successive samples.
-        let mut prev_net: HashMap<(String, String), u64> = HashMap::new();
+        // FR-115 P4a-2 — the endpoints whose last answered `GET` reported an
+        // `allowance`: the only ones the set is pushed to.
+        let mut takers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // FR-115 P4b-2 — the endpoints whose last answered `GET` reported
+        // `turn_usage`, and the cursor (boot, last seq) this pod holds for each.
+        let mut turn_keepers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut turn_cursors: HashMap<String, (String, u64)> = HashMap::new();
+        // FR-155 P1e — the endpoints whose last answered `GET` reported
+        // `floors`: the only ones the floors are pushed to.
+        let mut floor_takers: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -244,6 +655,27 @@ pub fn spawn_poller(
                             continue;
                         }
                     };
+                    // Only an answered GET changes what an endpoint is; one
+                    // that did not answer keeps its last known state.
+                    if takes_allowance_push(&body) {
+                        takers.insert(url.clone());
+                    } else {
+                        takers.remove(url);
+                    }
+                    if keeps_turn_usage(&body) {
+                        turn_keepers.insert(url.clone());
+                    } else {
+                        turn_keepers.remove(url);
+                    }
+                    if crate::relay_floors::takes_floor_push(&body) {
+                        floor_takers.insert(url.clone());
+                    } else {
+                        floor_takers.remove(url);
+                    }
+                    // FR-20 B, booked per endpoint and once across pods (#2763).
+                    if let (Some(st), Some(pop)) = (&stats, &pop_bytes) {
+                        book_network_bytes(st, pop, region, url, &body).await;
+                    }
                     agg.add(
                         &body,
                         started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
@@ -307,52 +739,49 @@ pub fn spawn_poller(
                     if let Err(e) = st.upsert_relay_sample(&sample).await {
                         debug!(%region, %e, "relay load: sample persist failed");
                     }
-
-                    // FR-20 B — attribute this PoP's relayed bytes.
-                    //
-                    // ⚠ The PoP counters are CUMULATIVE, so what we bill is the
-                    // DIFF against the previous sample. A PoP restart resets
-                    // them, making the diff negative — that interval is dropped
-                    // and the new total becomes the baseline, so the bucket
-                    // UNDER-reports rather than going negative or inventing a
-                    // carry-over. Same trade the `net_*_bytes` rate above makes.
-                    if let Some(nets) = &networks {
-                        for (network, cumulative) in &agg.per_network {
-                            let key = (region.clone(), network.clone());
-                            let prev = prev_net.insert(key, *cumulative);
-                            let Some(delta) = prev.and_then(|p| cumulative.checked_sub(p)) else {
-                                // First sample for this pair, or a restart.
-                                continue;
-                            };
-                            if delta == 0 {
-                                continue;
-                            }
-                            let Ok(nid) = bson::oid::ObjectId::parse_str(network) else {
-                                continue;
-                            };
-                            match nets.base.find_by_id(nid).await {
-                                Ok(n) => {
-                                    if let Err(e) = st
-                                        .add_usage(
-                                            n.tenant_id,
-                                            roomler_ai_services::dao::stats::Meter::DerpBytes,
-                                            unix_now(),
-                                            delta as i64,
-                                        )
-                                        .await
-                                    {
-                                        debug!(%region, %e, "fr-20: PoP usage bucket write failed");
-                                    }
-                                }
-                                // Unresolvable ⇒ logged and dropped. An
-                                // unattributed byte must never become a
-                                // wrongly-attributed one.
-                                Err(_) => debug!(
-                                    %region, %network,
-                                    "fr-20: PoP bytes for an unknown network — unattributed"
-                                ),
-                            }
+                }
+            }
+            // FR-115 P4a-2 — a PoP keeps the set three polls after it arrives.
+            // After the GETs, so even the first poll pushes only to the
+            // endpoints that take it.
+            if let Some(push) = &allowance_push {
+                let to = endpoints_in(&targets, &takers);
+                if !to.is_empty() {
+                    push.push(&client, &to, poll_secs.saturating_mul(3)).await;
+                }
+            }
+            // FR-155 P1e — every live generation floor, every poll, also when
+            // there is none: a relay counts the set live three polls,
+            // and a relay a commit's push did not reach has the floor now.
+            if let Some(floors) = &relay_floors {
+                floors.set_takers(
+                    endpoints_in(&targets, &floor_takers)
+                        .into_iter()
+                        .flat_map(|(_, urls)| urls)
+                        .map(|url| crate::relay_floors::floors_url(&url))
+                        .collect(),
+                );
+                floors.push().await;
+            }
+            // FR-115 P4b-2 — pull every PoP that keeps coturn's totals, all at
+            // once, so one dead PoP does not stretch the tick.
+            if let Some(pull) = &turn_pull {
+                let pulls = endpoints_in(&targets, &turn_keepers)
+                    .into_iter()
+                    .flat_map(|(region, urls)| {
+                        urls.into_iter().map(move |url| (region.clone(), url))
+                    })
+                    .map(|(region, url)| {
+                        let mut cursor = turn_cursors.get(&url).cloned();
+                        let client = &client;
+                        async move {
+                            pull.pull(client, &region, &url, &mut cursor).await;
+                            (url, cursor)
                         }
+                    });
+                for (url, cursor) in futures::future::join_all(pulls).await {
+                    if let Some(c) = cursor {
+                        turn_cursors.insert(url, c);
                     }
                 }
             }
@@ -475,6 +904,84 @@ mod tests {
     }
 
     #[test]
+    fn only_a_body_reporting_its_allowance_takes_the_push() {
+        // A derp-relay since P4a-2: it reports the set it holds.
+        assert!(takes_allowance_push(&serde_json::json!({
+            "region": "us-east",
+            "allowance": { "networks": 0, "age_s": null, "shaped_total": 0 }
+        })));
+        // A central worker's host exporter, and a PoP from before P4a-2: no
+        // `allowance` at all. Both answered every push 405.
+        assert!(!takes_allowance_push(
+            &serde_json::json!({ "cpus": 2, "load1": 0.1 })
+        ));
+        // Present but not an object is not a derp-relay's report either.
+        assert!(!takes_allowance_push(
+            &serde_json::json!({ "allowance": null })
+        ));
+        assert!(!takes_allowance_push(
+            &serde_json::json!({ "allowance": 3 })
+        ));
+    }
+
+    /// FR-115 P4b-2 — only a derp-relay that keeps coturn's totals is
+    /// pulled: one whose `/stats` carries a `turn_usage` object. A PoP whose
+    /// coturn publishes nowhere reports `null`; an older one, nothing.
+    #[test]
+    fn only_a_body_reporting_turn_usage_is_pulled() {
+        assert!(keeps_turn_usage(&serde_json::json!({
+            "turn_usage": { "boot": "18f2-1a", "kept": 0, "last_seq": 0 }
+        })));
+        assert!(!keeps_turn_usage(
+            &serde_json::json!({ "turn_usage": null })
+        ));
+        assert!(!keeps_turn_usage(&serde_json::json!({ "cpus": 2 })));
+    }
+
+    /// The pull goes under the `/stats` prefix the PoPs' nginx proxies, with
+    /// the cursor once this pod holds one.
+    #[test]
+    fn the_pull_is_under_stats_with_the_cursor() {
+        assert_eq!(
+            turn_usage_url("https://derp-us-east.roomler.ai/stats", None),
+            "https://derp-us-east.roomler.ai/stats/turn-usage"
+        );
+        assert_eq!(
+            turn_usage_url(
+                "https://derp-us-east.roomler.ai/stats/",
+                Some(&("18f2-1a".to_string(), 42))
+            ),
+            "https://derp-us-east.roomler.ai/stats/turn-usage?boot=18f2-1a&after=42"
+        );
+    }
+
+    #[test]
+    fn push_targets_keep_only_the_endpoints_that_take_it() {
+        let targets = vec![
+            (
+                "eu-central".to_string(),
+                vec!["http://w1/stats".to_string(), "http://w2/stats".to_string()],
+            ),
+            (
+                "us-east".to_string(),
+                vec!["https://derp-us-east/stats".to_string()],
+            ),
+        ];
+        let takers: std::collections::HashSet<String> =
+            std::iter::once("https://derp-us-east/stats".to_string()).collect();
+        assert_eq!(
+            endpoints_in(&targets, &takers),
+            vec![(
+                "us-east".to_string(),
+                vec!["https://derp-us-east/stats".to_string()]
+            )],
+            "a region left with no taker is dropped, not pushed to"
+        );
+        // Before any GET has answered, nobody is pushed to.
+        assert!(endpoints_in(&targets, &Default::default()).is_empty());
+    }
+
+    #[test]
     fn rate_mbps_handles_first_sample_and_counter_reset() {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(10);
@@ -490,32 +997,37 @@ mod tests {
 
 #[cfg(test)]
 mod fr20_tests {
-    /// The PoP counters are cumulative, so what gets billed is the DIFF. This
-    /// pins the three cases, because two of them are ways to bill wrongly.
-    ///
-    /// `checked_sub` is the whole mechanism: it yields `None` on a counter
-    /// reset, which the poller treats as "re-baseline, bill nothing", so the
-    /// interval under-reports instead of going negative or inventing a
-    /// carry-over. An invented byte on a cost ledger is worse than a missing
-    /// one — the missing one is recoverable, the invented one is a refund.
+    use super::network_counters;
+
+    /// The PoP counters are cumulative, so what gets billed is the DIFF, and
+    /// since #2763 the diff is against a baseline both pods share
+    /// (`RedisPubSub::advance_baseline`, pinned by `usage_ledger_tests`
+    /// against a real Redis). A counter is read only with the process it
+    /// belongs to: without `boot`, a restart could not be told from another
+    /// pod's stale sample, so it is not booked at all.
     #[test]
-    fn cumulative_counters_are_billed_as_diffs() {
-        // Normal: bill the increment, not the total.
-        assert_eq!(5_000u64.checked_sub(3_000), Some(2_000));
-        // Idle interval: nothing to bill.
-        assert_eq!(3_000u64.checked_sub(3_000), Some(0));
-        // PoP restart (counter reset): no diff exists, so bill NOTHING and
-        // let the new total become the baseline.
-        assert_eq!(100u64.checked_sub(3_000), None);
+    fn counters_are_read_only_with_their_process() {
+        let both = serde_json::json!({
+            "boot": "18e11ef727b2f264-1",
+            "per_network": { "6a54bf440b4fd609a7356f97": 5_000, "bad": "x" }
+        });
+        let (boot, counters) = network_counters(&both).unwrap();
+        assert_eq!(boot, "18e11ef727b2f264-1");
+        assert_eq!(counters, vec![("6a54bf440b4fd609a7356f97", 5_000)]);
+
+        let no_boot = serde_json::json!({ "per_network": { "n": 5_000 } });
+        assert!(network_counters(&no_boot).is_none(), "no boot, not booked");
+        let empty_boot = serde_json::json!({ "boot": "", "per_network": { "n": 1 } });
+        assert!(network_counters(&empty_boot).is_none());
     }
 
     /// A region with no `per_network` in its payload is a PoP that predates
     /// the field: "not monitored", which must not be confused with "relayed
-    /// zero bytes". An empty map produces no buckets at all; a zero would
-    /// produce a row asserting the tenant used nothing.
+    /// zero bytes". It produces no buckets at all; a zero would produce a row
+    /// asserting the tenant used nothing.
     #[test]
     fn a_missing_per_network_object_yields_no_buckets() {
-        let body = serde_json::json!({ "region": "eu", "net_rx_bytes": 1 });
-        assert!(body["per_network"].as_object().is_none());
+        let body = serde_json::json!({ "region": "eu", "boot": "b", "net_rx_bytes": 1 });
+        assert!(network_counters(&body).is_none());
     }
 }

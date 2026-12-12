@@ -22,6 +22,19 @@
  * 4. FR-88 (#1790): the `subscribe` goal after the newsletter's 202, and the
  *    campaign as the form's `source` when `attribution.js` found one on the
  *    URL (it sets `data-source`; without it the source stays `home`).
+ * 5. FR-129 B1-s: the install switches from `/api/setup/features`. The page
+ *    is written at build time with Roomler Setup on the Windows card only
+ *    (FR-97 D5) and the Linux and macOS buttons HIDDEN; the server says, per
+ *    OS since B1-s2, whether the released wizard installs the daemon there
+ *    (`wizard_linux_daemon`, `wizard_macos_daemon`, or an older server's
+ *    `wizard_unix_daemon` for both) and whether the download signs the person
+ *    in from the browser — `pairing` (the server answers `/api/pair/*`) AND
+ *    `wizard_pairing` (the released wizard uses it), both, or the section's
+ *    lead keeps naming the token. Fail CLOSED, the
+ *    opposite of the newsletter: anything but a JSON `true` — an older
+ *    server's 404, a server without the fleet module, a proxy's error page —
+ *    leaves the page as built. A button the wizard cannot honour is the
+ *    mistake.
  *
  * With JavaScript off the page is complete; only the form is replaced by a
  * pointer to sign-up.
@@ -124,9 +137,32 @@
           if (!p || typeof p.id !== 'string' || typeof p.price_cents !== 'number') return
           var card = box.querySelector('[data-plan="' + p.id.replace(/[^a-z0-9_-]/gi, '') + '"]')
           if (!card) return
+          // FR-115 — the label `priceLabel` (home-layout.ts) renders: per
+          // user per month, the euro figure only once EUR is on sale; and the
+          // yearly line when the server sells annual.
           var dollars = p.price_cents / 100
-          card.querySelector('[data-price]').textContent = '$' + (dollars % 1 === 0 ? dollars : dollars.toFixed(2))
-          card.querySelector('[data-unit]').textContent = p.price_cents > 0 ? '/user/mo' : 'forever'
+          var n = dollars % 1 === 0 ? String(dollars) : dollars.toFixed(2)
+          var prices = Array.isArray(p.prices) ? p.prices : []
+          var eur = prices.some(function (x) { return x && x.currency === 'eur' })
+          card.querySelector('[data-price]').textContent = '$' + n
+          card.querySelector('[data-unit]').textContent =
+            p.price_cents > 0 ? (eur ? '/ €' + n + ' per user / month' : 'per user / month') : 'forever'
+          var annualEl = card.querySelector('[data-annual]')
+          if (annualEl) {
+            // `annualLine` (landing.ts): a free plan never says "or $0 per user per year".
+            var yUsd = p.price_cents > 0 && prices.filter(function (x) { return x && x.interval === 'year' && x.currency === 'usd' })[0]
+            var yEur = prices.filter(function (x) { return x && x.interval === 'year' && x.currency === 'eur' })[0]
+            if (yUsd && typeof yUsd.unit_amount === 'number') {
+              annualEl.textContent =
+                'or $' + yUsd.unit_amount / 100 +
+                (yEur && typeof yEur.unit_amount === 'number' ? ' / €' + yEur.unit_amount / 100 : '') +
+                ' per user per year (two months free)'
+              annualEl.hidden = false
+            } else {
+              annualEl.textContent = ''
+              annualEl.hidden = true
+            }
+          }
           var list = card.querySelector('[data-features]')
           var first = list && list.querySelector('li')
           if (!Array.isArray(p.features) || !first) return
@@ -147,8 +183,48 @@
       })
   }
 
+  // FR-129 B1-s — see 5. above. The markup carries everything: the hidden
+  // button with its URL and its OS (`[data-wizard-unix="linux"]`), the
+  // label's wording with a wizard (`[data-terminal-label]`'s
+  // `data-with-wizard`), and the pairing lead (`[data-download-lead]`'s
+  // `data-pairing-lead`), all from `enrollCommands.ts` and `landing.ts` at
+  // build time, so this reads only booleans and never composes copy or a URL.
+  function initSetupFeatures() {
+    var buttons = document.querySelectorAll('[data-wizard-unix]')
+    var lead = document.querySelector('[data-download-lead]')
+    if (!buttons.length && !lead) return
+    fetch('/api/setup/features', { credentials: 'omit' })
+      .then(function (r) {
+        return r.ok ? r.json() : null
+      })
+      .then(function (f) {
+        if (!f || typeof f !== 'object') return
+        // B1-s2 — each button follows its own OS's switch, or
+        // `wizard_unix_daemon`: an older server sends that one key for both
+        // OSes, and a split server sends it as `linux && macos`.
+        var on = {
+          linux: f.wizard_linux_daemon === true || f.wizard_unix_daemon === true,
+          macos: f.wizard_macos_daemon === true || f.wizard_unix_daemon === true,
+        }
+        Array.prototype.forEach.call(buttons, function (p) {
+          var os = p.getAttribute('data-wizard-unix')
+          if (!(os === 'linux' || os === 'macos') || !on[os]) return
+          p.hidden = false
+          var label = p.parentNode && p.parentNode.querySelector('[data-terminal-label]')
+          var wording = label && label.getAttribute('data-with-wizard')
+          if (wording) label.textContent = wording
+        })
+        var pairingLead = lead && lead.getAttribute('data-pairing-lead')
+        if (f.pairing === true && f.wizard_pairing === true && pairingLead) lead.textContent = pairingLead
+      })
+      .catch(function () {
+        /* as built: the wizard on Windows only, the token lead */
+      })
+  }
+
   ready(function () {
     initNewsletter()
     initPrices()
+    initSetupFeatures()
   })
 })()

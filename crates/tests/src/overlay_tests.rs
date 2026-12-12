@@ -17,6 +17,7 @@ use bson::{doc, oid::ObjectId};
 use roomler_ai_db::indexes::apply_index_sets;
 use roomler_ai_remote_control::models::{NodeRef, OverlayNetwork, OverlayNode};
 use roomler_ai_services::dao::base::DaoError;
+use roomler_ai_services::dao::overlay_block::{NextSlot, SlotClaim};
 use roomler_ai_services::dao::overlay_network::OverlayNetworkDao;
 use roomler_ai_services::dao::overlay_node::{NewOverlayNode, OverlayNodeDao};
 use serde_json::Value;
@@ -107,6 +108,8 @@ impl Ipam {
                 supports_overlay_echo: false,
                 supports_org_relay: false,
                 advertised_routes: vec![],
+                route_offer_withheld: None,
+                exit_serves_v6: None,
             })
             .await
     }
@@ -827,6 +830,8 @@ async fn agent_delete_releases_the_overlay_node() {
             supports_overlay_echo: false,
             supports_org_relay: false,
             advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();
@@ -914,6 +919,8 @@ async fn a_re_enrolled_removed_machine_gets_a_fresh_overlay_node() {
             supports_overlay_echo: false,
             supports_org_relay: false,
             advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();
@@ -1034,6 +1041,8 @@ async fn tunnel_client_delete_releases_the_overlay_node() {
             supports_overlay_echo: false,
             supports_org_relay: false,
             advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();
@@ -1374,6 +1383,8 @@ async fn agent_delete_does_not_release_a_tunnel_clients_node() {
             supports_overlay_echo: false,
             supports_org_relay: false,
             advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();
@@ -1396,6 +1407,800 @@ async fn agent_delete_does_not_release_a_tunnel_clients_node() {
         "the tunnel client keeps its overlay node"
     );
     assert!(ipam.network().await.free_hosts.is_empty());
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// #4674 — a device's removal and its overlay join agree in any order
+// ────────────────────────────────────────────────────────────────────────────
+
+/// #4674 — the three parts. `rehydrate` updates a node only while that node
+/// is live. A join checks its owner's row and its org again after it writes
+/// its node (`settle_join_against_owner`), and releases the node if the owner
+/// is removed or gone or the org is archived. A removal releases the
+/// machine's node a second time after the row (`agent_row_removed`), through
+/// the one release.
+mod a_removal_and_a_join_agree {
+    use std::sync::{Arc, Mutex};
+
+    use roomler_ai_mod_network::overlay::{
+        JoinSettlement, NodeIdentity, settle_join_against_owner,
+    };
+    use roomler_ai_remote_control::models::{AgentStatus, RetiredKey, RetiredKeyReason};
+    use roomler_ai_services::dao::agent::AgentDao;
+    use roomler_ai_services::dao::tenant::TenantDao;
+    use roomler_ai_services::dao::tunnel_client::TunnelClientDao;
+    use roomler_core::hooks::{FleetLifecycle, Hooks, ReleasedLease};
+
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+
+    /// The node `handle_overlay_join` writes for `node_ref` on `machine_id`.
+    fn joined_node(
+        ipam: &Ipam,
+        node_ref: NodeRef,
+        machine_id: &str,
+        name: &str,
+        overlay_ip: &str,
+    ) -> NewOverlayNode {
+        NewOverlayNode {
+            tenant_id: ipam.tenant_id,
+            node_ref,
+            network_id: ipam.network_id,
+            machine_id: machine_id.to_string(),
+            name: name.to_string(),
+            overlay_ip: overlay_ip.to_string(),
+            wg_public_key: format!("pk-{name}"),
+            key_epoch: 0,
+            endpoints: vec![],
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: false,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
+        }
+    }
+
+    /// Enroll an agent through the routes and return its id.
+    async fn enroll_device(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -> ObjectId {
+        tid(&enroll_agent(
+            app,
+            &seeded.tenant_id,
+            &seeded.admin.access_token,
+            machine_id,
+        )
+        .await)
+    }
+
+    /// Enroll a tunnel client through the routes and return its id.
+    async fn enroll_tunnel_client(
+        app: &TestApp,
+        seeded: &SeededTenant,
+        machine_id: &str,
+    ) -> ObjectId {
+        let et: Value = app
+            .auth_post(
+                &format!(
+                    "/api/tenant/{}/tunnel-client/enroll-token",
+                    seeded.tenant_id
+                ),
+                &seeded.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let enrolled: Value = app
+            .client
+            .post(app.url("/api/tunnel-client/enroll"))
+            .json(&serde_json::json!({
+                "enrollment_token": et["enrollment_token"].as_str().unwrap(),
+                "machine_id": machine_id,
+                "machine_name": "Laptop",
+                "os": "linux",
+                "client_version": "0.3.0",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tid(enrolled["tunnel_client_id"].as_str().unwrap())
+    }
+
+    // ── `rehydrate` ─────────────────────────────────────────────────────────
+
+    /// `rehydrate` as a join calls it for `node`, under `key`, retiring
+    /// `retire` when given.
+    async fn rehydrate_under(
+        ipam: &Ipam,
+        node: &OverlayNode,
+        key: &str,
+        retire: Option<&RetiredKey>,
+    ) -> Result<Option<OverlayNode>, DaoError> {
+        ipam.nodes
+            .rehydrate(
+                node.id.unwrap(),
+                &node.node_ref,
+                &node.name,
+                key,
+                node.key_epoch + 1,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+                retire,
+            )
+            .await
+    }
+
+    /// The ledger entry a join that moves `node` off its key writes.
+    fn retired(node: &OverlayNode) -> RetiredKey {
+        RetiredKey {
+            public_key: node.wg_public_key.clone(),
+            key_epoch: node.key_epoch,
+            retired_at: bson::DateTime::now(),
+            reason: RetiredKeyReason::Rejoin,
+        }
+    }
+
+    /// `rehydrate` updates a node only while that node is live. A live node
+    /// takes the join's key, its old key goes to the ledger, and the row is
+    /// answered. A released node is answered `None` by both writes, the plain
+    /// refresh and the one that also retires the old key, and keeps what its
+    /// release wrote: the tombstone, the status, the key, the ledger and the
+    /// time of its last write.
+    #[tokio::test]
+    async fn rehydrate_updates_a_node_only_while_it_is_live() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree1").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+
+        let live = ipam
+            .create_node("mach-live", "live", "100.64.0.1")
+            .await
+            .unwrap();
+        let refreshed = rehydrate_under(&ipam, &live, "pk-new", Some(&retired(&live)))
+            .await
+            .unwrap()
+            .expect("a live node is updated and answered");
+        assert_eq!(refreshed.wg_public_key, "pk-new");
+        assert_eq!(
+            refreshed.retired_keys.len(),
+            1,
+            "the old key is in the ledger"
+        );
+        assert_eq!(refreshed.status, AgentStatus::Online);
+        assert!(refreshed.deleted_at.is_none());
+
+        let node = ipam
+            .create_node("mach-released", "released", "100.64.0.2")
+            .await
+            .unwrap();
+        let id = node.id.unwrap();
+        assert!(ipam.nodes.release(id).await.unwrap().is_some());
+        let tombstone = ipam.nodes.base.find_by_id(id).await.unwrap();
+        for retire in [None, Some(retired(&node))] {
+            let answer = rehydrate_under(&ipam, &node, "pk-other", retire.as_ref())
+                .await
+                .unwrap();
+            assert!(
+                answer.is_none(),
+                "a released node is not updated (with a key to retire: {})",
+                retire.is_some()
+            );
+        }
+        let after = ipam.nodes.base.find_by_id(id).await.unwrap();
+        assert_eq!(
+            after.deleted_at, tombstone.deleted_at,
+            "the tombstone stays"
+        );
+        assert_eq!(
+            after.status,
+            AgentStatus::Unenrolled,
+            "the status its release wrote"
+        );
+        assert_eq!(after.wg_public_key, node.wg_public_key, "its key stays");
+        assert!(after.retired_keys.is_empty(), "its ledger stays empty");
+        assert_eq!(
+            after.updated_at, tombstone.updated_at,
+            "nothing was written"
+        );
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, "mach-released")
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine has no live node"
+        );
+    }
+
+    // ── The join's check of its owner after its write ───────────────────────
+
+    /// A node the check released: tombstoned as a release writes it, the
+    /// machine has no live node, and `host` is back in the pool.
+    async fn assert_released(ipam: &Ipam, node: &OverlayNode, host: u32) {
+        let after = ipam.nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+        assert!(
+            after.deleted_at.is_some(),
+            "the node the join wrote is released"
+        );
+        assert_eq!(after.status, AgentStatus::Unenrolled);
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, &node.machine_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine has no live node"
+        );
+        assert_eq!(
+            ipam.network().await.free_hosts,
+            vec![host],
+            "its host is back in the pool"
+        );
+    }
+
+    /// The control: the check admits a live owner in a live org, an agent and
+    /// a tunnel client alike. Both nodes stay live, and nothing goes back to
+    /// the pool.
+    #[tokio::test]
+    async fn the_check_after_a_join_admits_a_live_owner_in_a_live_org() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree2").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-agent").await;
+        let client_id = enroll_tunnel_client(&app, &seeded, "mach-client").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        assert_eq!(ipam.alloc().await.unwrap(), 2);
+        let agents_node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-agent",
+                "agent",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        let clients_node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::TunnelClient {
+                    tunnel_client_id: client_id,
+                },
+                "mach-client",
+                "client",
+                "100.64.0.2",
+            ))
+            .await
+            .unwrap();
+
+        let network = app.state.network();
+        assert_eq!(
+            settle_join_against_owner(network, NodeIdentity::Agent(agent_id), &agents_node).await,
+            JoinSettlement::Admitted
+        );
+        assert_eq!(
+            settle_join_against_owner(
+                network,
+                NodeIdentity::TunnelClient(client_id),
+                &clients_node
+            )
+            .await,
+            JoinSettlement::Admitted
+        );
+        assert_eq!(ipam.nodes_alive().await, 2, "both nodes stay live");
+        assert!(
+            ipam.network().await.free_hosts.is_empty(),
+            "nothing goes back to the pool"
+        );
+    }
+
+    /// The device's row is tombstoned when the check reads it: the check
+    /// releases the node the join wrote, through the one release, and answers
+    /// `Released`, on which the join returns.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_removed_device() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree3").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-removed").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-removed",
+                "removed",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            app.state
+                .fleet()
+                .agents
+                .soft_delete(ipam.tenant_id, agent_id)
+                .await
+                .unwrap()
+        );
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    /// A temporary device's row is hard-deleted at its removal. A join whose
+    /// owner row is gone when the check reads it is released the same way.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_device_whose_row_is_gone() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree4").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-gone").await;
+        let agents = &app.state.fleet().agents;
+        assert!(agents.set_ephemeral(agent_id, None).await.unwrap());
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-gone",
+                "gone",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            agents
+                .hard_delete_ephemeral(ipam.tenant_id, agent_id)
+                .await
+                .unwrap()
+        );
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    /// The org's archive flag is set when the check reads it: the check
+    /// releases the node, while the device's own row is live.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_in_an_archived_org() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree5").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-archived").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-archived",
+                "archived",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        TenantDao::new(&app.db)
+            .set_archived(ipam.tenant_id, true)
+            .await
+            .unwrap();
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+        let row = app
+            .state
+            .fleet()
+            .agents
+            .find_any_in_tenant(ipam.tenant_id, agent_id)
+            .await
+            .unwrap();
+        assert!(row.deleted_at.is_none(), "the org's flag decided it");
+    }
+
+    /// The tunnel client's row is tombstoned when the check reads it: the
+    /// check releases its node, as for a device.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_removed_tunnel_client() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree6").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let client_id = enroll_tunnel_client(&app, &seeded, "mach-client-removed").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::TunnelClient {
+                    tunnel_client_id: client_id,
+                },
+                "mach-client-removed",
+                "client-removed",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            TunnelClientDao::new(&app.db)
+                .soft_delete(ipam.tenant_id, client_id)
+                .await
+                .unwrap()
+        );
+
+        let settled = settle_join_against_owner(
+            app.state.network(),
+            NodeIdentity::TunnelClient(client_id),
+            &node,
+        )
+        .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    // ── The removal's release after its row ─────────────────────────────────
+
+    /// What the test holder does when a removal's holders run.
+    enum AtTheHolders {
+        /// Nothing.
+        Nothing,
+        /// Writes this node of the device's machine.
+        Writes(Box<NewOverlayNode>),
+        /// Fails.
+        Fails,
+    }
+
+    /// The device's row when the holders are told it is gone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RowWhenTold {
+        Tombstoned,
+        Gone,
+        Live,
+    }
+
+    /// What the test holder saw.
+    #[derive(Default)]
+    struct Saw {
+        /// The device's first node when the holders ran.
+        first_at_the_holders: Option<OverlayNode>,
+        /// The node it wrote when the holders ran.
+        written: Option<OverlayNode>,
+        /// The device's row when it was told the row is gone. `None`: never
+        /// told.
+        row_when_told: Option<RowWhenTold>,
+    }
+
+    /// A removal's holder, registered for the test under `saas`. `saas`
+    /// registers no hooks, so nothing is replaced, and it runs last in
+    /// `HOOK_ORDER`: its `agent_removed` runs after network's release and
+    /// before fleet's row, its `agent_row_removed` after network's.
+    struct TestHolder {
+        agents: AgentDao,
+        nodes: OverlayNodeDao,
+        first: ObjectId,
+        at_the_holders: Mutex<Option<AtTheHolders>>,
+        saw: Mutex<Saw>,
+    }
+
+    #[async_trait::async_trait]
+    impl FleetLifecycle for TestHolder {
+        async fn agent_removed(
+            &self,
+            _tenant_id: ObjectId,
+            _agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<Option<ReleasedLease>> {
+            let first = self.nodes.base.find_by_id(self.first).await?;
+            self.saw.lock().unwrap().first_at_the_holders = Some(first);
+            let step = self.at_the_holders.lock().unwrap().take();
+            match step {
+                Some(AtTheHolders::Writes(node)) => {
+                    let written = self.nodes.create(*node).await?;
+                    self.saw.lock().unwrap().written = Some(written);
+                }
+                Some(AtTheHolders::Fails) => anyhow::bail!("the test holder fails"),
+                Some(AtTheHolders::Nothing) | None => {}
+            }
+            Ok(None)
+        }
+
+        async fn agent_row_removed(
+            &self,
+            tenant_id: ObjectId,
+            agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<()> {
+            let row = match self.agents.find_any_in_tenant(tenant_id, agent_id).await {
+                Ok(agent) if agent.deleted_at.is_some() => RowWhenTold::Tombstoned,
+                Ok(_) => RowWhenTold::Live,
+                Err(DaoError::NotFound) => RowWhenTold::Gone,
+                Err(e) => return Err(e.into()),
+            };
+            self.saw.lock().unwrap().row_when_told = Some(row);
+            Ok(())
+        }
+    }
+
+    /// What a removal through the admin's route answered and what the test
+    /// holder saw.
+    struct Removal {
+        status: u16,
+        body: Value,
+        agent_id: ObjectId,
+        first: OverlayNode,
+        saw: Saw,
+    }
+
+    /// Remove, through the admin's route, a device on `machine` whose node
+    /// holds host 1, with the test holder doing `at_the_holders`. Host 2 is
+    /// issued too, for a node the holder writes.
+    async fn remove_with_a_test_holder(
+        app: &TestApp,
+        seeded: &SeededTenant,
+        ipam: &Ipam,
+        machine: &str,
+        temporary: bool,
+        at_the_holders: fn(&Ipam, ObjectId, &str) -> AtTheHolders,
+    ) -> Removal {
+        let agent_id = enroll_device(app, seeded, machine).await;
+        if temporary {
+            assert!(
+                app.state
+                    .fleet()
+                    .agents
+                    .set_ephemeral(agent_id, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        assert_eq!(ipam.alloc().await.unwrap(), 2);
+        let first = ipam
+            .nodes
+            .create(joined_node(
+                ipam,
+                NodeRef::Agent { agent_id },
+                machine,
+                "first",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        let holder = Arc::new(TestHolder {
+            agents: AgentDao::new(&app.db),
+            nodes: OverlayNodeDao::new(&app.db),
+            first: first.id.unwrap(),
+            at_the_holders: Mutex::new(Some(at_the_holders(ipam, agent_id, machine))),
+            saw: Mutex::default(),
+        });
+        app.state.core.hooks.register(
+            "saas",
+            Hooks {
+                fleet: Some(holder.clone() as Arc<dyn FleetLifecycle>),
+                ..Default::default()
+            },
+        );
+        let resp = app
+            .auth_delete(
+                &format!(
+                    "/api/tenant/{}/agent/{}",
+                    seeded.tenant_id,
+                    agent_id.to_hex()
+                ),
+                &seeded.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.json().await.unwrap_or(Value::Null);
+        let saw = std::mem::take(&mut *holder.saw.lock().unwrap());
+        Removal {
+            status,
+            body,
+            agent_id,
+            first,
+            saw,
+        }
+    }
+
+    /// The test holder writes the device's second node, on host 2.
+    fn writes_a_node(ipam: &Ipam, agent_id: ObjectId, machine: &str) -> AtTheHolders {
+        AtTheHolders::Writes(Box::new(joined_node(
+            ipam,
+            NodeRef::Agent { agent_id },
+            machine,
+            "second",
+            "100.64.0.2",
+        )))
+    }
+
+    /// The machine has no live node, and the pool holds `hosts`.
+    async fn assert_the_machine_holds_nothing(ipam: &Ipam, machine: &str, hosts: &[u32]) {
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, machine)
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine of a removed device has no live node"
+        );
+        let mut pool = ipam.network().await.free_hosts;
+        pool.sort_unstable();
+        assert_eq!(pool, hosts, "the released hosts are back in the pool");
+    }
+
+    /// A removal releases the machine's node a second time after the row,
+    /// through the one release. The node the test holder writes while the
+    /// holders run is released by that second release, and the route answers
+    /// the first release's lease.
+    #[tokio::test]
+    async fn a_removal_releases_the_machines_node_again_after_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree7").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-again", false, writes_a_node)
+                .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(removal.body["overlay_released"], true);
+        assert_eq!(
+            removal.body["overlay_ip"], "100.64.0.1",
+            "the answer is the first release's lease"
+        );
+        assert_eq!(
+            removal.saw.row_when_told,
+            Some(RowWhenTold::Tombstoned),
+            "the holders are told after the row"
+        );
+        let written = removal.saw.written.expect("the test holder wrote a node");
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(written.id.unwrap())
+            .await
+            .unwrap();
+        assert!(after.deleted_at.is_some(), "the second release released it");
+        assert_eq!(after.status, AgentStatus::Unenrolled);
+        assert_the_machine_holds_nothing(&ipam, "mach-again", &[1, 2]).await;
+    }
+
+    /// The same for a temporary device, whose row the removal hard-deletes.
+    #[tokio::test]
+    async fn a_temporary_device_removal_releases_the_machines_node_again_after_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree8").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-temporary", true, writes_a_node)
+                .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(
+            removal.body["overlay_ip"], "100.64.0.1",
+            "the answer is the first release's lease"
+        );
+        assert_eq!(
+            removal.saw.row_when_told,
+            Some(RowWhenTold::Gone),
+            "the holders are told after the row is deleted"
+        );
+        let written = removal.saw.written.expect("the test holder wrote a node");
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(written.id.unwrap())
+            .await
+            .unwrap();
+        assert!(after.deleted_at.is_some(), "the second release released it");
+        assert_the_machine_holds_nothing(&ipam, "mach-temporary", &[1, 2]).await;
+    }
+
+    /// The control: the test holder writes nothing, so the second release
+    /// finds no node and writes nothing. The first node is as its release
+    /// wrote it, its host is pooled once, and the route answers its lease.
+    #[tokio::test]
+    async fn a_removal_with_no_node_after_its_row_writes_nothing_more() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree9").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-control", false, |_, _, _| {
+                AtTheHolders::Nothing
+            })
+            .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(removal.body["overlay_ip"], "100.64.0.1");
+        assert_eq!(removal.saw.row_when_told, Some(RowWhenTold::Tombstoned));
+        let at_the_holders = removal
+            .saw
+            .first_at_the_holders
+            .expect("the test holder read the first node");
+        assert!(
+            at_the_holders.deleted_at.is_some(),
+            "network's release runs before the test holder"
+        );
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(removal.first.id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.deleted_at, at_the_holders.deleted_at);
+        assert_eq!(
+            after.updated_at, at_the_holders.updated_at,
+            "the second release wrote nothing"
+        );
+        assert_the_machine_holds_nothing(&ipam, "mach-control", &[1]).await;
+    }
+
+    /// A holder that fails stops the removal before its row: the route
+    /// answers an error, the device's row stays live, and no holder is told
+    /// that the row is gone.
+    #[tokio::test]
+    async fn a_failing_holder_stops_the_removal_before_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree10").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-fails", false, |_, _, _| {
+                AtTheHolders::Fails
+            })
+            .await;
+
+        assert!(
+            !(200..300).contains(&removal.status),
+            "the removal fails: {} {}",
+            removal.status,
+            removal.body
+        );
+        let row = app
+            .state
+            .fleet()
+            .agents
+            .find_any_in_tenant(ipam.tenant_id, removal.agent_id)
+            .await
+            .unwrap();
+        assert!(row.deleted_at.is_none(), "the device's row stays");
+        assert_eq!(
+            removal.saw.row_when_told, None,
+            "no holder is told that the row is gone"
+        );
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1698,6 +2503,8 @@ async fn renumber_refuses_a_fleet_below_the_version_floor() {
             supports_overlay_echo: false,
             supports_org_relay: false,
             advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
         })
         .await
         .unwrap();
@@ -2301,4 +3108,1218 @@ async fn turning_multi_block_off_after_a_grow_fails_the_boot_loudly() {
     apply_index_sets(&app.db, &app.state.modules.index_sets_for(true))
         .await
         .expect("multi-block schema still applies to a grown network");
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// FR-68 P1 tail — the allocator's two races, and renumber against a grown org
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A multi-block server (blocks on, `/22`, growth on) — the deployment shape
+/// every race below needs. Growth is a one-way door, so no shipped server
+/// runs like this yet; these tests are what licenses the first one to.
+async fn multi_block_app() -> TestApp {
+    TestApp::spawn_with_settings(|s| {
+        s.overlay.blocks_enabled = true;
+        s.overlay.block_prefix = 22;
+        s.overlay.multi_block_enabled = true;
+    })
+    .await
+}
+
+/// FR-68 AC3 — a cross-tenant carve racing a grow does not refuse the joiner.
+///
+/// The interleaving: tenant A's network is full and grows. The allocator
+/// READS the next free slot; before it WRITES, another tenant's carve — a
+/// first carve, a renumber, any allocation, since all compute off the same
+/// highest end — lands on that very slot, and the write collides on `slot`.
+///
+/// Before this test the collision arm re-read "any assigned block of A". A
+/// growing network holds block 0 by definition, so that re-read found block
+/// 0 and returned IT as the grow's result: the grow reported success with a
+/// block A already had, the caller re-read an unchanged address space, and
+/// the joiner was refused `AddressSpaceExhausted`. The retry loop the arm
+/// sits in never ran, because the arm returned first. The spec called this
+/// untestable for want of a hook; the allocator's two halves are the hook.
+#[tokio::test]
+async fn a_cross_tenant_carve_racing_a_grow_is_retried_above_the_winner() {
+    let app = multi_block_app().await;
+    let a = app.seed_tenant("ovrace-a").await;
+    let stranger = app.seed_tenant("ovrace-b").await;
+    let dao = OverlayNetworkDao::new(&app.db).with_block_prefix(Some(22));
+
+    // A is carved: block 0 at position 0.
+    let net_a = dao.get_or_create(tid(&a.tenant_id)).await.unwrap();
+    let nid_a = net_a.id.unwrap();
+    let block0 = dao
+        .blocks()
+        .find_assigned_for_network(nid_a)
+        .await
+        .unwrap()
+        .expect("A is carved");
+    assert_eq!(block0.seq, 0);
+
+    // The grow's READ: the slot A is about to claim for position 1.
+    let NextSlot::Free(slot) = dao.blocks().next_free_slot(22).await.unwrap() else {
+        panic!("a fresh registry is not exhausted");
+    };
+
+    // The race: the stranger's carve computes off the same highest end and
+    // wins that exact slot first.
+    let net_s = dao.get_or_create(tid(&stranger.tenant_id)).await.unwrap();
+    let theirs = dao
+        .blocks()
+        .find_assigned_for_network(net_s.id.unwrap())
+        .await
+        .unwrap()
+        .expect("the stranger is carved");
+    assert_eq!(
+        theirs.slot, slot,
+        "precondition: the stranger took the slot A's read chose"
+    );
+
+    // The grow's WRITE collides on `slot`. The only right answer is TAKEN —
+    // A holds nothing at position 1, so there is nothing to hand back.
+    match dao
+        .blocks()
+        .claim_slot(tid(&a.tenant_id), nid_a, 22, 1, slot)
+        .await
+        .unwrap()
+    {
+        SlotClaim::Taken => {}
+        SlotClaim::AlreadyHeld(b) => panic!(
+            "the lost race came back as {} (position {}) — the grow would report success \
+             with a block A already holds, and the joiner would be refused",
+            b.cidr, b.seq
+        ),
+        SlotClaim::Won(b) => panic!("the slot was not actually taken: {}", b.cidr),
+    }
+
+    // The whole allocator, run for the same grow, retries ABOVE the winner:
+    // a real second block at position 1, so the joiner gets an address.
+    let grown = dao
+        .blocks()
+        .allocate(tid(&a.tenant_id), nid_a, 22, 1)
+        .await
+        .expect("the grow retries past the lost race");
+    assert_eq!(grown.seq, 1);
+    assert!(
+        grown.slot > slot,
+        "the retry lands above the winner: {} > {slot}",
+        grown.slot
+    );
+    assert_ne!(grown.id, block0.id, "a NEW block, not block 0 handed back");
+    let list = dao
+        .blocks()
+        .find_assigned_for_network_ordered(nid_a)
+        .await
+        .unwrap();
+    assert_eq!(list.iter().map(|b| b.seq).collect::<Vec<_>>(), vec![0, 1]);
+    let mut slots = vec![block0.slot, theirs.slot, grown.slot];
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(
+        slots.len(),
+        3,
+        "three tenants' blocks, three disjoint slots"
+    );
+
+    // And the joiner's view: the grown space leases past the old ceiling.
+    let net_a = dao.base.find_by_id(nid_a).await.unwrap();
+    assert_eq!(dao.block_list(&net_a).await.cidrs().len(), 2);
+}
+
+/// FR-68 — two grows of the SAME network at the same position collapse to
+/// one block. Two joiners can trip a grow at once (each sees the space full,
+/// each computes `seq = assigned.len()`); the `(network_id, seq)` assigned-
+/// unique guard makes the second insert collide, and the allocator hands the
+/// loser the winner's row. Without the guard the loser inserted a twin — two
+/// assigned blocks at position 1 — and every ordinal above it was ambiguous.
+#[tokio::test]
+async fn a_second_grow_at_the_same_position_returns_the_first_block() {
+    let app = multi_block_app().await;
+    let seeded = app.seed_tenant("ovtwin").await;
+    let dao = OverlayNetworkDao::new(&app.db).with_block_prefix(Some(22));
+    let net = dao.get_or_create(tid(&seeded.tenant_id)).await.unwrap();
+    let nid = net.id.unwrap();
+    let t = tid(&seeded.tenant_id);
+
+    let first = dao.blocks().allocate(t, nid, 22, 1).await.unwrap();
+    let second = dao.blocks().allocate(t, nid, 22, 1).await.unwrap();
+    assert_eq!(
+        second.id, first.id,
+        "the loser gets the winner's row, not a twin at the same position"
+    );
+    let list = dao
+        .blocks()
+        .find_assigned_for_network_ordered(nid)
+        .await
+        .unwrap();
+    assert_eq!(
+        list.iter().map(|b| b.seq).collect::<Vec<_>>(),
+        vec![0, 1],
+        "exactly one block per position"
+    );
+}
+
+/// FR-68 AC4 — renumber against a GROWN network is refused before it touches
+/// anything, dry run included, and names the condition.
+///
+/// The route is single-block-shaped end to end: it reads ONE assigned block,
+/// quarantines it, allocates a replacement at position 0 and plans every
+/// node out of `network.cidr` — block 0 alone. Against a grown network that
+/// left a block it never looked at still assigned beside the new one — at
+/// position 0 if that one was retired, a tie `seq` exists to make impossible
+/// — and planned block-1 nodes as if they had no ordinal. Nothing of that
+/// may start.
+#[tokio::test]
+async fn renumber_refuses_a_grown_network_before_touching_it() {
+    let app = multi_block_app().await;
+    let seeded = app.seed_tenant("ovgrownrn").await;
+    let dao = OverlayNetworkDao::new(&app.db).with_block_prefix(Some(22));
+    let net = dao.get_or_create(tid(&seeded.tenant_id)).await.unwrap();
+    let nid = net.id.unwrap();
+
+    // Grow it: cursor to the ceiling, next lease appends block 1.
+    dao.base
+        .update_one(
+            doc! { "_id": nid },
+            doc! { "$set": { "next_host": 1023_i64 } },
+        )
+        .await
+        .unwrap();
+    let net = dao.base.find_by_id(nid).await.unwrap();
+    dao.allocate_host_or_grow(&net, 22)
+        .await
+        .expect("a full network grows");
+    let before = dao
+        .blocks()
+        .find_assigned_for_network_ordered(nid)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.iter().map(|b| b.seq).collect::<Vec<_>>(),
+        vec![0, 1],
+        "precondition: the network holds two assigned blocks"
+    );
+    let cidr_before = dao.base.find_by_id(nid).await.unwrap().cidr;
+
+    for dry_run in [true, false] {
+        let resp = app
+            .auth_post(
+                &format!("/api/tenant/{}/overlay-block/renumber", seeded.tenant_id),
+                &seeded.admin.access_token,
+            )
+            .json(&serde_json::json!({ "dry_run": dry_run }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400, "dry_run={dry_run}");
+        let body: Value = resp.json().await.unwrap();
+        let text = body.to_string();
+        assert!(
+            text.contains("grown to 2 blocks"),
+            "the refusal names the condition (dry_run={dry_run}): {text}"
+        );
+    }
+
+    // Untouched: the same two blocks, same positions, nothing retired, no
+    // third block, the network still on block 0's cidr.
+    let after = dao
+        .blocks()
+        .find_assigned_for_network_ordered(nid)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.iter().map(|b| (b.id, b.seq)).collect::<Vec<_>>(),
+        before.iter().map(|b| (b.id, b.seq)).collect::<Vec<_>>(),
+        "the assigned blocks are exactly as they were"
+    );
+    let trail = dao
+        .blocks()
+        .base
+        .collection()
+        .count_documents(doc! { "network_id": nid })
+        .await
+        .unwrap();
+    assert_eq!(trail, 2, "no block was quarantined and none allocated");
+    assert_eq!(dao.base.find_by_id(nid).await.unwrap().cidr, cidr_before);
+}
+
+/// FR-68 AC4, the structural half — flipping `multi_block` on REPLACES the
+/// plain `(network_id, seq)` read index with the assigned-unique position
+/// guard, on a database that booted single-block (which is every deployment
+/// today). Then two ASSIGNED blocks at one position of one network are
+/// unrepresentable, while a retired block at that position — the renumber
+/// trail — and the next position both still insert. And the second boot with
+/// the flag on is a no-op: the guard carries its own name, so the one-time
+/// drop of the legacy index does not find and drop the guard on every roll.
+#[tokio::test]
+async fn flipping_multi_block_on_installs_the_position_guard() {
+    let app = TestApp::spawn().await; // single-block boot: the plain index exists
+    let coll = app.db.collection::<bson::Document>("overlay_blocks");
+    let names = coll.list_index_names().await.unwrap();
+    assert!(
+        names.iter().any(|n| n == "network_id_1_seq_1"),
+        "precondition: a single-block boot creates the plain read index, got {names:?}"
+    );
+
+    // The door flip — what a boot with the flag on applies.
+    apply_index_sets(&app.db, &app.state.modules.index_sets_for(true))
+        .await
+        .expect("the flip boots on a single-block database");
+    let names = coll.list_index_names().await.unwrap();
+    assert!(
+        names.iter().any(|n| n == "network_id_1_seq_1_assigned"),
+        "the position guard is installed, got {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "network_id_1_seq_1" || n == "network_id_1"),
+        "both legacy indexes are gone, got {names:?}"
+    );
+
+    let nid = ObjectId::new();
+    let owner = ObjectId::new();
+    let now = bson::DateTime::now();
+    let row = |slot: i64, seq: i64, state: &str| {
+        doc! {
+            "slot": slot, "slots": 1_i64, "end_slot": slot + 1,
+            "cidr": format!("100.{}.{}.0/22", 64 + slot / 64, (slot % 64) * 4),
+            "seq": seq, "tenant_id": owner, "network_id": nid,
+            "state": state, "created_at": now, "updated_at": now,
+        }
+    };
+    coll.insert_one(row(3000, 1, "assigned"))
+        .await
+        .expect("the first block at position 1");
+    let twin = coll.insert_one(row(3001, 1, "assigned")).await;
+    let msg = twin
+        .expect_err("a second ASSIGNED block at position 1 is refused")
+        .to_string();
+    assert!(
+        msg.contains("E11000") || msg.to_lowercase().contains("duplicate"),
+        "refused by the unique index, not by something else: {msg}"
+    );
+    coll.insert_one(row(3002, 1, "quarantined"))
+        .await
+        .expect("a retired block at the same position is the renumber trail, not a twin");
+    coll.insert_one(row(3003, 2, "assigned"))
+        .await
+        .expect("the next position is free");
+
+    // The next boot: idempotent, and the guard survives it.
+    apply_index_sets(&app.db, &app.state.modules.index_sets_for(true))
+        .await
+        .expect("a second multi-block boot is a no-op");
+    let names = coll.list_index_names().await.unwrap();
+    assert!(names.iter().any(|n| n == "network_id_1_seq_1_assigned"));
+    let still_twin = coll.insert_one(row(3004, 1, "assigned")).await;
+    assert!(
+        still_twin.is_err(),
+        "the guard still holds after the second boot"
+    );
+}
+
+/// #3636 — the ids an overlay-ACL answer carries, and what saving one back
+/// stores: the overlay twin of `tunnel_tests::policy_ids_on_the_wire`.
+///
+/// Every answer that returns a rule (create, list, get, update) names a
+/// source's or a via node's id as the 24-hex string `docs/api.md` promises.
+/// The Overlay ACL tab names the node, user or role by it, and its editor sends
+/// it back on save; the answers carried bson's extended JSON `{"$oid": …}`
+/// before, so the tab fell back to a bare "Node", "User" or "Role". What a save
+/// stores and what the netmap compile reads are pinned here too: the fix is a
+/// projection at the route, and neither may move. The compile fails OPEN on a
+/// row it cannot read, so a stored shape that moved would switch an enforcing
+/// org's ACL off.
+mod overlay_policy_ids_on_the_wire {
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+    use crate::tunnel_policy_permission_tests::call;
+    use bson::{RawDocumentBuf, spec::ElementType};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// `(kind, id)` of one source or via entry as a request names it and an
+    /// answer must carry it back; `None` for a catch-all.
+    type Entry = (&'static str, Option<String>);
+
+    /// One org with one of every kind an overlay rule names by id: a node of
+    /// the org's overlay network, the org's owner and a role of the org.
+    struct EveryKind {
+        seeded: SeededTenant,
+        node: String,
+        user: String,
+        role: String,
+    }
+
+    impl EveryKind {
+        fn tenant(&self, tail: &str) -> String {
+            format!("/api/tenant/{}{tail}", self.seeded.tenant_id)
+        }
+
+        fn token(&self) -> &str {
+            &self.seeded.admin.access_token
+        }
+
+        fn tid(&self) -> ObjectId {
+            tid(&self.seeded.tenant_id)
+        }
+
+        /// The sources a rule names by id, in the order an admin listed them.
+        fn id_sources(&self) -> Vec<Entry> {
+            vec![
+                ("node_id", Some(self.node.clone())),
+                ("user_id", Some(self.user.clone())),
+                ("role_id", Some(self.role.clone())),
+            ]
+        }
+
+        fn id_via(&self) -> Vec<Entry> {
+            vec![("node_id", Some(self.node.clone()))]
+        }
+    }
+
+    async fn every_kind(app: &TestApp, tag: &str) -> EveryKind {
+        let seeded = app.seed_tenant(tag).await;
+        let (status, role) = call(
+            app,
+            "POST",
+            &format!("/api/tenant/{}/role", seeded.tenant_id),
+            &seeded.admin.access_token,
+            Some(json!({ "name": "mesh operators", "permissions": 0 })),
+        )
+        .await;
+        assert_eq!(status, 200, "the owner makes a role: {role}");
+        let role = role["id"].as_str().expect("role id").to_string();
+        let ipam = Ipam::new(app, tid(&seeded.tenant_id)).await;
+        let node = ipam
+            .create_node(&format!("mach-{tag}"), "acl-node", "100.64.0.1")
+            .await
+            .expect("a node of the org's network");
+        let node = node.id.expect("node _id").to_hex();
+        let user = seeded.admin.id.clone();
+        EveryKind {
+            seeded,
+            node,
+            user,
+            role,
+        }
+    }
+
+    fn hex_id(id: &str) -> Value {
+        json!(id)
+    }
+
+    /// The form every answer carried before #3636, which a request still takes.
+    fn extended_json_id(id: &str) -> Value {
+        json!({ "$oid": id })
+    }
+
+    /// `want` as a request body names it: `{kind, id}`, the id written by
+    /// `id_form`; a catch-all as a bare `{kind}`.
+    fn entries(want: &[Entry], id_form: fn(&str) -> Value) -> Value {
+        Value::Array(
+            want.iter()
+                .map(|(kind, id)| match id {
+                    Some(id) => json!({ "kind": kind, "id": id_form(id) }),
+                    None => json!({ "kind": kind }),
+                })
+                .collect(),
+        )
+    }
+
+    /// A rule that reaches nothing: TEST-NET-1, port 9. The overlay's PUT
+    /// replaces the whole rule, so every body carries every field.
+    fn rule_body(name: &str, sources: Value, via: Value) -> Value {
+        json!({
+            "name": name,
+            "enabled": true,
+            "sources": sources,
+            "via": via,
+            "destinations": [{
+                "cidr": "192.0.2.1/32",
+                "port_range": { "low": 9, "high": 9 },
+                "proto": "tcp"
+            }],
+        })
+    }
+
+    /// The two rules the cells start from: one that names a node, a user and
+    /// a role (and the node as its via), and one with the two catch-alls.
+    /// Their ids, in that order.
+    async fn create_both(app: &TestApp, k: &EveryKind) -> (String, String) {
+        let mut ids = Vec::new();
+        for body in [
+            rule_body(
+                "names every kind",
+                entries(&k.id_sources(), hex_id),
+                entries(&k.id_via(), hex_id),
+            ),
+            rule_body(
+                "catch-alls",
+                json!([{ "kind": "all_nodes" }]),
+                json!([{ "kind": "all_nodes" }]),
+            ),
+        ] {
+            let (status, created) = call(
+                app,
+                "POST",
+                &k.tenant("/overlay-acl"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 200, "create: {created}");
+            ids.push(created["id"].as_str().expect("rule id").to_string());
+        }
+        (ids[0].clone(), ids[1].clone())
+    }
+
+    fn is_hex24(s: &str) -> bool {
+        s.len() == 24 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// What is wrong with an answer's `sources` or `via` as the browser reads
+    /// them, against `want`: an id must be the 24-hex string sent, a
+    /// catch-all is the single key `kind`, and nothing is lost, added or
+    /// reordered.
+    fn wire_problems(what: &str, entries: &Value, want: &[Entry]) -> Vec<String> {
+        let Some(got) = entries.as_array() else {
+            return vec![format!("{what}: not an array: {entries}")];
+        };
+        let mut wrong = Vec::new();
+        if got.len() != want.len() {
+            wrong.push(format!(
+                "{what}: {} entries, want {}: {entries}",
+                got.len(),
+                want.len()
+            ));
+        }
+        for (i, (entry, (kind, id))) in got.iter().zip(want).enumerate() {
+            let at = format!("{what}[{i}] ({kind})");
+            if entry["kind"] != *kind {
+                wrong.push(format!("{at}: the kind is {}", entry["kind"]));
+            }
+            let keys = entry.as_object().map_or(0, |o| o.len());
+            match id {
+                None if keys != 1 => wrong.push(format!(
+                    "{at}: a catch-all is the single key `kind`: {entry}"
+                )),
+                None => {}
+                Some(id) => match entry["id"].as_str() {
+                    None => wrong.push(format!("{at}: the id is not a string: {entry}")),
+                    Some(s) if !is_hex24(s) => {
+                        wrong.push(format!("{at}: the id is not 24 lowercase hex: {s}"))
+                    }
+                    Some(s) if s != id => {
+                        wrong.push(format!("{at}: the id {s} is not the one sent, {id}"))
+                    }
+                    Some(_) if keys != 2 => {
+                        wrong.push(format!("{at}: `kind` and `id` only: {entry}"))
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+        wrong
+    }
+
+    /// Every problem with one rule answer: its sources, its via nodes, and
+    /// any `$oid` text anywhere in it.
+    fn answer_problems(
+        what: &str,
+        answer: &Value,
+        sources: &[Entry],
+        via: &[Entry],
+    ) -> Vec<String> {
+        let mut wrong = wire_problems(&format!("{what}: sources"), &answer["sources"], sources);
+        wrong.extend(wire_problems(&format!("{what}: via"), &answer["via"], via));
+        if answer.to_string().contains("$oid") {
+            wrong.push(format!("{what}: the answer carries `$oid`: {answer}"));
+        }
+        wrong
+    }
+
+    /// GET rule `pid` and PUT it back exactly as the answer carried it, as
+    /// the web app's editor does when it saves: name, enabled, sources, via
+    /// and destinations, since the overlay's PUT takes the whole rule.
+    async fn echo_rule(app: &TestApp, k: &EveryKind, pid: &str) {
+        let one = k.tenant(&format!("/overlay-acl/{pid}"));
+        let (status, got) = call(app, "GET", &one, k.token(), None).await;
+        assert_eq!(status, 200, "GET {pid}: {got}");
+        let echo = json!({
+            "name": got["name"].clone(),
+            "enabled": got["enabled"].clone(),
+            "sources": got["sources"].clone(),
+            "via": got["via"].clone(),
+            "destinations": got["destinations"].clone(),
+        });
+        let (status, saved) = call(app, "PUT", &one, k.token(), Some(echo)).await;
+        assert_eq!(status, 200, "the echo of {pid} is accepted: {saved}");
+    }
+
+    /// Rule `pid` as Mongo holds it, raw.
+    async fn stored_rule(app: &TestApp, pid: &str) -> RawDocumentBuf {
+        app.db
+            .collection::<RawDocumentBuf>("overlay_policies")
+            .find_one(doc! { "_id": tid(pid) })
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("rule {pid} is stored"))
+    }
+
+    async fn rule_count(app: &TestApp, tenant: ObjectId) -> u64 {
+        app.db
+            .collection::<bson::Document>("overlay_policies")
+            .count_documents(doc! { "tenant_id": tenant })
+            .await
+            .unwrap()
+    }
+
+    /// What differs between two stored rows' `sources`, `via` and
+    /// `destinations`, byte for byte and `Bson` for `Bson`, and every id
+    /// element of `after` that is not an ObjectId. `ids` is how many id
+    /// elements `after` must hold, so the check cannot pass over an empty list.
+    fn stored_problems(
+        what: &str,
+        before: &RawDocumentBuf,
+        after: &RawDocumentBuf,
+        ids: usize,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let (b, a) = (before.to_document().unwrap(), after.to_document().unwrap());
+        let mut seen = 0;
+        for field in ["sources", "via", "destinations"] {
+            let (raw_b, raw_a) = (
+                before.get_array(field).unwrap(),
+                after.get_array(field).unwrap(),
+            );
+            if raw_b.as_bytes() != raw_a.as_bytes() {
+                wrong.push(format!("{what}: {field}: the stored bytes changed"));
+            }
+            if b.get(field) != a.get(field) {
+                wrong.push(format!(
+                    "{what}: {field}: was {:?}, is {:?}",
+                    b.get(field),
+                    a.get(field)
+                ));
+            }
+            for entry in a.get_array(field).unwrap() {
+                let Some(id) = entry.as_document().and_then(|e| e.get("id")) else {
+                    continue;
+                };
+                seen += 1;
+                if id.element_type() != ElementType::ObjectId {
+                    wrong.push(format!(
+                        "{what}: {field}: an id is stored as {:?}: {entry}",
+                        id.element_type()
+                    ));
+                }
+            }
+        }
+        if seen != ids {
+            wrong.push(format!("{what}: {seen} id elements stored, want {ids}"));
+        }
+        wrong
+    }
+
+    /// The typed rules the netmap compile reads for the org, keyed by id,
+    /// each as a document without `updated_at`: the compile's only input
+    /// (`try_load_acl` reads `list_active_for_tenant`,
+    /// `crates/modules/network/src/overlay.rs`).
+    async fn compile_input(app: &TestApp, tenant: ObjectId) -> BTreeMap<String, bson::Document> {
+        let rules = app
+            .state
+            .network()
+            .overlay_policies
+            .list_active_for_tenant(tenant)
+            .await
+            .unwrap();
+        rules
+            .iter()
+            .map(|p| {
+                let mut d = bson::to_document(p).unwrap();
+                d.remove("updated_at");
+                (p.id.expect("a stored rule has an id").to_hex(), d)
+            })
+            .collect()
+    }
+
+    /// Create, list, get and update each answer a rule's ids as the 24-hex
+    /// strings sent, and a catch-all as a bare `{"kind"}`.
+    #[tokio::test]
+    async fn every_overlay_acl_answer_names_its_ids_as_hex_strings() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "ovpol-wire").await;
+        let named = (k.id_sources(), k.id_via());
+        let catch_alls: (Vec<Entry>, Vec<Entry>) =
+            (vec![("all_nodes", None)], vec![("all_nodes", None)]);
+        let mut wrong = Vec::new();
+
+        let mut ids = Vec::new();
+        for (what, want) in [("create", &named), ("create (catch-alls)", &catch_alls)] {
+            let body = rule_body(what, entries(&want.0, hex_id), entries(&want.1, hex_id));
+            let (status, created) = call(
+                &app,
+                "POST",
+                &k.tenant("/overlay-acl"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 200, "{what}: {created}");
+            wrong.extend(answer_problems(what, &created, &want.0, &want.1));
+            ids.push(created["id"].as_str().expect("rule id").to_string());
+        }
+
+        let (status, list) = call(&app, "GET", &k.tenant("/overlay-acl"), k.token(), None).await;
+        assert_eq!(status, 200, "list: {list}");
+        let items = list["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "both rules, on one page: {list}");
+        for (id, what, want) in [
+            (&ids[0], "list", &named),
+            (&ids[1], "list (catch-alls)", &catch_alls),
+        ] {
+            let item = items
+                .iter()
+                .find(|p| p["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("{what}: {id} is listed: {list}"));
+            wrong.extend(answer_problems(what, item, &want.0, &want.1));
+        }
+
+        for (id, what, want) in [
+            (&ids[0], "", &named),
+            (&ids[1], " (catch-alls)", &catch_alls),
+        ] {
+            let one = k.tenant(&format!("/overlay-acl/{id}"));
+            let (status, got) = call(&app, "GET", &one, k.token(), None).await;
+            assert_eq!(status, 200, "get{what}: {got}");
+            wrong.extend(answer_problems(
+                &format!("get{what}"),
+                &got,
+                &want.0,
+                &want.1,
+            ));
+            let rename = rule_body(
+                &format!("renamed{what}"),
+                entries(&want.0, hex_id),
+                entries(&want.1, hex_id),
+            );
+            let (status, renamed) = call(&app, "PUT", &one, k.token(), Some(rename)).await;
+            assert_eq!(status, 200, "update{what}: {renamed}");
+            wrong.extend(answer_problems(
+                &format!("update{what}"),
+                &renamed,
+                &want.0,
+                &want.1,
+            ));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What the editor saves is what the server answered. An echo of a rule
+    /// (its ids objects before the fix, strings after it) stores the bytes
+    /// that were stored, every id still an ObjectId element. A source lost,
+    /// reordered or re-typed on the way out would be revoked or broken by the
+    /// next save.
+    #[tokio::test]
+    async fn an_echoed_overlay_acl_rule_stores_the_bytes_it_stored() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "ovpol-echo").await;
+        let (named, catch_alls) = create_both(&app, &k).await;
+        let mut wrong = Vec::new();
+        for (pid, ids) in [(&named, 4), (&catch_alls, 0)] {
+            let before = stored_rule(&app, pid).await;
+            echo_rule(&app, &k, pid).await;
+            let after = stored_rule(&app, pid).await;
+            wrong.extend(stored_problems(pid, &before, &after, ids));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A request names an id as the bare hex or as the `{"$oid": …}` map the
+    /// answers carried before #3636, on create and on update, and both store
+    /// the same ObjectId elements: a page loaded before the fix still saves
+    /// what it shows.
+    #[tokio::test]
+    async fn an_overlay_acl_request_takes_a_hex_id_and_an_extended_json_id_alike() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "ovpol-forms").await;
+        let mut rows = Vec::new();
+        for (form, id_form) in [
+            ("hex", hex_id as fn(&str) -> Value),
+            ("$oid", extended_json_id),
+        ] {
+            let body = rule_body(
+                form,
+                entries(&k.id_sources(), id_form),
+                entries(&k.id_via(), id_form),
+            );
+            let (status, created) = call(
+                &app,
+                "POST",
+                &k.tenant("/overlay-acl"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 200, "create, ids as {form}: {created}");
+            let pid = created["id"].as_str().expect("rule id").to_string();
+            rows.push((pid.clone(), stored_rule(&app, &pid).await));
+        }
+        let mut wrong = stored_problems("create, hex vs $oid", &rows[0].1, &rows[1].1, 4);
+
+        let (pid, before) = &rows[0];
+        let update = rule_body(
+            "hex",
+            entries(&k.id_sources(), extended_json_id),
+            entries(&k.id_via(), extended_json_id),
+        );
+        let one = k.tenant(&format!("/overlay-acl/{pid}"));
+        let (status, saved) = call(&app, "PUT", &one, k.token(), Some(update)).await;
+        assert_eq!(status, 200, "update, ids as $oid: {saved}");
+        let after = stored_rule(&app, pid).await;
+        wrong.extend(stored_problems("update, ids as $oid", before, &after, 4));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A functional control on the request side: an id that is not one, the
+    /// text `"x"` or the number `42`, is refused on create and on update, and
+    /// nothing is stored. The status is printed for the record.
+    #[tokio::test]
+    async fn an_overlay_acl_request_with_a_malformed_id_is_refused_and_stores_nothing() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "ovpol-malformed").await;
+        let (named, _) = create_both(&app, &k).await;
+        let one = k.tenant(&format!("/overlay-acl/{named}"));
+        for bad in [json!("x"), json!(42)] {
+            let count = rule_count(&app, k.tid()).await;
+            let body = rule_body(
+                "malformed",
+                json!([{ "kind": "user_id", "id": bad }]),
+                json!([{ "kind": "all_nodes" }]),
+            );
+            let (status, answer) = call(
+                &app,
+                "POST",
+                &k.tenant("/overlay-acl"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            eprintln!("#3636 overlay, a malformed id {bad}: create answered {status}");
+            assert!(
+                status == 400 || status == 422,
+                "create with the id {bad} is refused: {status} {answer}"
+            );
+            assert_eq!(
+                rule_count(&app, k.tid()).await,
+                count,
+                "create with the id {bad} stores nothing"
+            );
+
+            let before = stored_rule(&app, &named).await;
+            let body = rule_body(
+                "malformed",
+                entries(&k.id_sources(), hex_id),
+                json!([{ "kind": "node_id", "id": bad }]),
+            );
+            let (status, answer) = call(&app, "PUT", &one, k.token(), Some(body)).await;
+            eprintln!("#3636 overlay, a malformed id {bad}: update answered {status}");
+            assert!(
+                status == 400 || status == 422,
+                "update with the id {bad} is refused: {status} {answer}"
+            );
+            assert_eq!(
+                stored_rule(&app, &named).await.as_bytes(),
+                before.as_bytes(),
+                "update with the id {bad} changes nothing"
+            );
+        }
+    }
+
+    /// The netmap compile's only input is the typed rows
+    /// `list_active_for_tenant` reads. An echo leaves every field of them as
+    /// it was, `updated_at` aside, so every node's netmap is shaped as it was.
+    #[tokio::test]
+    async fn an_echoed_overlay_acl_rule_compiles_as_it_did() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "ovpol-gate").await;
+        let (named, catch_alls) = create_both(&app, &k).await;
+        let before = compile_input(&app, k.tid()).await;
+        assert_eq!(before.len(), 2, "both rules compile: {before:?}");
+        echo_rule(&app, &k, &named).await;
+        echo_rule(&app, &k, &catch_alls).await;
+        assert_eq!(
+            compile_input(&app, k.tid()).await,
+            before,
+            "what the netmap compile reads"
+        );
+    }
+}
+
+/// #4187 — the overlay ACL's writes decide `MANAGE_AGENTS` before they read
+/// their body, as the tunnel-policy routes beside them do
+/// (`tunnel_policy_permission_tests`): create, update and the posture switch
+/// (`PUT …/overlay-acl/mode`). A member without the bit gets the one 403
+/// `forbidden` for a body that does not even parse, someone outside the org
+/// the one `not_a_member`, and a holder is still answered such a body exactly
+/// as axum's `Json` extractor answers it.
+mod overlay_acl_decides_the_bit_before_the_body {
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+    use crate::tunnel_policy_permission_tests::{
+        call, call_raw, extractor_answer, holder_answer_problem, refusal_problem, unparsed_bodies,
+    };
+    use roomler_ai_mod_network::routes::overlay_policy::{
+        SetAclModeRequest, UpsertOverlayPolicyRequest,
+    };
+
+    fn acl(seeded: &SeededTenant, tail: &str) -> String {
+        format!("/api/tenant/{}/overlay-acl{tail}", seeded.tenant_id)
+    }
+
+    /// The owner writes a rule; returns its id.
+    async fn owner_creates(app: &TestApp, seeded: &SeededTenant) -> String {
+        let (s, created) = call(
+            app,
+            "POST",
+            &acl(seeded, ""),
+            &seeded.admin.access_token,
+            Some(acl_body("the owner's own rule", true)),
+        )
+        .await;
+        assert_eq!(s, 200, "the owner writes a rule: {created}");
+        created["id"].as_str().expect("rule id").to_string()
+    }
+
+    /// The three writes, each with a field its own body's type refuses. The
+    /// mode is an enum, so it takes an unknown variant: `{"mode": 7}` is a
+    /// syntax error to serde_json (400), not the 422 kind.
+    fn writes(seeded: &SeededTenant, rule: &str) -> [(&'static str, String, &'static str); 3] {
+        [
+            ("POST", acl(seeded, ""), r#"{"name": 7}"#),
+            ("PUT", acl(seeded, &format!("/{rule}")), r#"{"name": 7}"#),
+            ("PUT", acl(seeded, "/mode"), r#"{"mode": "loud"}"#),
+        ]
+    }
+
+    /// While the three took `Json<T>` as an extractor, axum answered a body
+    /// that does not parse before the handler ran, with a 400, 415 or 422
+    /// decided by the body alone, and the permission was never asked.
+    #[tokio::test]
+    async fn the_bit_is_decided_before_a_body_that_does_not_parse() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovacl-unparsed").await;
+        let other = app.seed_tenant("ovacl-unparsed-b").await;
+        let rule = owner_creates(&app, &seeded).await;
+        let callers = [
+            (
+                "a member without the bit",
+                &seeded.member.access_token,
+                "forbidden",
+            ),
+            (
+                "another org's owner",
+                &other.admin.access_token,
+                "not_a_member",
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (who, token, want) in callers {
+            for (method, path, refused_field) in writes(&seeded, &rule) {
+                for b in unparsed_bodies(refused_field) {
+                    let (s, _, text) =
+                        call_raw(&app, method, &path, token, b.content_type, b.body).await;
+                    if let Some(why) = refusal_problem(want, s, &text) {
+                        wrong.push(format!(
+                            "{who}: {method} {path} {} ({:?} as {}): {why}",
+                            b.what, b.body, b.content_type
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} answers came before the gate:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// The control: a holder's answer to such a body is the extractor's own,
+    /// the status and the plain-text words both, and nothing is written.
+    #[tokio::test]
+    async fn a_holder_is_answered_a_body_that_does_not_parse_as_the_json_extractor_answers_it() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovacl-unparsed-holder").await;
+        let rule = owner_creates(&app, &seeded).await;
+        let owner = &seeded.admin.access_token;
+
+        let mut wrong = Vec::new();
+        for (method, path, refused_field) in writes(&seeded, &rule) {
+            for b in unparsed_bodies(refused_field) {
+                let want = if path.ends_with("/mode") {
+                    extractor_answer::<SetAclModeRequest>(b.content_type, b.body).await
+                } else {
+                    extractor_answer::<UpsertOverlayPolicyRequest>(b.content_type, b.body).await
+                };
+                let (s, answered_as, text) =
+                    call_raw(&app, method, &path, owner, b.content_type, b.body).await;
+                let answer = (s, answered_as.as_str(), text.as_str());
+                if let Some(why) = holder_answer_problem(&b, &want, answer) {
+                    wrong.push(format!("{method} {path} {}: {why}", b.what));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // Nothing was written: the one rule, as the owner wrote it, and the
+        // posture as it was.
+        let (s, list) = call(&app, "GET", &acl(&seeded, ""), owner, None).await;
+        assert_eq!(s, 200, "{list}");
+        assert_eq!(list["total"], 1, "{list}");
+        assert_eq!(list["items"][0]["id"], rule.as_str(), "{list}");
+        assert_eq!(list["items"][0]["name"], "the owner's own rule", "{list}");
+        assert_eq!(list["mode"], "off", "{list}");
+    }
+}
+
+/// #4218 — the overlay's other gated writes decide their gate before they
+/// read their body, as the ACL's do (`overlay_acl_decides_the_bit_before_the_body`):
+/// a route approval, an exit-node approval and a renumber decide
+/// `MANAGE_AGENTS` (a renumber lets a platform operator through as well), and
+/// the block reclaim, the host reconcile and the orphan sweep are a platform
+/// operator's, answered 404 to anyone else so the route stays unseen. A caller
+/// a gate refuses gets that refusal for a body that does not even parse, the
+/// answer a body the route reads gets; a caller it lets through is still
+/// answered such a body as axum's `Json` extractor answers it.
+mod overlay_writes_decide_the_gate_before_the_body {
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+    use crate::tunnel_policy_permission_tests::{
+        Gate, GatedWrite, assert_no_problems, gate_problems, holder_problems,
+    };
+    use roomler_ai_mod_network::routes::overlay_block::{
+        OrphanRequest, ReclaimRequest, ReconcileHostsRequest, RenumberRequest,
+    };
+    use roomler_ai_mod_network::routes::overlay_route::{
+        SetApprovedRoutesRequest, SetExitNodeRequest,
+    };
+    use serde_json::json;
+
+    const RECLAIM: &str = "/api/admin/overlay-block/reclaim";
+    const ORPHANS: &str = "/api/admin/overlay-network/orphans";
+
+    /// A server whose per-address rate limit is out of the way, with
+    /// `operator` on the platform-operator allowlist: each test sends more
+    /// requests than the default burst, and a 429 would read as an answer.
+    async fn spawn(operator: Option<ObjectId>) -> TestApp {
+        TestApp::spawn_with_settings(move |s| {
+            s.app.rate_limit_per_sec = 1_000;
+            s.app.rate_limit_burst = 10_000;
+            s.stats.platform_admins = operator.map(|o| o.to_hex());
+        })
+        .await
+    }
+
+    fn tenant(seeded: &SeededTenant, tail: &str) -> String {
+        format!("/api/tenant/{}{tail}", seeded.tenant_id)
+    }
+
+    /// A node id that names nothing, and one that is not an id at all: the
+    /// bit is decided before the id is parsed or looked up, and a holder is
+    /// answered a body that does not parse whatever the id is.
+    fn node_ids() -> [String; 2] {
+        [ObjectId::new().to_hex(), "not-an-id".to_string()]
+    }
+
+    /// The writes `MANAGE_AGENTS` decides.
+    fn bit_writes(seeded: &SeededTenant) -> Vec<GatedWrite> {
+        let mut writes = Vec::new();
+        for node in node_ids() {
+            writes.push(GatedWrite {
+                method: "PUT",
+                path: tenant(seeded, &format!("/overlay-node/{node}/approved-routes")),
+                reads: json!({ "approved_routes": [] }),
+                refused_field: r#"{"approved_routes": 7}"#,
+            });
+            writes.push(GatedWrite {
+                method: "PUT",
+                path: tenant(seeded, &format!("/overlay-node/{node}/exit-node")),
+                reads: json!({ "enabled": false }),
+                refused_field: r#"{"enabled": 7}"#,
+            });
+        }
+        writes.push(GatedWrite {
+            method: "POST",
+            path: tenant(seeded, "/overlay-block/renumber"),
+            reads: json!({}),
+            refused_field: r#"{"dry_run": 7}"#,
+        });
+        writes
+    }
+
+    /// A platform operator's writes, each a dry run unless asked otherwise.
+    fn operator_writes(seeded: &SeededTenant) -> [GatedWrite; 3] {
+        [
+            GatedWrite {
+                method: "POST",
+                path: RECLAIM.to_string(),
+                reads: json!({}),
+                refused_field: r#"{"dry_run": 7}"#,
+            },
+            GatedWrite {
+                method: "POST",
+                path: tenant(seeded, "/overlay-block/reconcile-hosts"),
+                reads: json!({}),
+                refused_field: r#"{"dry_run": 7}"#,
+            },
+            GatedWrite {
+                method: "POST",
+                path: ORPHANS.to_string(),
+                reads: json!({}),
+                refused_field: r#"{"dry_run": 7}"#,
+            },
+        ]
+    }
+
+    /// While these took `Json<T>` as an extractor, axum answered a body that
+    /// does not parse before the handler ran, with a 400, 415 or 422 decided
+    /// by the body alone: a member without the bit, or someone outside the
+    /// org, was told about their body instead of being refused, and on an
+    /// operator's route anyone was.
+    #[tokio::test]
+    async fn the_gate_is_decided_before_a_body_that_does_not_parse() {
+        let app = spawn(None).await;
+        let seeded = app.seed_tenant("ovgate-unparsed").await;
+        let other = app.seed_tenant("ovgate-unparsed-b").await;
+
+        let mut wrong = Vec::new();
+        for write in bit_writes(&seeded) {
+            let member = &seeded.member.access_token;
+            let bit = Gate::Bit("MANAGE_AGENTS");
+            wrong
+                .extend(gate_problems(&app, "a member without the bit", member, bit, &write).await);
+            let outsider = &other.admin.access_token;
+            wrong.extend(
+                gate_problems(
+                    &app,
+                    "another org's owner",
+                    outsider,
+                    Gate::NotAMember,
+                    &write,
+                )
+                .await,
+            );
+        }
+        // Not even the org's owner, who holds every bit of the org, is told
+        // anything on an operator's route.
+        for write in operator_writes(&seeded) {
+            for (who, token) in [
+                ("the org's owner", &seeded.admin.access_token),
+                ("a member", &seeded.member.access_token),
+            ] {
+                wrong.extend(gate_problems(&app, who, token, Gate::Unseen, &write).await);
+            }
+        }
+        assert_no_problems("answered before the gate", &wrong);
+    }
+
+    /// The control: a holder of the bit (the org's owner), and a platform
+    /// operator on the routes that let one through, are answered such a body
+    /// exactly as the extractor answers it, the status and the plain-text
+    /// words, whatever the node id is.
+    #[tokio::test]
+    async fn a_holder_is_answered_a_body_that_does_not_parse_as_the_json_extractor_answers_it() {
+        let operator = ObjectId::new();
+        let app = spawn(Some(operator)).await;
+        let seeded = app.seed_tenant("ovgate-unparsed-holder").await;
+        let owner = &seeded.admin.access_token;
+        let op = app
+            .state
+            .auth
+            .generate_tokens(operator, "operator@ovgate.test", "ovgate_operator")
+            .unwrap()
+            .access_token;
+        let networks = OverlayNetworkDao::new(&app.db);
+        let before = networks
+            .get_or_create(tid(&seeded.tenant_id))
+            .await
+            .unwrap()
+            .cidr;
+
+        let mut wrong = Vec::new();
+        for node in node_ids() {
+            let routes = tenant(&seeded, &format!("/overlay-node/{node}/approved-routes"));
+            wrong.extend(
+                holder_problems::<SetApprovedRoutesRequest>(
+                    &app,
+                    owner,
+                    "PUT",
+                    &routes,
+                    r#"{"approved_routes": 7}"#,
+                )
+                .await,
+            );
+            let exit = tenant(&seeded, &format!("/overlay-node/{node}/exit-node"));
+            wrong.extend(
+                holder_problems::<SetExitNodeRequest>(
+                    &app,
+                    owner,
+                    "PUT",
+                    &exit,
+                    r#"{"enabled": 7}"#,
+                )
+                .await,
+            );
+        }
+        let renumber = tenant(&seeded, "/overlay-block/renumber");
+        for token in [owner, &op] {
+            wrong.extend(
+                holder_problems::<RenumberRequest>(
+                    &app,
+                    token,
+                    "POST",
+                    &renumber,
+                    r#"{"dry_run": 7}"#,
+                )
+                .await,
+            );
+        }
+        let reconcile = tenant(&seeded, "/overlay-block/reconcile-hosts");
+        wrong.extend(
+            holder_problems::<ReclaimRequest>(&app, &op, "POST", RECLAIM, r#"{"dry_run": 7}"#)
+                .await,
+        );
+        wrong.extend(
+            holder_problems::<ReconcileHostsRequest>(
+                &app,
+                &op,
+                "POST",
+                &reconcile,
+                r#"{"dry_run": 7}"#,
+            )
+            .await,
+        );
+        wrong.extend(
+            holder_problems::<OrphanRequest>(&app, &op, "POST", ORPHANS, r#"{"dry_run": 7}"#).await,
+        );
+        assert_no_problems("a caller the gate lets through", &wrong);
+
+        // Nothing was renumbered: the org's network is where it was.
+        let after = networks
+            .get_or_create(tid(&seeded.tenant_id))
+            .await
+            .unwrap()
+            .cidr;
+        assert_eq!(
+            after, before,
+            "a body that does not parse renumbers nothing"
+        );
+    }
 }

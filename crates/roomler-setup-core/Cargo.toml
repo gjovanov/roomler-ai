@@ -42,7 +42,9 @@ reqwest = { workspace = true }
 # `futures::StreamExt::next` for the reqwest bytes_stream loop.
 futures = { workspace = true }
 
-# SHA256 verification of downloaded artifacts + machine-id derivation.
+# SHA256 verification of downloaded artifacts. `hex` served the tunnel
+# client's machine-id derivation, which FR-159 moved to `roomler_cli::identity`;
+# it has no user here now, and stays so that change left Cargo.lock as it was.
 sha2 = { workspace = true }
 hex = { workspace = true }
 
@@ -69,6 +71,21 @@ tar = "0.4"
 #   integration.rs   → Win32_System_Registry (HKCU\Environment Path
 #                      read-modify-write) + Win32_UI_WindowsAndMessaging
 #                      (SendMessageTimeoutW WM_SETTINGCHANGE broadcast)
+#   elevation.rs     → Win32_UI_Shell (ShellExecuteExW "runas" — FR-129 C3,
+#                      the wizard's elevated relaunch; CommandLineToArgvW in
+#                      its test) + Win32_System_Threading (OpenProcess /
+#                      WaitForSingleObject / GetProcessId) +
+#                      Win32_System_Diagnostics_ToolHelp (the process list,
+#                      when another account's process refuses a handle) +
+#                      Win32_UI_WindowsAndMessaging (AllowSetForegroundWindow,
+#                      MessageBoxW) +
+#                      Win32_System_LibraryLoader (SetDefaultDllDirectories) +
+#                      Win32_Security (the token: can this user ever elevate?)
+#   step_channel.rs  → Win32_Security_Authorization (the pipe's descriptor from
+#                      SDDL) + Win32_System_Pipes (GetNamedPipeClientProcessId:
+#                      only the step's connection is taken) +
+#                      Win32_Storage_FileSystem (FILE_WRITE_DATA and
+#                      SECURITY_IDENTIFICATION for the step's open) — #3609
 # NB Win32_UI_WindowsAndMessaging was declared by NEITHER legacy
 # crate — it compiled there only via cargo feature-unification with
 # roomlerd's windows-sys features. This crate declares what it
@@ -76,8 +93,15 @@ tar = "0.4"
 # are unused by the moved code and deliberately dropped.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -3,7 +3,9 @@
 use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::Database;
 use mongodb::options::ReturnDocument;
-use roomler_ai_remote_control::models::{AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OverlayNode};
+use roomler_ai_remote_control::models::{
+    AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OverlayNode, RetiredKey,
+};
 
 use super::base::{BaseDao, DaoResult};
 
@@ -12,12 +14,16 @@ use super::base::{BaseDao, DaoResult};
 /// `(tenant_id, machine_id)` like `agents` / `tunnel_clients`.
 pub struct OverlayNodeDao {
     pub base: BaseDao<OverlayNode>,
+    /// The same rows, read on the primary, for the readers a release or a
+    /// token rotation's floors follow (the `*_on_the_primary` readers).
+    on_the_primary: BaseDao<OverlayNode>,
 }
 
 impl OverlayNodeDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, OverlayNode::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, OverlayNode::COLLECTION),
         }
     }
 
@@ -41,6 +47,24 @@ impl OverlayNodeDao {
         machine_id: &str,
     ) -> DaoResult<Option<OverlayNode>> {
         self.base
+            .find_one(doc! {
+                "tenant_id": tenant_id,
+                "machine_id": machine_id,
+                "deleted_at": null,
+            })
+            .await
+    }
+
+    /// [`Self::find_live_by_tenant_and_machine`], read on the primary whatever the connection
+    /// string prefers. For a token rotation's floors (FR-155 P1e), which name the node's keys as
+    /// the primary holds them, as the rotation reads its row (`AgentDao::find_any_in_tenant_on_the_primary`),
+    /// and for a release by machine (network's `release_overlay_node_for`, #4674), which releases it.
+    pub async fn find_live_by_tenant_and_machine_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        machine_id: &str,
+    ) -> DaoResult<Option<OverlayNode>> {
+        self.on_the_primary
             .find_one(doc! {
                 "tenant_id": tenant_id,
                 "machine_id": machine_id,
@@ -89,6 +113,13 @@ pub struct NewOverlayNode {
     pub supports_overlay_echo: bool,
     pub supports_org_relay: bool,
     pub advertised_routes: Vec<String>,
+    /// FR-97 P0b — the join's word on why `advertised_routes` is empty
+    /// although the device was configured to offer routes. `None` = offering
+    /// as configured.
+    pub route_offer_withheld: Option<String>,
+    /// #3562 — the join's word on whether this exit serves IPv6. `None` = an
+    /// older agent, or a node that is no exit: the row keeps it absent.
+    pub exit_serves_v6: Option<bool>,
 }
 
 impl OverlayNodeDao {
@@ -106,6 +137,9 @@ impl OverlayNodeDao {
     ///
     /// Live-scoped: tombstones keep their key as the forensic record and must
     /// not block a new joiner.
+    ///
+    /// FR-40 P2 — served by the `(network_id, wg_public_key)` index; before
+    /// it, this was an unindexed `find_one` on every join.
     pub async fn wg_key_taken_by_other(
         &self,
         network_id: ObjectId,
@@ -122,6 +156,34 @@ impl OverlayNodeDao {
             })
             .await?
             .is_some())
+    }
+
+    /// FR-40 P2 — the ledger entry for `wg_public_key` if ANY node of this
+    /// network, live or tombstoned, has retired it.
+    ///
+    /// Network-wide on purpose: a retired key is retired, whichever row moved
+    /// away from it — a config copied to another machine of the org must not
+    /// make it live again. Still per org, because a network is: another org's
+    /// node for the same machine holds its own key (`AgentConfig::for_org`).
+    /// Tombstones count, because removal is not a pardon. Served by the
+    /// multikey `(network_id, retired_keys.public_key)` index.
+    pub async fn retired_key_in_network(
+        &self,
+        network_id: ObjectId,
+        wg_public_key: &str,
+    ) -> DaoResult<Option<RetiredKey>> {
+        Ok(self
+            .base
+            .find_one(doc! {
+                "network_id": network_id,
+                "retired_keys.public_key": wg_public_key,
+            })
+            .await?
+            .and_then(|n| {
+                n.retired_keys
+                    .into_iter()
+                    .find(|r| r.public_key == wg_public_key)
+            }))
     }
 
     /// Insert a fresh node with a freshly-allocated overlay IP.
@@ -145,6 +207,8 @@ impl OverlayNodeDao {
             supports_overlay_echo,
             supports_org_relay,
             advertised_routes,
+            route_offer_withheld,
+            exit_serves_v6,
         } = new;
         let now = DateTime::now();
         let node = OverlayNode {
@@ -157,6 +221,8 @@ impl OverlayNodeDao {
             overlay_ip,
             wg_public_key,
             key_epoch,
+            // FR-40 P2 — a fresh node has moved away from no key yet.
+            retired_keys: Vec::new(),
             // The join carries the agent's DIRECT LAN candidates; seed BOTH
             // buckets. The relay trickle later replaces `endpoints` only —
             // `lan_endpoints` survives so peers keep seeing the LAN address.
@@ -188,6 +254,8 @@ impl OverlayNodeDao {
             approved_routes: Vec::new(),
             // P5 — never an exit node until an admin toggles it on.
             is_exit_node: false,
+            route_offer_withheld,
+            exit_serves_v6,
             status: AgentStatus::Online,
             last_seen_at: now,
             created_at: now,
@@ -201,10 +269,22 @@ impl OverlayNodeDao {
     /// Re-join: refresh the WG key + endpoints + node_ref, mark Online. Keeps
     /// the existing `overlay_ip`. Returns the updated row.
     ///
-    /// Only ever reached for a LIVE row (the lookup is
-    /// [`Self::find_live_by_tenant_and_machine`]), so the `deleted_at: Null` in
-    /// the `$set` below is a vestigial no-op — kept as belt-and-braces in case
-    /// the lookup is ever widened.
+    /// #4674 — it updates a node only while that node is live. Both of its
+    /// writes take `deleted_at: null` in their filter, the predicate of
+    /// [`Self::find_live_by_tenant_and_machine`] and of [`Self::release`]'s
+    /// compare-and-swap, so the three agree on what is live. A node released
+    /// since the caller's lookup matches neither write, and the answer is
+    /// `Ok(None)`: nothing was written, and the caller takes a fresh lease as
+    /// for no live node. The `deleted_at: Null` in the `$set` writes what the
+    /// matched row already holds.
+    ///
+    /// FR-40 P2 — `retire` is the key this join replaces (the caller passes it
+    /// only when the presented key differs from the row's). It is appended to
+    /// `retired_keys` in the SAME write that installs the new key, and only if
+    /// the row still holds it and has not retired it already: a racing join
+    /// that moved the row first, or a key already in the ledger, falls back to
+    /// the plain refresh, so an entry is never written twice nor for a key the
+    /// row no longer held.
     #[allow(clippy::too_many_arguments)]
     pub async fn rehydrate(
         &self,
@@ -223,80 +303,134 @@ impl OverlayNodeDao {
         supports_overlay_echo: bool,
         supports_org_relay: bool,
         advertised_routes: &[String],
-    ) -> DaoResult<OverlayNode> {
+        route_offer_withheld: Option<&str>,
+        exit_serves_v6: Option<bool>,
+        retire: Option<&RetiredKey>,
+    ) -> DaoResult<Option<OverlayNode>> {
         let node_ref_bson = bson::to_bson(node_ref).unwrap_or(bson::Bson::Null);
-        self.base
-            .update_by_id(
-                node_id,
-                doc! {
-                    "$set": {
-                        "node_ref": node_ref_bson,
-                        // Phase 0 — the join handler passes the stable name
-                        // (existing name reused, or a freshly deduped one when
-                        // backfilling a pre-Phase-0 row).
-                        "name": name,
-                        // Phase 1 — refresh the CLAIMED routes on each join.
-                        // `approved_routes` is admin-controlled and intentionally
-                        // NOT touched here, so approvals survive a rejoin.
-                        "advertised_routes": advertised_routes,
-                        "wg_public_key": wg_public_key,
-                        "key_epoch": key_epoch as i64,
-                        // Refresh BOTH buckets from the join (rc.135) — a DHCP
-                        // IP change is picked up, and the LAN bucket is restored
-                        // before the next relay trickle replaces `endpoints`.
-                        "endpoints": endpoints,
-                        "lan_endpoints": endpoints,
-                        // Phase B — clear stale srflx on re-join; the node
-                        // re-gathers + re-trickles fresh srflx this connection
-                        // (a prior session's NAT mapping is meaningless now).
-                        "srflx_endpoints": [],
-                        // Phase C (A8) — clear the stale NAT class in the SAME
-                        // $set (a prior session's NAT type is meaningless after
-                        // a roam); the node re-probes + re-trickles it.
-                        "srflx_nat": bson::Bson::Null,
-                        // Dialer honesty — clear with the srflx bucket: the
-                        // restarted runtime re-earns the verdict (and its
-                        // first srflx trickle re-declares it).
-                        "udp_dialer_ok": bson::Bson::Null,
-                        // Phase B — the capability vector is re-measured
-                        // ~45 s after start; a prior session's measurements
-                        // are meaningless on a possibly-new network.
-                        "caps": bson::Bson::Null,
-                        "caps_measured_at": bson::Bson::Null,
-                        // C4 stage 2 (PR-B) — clear the stale warm-leg address
-                        // for the same reason: a restarted runtime holds no
-                        // allocation; its heartbeats re-mirror a fresh one.
-                        "warm_relay_endpoint": bson::Bson::Null,
-                        // rc.142 — refresh the QUIC capability on each re-join
-                        // (an operator may flip ROOMLERD_OVERLAY_QUIC).
-                        "supports_quic": supports_quic,
-                        // Phase D — refresh the single-relay capability on each
-                        // re-join (an operator may flip OVERLAY_RELAY_SINGLE).
-                        "supports_relay_single": supports_relay_single,
-                        // Phase D (DERP) — refresh the DERP capability on each
-                        // re-join (an operator may flip OVERLAY_DERP).
-                        "supports_derp": supports_derp,
-                        // P7 — refresh the forced-DERP capability likewise.
-                        "supports_forced_derp": supports_forced_derp,
-                        // U2 — refresh the server-relay-strategy opt-in likewise
-                        // (an operator may flip OVERLAY_SERVER_RELAY_STRATEGY).
-                        "supports_server_relay_strategy": supports_server_relay_strategy,
-                        "supports_derp_floor": supports_derp_floor,
-                        // Data-probe — refresh the overlay-native-echo capability
-                        // on each re-join (a downgrade must clear it). Hand-built
-                        // doc: adding the field HERE is load-bearing (a doc!{} miss
-                        // is not a compile error and silently never persists).
-                        "supports_overlay_echo": supports_overlay_echo,
-                        "supports_org_relay": supports_org_relay,
-                        "status": bson::to_bson(&AgentStatus::Online).unwrap(),
-                        "last_seen_at": DateTime::now(),
-                        "updated_at": DateTime::now(),
-                        "deleted_at": bson::Bson::Null,
-                    }
-                },
-            )
-            .await?;
-        self.base.find_by_id(node_id).await
+        let mut set = doc! {
+            "node_ref": node_ref_bson,
+            // Phase 0 — the join handler passes the stable name
+            // (existing name reused, or a freshly deduped one when
+            // backfilling a pre-Phase-0 row).
+            "name": name,
+            // Phase 1 — refresh the CLAIMED routes on each join.
+            // `approved_routes` is admin-controlled and intentionally
+            // NOT touched here, so approvals survive a rejoin.
+            "advertised_routes": advertised_routes,
+            // FR-97 P0b — and why they are empty, refreshed with
+            // them: null clears a reason the device no longer has.
+            "route_offer_withheld": route_offer_withheld,
+            "wg_public_key": wg_public_key,
+            "key_epoch": key_epoch as i64,
+            // Refresh BOTH buckets from the join (rc.135) — a DHCP
+            // IP change is picked up, and the LAN bucket is restored
+            // before the next relay trickle replaces `endpoints`.
+            "endpoints": endpoints,
+            "lan_endpoints": endpoints,
+            // Phase B — clear stale srflx on re-join; the node
+            // re-gathers + re-trickles fresh srflx this connection
+            // (a prior session's NAT mapping is meaningless now).
+            "srflx_endpoints": [],
+            // Phase C (A8) — clear the stale NAT class in the SAME
+            // $set (a prior session's NAT type is meaningless after
+            // a roam); the node re-probes + re-trickles it.
+            "srflx_nat": bson::Bson::Null,
+            // Dialer honesty — clear with the srflx bucket: the
+            // restarted runtime re-earns the verdict (and its
+            // first srflx trickle re-declares it).
+            "udp_dialer_ok": bson::Bson::Null,
+            // Phase B — the capability vector is re-measured
+            // ~45 s after start; a prior session's measurements
+            // are meaningless on a possibly-new network.
+            "caps": bson::Bson::Null,
+            "caps_measured_at": bson::Bson::Null,
+            // C4 stage 2 (PR-B) — clear the stale warm-leg address
+            // for the same reason: a restarted runtime holds no
+            // allocation; its heartbeats re-mirror a fresh one.
+            "warm_relay_endpoint": bson::Bson::Null,
+            // rc.142 — refresh the QUIC capability on each re-join
+            // (an operator may flip ROOMLERD_OVERLAY_QUIC).
+            "supports_quic": supports_quic,
+            // Phase D — refresh the single-relay capability on each
+            // re-join (an operator may flip OVERLAY_RELAY_SINGLE).
+            "supports_relay_single": supports_relay_single,
+            // Phase D (DERP) — refresh the DERP capability on each
+            // re-join (an operator may flip OVERLAY_DERP).
+            "supports_derp": supports_derp,
+            // P7 — refresh the forced-DERP capability likewise.
+            "supports_forced_derp": supports_forced_derp,
+            // U2 — refresh the server-relay-strategy opt-in likewise
+            // (an operator may flip OVERLAY_SERVER_RELAY_STRATEGY).
+            "supports_server_relay_strategy": supports_server_relay_strategy,
+            "supports_derp_floor": supports_derp_floor,
+            // Data-probe — refresh the overlay-native-echo capability
+            // on each re-join (a downgrade must clear it). Hand-built
+            // doc: adding the field HERE is load-bearing (a doc!{} miss
+            // is not a compile error and silently never persists).
+            "supports_overlay_echo": supports_overlay_echo,
+            "supports_org_relay": supports_org_relay,
+            "status": bson::to_bson(&AgentStatus::Online).unwrap(),
+            "last_seen_at": DateTime::now(),
+            "updated_at": DateTime::now(),
+            "deleted_at": bson::Bson::Null,
+        };
+        // #3562 — the exit's IPv6 statement, refreshed with its routes. An
+        // older agent (or a node that is no exit) states nothing: UNSET, so
+        // the row keeps the field absent, never null, and every client of it
+        // keeps the pre-#3562 rule.
+        let mut unset = doc! {};
+        match exit_serves_v6 {
+            Some(v) => {
+                set.insert("exit_serves_v6", v);
+            }
+            None => {
+                unset.insert("exit_serves_v6", "");
+            }
+        }
+        if let Some(entry) = retire {
+            let entry_bson = bson::to_bson(entry).unwrap_or(bson::Bson::Null);
+            let mut update = doc! {
+                "$set": set.clone(),
+                "$push": { "retired_keys": {
+                    "$each": [entry_bson],
+                    "$slice": -OverlayNode::MAX_RETIRED_KEYS,
+                }},
+            };
+            if !unset.is_empty() {
+                update.insert("$unset", unset.clone());
+            }
+            let retired = self
+                .base
+                .collection()
+                .find_one_and_update(
+                    doc! {
+                        "_id": node_id,
+                        "deleted_at": null,
+                        "wg_public_key": &entry.public_key,
+                        "retired_keys.public_key": { "$ne": &entry.public_key },
+                    },
+                    update,
+                )
+                .return_document(ReturnDocument::After)
+                .await?;
+            if retired.is_some() {
+                return Ok(retired);
+            }
+        }
+        let mut update = doc! { "$set": set };
+        if !unset.is_empty() {
+            update.insert("$unset", unset);
+        }
+        // Matched, not modified, decides: `find_one_and_update` answers the row
+        // it matched (after the write) or nothing, so `None` is exactly "not
+        // live".
+        Ok(self
+            .base
+            .collection()
+            .find_one_and_update(doc! { "_id": node_id, "deleted_at": null }, update)
+            .return_document(ReturnDocument::After)
+            .await?)
     }
 
     /// Compare-and-swap tombstone: mark the node released ONLY if it is still
@@ -642,5 +776,69 @@ impl OverlayNodeDao {
                 doc! { "$set": { "last_seen_at": DateTime::now() } },
             )
             .await
+    }
+
+    /// [`Self::list_active_in_network`], read on the primary whatever the
+    /// connection string prefers. For an org's archive (network's
+    /// `tenant_archived`, #4674), which releases every node it lists.
+    pub async fn list_active_in_network_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        network_id: ObjectId,
+    ) -> DaoResult<Vec<OverlayNode>> {
+        self.on_the_primary
+            .find_many(
+                doc! { "tenant_id": tenant_id, "network_id": network_id, "deleted_at": null },
+                Some(doc! { "created_at": 1 }),
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+
+    /// A release by machine and an org's archive read the nodes they release
+    /// on the primary whatever the connection string prefers (#4674), while
+    /// every other reader keeps the handle's preference. The driver connects
+    /// lazily: no server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_release_reads_its_nodes_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let nodes = OverlayNodeDao::new(&client.database("overlay_node_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                nodes.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            nodes.base.collection().selection_criteria()
+        );
+
+        let release = nodes.on_the_primary.collection();
+        assert_eq!(release.name(), OverlayNode::COLLECTION);
+        assert!(
+            matches!(
+                release.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the release reads {:?}",
+            release.selection_criteria()
+        );
     }
 }

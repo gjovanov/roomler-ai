@@ -7,7 +7,7 @@
       :rail="!mobile && rail"
       :permanent="!mobile"
       :temporary="mobile"
-      :width="navWidth"
+      :width="mobile ? undefined : navWidth"
       class="app-nav"
     >
       <!-- Drag the right edge to resize (persisted). Hidden in rail mode —
@@ -27,10 +27,8 @@
         title=""
         @click="rail = false"
       />
-      <v-list-item v-else title="Roomler" style="cursor: pointer" @click="goHome">
-        <template #prepend>
-          <v-icon color="primary">mdi-forum</v-icon>
-        </template>
+      <v-list-item v-else style="cursor: pointer" @click="goHome">
+        <img :src="brandLogo" alt="Roomler" width="113" height="32" class="app-brand-logo" />
         <template v-if="!mobile" #append>
           <v-btn
             icon="mdi-chevron-double-left"
@@ -48,7 +46,7 @@
            create a new one, back to the picker). Switching NAVIGATES —
            the old list only mutated the store, leaving the URL and the
            room list on the previous org. -->
-      <v-list v-if="!rail" density="compact">
+      <v-list v-if="!railActive" density="compact">
         <v-menu @update:model-value="(open: boolean) => open && orgBadges.fetchSummary()">
           <template #activator="{ props: menuProps }">
             <v-list-item
@@ -126,23 +124,6 @@
           :title="$t('nav.dashboard')"
           exact
         />
-        <!-- FR-90 — agent sessions; only where the server runs `hive`, which
-             is switched off unless an operator turns it on (the capability
-             gate fails CLOSED for it). -->
-        <v-list-item
-          v-if="caps.has('hive') && hiveServed"
-          :to="`/tenant/${tenantId}/sessions`"
-          prepend-icon="mdi-robot-outline"
-          :title="$t('nav.agentSessions')"
-          data-testid="nav-agent-sessions"
-        />
-        <v-list-item
-          v-if="caps.has('hive') && hiveServed"
-          :to="`/tenant/${tenantId}/memory`"
-          prepend-icon="mdi-brain"
-          :title="$t('nav.agentMemory')"
-          data-testid="nav-agent-memory"
-        />
         <!-- Devices-first (2026-08-26): the flat Devices item became a
              collapsible group listing the fleet's AGENTS (a tap lands in the
              remote view; tunnel clients have none, so they live only on the
@@ -166,7 +147,7 @@
             </v-list-item>
           </template>
           <v-text-field
-            v-if="!rail"
+            v-if="!railActive"
             v-model="deviceNav.query.value"
             density="compact"
             variant="solo-filled"
@@ -261,7 +242,7 @@
           />
           <v-divider class="my-1" />
           <v-text-field
-            v-if="!rail"
+            v-if="!railActive"
             v-model="roomNav.query.value"
             density="compact"
             variant="solo-filled"
@@ -345,6 +326,13 @@
           prepend-icon="mdi-chart-timeline-variant-shimmer"
           :title="$t('nav.observability')"
         />
+        <!-- FR-102 — the growth digest, same allowlist, same 404. -->
+        <v-list-item
+          v-if="isPlatformAdmin"
+          to="/observability/growth"
+          prepend-icon="mdi-sprout"
+          :title="$t('nav.growth')"
+        />
 
         <!-- ── Administration section ───────────────────────────── -->
         <v-divider class="my-1" />
@@ -363,7 +351,7 @@
              per item on the SERVER's own bit split (VIEW_EXEC_AUDIT vs
              VIEW_SSH_AUDIT — reviewing commands and reviewing SSH sessions
              are different jobs); the group shows when either applies. -->
-        <v-list-group v-if="canSeeExecAudit || canSeeSshAudit" value="audit">
+        <v-list-group v-if="canSeeExecAudit || canSeeSshAudit || canSeeExternalAudit" value="audit">
           <template #activator="{ props: groupProps }">
             <v-list-item v-bind="groupProps" prepend-icon="mdi-clipboard-text-clock" :title="$t('nav.audit')" />
           </template>
@@ -385,6 +373,12 @@
             prepend-icon="mdi-pulse"
             :title="$t('nav.sshActivity')"
           />
+          <v-list-item
+            v-if="canSeeExternalAudit"
+            :to="`/tenant/${tenantId}/audit/external`"
+            prepend-icon="mdi-account-arrow-right-outline"
+            :title="$t('nav.externalAudit')"
+          />
         </v-list-group>
       </v-list>
 
@@ -395,7 +389,7 @@
           v-if="conferenceStore.isInCall && !isOnCallPage"
         />
         <!-- Pulsing phone icon in rail mode when in call -->
-        <v-list v-if="rail && conferenceStore.isInCall" density="compact">
+        <v-list v-if="railActive && conferenceStore.isInCall" density="compact">
           <v-list-item
             prepend-icon="mdi-phone"
             class="call-indicator"
@@ -414,19 +408,90 @@
       </template>
     </v-navigation-drawer>
 
-    <v-app-bar density="compact" flat>
+    <!-- FR-125 — the remote viewer on a phone held sideways takes the whole
+         page; its own pull-tab brings its toolbar back, and leaving the mode
+         (or the page) brings this bar back. -->
+    <v-app-bar density="compact" flat :model-value="!immersiveViewer">
       <template #prepend>
-        <v-app-bar-nav-icon v-if="mobile" @click="drawer = !drawer" />
+        <!-- The drawer is closed on a phone, so what it signals has to reach
+             the bar: the dot says another org has unread activity (the
+             switcher row's own dot sits inside the drawer). -->
+        <v-badge
+          v-if="mobile"
+          dot
+          color="error"
+          :model-value="orgBadges.anyForeignActivity(tenantStore.current?.id ?? null)"
+          offset-x="10"
+          offset-y="10"
+        >
+          <v-app-bar-nav-icon aria-label="Menu" @click="drawer = !drawer" />
+        </v-badge>
       </template>
       <v-app-bar-title class="app-bar-title-truncate">
         {{ pageTitle }}
       </v-app-bar-title>
 
       <template #append>
+        <!-- A phone's bar holds ☰ · title · search · bell · avatar, plus
+             these two indicators as icons with a badge (their text versions
+             alone cost ~125 px). Past that budget the avatar menu — and
+             Logout with it — was pushed off-screen. -->
+        <!-- YOUR call, on a phone, off the call page. The desktop drawer's
+             MiniConference carries mute / camera / hang up; on a phone the
+             drawer is closed, so a call kept running with a live mic and
+             nothing on screen saying so (the indicator next to this one
+             deliberately lists only OTHER rooms' calls). -->
+        <v-menu v-if="mobile && conferenceStore.isInCall && route.name !== 'room-call'">
+          <template #activator="{ props: inCallProps }">
+            <v-btn
+              v-bind="inCallProps"
+              icon
+              size="small"
+              variant="flat"
+              color="success"
+              class="call-pulse mr-1"
+              data-testid="in-call-menu"
+              :aria-label="conferenceStore.isMuted ? 'In a call, muted — call controls' : 'In a call — call controls'"
+            >
+              <v-icon>{{ conferenceStore.isMuted ? 'mdi-microphone-off' : 'mdi-phone-in-talk' }}</v-icon>
+            </v-btn>
+          </template>
+          <v-list density="compact" min-width="220">
+            <v-list-subheader>{{ conferenceStore.roomName || 'Call' }}</v-list-subheader>
+            <v-list-item prepend-icon="mdi-arrow-expand" title="Return to call" @click="returnToCall" />
+            <v-list-item
+              :prepend-icon="conferenceStore.isMuted ? 'mdi-microphone-off' : 'mdi-microphone'"
+              :title="conferenceStore.isMuted ? 'Unmute' : 'Mute'"
+              @click="conferenceStore.toggleMute()"
+            />
+            <v-list-item
+              :prepend-icon="conferenceStore.isVideoOn ? 'mdi-video' : 'mdi-video-off'"
+              :title="conferenceStore.isVideoOn ? 'Turn camera off' : 'Turn camera on'"
+              @click="conferenceStore.toggleVideo()"
+            />
+            <v-divider />
+            <v-list-item prepend-icon="mdi-phone-hangup" title="Hang up" base-color="error" @click="hangUp" />
+          </v-list>
+        </v-menu>
         <!-- Active call indicator -->
         <v-menu v-if="activeCallRooms.length > 0">
           <template #activator="{ props: callMenuProps }">
             <v-btn
+              v-if="xs"
+              v-bind="callMenuProps"
+              icon
+              size="small"
+              variant="tonal"
+              color="success"
+              class="call-pulse mr-1"
+              :aria-label="`${activeCallRooms.length} active call${activeCallRooms.length !== 1 ? 's' : ''}`"
+            >
+              <v-badge :content="activeCallRooms.length" color="success" floating>
+                <v-icon>mdi-phone-ring</v-icon>
+              </v-badge>
+            </v-btn>
+            <v-btn
+              v-else
               v-bind="callMenuProps"
               size="small"
               variant="tonal"
@@ -450,30 +515,52 @@
           </v-list>
         </v-menu>
         <!-- Unread messages indicator -->
-        <v-btn
-          v-if="roomStore.totalUnread > 0"
-          size="small"
-          variant="tonal"
-          color="error"
-          class="mr-2"
-          @click="goToFirstUnread"
-        >
-          <v-icon start>mdi-message-badge</v-icon>
-          {{ roomStore.totalUnread }}
-        </v-btn>
-        <v-btn icon="mdi-magnify" size="small" @click="showSearch = true" />
-        <!-- FR-12 — the tour, reachable forever (not only at first login). -->
+        <template v-if="roomStore.totalUnread > 0">
+          <v-btn
+            v-if="xs"
+            icon
+            size="small"
+            variant="tonal"
+            color="error"
+            class="mr-1"
+            :aria-label="`${roomStore.totalUnread} unread message${roomStore.totalUnread !== 1 ? 's' : ''}`"
+            @click="goToFirstUnread"
+          >
+            <v-badge :content="roomStore.totalUnread" color="error" floating>
+              <v-icon>mdi-message-badge</v-icon>
+            </v-badge>
+          </v-btn>
+          <v-btn
+            v-else
+            size="small"
+            variant="tonal"
+            color="error"
+            class="mr-2"
+            @click="goToFirstUnread"
+          >
+            <v-icon start>mdi-message-badge</v-icon>
+            {{ roomStore.totalUnread }}
+          </v-btn>
+        </template>
+        <v-btn icon="mdi-magnify" size="small" aria-label="Search" @click="showSearch = true" />
+        <!-- FR-12 — the tour, reachable forever (not only at first login).
+             Below 600 px it lives in the avatar menu only (it is already
+             there), to keep the bar inside a phone's width. -->
         <v-btn
           v-if="tenantId"
           icon="mdi-help-circle-outline"
           size="small"
+          class="d-none d-sm-inline-flex"
           :title="$t('nav.tutorial')"
           :aria-label="$t('nav.tutorial')"
           :to="{ name: 'tutorial', params: { tenantId } }"
         />
+        <!-- The theme toggle's phone fallback is in the avatar menu. -->
         <v-btn
           :icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
           size="small"
+          class="d-none d-sm-inline-flex"
+          :aria-label="isDark ? 'Light mode' : 'Dark mode'"
           @click="toggleTheme"
         />
         <v-menu v-model="showNotifications" :close-on-content-click="false">
@@ -519,14 +606,38 @@
               target="_blank"
               rel="noopener"
             />
+            <!-- The bar's theme toggle, below 600 px where the bar has no
+                 room for it. -->
+            <v-list-item
+              v-if="xs"
+              :prepend-icon="isDark ? 'mdi-weather-sunny' : 'mdi-weather-night'"
+              :title="isDark ? 'Light mode' : 'Dark mode'"
+              @click="toggleTheme"
+            />
             <v-list-item prepend-icon="mdi-logout" title="Logout" @click="handleLogout" />
           </v-list>
         </v-menu>
       </template>
     </v-app-bar>
 
+    <!-- FR-162 P2 — the pod ended this page's seat, and the page waits for its
+         person: it dials again when it is shown again or Reconnect is pressed.
+         It stands in for the two banners below, whose "Reconnecting..." would
+         not be true here, and it has no close: its button is the way back. -->
     <v-alert
-      v-if="wsStore.status === 'connecting'"
+      v-if="wsStore.parked"
+      type="info"
+      density="compact"
+      variant="tonal"
+      class="ws-status-banner"
+    >
+      This account has more pages open than the server keeps connected, so this page is paused.
+      <template #append>
+        <v-btn size="small" variant="text" @click="wsStore.resume()">Reconnect</v-btn>
+      </template>
+    </v-alert>
+    <v-alert
+      v-else-if="wsStore.status === 'connecting'"
       type="warning"
       density="compact"
       variant="tonal"
@@ -546,11 +657,16 @@
       Disconnected. Reconnecting...
     </v-alert>
 
-    <v-main class="app-main-no-scroll">
+    <v-main ref="mainRef" class="app-main-no-scroll">
       <!-- #1631 — keyed by `meta.remountOn` so the remote viewer follows the
            device in the URL; every other route keeps the plain reuse. -->
       <keyed-router-view />
     </v-main>
+
+    <!-- #3563 — the call's sound: every remote participant, whatever the
+         call page's layout renders, and while the mini view stands in for
+         it. Here, not on the call page: this layout is the parent of both. -->
+    <call-audio />
 
     <!-- FR-12 P2 — one mount point for spotlight tours. It lives here rather
          than in each page because a tour is STARTED from somewhere else (the
@@ -575,8 +691,8 @@
             />
             <v-text-field
               v-model="orgSlug"
-              label="Slug"
-              hint="URL-friendly identifier, globally unique"
+              label="Short name"
+              hint="Lowercase letters, digits and dashes, used in links. Unique on this server."
               :rules="[rules.required, rules.slug]"
               @update:model-value="orgSlugTouched = true"
             />
@@ -606,34 +722,40 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme, useDisplay } from 'vuetify'
 import { useAuth } from '@/composables/useAuth'
+import { useBrand } from '@/composables/useBrand'
 import SpotlightTour from '@/components/tutorial/SpotlightTour.vue'
 import { useSpotlightTour } from '@/composables/useSpotlightTour'
 import { usePageViews } from '@/composables/usePageViews'
+import { useRouteTenantSync } from '@/composables/useRouteTenantSync'
 import { useTenantStore } from '@/stores/tenant'
 import {
   canManageInvites,
   canQueryAnalytics,
   canSeeFleetNav,
   canViewExecAudit,
+  canViewExternalAudit,
   canViewSshAudit,
 } from '@/utils/permissions'
 import { useRoomStore, type Room } from '@/stores/rooms'
 import { useAgentStore } from '@/stores/agents'
 import { useCappedSearchList } from '@/composables/useCappedSearchList'
-import { api } from '@/api/client'
+import { api, ApiError, uploadsInProgress } from '@/api/client'
 import { useNotificationStore } from '@/stores/notification'
 import { useOrgBadgesStore } from '@/stores/orgBadges'
 import { useConferenceStore } from '@/stores/conference'
+import { useCallControls } from '@/composables/useCallControls'
 import { useWsStore } from '@/stores/ws'
 import { useCapabilitiesStore } from '@/stores/capabilities'
-import { useHiveStore } from '@/stores/hive'
 import { useMessageStore } from '@/stores/messages'
 import NotificationPanel from '@/components/layout/NotificationPanel.vue'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import MiniConference from '@/components/conference/MiniConference.vue'
+import CallAudio from '@/components/conference/CallAudio.vue'
 import SearchDialog from '@/components/layout/SearchDialog.vue'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
+import { immersiveViewer } from '@/composables/useImmersiveViewer'
+import { bindStaleBuildWatch } from '@/utils/staleBuildWatch'
 import {
   hasSeenTour,
   markTourSeen,
@@ -641,7 +763,7 @@ import {
   shouldAutoOpenTour,
 } from '@/composables/useTutorialProgress'
 
-const { mobile } = useDisplay()
+const { mobile, xs } = useDisplay()
 const { showError: showCreateOrgError } = useSnackbar()
 const { rules } = useValidation()
 const { auth, logout: handleLogout } = useAuth()
@@ -654,6 +776,7 @@ const roomStore = useRoomStore()
 const notificationStore = useNotificationStore()
 const orgBadges = useOrgBadgesStore()
 const conferenceStore = useConferenceStore()
+const { returnToCall, hangUp } = useCallControls()
 const wsStore = useWsStore()
 // FR-69 P9 — which pillars THIS server mounts. Every nav item below that
 // belongs to a module reads `caps.has(...)`: one predicate for navigation
@@ -661,6 +784,17 @@ const wsStore = useWsStore()
 // server has answered.
 const caps = useCapabilitiesStore()
 const route = useRoute()
+// #3582 — the shell owns the socket and sees the call: every (re)connect is a
+// moment to compare builds, and a call is a reason never to reload
+// (utils/staleBuildWatch.ts). The call page counts whatever `isInCall` says:
+// it leaves and rejoins on a pod roll (`handleMediaRoomClosed`) and stays
+// after a call ends, and a reload there asks "Reload site?" mid-call.
+const unbindStaleBuildWatch = bindStaleBuildWatch({
+  wsStatus: () => wsStore.status,
+  meetingLive: () => conferenceStore.isInCall || route.name === 'room-call',
+  uploading: () => uploadsInProgress() > 0,
+})
+onUnmounted(unbindStaleBuildWatch)
 // FR-12 P2 — `?tour=<id>` starts a spotlight tour on arrival. The param is
 // stripped immediately: a tour is a one-time nudge, and leaving it in the URL
 // would replay on every refresh and follow a shared link to someone who never
@@ -680,6 +814,7 @@ watch(
 )
 const router = useRouter()
 const theme = useTheme()
+const { logo: brandLogo } = useBrand()
 
 const isOnCallPage = computed(() => route.name === 'room-call')
 
@@ -704,24 +839,27 @@ function goToProfile() {
   }
 }
 
-function returnToCall() {
-  if (conferenceStore.tenantId && conferenceStore.roomId) {
-    router.push({
-      name: 'room-call',
-      params: {
-        tenantId: conferenceStore.tenantId,
-        roomId: conferenceStore.roomId,
-      },
-    })
-  }
-}
-
 // Drawer starts CLOSED on mobile (so the hamburger button is the
 // affordance to open it) and OPEN on desktop (the standard sidebar
 // experience). Without this, mobile users would land with the nav
 // drawer covering the page until they explicitly close it.
 const drawer = ref(!mobile.value)
 const rail = ref(false)
+// Rail is a desktop state: a window narrowed below 1280 px after the rail
+// was chosen keeps `rail` true, and every check that read it raw then hid
+// the org switcher and the drawer's searches from the phone drawer.
+const railActive = computed(() => !mobile.value && rail.value)
+
+// <v-main> is the page's scroller, not the window, and it stays mounted
+// across child routes — so nothing reset it, and a page opened at the
+// previous page's offset (on a phone, often its bottom, its header and
+// primary action out of view). The PATH only: several views rewrite their
+// query or hash in place and must keep their place.
+const mainRef = ref<{ $el: HTMLElement } | null>(null)
+watch(
+  () => route.path,
+  () => mainRef.value?.$el?.scrollTo?.({ top: 0 }),
+)
 // S4 nav groups — Collaboration starts open (the day-to-day pages);
 // Only Devices starts EXPANDED (the primary nav destination); Rooms /
 // Network / Admin / Audit start collapsed. The user's toggles win afterwards.
@@ -869,30 +1007,10 @@ const tenantId = computed(
   () => (route.params.tenantId as string | undefined) || tenantStore.current?.id || '',
 )
 
-// FR-90 P1g — agent sessions may serve some organizations and not others:
-// their pages show only where the server says they do.
-const hive = useHiveStore()
-const hiveServed = computed(() => hive.served[tenantId.value] === true)
-watch(
-  [tenantId, () => caps.has('hive')],
-  ([tid, on]) => {
-    if (tid && on) void hive.checkServed(tid)
-  },
-  { immediate: true },
-)
-
-// Route → store sync: keep tenantStore.current on the org the URL names
-// (nothing watched route.params.tenantId before, so titles/settings/billing
-// showed the alphabetically-first org on deep links).
-watch(
-  () => route.params.tenantId,
-  (id) => {
-    if (typeof id === 'string' && id && id !== tenantStore.current?.id) {
-      const t = tenantStore.tenants.find((x) => x.id === id)
-      if (t) tenantStore.setCurrent(t)
-    }
-  },
-)
+// Route → store sync: keep tenantStore.current on the org the URL names —
+// on a deep link and a reload too, where the param never changes and the org
+// list lands after mount (useRouteTenantSync says why that mattered).
+useRouteTenantSync(route)
 
 // S6 — keep the WS's tenant-affinity key in sync with the active
 // tenant. PR-1 made this LAZY: the store only records the key (the
@@ -912,7 +1030,12 @@ watch(
     // initial fetch): reload the sidebar's rooms + unread badges for the
     // new org; the old switcher left them showing the previous org.
     if (tid && prevTid !== undefined && prevTid !== tid && caps.has('chat')) {
-      void roomStore.fetchRooms(tid).then(() => roomStore.fetchAllUnreadCounts(tid))
+      // #4257 — the count runs over this org's rooms only (the store checks),
+      // and a failed fetch leaves nothing to count.
+      void roomStore
+        .fetchRooms(tid)
+        .then(() => roomStore.fetchAllUnreadCounts(tid))
+        .catch(() => {})
     }
   },
   { immediate: true },
@@ -935,6 +1058,9 @@ const canSeeExecAudit = computed(() =>
 )
 const canSeeSshAudit = computed(() =>
   canViewSshAudit(tenantStore.myPermissions, tenantStore.isOwner),
+)
+const canSeeExternalAudit = computed(() =>
+  canViewExternalAudit(tenantStore.myPermissions, tenantStore.isOwner),
 )
 const isPlatformAdmin = computed(() => auth.user?.is_platform_admin === true)
 
@@ -981,7 +1107,9 @@ async function maybeAutoOpenTour() {
   try {
     await Promise.all([
       agentStore.fetchAgents(tid),
-      roomStore.rooms.length || !caps.has('chat') ? Promise.resolve() : roomStore.fetchRooms(tid),
+      // #4257 — this org's rooms, once they have landed: a list that holds
+      // another org's rooms is not empty, and a fetch in flight is waited for.
+      !caps.has('chat') ? Promise.resolve() : roomStore.ensureRooms(tid),
     ])
   } catch {
     return
@@ -1070,10 +1198,10 @@ async function handleCreateOrg() {
     router.push(`/tenant/${tenant.id}`)
   } catch (e) {
     const msg = e instanceof Error ? e.message : 'Failed to create organization'
-    // tenants.slug is globally unique — surface the dup-key case in words.
+    // tenants.slug is globally unique, and a taken slug is the only 409 here.
     showCreateOrgError(
-      msg.includes('duplicate') || msg.includes('E11000')
-        ? 'That slug is already taken — pick another'
+      e instanceof ApiError && e.status === 409
+        ? 'That short name is already taken — pick another'
         : msg,
     )
   } finally {
@@ -1102,7 +1230,12 @@ async function onWsReconnected() {
   // FR-69 P9 — rooms, unread counts and messages are the chat module's; a
   // server without it has nothing to refetch (and would answer 404).
   if (!caps.has('chat')) return
-  await roomStore.fetchRooms(tenantId.value)
+  // #4257 — a failed fetch ends here, as it did, without an unhandled rejection.
+  try {
+    await roomStore.fetchRooms(tenantId.value)
+  } catch {
+    return
+  }
   roomStore.fetchAllUnreadCounts(tenantId.value)
   const messageStore = useMessageStore()
   if (messageStore.currentRoomId) {
@@ -1120,8 +1253,13 @@ onMounted(async () => {
   // Fetch rooms and unread counts for current tenant — the chat module's;
   // skipped where the server does not mount it (FR-69 P9).
   if (tenantId.value && caps.has('chat')) {
-    await roomStore.fetchRooms(tenantId.value)
-    roomStore.fetchAllUnreadCounts(tenantId.value)
+    // #4257 — a failed fetch leaves nothing to count, and no unhandled rejection.
+    try {
+      await roomStore.fetchRooms(tenantId.value)
+      roomStore.fetchAllUnreadCounts(tenantId.value)
+    } catch {
+      /* the next change of org or reconnect asks again */
+    }
   }
 })
 
@@ -1133,6 +1271,13 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* The brand row: the lockup (symbol + wordmark) at the row's icon height. */
+.app-brand-logo {
+  display: block;
+  height: 32px;
+  width: auto;
+}
+
 /* The nav's scrollbar was the OS default — thick and permanently visible
    once Devices is expanded. Thin overlay style instead, thumb shown only
    while the pointer is over the drawer. The 6px webkit width stays
@@ -1200,8 +1345,13 @@ onUnmounted(() => {
    inner root so their internal scroll containers (`flex-grow-1
    overflow-y-auto` on the message list) keep working unchanged.
    Note: Vuetify 3 does NOT render .v-main__wrap — slot content goes directly in <main>. */
+/* overflow-x: the page never scrolls sideways — a wide table scrolls in its
+   own box. The house padding (pa-2, 8 px) is narrower than a v-row's
+   gutters (12 px), so every page with a row overflowed by 4 px and swayed
+   sideways under a finger (FR-116). */
 .app-main-no-scroll {
   overflow-y: auto !important;
+  overflow-x: hidden !important;
   flex: 1 1 0 !important;
   min-height: 0 !important;
   display: flex !important;

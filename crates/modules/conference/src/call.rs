@@ -54,11 +54,30 @@ pub async fn call_start(
     // via `media:router_capabilities` on the WS).
     let rtp_capabilities = match crate::media_cluster::resolve_media_route(&state, &rid, true).await
     {
-        crate::media_cluster::MediaRoute::Local { .. } => state
-            .room_manager
-            .create_room(rid)
-            .await
-            .map_err(|e| ApiError::Internal(format!("Failed to create media room: {}", e)))?,
+        crate::media_cluster::MediaRoute::Local { .. } => {
+            let caps =
+                state.room_manager.create_room(rid).await.map_err(|e| {
+                    ApiError::Internal(format!("Failed to create media room: {}", e))
+                })?;
+            // The room may have been deleted while this start was on its way,
+            // after its delete looked for a call to end, and the router built
+            // here would outlive it. Look again now that it exists, as a join
+            // does once its seat exists: a room that is gone takes the router
+            // with it. A read that fails leaves it to the reconcile
+            // (`media_cluster::end_calls_of_rooms_gone`).
+            if let Err(roomler_ai_services::dao::base::DaoError::NotFound) =
+                state.rooms.base.find_by_id(rid).await
+            {
+                crate::media_cluster::close_room_here(
+                    &state,
+                    &rid,
+                    crate::media_cluster::CloseReason::RoomDeleted,
+                )
+                .await;
+                return Err(roomler_ai_services::dao::base::DaoError::NotFound.into());
+            }
+            caps
+        }
         crate::media_cluster::MediaRoute::Remote(pod) => {
             tracing::info!(room = %rid, owner = %pod, "call/start: conference already owned by another pod");
             serde_json::Value::Null
@@ -276,16 +295,16 @@ pub(crate) async fn close_call_media(
     }
 }
 
-/// DB half of a call leave, shared by HTTP `call/leave` and the WS
-/// disconnect path (which historically skipped it entirely — the "1 Active
-/// call after refresh" bug): close the session, and only when the user's
-/// LAST session closed broadcast the new count / auto-end the call.
+/// DB half of a call leave, shared by HTTP `call/leave`, the WS disconnect
+/// path (once skipped: the "1 Active call after refresh" bug), an org
+/// membership's end and the seat check: close the session, and settle the
+/// call only when the user's LAST session closed. Answers whether it settled.
 pub async fn finalize_call_leave_db(
     state: &ConferenceState,
     rid: ObjectId,
     user_id: ObjectId,
     connection_id: Option<&str>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let outcome = state
         .rooms
         .leave_participant(rid, user_id, connection_id)
@@ -299,9 +318,20 @@ pub async fn finalize_call_leave_db(
     if !outcome.was_last_session {
         // Another session of this user is still open (or nothing was closed):
         // the distinct-user count is unchanged — nothing to broadcast.
-        return Ok(());
+        return Ok(false);
     }
+    settle_call_after_departure(state, rid).await.map(|()| true)
+}
 
+/// Someone's last call session in `rid` has closed, and the room's
+/// distinct-user count dropped with it: tell the room's members the new
+/// count, or end the call when nobody is left in it. The tail of every leave:
+/// a hang-up, a socket close, and a membership's end (`revoke`), whose
+/// sessions went with the membership row (`RoomDao::leave`).
+pub(crate) async fn settle_call_after_departure(
+    state: &ConferenceState,
+    rid: ObjectId,
+) -> Result<(), ApiError> {
     let room = state.rooms.base.find_by_id(rid).await.ok();
     let (count, status) = room
         .as_ref()
@@ -340,7 +370,12 @@ pub async fn finalize_call_leave_db(
             tracing::debug!(room = %rid, %e, "call session close failed (last_left)");
         }
         // C-4 — the media island may live on another pod.
-        crate::media_cluster::close_room_everywhere(state, &rid).await;
+        crate::media_cluster::close_room_everywhere(
+            state,
+            &rid,
+            crate::media_cluster::CloseReason::Ended,
+        )
+        .await;
 
         if !member_ids.is_empty() {
             let event = serde_json::json!({
@@ -429,7 +464,12 @@ pub async fn call_end(
     // media:room_closed block was dead code: it read the participant
     // list AFTER removing the room, so the list was always empty — the
     // UI teardown signal is `room:call_ended` below.
-    crate::media_cluster::close_room_everywhere(&state, &rid).await;
+    crate::media_cluster::close_room_everywhere(
+        &state,
+        &rid,
+        crate::media_cluster::CloseReason::Ended,
+    )
+    .await;
 
     // Notify all room members that the call has ended
     let member_ids = state

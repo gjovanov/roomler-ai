@@ -19,11 +19,34 @@ use tunnel_core::env::node_env;
 
 use crate::capture::{DirtyRect, Frame};
 
+/// FR-16 L1 — `encoder-smoke --bench`: what this host's encoders cost.
+pub mod bench;
 pub mod caps;
 pub mod caps_cache;
+/// FR-135 R9 — one table of encoder cells; the hello's encoder fields derived
+/// from it beside the code that writes them. It drives nothing yet: its readers
+/// are R10's, so outside the gate's tests most of it is unread.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod cell_table;
 pub mod cells;
 pub mod color;
+/// FR-130 P1 — the colour description every encoder writes, in one place.
+pub mod color_desc;
+/// FR-135 R17 — the `gpu-cross` probe phase's verdict: its key, its file, and
+/// what a child's run leaves cached. Read by that phase and by `copy_readback`
+/// (PR 2), which only a build with the SYSTEM-context arm runs: the module gates its lint.
+pub(crate) mod gpu_cross;
+/// #3439 — how busy the host and a probe child were, so a child that ran out of
+/// time can say whether it was starved or stuck.
+pub mod host_cpu;
 pub mod hwid;
+/// #3652 — the plain `encoder-smoke`: one cell, judged by the bench's verdict.
+pub mod smoke;
+
+/// FR-130 P1 — TEST-ONLY readers of the colour description a bitstream
+/// carries (H.264/HEVC SPS VUI, AV1 `color_config`, a VP9 keyframe header).
+#[cfg(test)]
+pub(crate) mod bitstream_color;
 
 #[cfg(feature = "openh264-encoder")]
 pub mod openh264_backend;
@@ -55,10 +78,22 @@ pub mod ffmpeg;
 pub mod aimd;
 /// FR-35 — the constrained ceiling learns the pair (pure controller).
 pub mod ceiling_learn;
+/// FR-148 D51 B4f, B4g — the time an encode is charged (pure): the pts libvpx is
+/// handed, today's or, where the in-flight budget acts, its gap less the time the
+/// pump's gate held frames back, down to the interval. The VP9-444 path's alone.
+#[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+pub mod charge;
+/// FR-112 P1 — an encoding thread asks the scheduler for its clock (a Linux
+/// utilisation clamp): a periodic encoder is otherwise parked on a slow core.
+pub mod clock;
 /// FR-79 — the validity gate every estimator consumes: was this window
 /// evidence about the PIPE? (pure; no clock, no I/O, and no kill switch —
 /// it replaced three).
 pub mod evidence;
+/// FR-148 P1 — the pair memory's path model: the key that names the path, its
+/// own file (`path_memory.json`), the write at a close and the opening the
+/// model would take (pure).
+pub mod pair_memory;
 /// FR-79 V3b / FR-74 — ONE belief about what the path carries, split into a
 /// DEMONSTRATED floor (what arrived; available every window on every carrier)
 /// and a pushed-back CAPACITY estimate (only when the path resisted). Pure.
@@ -67,11 +102,25 @@ pub mod pipe;
 /// browser (pure). FR-79 made it load-bearing: the gate reads its verdict,
 /// so it runs on every constrained window.
 pub mod pipe_state;
+/// FR-70 M3a — the media plan and its shadow: the pure producer of what the
+/// media loop is allowed to know, and the per-field comparison against the
+/// pump's inline values. Pure and tested on the default build; only the
+/// FFmpeg DC pump runs it.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod plan;
 /// FR-70 P1 — the remembered rate as a PRIOR that decays while nothing
 /// measures (pure; no clock, no I/O).
 pub mod prior;
 /// FR-35 P2 — per-peer rate memory (one JSON file in the data dir).
 pub mod rate_memory;
+/// FR-63 B1 — ONE delay-based rate controller, run in SHADOW beside the
+/// governor (pure; no clock, no I/O). Replaces eight estimators of one
+/// quantity; shadow-first, so it drives nothing until B2's flip criterion.
+/// No `dead_code` allowance, deliberately: the governor constructs and feeds it
+/// on EVERY build, so nothing in it is legitimately dead — and an allowance here
+/// once hid an unused test helper from the default lane while the
+/// `ffmpeg-encoder` lane (no `-A dead_code`) caught it (PR #3102's first CI run).
+pub mod ratectl;
 /// FR-63 B0 — the deterministic rate-law simulator. TEST-ONLY: it ships zero
 /// bytes, and it exists so the cells the field cannot summon (a genuinely thin
 /// pipe, a link that stalls on cue) can still be run against the SHIPPED laws.
@@ -100,6 +149,16 @@ pub mod thread;
     allow(dead_code)
 )]
 pub mod viewer_rate;
+
+// FR-119 P1 — the frame rate a viewer asks for (`rc:fps`) and the answer the
+// pump gives it in `rc:video-info`. Pure (unit-tested on the default build).
+pub mod frame_rate;
+
+// FR-119 P2b — what trials concluded about this host's rate classes, next to
+// the probe cache and under its key. Its one caller is the FFmpeg pump, so a
+// build without that pump has none.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub mod fps_class_cache;
 
 // Encode-pressure controller — auto-reduces the maxrate ceiling when the
 // SENDER's encoder saturates (avg encode time high), the dynamic version of
@@ -149,7 +208,7 @@ pub(crate) mod governor;
 
 /// P8b stage 2 — the keyframe-force policy machine (pending-force
 /// lifecycle: backstop retry, force-ignored rebuild fallback + churn
-/// cooldown, resync scheduling, lock edge). See `kf_policy.rs` module
+/// cooldown, the chain rule after a shed, lock edge). See `kf_policy.rs` module
 /// docs. Same dead_code rationale as `policy`/`governor`.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
@@ -179,7 +238,9 @@ pub(crate) mod resample;
 pub(crate) static RELAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// FR-77 — `ROOMLERD_ENCODER_CELLS_DENY` has the same shape: three tests set
 /// it (`cells.rs` x2, `caps.rs`), `test_env` serialises nothing, and the
-/// harness runs them in parallel — it flaked once in four native runs.
+/// harness runs them in parallel — it flaked once in four native runs. A test
+/// that only READS it twice and compares (`caps::tests::
+/// not_probed_never_triggers_a_probe`) needs the lock as much as a writer.
 #[cfg(test)]
 pub(crate) static DENY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -305,6 +366,23 @@ pub fn encoder_inplace_rate_enabled() -> bool {
     tunnel_core::env::node_env("ENCODER_INPLACE_RATE").as_deref() == Some("1")
 }
 
+/// FR-62 A1 — the HRD/VBV reservoir an in-place rate move writes, in bits.
+///
+/// Flag OFF is the pre-A1 write: a 1× window (`target`), which silently
+/// resizes the reservoir on every move. Flag ON sizes it to the window the
+/// session opened with (`target × hrd_pct / 100`, the open's `open_hrd_pct`),
+/// which on a constrained session is deliberately below 1× — matching the open
+/// is the point, and a `.max(target)` floor here would re-create the pre-A1
+/// divergence. Pure and in the ungated module, so the lane everyone runs pins
+/// the OFF arm (AC5: `encoder_inplace_rate = false` is today's behaviour).
+pub fn inplace_rate_bufsize(target: usize, hrd_pct: usize, inplace_rate: bool) -> usize {
+    if inplace_rate {
+        (target.saturating_mul(hrd_pct) / 100).max(1)
+    } else {
+        target
+    }
+}
+
 /// FR-62 A2 — escape hatch: force NVENC rate moves back onto the pre-A2
 /// IDR-rationing path (the pump defers a constrained increase instead of
 /// applying it live) if some driver ever emits a keyframe on an in-place
@@ -412,6 +490,21 @@ pub fn queue_drain_enabled() -> bool {
     tunnel_core::env::node_env("QUEUE_DRAIN").as_deref() != Some("0")
 }
 
+/// FR-79 V5b kill switch (2026-11-02): when on (default), only a measurement is
+/// evidence about the rate. A transit stall is judged against a live reading and
+/// never the prior's stand-in, and it no longer walks that prior; a later
+/// delivery at twice a reading or more takes the reading out; a hold counts for
+/// the pair memory only if a valid window carried it; the memory records a
+/// reading or nothing; and a growing viewer queue counts only while the sender
+/// offered more than arrived. `0` = V5a's rules.
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
+pub fn measured_evidence_enabled() -> bool {
+    tunnel_core::env::node_env("MEASURED_EVIDENCE").as_deref() != Some("0")
+}
+
 /// FR-59 P5 kill switch (2026-09-01): when on (default), a constrained
 /// session whose pair the rate memory remembers as SLOW opens with fewer
 /// pixels and fewer frames (see `rate_profile::slow_link_profile`).
@@ -461,15 +554,17 @@ pub fn bg_rebuild_constrained_enabled() -> bool {
     tunnel_core::env::node_env("BG_REBUILD_CONSTRAINED").as_deref() != Some("0")
 }
 
-/// FR-65 P0 — the pump stall watch. Default **on**: it costs two `Instant::now()`
-/// per loop iteration (~20-40 ns each against a 16.7 ms frame budget at 60 fps)
-/// and logs nothing until an iteration actually overruns.
+/// FR-65 P0 — the pump stall watch. Default **on**: its cost is MEASURED, by
+/// `roomlerd stall-watch-cost` on the host in question (`encode::stall::cost`) —
+/// on NEO16 2026-10-30 at most 1.09 µs a pass, 0.035 % of the frame budget at
+/// the fleet's busiest pass rate — and it logs nothing until a pass overruns.
 ///
 /// 🔑 Its absence is why a 2 s encoder open hid for months. The pump already
 /// measured `capture`/`scale`/`encode`/`send`, and the stall appeared in NONE of
 /// them: the apply/rebuild phase was untimed, and a per-heartbeat AVERAGE cannot
 /// represent a single outlier even where it is counted. `ROOMLERD_PUMP_STALL_WATCH=0`
-/// disables.
+/// disables — and, since FR-79, blinds the governor's `agent_stalled` gate too
+/// (`docs/stall-watch.md` §4).
 pub fn pump_stall_watch_enabled() -> bool {
     tunnel_core::env::node_env("PUMP_STALL_WATCH").as_deref() != Some("0")
 }
@@ -486,6 +581,49 @@ pub fn pump_stall_watch_enabled() -> bool {
 /// measuring.
 pub fn rate_slow_start_enabled() -> bool {
     tunnel_core::env::node_env("RATE_SLOW_START").as_deref() == Some("1")
+}
+
+/// FR-63 B1 — whether the shadow controller (`encode::ratectl`) runs beside the
+/// governor.
+///
+/// ⚠️ B1 has exactly two modes, and NEITHER drives the encoder: the shadow
+/// observes and emits `shadow_*` heartbeat fields, nothing more. `live` — the
+/// controller actually steering the rate — is **FR-63 B2**, which adds the
+/// config-surface tribool and the one apply seam; it is deliberately not a value
+/// B1 understands, so there is no way to turn the shadow into a driver by a
+/// config edit on a B1 fleet. This mirrors FR-70 M3a's shadow plan, which also
+/// ships with no live path and no config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RatectlMode {
+    /// The shadow does not run (the kill switch, for a host where the extra
+    /// per-window bookkeeping is ever suspected — it should never be).
+    Off,
+    /// The shipped B1 posture: the controller runs, emits `shadow_*`, drives
+    /// nothing.
+    Shadow,
+}
+
+impl RatectlMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RatectlMode::Off => "off",
+            RatectlMode::Shadow => "shadow",
+        }
+    }
+}
+
+/// Default ON (`Shadow`): the shadow is the point of B1. `ROOMLERD_RATECTL=off`
+/// is the only value that stops it; any other value is `shadow`. Env-only in
+/// B1 — the config-surface key lands with `live` in B2.
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
+pub fn ratectl_mode() -> RatectlMode {
+    match tunnel_core::env::node_env("RATECTL").as_deref() {
+        Some("off") => RatectlMode::Off,
+        _ => RatectlMode::Shadow,
+    }
 }
 
 /// FR-70 M1 — the FFmpeg encoder lives on its own OS thread per session
@@ -530,6 +668,18 @@ pub fn pump_stall_warn_ms() -> u64 {
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub fn par_convert_enabled() -> bool {
     tunnel_core::env::node_env("PAR_CONVERT").as_deref() != Some("0")
+}
+
+/// FR-130 P1 — every encoder writes the colour description its input was
+/// converted with ([`color_desc::DESCRIPTION`]: the BT.601 matrix at limited
+/// range), so a decoder stops guessing BT.709 for an HD picture and shifting
+/// every saturated colour (#3049). Default **on**. `ROOMLERD_COLOR_DESCRIPTION=0`
+/// / config `color_description = false` writes exactly the undescribed stream
+/// every earlier agent sent. Read at every encoder open, in every family
+/// (FFmpeg, Media Foundation, openh264, libvpx), and by the hello's
+/// `color-described` token; the probe and recorder children inherit it.
+pub fn color_description_enabled() -> bool {
+    tunnel_core::env::flag("COLOR_DESCRIPTION", true)
 }
 
 /// FR-10 kill switch (2026-08-27): when on (default), CONSTRAINED sessions
@@ -693,6 +843,46 @@ pub(crate) fn initial_bitrate_for_fps(width: u32, height: u32, fps: u32) -> u32 
     let raw = (pixels * fps as f64 * DESKTOP_BPP_PER_SECOND) as u32;
     raw.clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
 }
+
+/// FR-112 P2 — the bitrate base for a software pump running at `fps`: today's
+/// 30 fps figure, scaled by √(fps/30) rather than linearly. At 60 a moving
+/// window travels half as far between frames, so a frame needs fewer bits than
+/// at 30; and a base computed for 60 while the encoder is paced to 30 would
+/// double every frame's bits (FR-112 §2: the 60 target took the VP9 ceiling from
+/// 17.5 to 30.4 Mbps and bought nothing). At 30 it is exactly today's. Both
+/// software pumps use it (the RTP pump's since P2b).
+pub(crate) fn bitrate_base_for_fps(width: u32, height: u32, fps: u32) -> u32 {
+    let at_30 = initial_bitrate_for_fps(width, height, 30) as f64;
+    let scaled = at_30 * (fps.max(1) as f64 / 30.0).sqrt();
+    (scaled.round() as u32).clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
+}
+
+/// FR-112 P2 — software encoders target 60 fps, paced down to what the encoder
+/// sustains (`SoftwarePace`, fed by the pump's `avg_encode_ms`), with the
+/// bitrate base following the rate they actually run at: the VP9-444 pump
+/// (P2a) and the RTP pump's OpenH264 (P2b). Default **on for Linux**, where the
+/// encoder asks for its clock (P1) and the tier was measured; Windows and
+/// macOS opt in with `ROOMLERD_SW_FPS_60=1` until P3 measures them on their own
+/// hardware (60 frames cost twice the CPU of 30 on a host whose clock was
+/// never the limit, and an attended desktop pays for it).
+/// `ROOMLERD_SW_FPS_60=0` restores 0.4.141's 30 fps and its base.
+pub fn sw_fps_60_enabled() -> bool {
+    tunnel_core::env::flag("SW_FPS_60", cfg!(target_os = "linux"))
+}
+
+/// FR-119 P1 — advertise `fps-high` in `AgentCaps.video`, so a viewer offers
+/// frame rates above 60 and asks for one with `rc:fps`, and (P2b) let the pump
+/// grant one. `ROOMLERD_FPS_HIGH`, or the `fps_high` config key through the
+/// bridge. Default **off** until the field has proven the grant. The probe child
+/// inherits the environment, so it reads the same answer the daemon would.
+pub fn fps_high_enabled() -> bool {
+    tunnel_core::env::flag("FPS_HIGH", false)
+}
+
+/// FR-112 P2 — 0.4.141's software target, and the floor of the software tier's
+/// pace: a software pump is never paced below it, so a host that cannot
+/// sustain 30 runs exactly as it did (`encode_pressure::SoftwarePace`).
+pub const SW_PACE_FLOOR_FPS: u32 = 30;
 
 /// True when the ICE transport is forced to a TURN relay — on TCP (WSL,
 /// corp-UDP-blocked nets) that path is bandwidth- + head-of-line-constrained.
@@ -923,22 +1113,92 @@ pub(crate) fn priority_relay_cap(priority: u8, constrained: bool) -> Option<u32>
     // rebuild-free dial CEILING factor (`dial_rate_factor_pct` — the HRD
     // raises QP during motion by itself). `ROOMLERD_PRIORITY_RES_CAP=1`
     // / config `priority_res_cap` restores the rc.443 caps for A/B.
-    if !matches!(
+    if !priority_res_cap_enabled() {
+        return None;
+    }
+    // FR-70 M3a — the decision is `priority_relay_cap_for` over the caps read
+    // here, per call, exactly as before; the plan producer reads them once.
+    priority_relay_cap_for(
+        priority,
+        constrained,
+        &PriorityCaps {
+            dims_caps: true,
+            smooth_long_edge: smooth_res_cap_long_edge(),
+            relay_long_edge: relay_res_cap_long_edge(),
+        },
+    )
+}
+
+/// rc.445 — are the Priority dial's dims-caps restored (`ROOMLERD_PRIORITY_RES_CAP`
+/// / config `priority_res_cap`)? Off by default; see [`priority_relay_cap`].
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+fn priority_res_cap_enabled() -> bool {
+    matches!(
         node_env("PRIORITY_RES_CAP").as_deref().map(str::trim),
         Some("1") | Some("true")
-    ) {
+    )
+}
+
+/// FR-70 M3a — the Priority dial's dims-caps, resolved ONCE per pump for the
+/// plan producer (`encode::plan`): the three knobs [`priority_relay_cap`]
+/// reads per call. `Default` = the caps off, which is the shipped default.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PriorityCaps {
+    /// The rc.443 dims-caps restored for A/B (off by default since rc.445).
+    pub dims_caps: bool,
+    /// `smooth_res_cap_long_edge` — Smoother's cap on every path.
+    pub smooth_long_edge: Option<u32>,
+    /// `relay_res_cap_long_edge` — Balanced's link-physics cap on a relay.
+    pub relay_long_edge: Option<u32>,
+}
+
+impl PriorityCaps {
+    #[cfg_attr(
+        not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            dims_caps: priority_res_cap_enabled(),
+            smooth_long_edge: smooth_res_cap_long_edge(),
+            relay_long_edge: relay_res_cap_long_edge(),
+        }
+    }
+}
+
+/// [`priority_relay_cap`] over explicit caps — the plan producer's form
+/// (FR-70 M3a). The reader above is this applied to the caps it reads per
+/// call; `priority_relay_cap_for_is_priority_relay_cap_over_explicit_caps`
+/// locks the two together.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+pub(crate) fn priority_relay_cap_for(
+    priority: u8,
+    constrained: bool,
+    caps: &PriorityCaps,
+) -> Option<u32> {
+    if !caps.dims_caps {
         return None;
     }
     match priority {
         // Sharpness override — native even on a relay.
         self::priority::SHARPER => None,
         // Fewer pixels on every path.
-        self::priority::SMOOTHER => smooth_res_cap_long_edge(),
+        self::priority::SMOOTHER => caps.smooth_long_edge,
         // Balanced (default + any unknown code): the link-physics hard cap
         // only on a constrained path.
         _ => {
             if constrained {
-                relay_res_cap_long_edge()
+                caps.relay_long_edge
             } else {
                 None
             }
@@ -1034,7 +1294,19 @@ pub struct EncodedPacket {
     /// whether a closed quality loop replaces the area ladder. No
     /// control loop reads it.
     pub qp: Option<i32>,
+    /// FR-148 P4b-6 step 6d — no later frame predicts from this one, so the
+    /// stream decodes the same without it. libvpx sets it on a TL1 frame while
+    /// its [`layering::Layering`] switch is on; every other backend, and every
+    /// key frame, sets false. The VP9 pump's record carries it as bit 1.
+    pub discardable: bool,
 }
+
+/// FR-148 P4b-6 step 6d — the temporal-layer switch the VP9 pump owns and hands
+/// each libvpx encoder it builds, and what a discardable packet changes: the
+/// record's bit 1 and the shed arms' key-frame ask. Step 6e: only the lane's
+/// layering verdict turns it on, under `on`.
+#[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+pub mod layering;
 
 /// Recover the encoder-reported average QP from an
 /// `AV_PKT_DATA_QUALITY_STATS` side-data payload. Layout (libavcodec
@@ -1098,6 +1370,14 @@ pub trait VideoEncoder: Send {
     fn set_roi_hints(&mut self, rects: &[DirtyRect], frame_dims: (u32, u32)) {
         let _ = (rects, frame_dims);
     }
+    /// FR-112 P2b — the rate the pump feeds this encoder at, for a backend
+    /// whose rate control budgets each frame's bits from it. OpenH264's is
+    /// `max_frame_rate`: configured for 30 and fed 60 frames a second, it spends
+    /// a 30 fps frame's bits on every one of them. Called when the pump's rate
+    /// changes. Default: a no-op.
+    fn set_frame_rate(&mut self, fps: u32) {
+        let _ = fps;
+    }
     /// Stable name for logging, e.g. `"openh264"`, `"nvenc-h264"`.
     fn name(&self) -> &'static str;
 
@@ -1110,6 +1390,14 @@ pub trait VideoEncoder: Send {
     /// better default than asking the operator to notice and fix it.
     fn is_hardware(&self) -> bool {
         false
+    }
+
+    /// The size this encoder actually codes, when it differs from the frames
+    /// it is handed: a recording's software rung scales a screen larger than
+    /// openh264 accepts (#2877, `recording::fit`). `None` = the frames' own
+    /// size, which is every live-session backend.
+    fn coded_dims(&self) -> Option<(u32, u32)> {
+        None
     }
 }
 
@@ -1206,6 +1494,12 @@ pub fn resolved_preference() -> Option<EncoderPreference> {
 /// inside the cascade is still the default-adapter SW MFT, so any
 /// box with a working CLSID_MSH264EncoderMFT produces output.
 ///
+/// #2283: under Auto, that fallback is not kept when it ignored the D3D
+/// manager, which leaves Microsoft's encoder with no GPU behind it. On a
+/// VM's Basic Render Driver it held frames for ~850 ms of input to photon
+/// on the RTP track, against 37 ms for OpenH264 on the same host. OpenH264
+/// takes its place wherever it is compiled in ([`keeps_mf`]).
+///
 /// Escape hatch: setting `ROOMLERD_HW_AUTO=0` reverts Auto to
 /// openh264-first (for diagnosing regressions in the field without
 /// a rebuild). `--encoder software` and `encoder_preference=software`
@@ -1231,13 +1525,37 @@ pub fn open_default(
         #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
         {
             match mf::MfEncoder::new(width, height) {
-                Ok(e) => {
+                Ok(e)
+                    if !keeps_mf(
+                        preference,
+                        e.is_pure_software(),
+                        cfg!(feature = "openh264-encoder"),
+                    ) =>
+                {
                     tracing::info!(
                         width,
                         height,
-                        preference = ?preference,
-                        "encoder selected: mf-h264 (hardware)"
+                        "mf-encoder ended on Microsoft's software MFT with no GPU behind it — \
+                         using openh264 instead (#2283)"
                     );
+                    drop(e);
+                }
+                Ok(e) => {
+                    if e.is_hardware() {
+                        tracing::info!(
+                            width,
+                            height,
+                            preference = ?preference,
+                            "encoder selected: mf-h264 (hardware)"
+                        );
+                    } else {
+                        tracing::info!(
+                            width,
+                            height,
+                            preference = ?preference,
+                            "encoder selected: mf-h264 (software MFT)"
+                        );
+                    }
                     return Box::new(e);
                 }
                 Err(e) => {
@@ -1245,16 +1563,21 @@ pub fn open_default(
                         %e,
                         "mf-encoder init failed — falling back to openh264"
                     );
+                    // #3652 — for a smoke's "tried"; a session records none.
+                    crate::media_plan::note_candidate_failed(cells::MF_H264, &e);
                 }
             }
         }
         #[cfg(not(all(target_os = "windows", feature = "mf-encoder")))]
         {
             if preference == EncoderPreference::Hardware {
+                // #3652 — what this OS and build lack, with rebuild advice
+                // only where a rebuild could add Media Foundation.
+                let why = NoMf::here().map_or("", NoMf::why);
                 tracing::warn!(
-                    "Hardware encoder requested but this build has no HW backend \
-                     compiled in (rebuild with --features mf-encoder on Windows); \
-                     falling back to software"
+                    "Hardware encoder requested, and the RTP track's H.264 has no hardware \
+                     encoder here ({why}): falling back to software. Hardware H.264 is the \
+                     DataChannel's, through FFmpeg"
                 );
             }
             // On Auto with no mf-encoder feature, fall through silently —
@@ -1286,62 +1609,212 @@ pub fn open_default(
     Box::new(NoopEncoder)
 }
 
-/// Open a codec-specific encoder, falling back to H.264 if the
-/// requested codec has no compiled-in backend on this host.
-///
-/// `codec` is the MIME-style short name from
-/// `caps::pick_best_codec` (`"h264"`, `"h265"`, `"av1"`, etc.).
-/// Today only `"h264"` and `"h265"` have encoder backends; anything
-/// else demotes to H.264 with a warning so the session still works
-/// (the browser negotiated H.264 too, that's the universal default).
-///
-/// H.265 path: gated on `target_os = "windows"` + `mf-encoder` feature.
-/// The HEVC cascade is HW-only (Windows ships no software HEVC encoder
-/// CLSID); on failure we fall back to `open_default` which still walks
-/// the H.264 cascade + openh264 fallback. The browser is already told
-/// (via `set_codec_preferences`) which codec to expect — demotion at
-/// this layer means the peer must re-advertise H.264 in the SDP
-/// answer, which the caller in `peer.rs` handles.
 /// FR-78 P2 — open ONE named FFmpeg encoder (`hevc_d3d12va`, `av1_vulkan`,
 /// `h264_vaapi`, …) at the probe's settings, bypassing every cascade, so a
 /// backend that never wins the cascade on a host (the vendor SDK sits above
 /// it) can still be driven with real bytes by `encoder-smoke --name` and the
-/// FR-62 ladder. `None` when the name is not one of the tables', the build
-/// carries no FFmpeg, or no device on this host accepts it — the same open
-/// the capability probe runs, so a cell the probe advertised opens here too.
-/// Returns the codec's wire name with the encoder. Bypasses the denylist as
-/// well, by design: the name is the operator's explicit request, and a
-/// denied cell is exactly what `--name` exists to drive under the harness
-/// before it is allowed back.
+/// FR-62 ladder. The same open the capability probe runs, so a cell the probe
+/// advertised opens here too. Returns the codec's wire name with the encoder,
+/// or why nothing opened: the name is not one of the tables', the build
+/// carries no FFmpeg, or no device on this host accepts it. Bypasses the
+/// denylist as well, by design: the name is the operator's explicit request,
+/// and a denied cell is exactly what `--name` exists to drive under the
+/// harness before it is allowed back.
+///
+/// #3652 — a Media Foundation cell's denylist name (`h264_mf`, `hevc_mf`,
+/// `av1_mf`) opens that codec's MF cascade and nothing else. For H.264 it ends
+/// on Microsoft's software MFT where no hardware MFT opens, which is what the
+/// release lane's smoke asserts on a runner with no GPU. MF's constructor
+/// still refuses a denied MF cell.
 pub fn open_named(
     name: &str,
     width: u32,
     height: u32,
-) -> Option<(Box<dyn VideoEncoder>, &'static str)> {
+) -> Result<(Box<dyn VideoEncoder>, &'static str), String> {
+    if let Some(codec) = mf_named_codec(name) {
+        return open_named_mf(name, codec, width, height);
+    }
     #[cfg(feature = "ffmpeg-encoder")]
     {
         use roomler_ai_remote_control::models::VideoBackend;
         let Some(name) = ffmpeg::FfmpegEncoder::static_name(name) else {
             tracing::warn!(name, "open_named: not a cascade-table encoder name");
-            return None;
+            return Err(format!(
+                "{name} is not an encoder of FFmpeg's cascade tables"
+            ));
         };
-        let codec = VideoBackend::from_ffmpeg_name(name).map(|(c, _)| c.wire())?;
+        let codec = VideoBackend::from_ffmpeg_name(name)
+            .map(|(c, _)| c.wire())
+            .ok_or_else(|| format!("{name}: no codec for this encoder name"))?;
         match ffmpeg::FfmpegEncoder::new_named_probe(name, width, height, false) {
-            Ok(enc) => Some((Box::new(enc), codec)),
+            Ok(enc) => Ok((Box::new(enc), codec)),
             Err(e) => {
                 tracing::warn!(name, %e, "open_named: the encoder did not open on this host");
-                None
+                Err(format!("{name} did not open on this host: {e:#}"))
             }
         }
     }
     #[cfg(not(feature = "ffmpeg-encoder"))]
     {
-        let _ = (name, width, height);
-        tracing::warn!("open_named: this build carries no FFmpeg backend");
-        None
+        let _ = (width, height);
+        tracing::warn!(name, "open_named: this build carries no FFmpeg backend");
+        Err(format!("{name}: this build carries no FFmpeg backend"))
     }
 }
 
+/// #3652 — the wire codec of a Media Foundation cell's denylist name.
+fn mf_named_codec(name: &str) -> Option<&'static str> {
+    [
+        (cells::MF_H264, "h264"),
+        (cells::MF_HEVC, "hevc"),
+        (cells::MF_AV1, "av1"),
+    ]
+    .into_iter()
+    .find(|(n, _)| *n == name)
+    .map(|(_, codec)| codec)
+}
+
+/// #3652 — [`open_named`] for a Media Foundation name: that codec's MF
+/// cascade alone, with no fallback behind it.
+fn open_named_mf(
+    name: &str,
+    codec: &'static str,
+    width: u32,
+    height: u32,
+) -> Result<(Box<dyn VideoEncoder>, &'static str), String> {
+    #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
+    {
+        let opened = match codec {
+            "h264" => mf::MfEncoder::new(width, height),
+            "hevc" => mf::MfEncoder::new_hevc(width, height),
+            _ => mf::MfEncoder::new_av1(width, height),
+        };
+        match opened {
+            Ok(e) => {
+                tracing::info!(
+                    width,
+                    height,
+                    encoder = e.name(),
+                    hardware = e.is_hardware(),
+                    "encoder selected by name (Media Foundation)"
+                );
+                Ok((Box::new(e), codec))
+            }
+            Err(e) => {
+                tracing::warn!(name, %e, "open_named: the Media Foundation encoder did not open on this host");
+                Err(format!("{name} did not open on this host: {e:#}"))
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "windows", feature = "mf-encoder")))]
+    {
+        let _ = (codec, width, height);
+        let why = if cfg!(target_os = "windows") {
+            "this build has no Media Foundation (built without mf-encoder)"
+        } else {
+            "Media Foundation is Windows only"
+        };
+        tracing::warn!(name, why, "open_named: no Media Foundation encoder here");
+        Err(format!("{name}: {why}"))
+    }
+}
+
+/// #3652 — why Media Foundation was not there to try, for an opener's
+/// warning, by what this OS and build lack: only a Windows build can be
+/// rebuilt with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(target_os = "windows", feature = "mf-encoder"), allow(dead_code))]
+enum NoMf {
+    /// A Windows build without `mf-encoder`.
+    NotCompiled,
+    /// Linux or macOS.
+    OffWindows,
+}
+
+#[cfg_attr(all(target_os = "windows", feature = "mf-encoder"), allow(dead_code))]
+impl NoMf {
+    fn from_reach(reach: bench::Reach) -> Option<Self> {
+        match reach {
+            bench::Reach::InBuild => None,
+            bench::Reach::NotCompiled => Some(Self::NotCompiled),
+            // `WindowsOnly`: nothing switches Media Foundation off.
+            _ => Some(Self::OffWindows),
+        }
+    }
+
+    /// This OS and build's, or `None` with Media Foundation compiled in.
+    fn here() -> Option<Self> {
+        Self::from_reach(bench::BuildCaps::this_build().reach(bench::Backend::MediaFoundation))
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            Self::NotCompiled => {
+                "this Windows build has no Media Foundation (rebuild with --features mf-encoder)"
+            }
+            Self::OffWindows => "Media Foundation is Windows only",
+        }
+    }
+}
+
+/// #3245 — could [`open_for_codec`] open `codec` on this host, by the cells the
+/// probe opened? Beside the opener because it states what the opener knows, and
+/// `AgentCaps.codecs` cannot say that: it lists AV1 for an FFmpeg cell the opener
+/// never tries. AV1 opens through Media Foundation alone. HEVC opens through
+/// whichever backend has a cell, since `open_for_codec_hevc` walks FFmpeg's
+/// cascade and then MF. VP8 and VP9 do not open at all: the opener's fallback arm
+/// would put H.264 bytes on their track. H.264 is the opener's own fallback and
+/// needs no cell.
+///
+/// A cell proves an open at the probe's size, not at a session's, so a `true`
+/// here can still end in a Noop; the RTP pump ends that session by name.
+pub fn rtp_opener_opens(
+    codec: &str,
+    cells: &[roomler_ai_remote_control::models::VideoCell],
+) -> bool {
+    use roomler_ai_remote_control::models::{VideoBackend, VideoCodec};
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" => true,
+        "av1" => cells.iter().any(|c| {
+            c.codec == VideoCodec::Av1.wire() && c.backend == VideoBackend::MediaFoundation.wire()
+        }),
+        "h265" | "hevc" => cells.iter().any(|c| c.codec == VideoCodec::Hevc.wire()),
+        _ => false,
+    }
+}
+
+/// #3245 — the largest size inside openh264's ceiling with `width`×`height`'s
+/// shape. A build without that encoder has no such ceiling.
+pub fn fit_for_openh264(width: u32, height: u32) -> (u32, u32) {
+    #[cfg(feature = "openh264-encoder")]
+    {
+        openh264_backend::fit_for_software(width, height)
+    }
+    #[cfg(not(feature = "openh264-encoder"))]
+    {
+        (width, height)
+    }
+}
+
+/// #3245 — is `encoder` openh264, at a size it refuses? It opens at any size and
+/// refuses on every frame, so the opener cannot tell; every other backend refuses
+/// at the open, where the cascade handles it.
+pub fn above_openh264_ceiling(encoder: &str, width: u32, height: u32) -> bool {
+    encoder == "openh264" && fit_for_openh264(width, height) != (width, height)
+}
+
+/// The RTP track's encoder for `codec` (`caps::pick_best_codec`'s short name),
+/// the one `peer.rs`'s pump opens, with the codec it produces.
+///
+/// - `h264`: [`open_default`], the only arm that reads `preference`. A codec
+///   this opener does not know takes this arm too, with a warning.
+/// - `h265` or `hevc`: FFmpeg's HEVC cascade first (on unless
+///   `ROOMLERD_USE_FFMPEG=0`), then Media Foundation's.
+/// - `av1`: Media Foundation's alone.
+///
+/// No build has a software HEVC or AV1 encoder, and the track is already
+/// bound to its codec, so those two fail closed to a [`NoopEncoder`] rather
+/// than put H.264 bytes on it.
 pub fn open_for_codec(
     codec: &str,
     width: u32,
@@ -1383,6 +1856,7 @@ fn open_for_codec_av1(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'stat
                     %e,
                     "mf-av1 init failed; track is bound to video/AV1 so no bitstream demotion is safe. Session will have no video until reconnect with a lower Quality preference."
                 );
+                crate::media_plan::note_candidate_failed(cells::MF_AV1, &e);
                 (Box::new(NoopEncoder), "av1")
             }
         }
@@ -1390,8 +1864,10 @@ fn open_for_codec_av1(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'stat
     #[cfg(not(all(target_os = "windows", feature = "mf-encoder")))]
     {
         let _ = (width, height);
+        let why = NoMf::here().map_or("", NoMf::why);
         tracing::warn!(
-            "AV1 requested but this build has no MF AV1 backend — session will have no video until reconnect with a lower Quality preference."
+            "AV1 requested on the RTP track, whose only AV1 encoder is Media Foundation's, and \
+             {why}: the session will have no video until reconnect with a lower Quality preference"
         );
         (Box::new(NoopEncoder), "av1")
     }
@@ -1399,11 +1875,10 @@ fn open_for_codec_av1(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'stat
 
 /// HEVC opener — same fail-closed semantics as `open_for_codec_av1`.
 ///
-/// rc.72: when `ROOMLERD_USE_FFMPEG=1` is set AND the
-/// `ffmpeg-encoder` feature is compiled in, try the FFmpeg backend first
-/// (`hevc_nvenc` → `hevc_qsv` → `hevc_amf`). Falls through to MF on
-/// FFmpeg construction failure so a misconfigured opt-in doesn't break
-/// existing sessions. Unset = MF default (preserves rc.71 behaviour).
+/// FFmpeg's HEVC cascade first wherever it is compiled in and on
+/// (`ffmpeg::available()`: on unless `ROOMLERD_USE_FFMPEG=0`, since rc.107),
+/// then Media Foundation's on Windows. No build has a software HEVC encoder,
+/// so with neither it fails closed to a `NoopEncoder`.
 fn open_for_codec_hevc(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'static str) {
     #[cfg(feature = "ffmpeg-encoder")]
     {
@@ -1418,12 +1893,13 @@ fn open_for_codec_hevc(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'sta
                     );
                     return (Box::new(e), "h265");
                 }
-                Err(err) => {
-                    tracing::warn!(
+                Err(err) => match NoMf::here() {
+                    None => tracing::warn!(
                         %err,
-                        "ROOMLERD_USE_FFMPEG=1 but ffmpeg HEVC construction failed; falling back to MF cascade"
-                    );
-                }
+                        "ffmpeg HEVC cascade did not open; trying Media Foundation's HEVC"
+                    ),
+                    Some(_) => tracing::warn!(%err, "ffmpeg HEVC cascade did not open"),
+                },
             }
         }
     }
@@ -1439,6 +1915,7 @@ fn open_for_codec_hevc(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'sta
                     %e,
                     "mf-h265 init failed; track is bound to video/HEVC so no bitstream demotion is safe. Session will have no video until reconnect with a lower Quality preference."
                 );
+                crate::media_plan::note_candidate_failed(cells::MF_HEVC, &e);
                 (Box::new(NoopEncoder), "h265")
             }
         }
@@ -1446,11 +1923,30 @@ fn open_for_codec_hevc(width: u32, height: u32) -> (Box<dyn VideoEncoder>, &'sta
     #[cfg(not(all(target_os = "windows", feature = "mf-encoder")))]
     {
         let _ = (width, height);
+        let ffmpeg_state = match bench::BuildCaps::this_build().reach(bench::Backend::Ffmpeg) {
+            bench::Reach::InBuild => "FFmpeg's HEVC cascade did not open",
+            bench::Reach::SwitchedOff => "FFmpeg is switched off (ROOMLERD_USE_FFMPEG=0)",
+            _ => "this build has no FFmpeg",
+        };
+        let why = NoMf::here().map_or("", NoMf::why);
         tracing::warn!(
-            "HEVC requested but this build has no MF HEVC backend — session will have no video until reconnect with a lower Quality preference."
+            "HEVC requested, and no HEVC encoder opened: {ffmpeg_state}, and {why}. The \
+             session will have no video until reconnect with a lower Quality preference"
         );
         (Box::new(NoopEncoder), "h265")
     }
+}
+
+/// #2283 — does the session keep an MF H.264 encoder that opened? Not under
+/// Auto when it is Microsoft's software MFT with no GPU behind it and
+/// OpenH264 can stand in. An explicit `hardware` preference keeps it: the
+/// operator asked for MF.
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "mf-encoder")),
+    allow(dead_code)
+)]
+fn keeps_mf(preference: EncoderPreference, pure_software: bool, openh264: bool) -> bool {
+    !(preference == EncoderPreference::Auto && pure_software && openh264)
 }
 
 /// Check the `ROOMLERD_HW_AUTO` escape hatch. Any value equal to
@@ -1471,6 +1967,85 @@ fn hw_auto_disabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3652 — an opener's warning names what this OS and build lack, and
+    /// advises a rebuild only on Windows, the one OS a rebuild can add Media
+    /// Foundation to.
+    #[test]
+    fn the_no_media_foundation_warning_follows_the_os_and_build() {
+        use bench::Reach;
+        assert_eq!(NoMf::from_reach(Reach::InBuild), None);
+        assert_eq!(
+            NoMf::from_reach(Reach::NotCompiled),
+            Some(NoMf::NotCompiled)
+        );
+        assert_eq!(NoMf::from_reach(Reach::WindowsOnly), Some(NoMf::OffWindows));
+        let here = if cfg!(all(target_os = "windows", feature = "mf-encoder")) {
+            None
+        } else if cfg!(target_os = "windows") {
+            Some(NoMf::NotCompiled)
+        } else {
+            Some(NoMf::OffWindows)
+        };
+        assert_eq!(NoMf::here(), here);
+    }
+
+    /// FR-62 AC5 — with `encoder_inplace_rate` OFF an in-place move writes
+    /// the pre-A1 1× window, whatever the session opened with; ON writes the
+    /// open's window, below 1× on a constrained session, never a `.max(target)`.
+    #[test]
+    fn inplace_rate_off_writes_the_pre_a1_one_times_window() {
+        for hrd_pct in [25usize, 100, 200] {
+            assert_eq!(inplace_rate_bufsize(3_000_000, hrd_pct, false), 3_000_000);
+        }
+        assert_eq!(inplace_rate_bufsize(3_000_000, 100, true), 3_000_000);
+        assert_eq!(inplace_rate_bufsize(3_000_000, 200, true), 6_000_000);
+        assert_eq!(inplace_rate_bufsize(3_000_000, 25, true), 750_000);
+        // Never zero: FFmpeg reads 0 as "unset" and would size the window itself.
+        assert_eq!(inplace_rate_bufsize(1, 25, true), 1);
+    }
+
+    /// FR-112 P2 — at 30 the base is exactly today's; at 60 it grows by √2,
+    /// not 2×; it never leaves the bitrate bounds.
+    #[test]
+    fn the_software_base_is_todays_at_30_and_grows_by_root_two_at_60() {
+        let (w, h) = (2048, 1080);
+        assert_eq!(
+            bitrate_base_for_fps(w, h, 30),
+            initial_bitrate_for_fps(w, h, 30)
+        );
+        let at_60 = bitrate_base_for_fps(w, h, 60) as f64;
+        let at_30 = initial_bitrate_for_fps(w, h, 30) as f64;
+        assert!(
+            (at_60 / at_30 - 2f64.sqrt()).abs() < 1e-3,
+            "×√2, got ×{}",
+            at_60 / at_30
+        );
+        assert!(
+            bitrate_base_for_fps(w, h, 60) < initial_bitrate_for_fps(w, h, 60),
+            "below the linear base that starved the encoder"
+        );
+        assert_eq!(bitrate_base_for_fps(7680, 4320, 60), MAX_BITRATE_BPS);
+        assert_eq!(bitrate_base_for_fps(320, 240, 15), MIN_BITRATE_BPS);
+    }
+
+    /// #2283: only Auto drops the GPU-less software MFT, and only for
+    /// OpenH264. A hardware MFT, a fallback that took the D3D manager, an
+    /// explicit `hardware` preference, or a build without OpenH264 keeps
+    /// what MF opened.
+    #[test]
+    fn auto_drops_only_the_gpu_less_software_mft_for_openh264() {
+        use EncoderPreference::{Auto, Hardware, Software};
+        assert!(!keeps_mf(Auto, true, true), "the case #2283 measured");
+        assert!(
+            keeps_mf(Auto, false, true),
+            "a hardware MFT, or one with a GPU behind it"
+        );
+        assert!(keeps_mf(Auto, true, false), "no OpenH264 to stand in");
+        assert!(keeps_mf(Hardware, true, true), "the operator asked for MF");
+        // Software never opens MF at all; the predicate leaves it alone too.
+        assert!(keeps_mf(Software, true, true));
+    }
 
     /// The AIMD floor scales with encoded area on unconstrained sessions
     /// (1.5 M was a 1080p legibility tuning; at 5.2 MPix it is mush) and
@@ -1736,6 +2311,67 @@ mod tests {
         assert_eq!(priority_relay_cap(priority::SMOOTHER, true), Some(1024));
         assert_eq!(priority_relay_cap(priority::SMOOTHER, false), Some(1024));
         assert_eq!(priority_relay_cap(42, true), Some(1280));
+        unsafe { tunnel_core::env::test_env::clear("PRIORITY_RES_CAP") };
+    }
+
+    /// FR-70 M3a — the per-call reader is the pure form over the caps it
+    /// reads, with the switch off (the shipped default) and on.
+    #[test]
+    fn priority_relay_cap_for_is_priority_relay_cap_over_explicit_caps() {
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: guarded by RELAY_ENV_LOCK against the known writers.
+        unsafe {
+            tunnel_core::env::test_env::clear("RELAY_MAX_EDGE");
+            tunnel_core::env::test_env::clear("SMOOTH_MAX_EDGE");
+            tunnel_core::env::test_env::clear("PRIORITY_RES_CAP");
+        }
+        let dials = [
+            priority::BALANCED,
+            priority::SHARPER,
+            priority::SMOOTHER,
+            42,
+        ];
+        let caps = PriorityCaps::from_env();
+        assert_eq!(
+            caps,
+            PriorityCaps {
+                dims_caps: false,
+                smooth_long_edge: Some(1024),
+                relay_long_edge: Some(1280),
+            }
+        );
+        for dial in dials {
+            for constrained in [false, true] {
+                assert_eq!(
+                    priority_relay_cap_for(dial, constrained, &caps),
+                    priority_relay_cap(dial, constrained)
+                );
+                assert_eq!(priority_relay_cap_for(dial, constrained, &caps), None);
+            }
+        }
+        unsafe { tunnel_core::env::test_env::set_as("ROOMLERD_", "PRIORITY_RES_CAP", "1") };
+        let caps = PriorityCaps::from_env();
+        assert!(caps.dims_caps);
+        for dial in dials {
+            for constrained in [false, true] {
+                assert_eq!(
+                    priority_relay_cap_for(dial, constrained, &caps),
+                    priority_relay_cap(dial, constrained),
+                    "dial {dial} constrained {constrained}"
+                );
+            }
+        }
+        assert_eq!(
+            priority_relay_cap_for(priority::BALANCED, true, &caps),
+            Some(1280)
+        );
+        assert_eq!(
+            priority_relay_cap_for(priority::SMOOTHER, false, &caps),
+            Some(1024)
+        );
+        assert_eq!(priority_relay_cap_for(priority::SHARPER, true, &caps), None);
         unsafe { tunnel_core::env::test_env::clear("PRIORITY_RES_CAP") };
     }
 

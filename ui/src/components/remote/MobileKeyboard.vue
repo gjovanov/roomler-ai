@@ -11,10 +11,31 @@
       or `visibility:hidden`; instead we keep a 1×1 transparent
       textarea in-document via `transform: translate(-9999px)` per
       the Monaco / CodeMirror mobile-pattern.
+
+      `data-rc-capture` marks this textarea as a capture surface of the
+      HOST's: the viewer's window-level key listener steps aside for
+      every other editable element on the page (#2869, the files
+      drawer's path field typed into the host) but keeps forwarding
+      keydowns aimed here — a Backspace on this always-empty textarea
+      raises no `input` event, so the keydown is the only way it
+      reaches the host. And one owner per key (#2888): every HID key it
+      can map — a named key, a chord, a modifier — it forwards with the
+      browser's default prevented and propagation stopped, so neither
+      this textarea nor `onKeyDown` below sees it; a printable character
+      with no chord, or a dead key, it leaves to THIS textarea, whose
+      `onInput` types it and applies the toolbar's sticky Ctrl / Alt / Win
+      (the only chord mechanism a phone has) and whose composition events
+      carry a dead key's composed character; what it drops — an IME keydown, the OS
+      keyboard's own code-less keys — is this component's too, through
+      `onInput` / `onCompositionEnd` / `onKeyDown`. `isViewerOwnInput`
+      and `isSoftKeyboardTarget` in `useRemoteControl.ts` read the
+      attribute; their specs lock the pairing, and `ui/e2e-harness/`
+      proves it in a real browser.
     -->
     <textarea
       ref="captureRef"
       class="mobile-keyboard-capture"
+      data-rc-capture="soft-keyboard"
       autocapitalize="off"
       autocorrect="off"
       autocomplete="off"
@@ -92,7 +113,8 @@ const emit = defineEmits<{
   keyText: [text: string]
   /** Special-key down/up (e.g. Backspace, Enter, Esc). `mods`
    *  bitfield matches `useRemoteControl.sendKey` (0x01 Ctrl /
-   *  0x02 Shift / 0x04 Alt / 0x08 Meta). */
+   *  0x02 Shift / 0x04 Alt / 0x08 Meta); `sendKey` turns Ctrl into Cmd
+   *  on a Mac host, as the physical keyboard's path does. */
   key: [code: number, down: boolean, mods: number]
 }>()
 
@@ -163,10 +185,13 @@ function consumeModBits(): number {
 
 /** Send a special key as down → up with whatever sticky modifier
  *  bits were active. The host needs both edges; rapid tap = key
- *  press. Modifier bits are consumed on `down` only — agent's
- *  enigo backend treats `key down` with mods=Ctrl as "press Ctrl,
- *  press X, release X, release Ctrl" so we don't need separate
- *  modifier-down/up events. */
+ *  press. The modifiers travel in `mods` and nowhere else: the agent taps
+ *  the whole chord on the `down` ("press Ctrl, press X, release X, release
+ *  Ctrl", `input/arbiter.rs` `chord_tap`, #3046), so nothing can stay down
+ *  when a frame is lost on the unreliable input channel. That is why there
+ *  are no separate modifier frames here: a lost Ctrl-up would be a stuck Ctrl
+ *  on the host. An agent older than that ignores `mods` and types the bare
+ *  key. */
 function emitSpecialKey(hid: number) {
   const mods = consumeModBits()
   emit('key', hid, true, mods)
@@ -186,6 +211,17 @@ function onSpecialKey(key: SpecialKey) {
   }
   emitSpecialKey(key.hid)
   captureRef.value?.focus()
+}
+
+/** The HID usage of a character a sticky modifier can chord with, or `null`
+ *  for one it cannot: a symbol's key depends on the host's layout. */
+function chordableHid(ch: string): number | null {
+  const lower = ch.toLowerCase()
+  if (lower >= 'a' && lower <= 'z') return 0x04 + (lower.charCodeAt(0) - 'a'.charCodeAt(0))
+  if (ch >= '1' && ch <= '9') return 0x1e + (ch.charCodeAt(0) - '1'.charCodeAt(0))
+  if (ch === '0') return 0x27
+  if (ch === ' ') return 0x2c
+  return null
 }
 
 /** Accept text input from the OS soft keyboard. We rely on the
@@ -229,15 +265,12 @@ function onInput(ev: Event) {
     // then type 'word'" → Ctrl+w/Ctrl+o/Ctrl+r/Ctrl+d.
     const mods = consumeModBits()
     if (mods !== 0) {
-      // Map the first char back to a HID best-effort. v1: only
-      // ASCII letters (a-z) can carry modifiers; everything else
-      // falls through as plain text. This matches the operator's
-      // typical "Ctrl+letter" intent without trying to be clever
-      // about Ctrl+? layouts.
-      const ch = text[0]
-      const lower = ch.toLowerCase()
-      if (lower >= 'a' && lower <= 'z') {
-        const hid = 0x04 + (lower.charCodeAt(0) - 'a'.charCodeAt(0))
+      // Map the first char back to a HID best-effort. ASCII letters, digits
+      // and Space can carry modifiers; everything else falls through as
+      // plain text. This matches the operator's typical "Ctrl+letter" or
+      // "Win+1" intent without trying to be clever about Ctrl+? layouts.
+      const hid = chordableHid(text[0])
+      if (hid !== null) {
         emit('key', hid, true, mods)
         emit('key', hid, false, mods)
         // Send the rest as plain text (no mods).
@@ -270,15 +303,33 @@ function onCompositionEnd(ev: CompositionEvent) {
   flushInputBuffer()
 }
 
-/** Some browsers (mobile Safari with hardware keyboard attached)
- *  bypass `input` and emit `keydown` for special keys. Catch the
- *  obvious ones here so the operator isn't left without a Tab key
- *  in that edge case. Most production traffic goes through the
- *  toolbar buttons. */
+/** A special key the OS soft keyboard sends as a `keydown` with no
+ *  physical `code` (Enter; Tab and the arrows on keyboards that have
+ *  them): the viewer's window listener cannot map it and leaves it
+ *  alone, so it is this component's. ⚠️ A hardware keyboard's Enter /
+ *  Tab / Escape / arrows never get here (#2888): the listener owns every
+ *  key it can map — it forwards the frame, prevents the default and
+ *  stops propagation before this handler runs. The `defaultPrevented`
+ *  check is the second lock on that: a keydown someone already handled
+ *  is not ours. Measured in `ui/e2e-harness/` before the fix: with the
+ *  soft keyboard open and the pointer off the stage, every hardware
+ *  Enter, Tab, Escape and arrow reached the host twice — once from the
+ *  listener, once from here.
+ *
+ *  Backspace and Delete are here for the same reason (#2909): the listener
+ *  maps by `code`, so a code-less one is dropped, and on this always-empty
+ *  textarea the browser's default deletes nothing, so no `input` event
+ *  carries it either — without these two cases it reached the host through
+ *  nobody. A `keyCode` 229 one is the IME's, editing its own composition:
+ *  what it commits arrives through `input` / `compositionend`. */
 function onKeyDown(ev: KeyboardEvent) {
-  if (isComposing.value) return
+  if (isComposing.value || ev.defaultPrevented) return
   const passthrough = ((): number | null => {
     switch (ev.key) {
+      case 'Backspace':
+        return ev.keyCode === 229 ? null : HID.Backspace
+      case 'Delete':
+        return ev.keyCode === 229 ? null : HID.Delete
       case 'Tab':
         return HID.Tab
       case 'Enter':

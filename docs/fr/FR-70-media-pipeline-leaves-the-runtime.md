@@ -72,7 +72,7 @@ overridden.
 
 ## Phases
 
-`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; not built)
+`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built)
 → `M4` one controller (FR-63 B1/B2) → `M5` the deletions (FR-62 A4 + FR-63 B3) ·
 ~~`T1` transport classification~~ (→ **FR-71 #1362**, 2026-09-05) · `P1` priors decay + visible overrides.
 
@@ -109,15 +109,15 @@ HUD does not render the two new `HopWindow`s yet.
 
 Anchors verified against master `b4d12871`.
 
-**What the pump is today.** `media_pump_ffmpeg_dc` (`agents/roomlerd/src/peer.rs:4545–7244`,
+**What the pump is today.** `media_pump_ffmpeg_dc` (`agents/roomlerd/src/peer.rs:4648–7388`,
 27 await points) runs on a tokio worker and does everything in one loop: the
-budget gate and rate applies (`:5763`, `:6639`, `:6677`, `:6740`, `:6991`), pacing
-(`:5799`), capture (`:5813`, already a handoff to capture's own thread), the
-encoder open (`:6237`, a `spawn_blocking` since FR-65), keyframe requests
-(`:6326`, `:6339`, `:6348`, `:6976`), the background rebuild's adoption
-(`:5410`, `adopt_rebuilt`), **the encode itself as
-`tokio::task::block_in_place(|| enc.encode_sync(&frame))` (`:6759`)**, and the
-hand-off to the dedicated send task (`:6892`). Scaling is inside the encoder
+budget gate and rate applies (`:5700`, `:6576`, `:6611`, `:6630`, `:6887`), pacing
+(`:5736`), capture (`:5750`, already a handoff to capture's own thread), the
+encoder open (`:6174`, a `spawn_blocking` since FR-65), keyframe requests
+(`:6263`, `:6276`, `:6285`, `:6872`), the background rebuild's adoption
+(`:5347`, `adopt_rebuilt`), **the encode itself as
+`tokio::task::block_in_place(|| enc.encode_sync(&frame))` (`:6649`)**, and the
+hand-off to the dedicated send task (`:6782`). Scaling is inside the encoder
 (`encode/ffmpeg/encoder.rs`), not a stage of the loop. The encoder is therefore
 driven from whichever worker thread the pump task happens to be polled on, held
 there by `block_in_place`, and every `enc.*` call is a direct method call from
@@ -519,14 +519,14 @@ reason the open belongs there), no controller change (M4).
 
 ## M3 — the plan handoff, as designed (2026-09-08)
 
-Anchors verified against master `64170b659`.
+Anchors verified against master `c4cc3b9fc`.
 
 **What the pump is today, after M1 and M2.** The encoder lives on its own OS
 thread behind a command channel (`encode::thread`: `encode`, `set_bitrate`,
 `request_keyframe`, `adopt_rebuilt`, `rebuild_spec{,_at_dims}`, `rate_stats`,
 `with`), and a replacement is built on that thread while the current one keeps
 producing. What did **not** move is the deciding. `media_pump_ffmpeg_dc`
-(`agents/roomlerd/src/peer.rs:4664–7672`) still computes, inside the frame path:
+(`agents/roomlerd/src/peer.rs:4767–7817`) still computes, inside the frame path:
 
 | what it decides | where | reads |
 |---|---|---|
@@ -613,18 +613,18 @@ a session whose heartbeat is indistinguishable from the release before it.
 
 ### ⚠️ Re-scoped 2026-09-09 — two assumptions in the design above do not hold
 
-Anchors re-verified against master `18ab3fb82`; the pump is now
-`media_pump_ffmpeg_dc` at `peer.rs:4754` and its frame loop opens at `:5555`.
+Anchors re-verified against master `fb7c3079e`; the pump is now
+`media_pump_ffmpeg_dc` at `peer.rs:4805` and its frame loop opens at `:5662`.
 
 **1. There is no control-plane task to publish from.** The design says the plan
 is "computed by the control plane, published whole… on the tokio task that
 already runs the viewer window". That task does not exist: `tick_viewer_window`
-is called at **`peer.rs:6939`, inside the frame loop**, and self-limits to once
+is called at **`peer.rs:7090`, inside the frame loop**, and self-limits to once
 per `VIEWER_WINDOW` by returning `None`. M1 moved the ENCODER to its own thread;
 it did not move the deciding off the frame path, which is what M3 is for. So M3
 does not *publish across* an existing seam — it has to **create** the seam.
 
-**2. `pre_encode_tick` runs on EVERY frame** (`peer.rs:7125`), not once per
+**2. `pre_encode_tick` runs on EVERY frame** (`peer.rs:7331`), not once per
 window. A `Plan.bitrate_bps` recomputed per window therefore changes the
 rate-update cadence, which contradicts M3's own claim that "a plan whose fields
 are computed exactly as the pump computes them today produces byte-identical
@@ -692,6 +692,982 @@ that instant and assert it equals the inline value — not a cadence check. A
 window-cadence shadow would diverge by construction, so its counter could never
 reach fleet-zero and would gate nothing.
 
+## M3a — the plan in SHADOW, as built (2026-10-18)
+
+Anchors verified against branch `fr70-m3a` (master `6822126ea` + this PR).
+Nothing the pump decides changed; every number below is computed beside the
+inline one and compared, never read.
+
+| phase | what | kill switch | gate |
+|---|---|---|---|
+| **M3a** | `encode::plan`: the `Plan`, a pure producer, and a frame-cadence shadow comparison in `media_pump_ffmpeg_dc`; heartbeat `plan_divergences` + `plan_epoch` | **none, on purpose** — the shadow changes no decision, takes no await, adds no env read to the frame path, and logs at most seven lines per session; a switch would be the twelfth of the kill switches this FR exists to delete (AC4), guarding nothing | `plan_divergences` reads **zero on every field, fleet-wide**, over a week of sessions on the release carrying it; a non-zero field is a named, measured bug in the plan, fixed before M3b |
+| **M3a.4** | a full rebuild of `media_pump_ffmpeg_dc` opens at the plan's current size and rate, also while an M2 dims swap is in flight: `encode::plan::frame_step` serves, drops or opens for each frame, and an open is at the plan's target, never M2's pin; a keepalive of a capture scaled under a cap since raised waits for a fresh capture, about 1.5 s at most; `encode::plan::open_rate` ticks the controller first on every rebuild. Cells (a) `a_rebuild_racing_a_dims_swap_opens_at_the_plan_s_size_and_rate`, (b) `a_rebuild_through_a_native_geometry_flap_opens_at_the_plan_s_size_and_rate`, (c) `an_inline_open_is_built_at_the_rate_the_plan_holds_when_its_first_frame_encodes`, (d) `a_capture_that_never_reaches_the_plan_s_geometry_still_gets_an_encoder`, §"M3a.4" | none: it changes the size and rate an open takes and removes opens; the alarm is the shadow's own `dims` and `bitrate` fields, which judge every inline open | AC10's week read again on the release that carries it, bounded at both ends with the `remote_sessions` denominator: every `plan_divergences` field zero, and no full rebuild at a size or rate the plan had left |
+| **M3a.5** | the shadow judges each build of `media_pump_ffmpeg_dc` once, against the plan of its own moment: an inline open's dims in its own pass, a dims swap's at its adoption against the plan of the inputs M2 decided it from, and every build's rate at the first tick of a pass that encodes, where a move the controller made since the rate was decided, within the ceiling, is a stale tick for a consulted inline open as for a replacement; every build replaces the record of the one before, a stale adoption too. Cells (e) `a_native_move_through_the_capture_fallback_and_back_reads_zero_at_every_pass`, (f) `a_viewer_resizing_in_fit_mode_reads_zero_at_every_pass`, §"M3a.5" | none: the shadow alone changes, and no decision of the pump moves | AC10's week read again on the release that carries it, as for M3a.4, with each shape driven green there after it fails on the release before |
+
+**The plan** (`agents/roomlerd/src/encode/plan.rs:70`): `bitrate_bps`, `dims`,
+`fps`, `queue_budget_bytes`, `queue_lag_bound_ms`, `epoch` as designed, plus
+**`queue_hard_budget_bytes`** — FR-74 P1b's hard ceiling landed beside the
+design, and without it the loop would still compute
+`direct_queue_hard_budget_bytes` inline, which is a decision. Two field
+semantics the design left open are now stated: `bitrate_bps` is on the ladder
+(`aimd::coarsen_bitrate`) because that is what every rate the encoder is handed
+is compared on (`set_bitrate`'s change gate, `rebuild_spec`), and
+`queue_lag_bound_ms = 0` means *bytes alone trip the budget* — the constrained
+path's rule — so the one gate function `rate_profile::direct_gate_trips` serves
+both transports: with the triple `(b, b, 0)` it reduces to today's
+`inflight >= budget` for every inflight and every wait (locked by
+`the_constrained_gate_is_the_unified_gate_at_lag_zero`, `plan.rs:652`).
+
+**The producer** (`plan.rs:191`, `produce(&PlanInputs, &PlanKnobs, prev)`) is
+pure over explicit inputs and compiles on the default build. Every knob the
+inline code reads from env per frame — `relay_max_bps`, `constrained_queue_ms`,
+`constrained_queue_measured`, `direct_queue_ms`, `direct_hrd_pct`, the
+refined-rung cap, the Priority dial's dims-caps — is resolved ONCE per pump
+into `PlanKnobs` (`plan.rs:130`), so the shadow adds **no env read to the frame
+path** (FR-70's rule) and the producer takes the arithmetic through explicit
+forms that the per-frame readers are now defined as:
+`rate_profile::{constrained_queue_budget_bytes_at,
+direct_queue_budget_bytes_at, direct_queue_hard_budget_bytes_at, hrd_pct_for}`
+(`rate_profile.rs:405,540,564,578`), `encode::priority_relay_cap_for` over
+`PriorityCaps` (`encode/mod.rs:1030,1038`), and
+`Pipeline::merged_priority_cap_by` (`media_share.rs:354`). Each reader is its
+explicit form applied, and a test locks each pair
+(`the_budget_readers_equal_their_explicit_window_forms` `rate_profile.rs:1215`,
+`priority_relay_cap_for_is_priority_relay_cap_over_explicit_caps`
+`encode/mod.rs:2116`, `the_knobs_resolve_to_what_the_per_frame_readers_read`).
+
+**Facts and decisions — the split the design asked for.** The producer reads
+facts and emits decisions; what it was NOT given is as deliberate as what it
+was:
+
+| stays with the loop (a FACT) | why |
+|---|---|
+| the bytes in flight (`inflight_bytes`) | the ledger of what the loop handed the send task |
+| `direct_wait_ema_ms` and the `gate_sw_{sum,frames}_last` cursors | a running MEASUREMENT of the loop's own send queue — it reads like a decision because it is updated per pass, but it decides nothing; only the BOUND it is judged against is the plan's |
+| the live age of the frame at the head of the queue (`send_head_enqueued_us`) | a measurement, same reason |
+| the captured frame's own dims, and the M2 pin (`built_target`) | which encoder is live is the loop's state; the plan says what to aim for |
+
+| the plan's (a DECISION) | produced from |
+|---|---|
+| `queue_budget_bytes`, `queue_hard_budget_bytes`, `queue_lag_bound_ms` | transport, the pipe belief (`governor.pipe_bps`), the ceiling the LAST frame was planned at (`last_ceiling_bps` — deliberately the previous frame's: the pump reads it at the gate, before this frame's ceiling exists), the live encoder's HRD window, the once-resolved knobs |
+| `fps` | `paced_fps.unwrap_or(target_fps)` — the pacer's only input; the loop paces itself ONLY below the target (rc.93) |
+| `dims` | `policy::plan_dims` over the merged target, the merged dial cap, the slow-link cap, the refine state and the soft cap, reduced by `resample::target_dims`; `(0, 0)` before the first frame, when the native dims are unknown |
+| `bitrate_bps` | the governor's standing target — **the one input that is itself a decision the plan does not own yet.** The controller is stateful and ticks inside the pass; a shadow cannot tick it twice, and running a second governor is M4's "one controller", not M3. See the `bitrate` check below for what the shadow CAN prove about the rate |
+
+**Where the snapshot is taken, and why there** (`peer.rs:7487`, the block
+above it): once per pass, after the swap adoption and the transport recheck and
+before the byte gate — the point where M3b's loop will READ the plan. The inputs
+are the facts the pump has at that instant: the native dims from the atomic
+the last frame published, the control-plane state (`target_resolution`,
+`priority`, the pipeline's followers), the governor's belief, pace, soft cap
+and standing target, `last_ceiling_bps`, the live encoder's name. Cost: the
+`target_resolution` mutex and the pipeline mutex each once more per pass than
+the inline reads (uncontended, tens of ns); M3b removes both along with the
+inline reads. No await, no env read.
+
+**What is compared, where** — one counter per field, on the heartbeat as
+`plan_divergences = PlanDivergences { budget, hard_budget, lag_bound, gate, fps,
+dims, bitrate }` (`peer.rs:9473`), plus `plan_epoch` (how many distinct plans
+the session has had). A field's FIRST divergence also logs once per session,
+with both values (`FR-70 M3a: the shadow plan diverged from the pump's inline
+value`, `peer.rs:9538`):
+
+| field | the plan's value vs | at | `plan.rs` |
+|---|---|---|---|
+| `budget`, `hard_budget`, `lag_bound` | the pump's `queue_budget`, `hard_budget`, and the lag bound its gate used (`(b, b, 0)` on a constrained path) | the gate, every pass (`peer.rs:7579`) | `check_budget` `:405` |
+| `gate` | the plan's triple through `direct_gate_trips` vs the verdict the pump's two arms reached from the same `inflight_now` and `measured_wait_ms` | the gate, every pass (`:7520`) | `check_gate_verdict` `:435` |
+| `fps` | `governor.paced_fps().unwrap_or(target_fps)` | the pacer, every pass that reaches it (`:7627`) | `check_fps` `:457` |
+| `dims` | `resample::target_dims(frame.native_dims(), plan_target)` — pin-independent | after capture, every frame (`:7942`); skipped while the plan has no geometry | `check_dims` `:468` |
+| `dims`, `bitrate` | the dims and rate of every encoder the loop BUILT — the inline open (`:8276`), a dims swap adopted (`:7059`), a rate swap adopted (`:7123`) — judged after the controller's next tick (`:8762`): was it built at the plan's rate (on the ladder) and the plan's dims? | `note_built` `:483`, `after_tick` `:493` |
+
+The `bitrate` check is the honest version of the rate half. The loop takes the
+controller's number at every `set_bitrate` site by construction (those five
+sites are what M3b collapses, not a divergence), so comparing there would be a
+tautology; the two places the loop decides a rate BY ITSELF are the rate it
+opens an encoder at (`min(ceiling, applied-or-seed)`, `:8152`) and the rate a
+make-before-break replacement was opened for. A `bitrate` divergence is
+therefore an encoder the controller re-rates on its very next tick — on a
+rebuild-bound backend, a second open — and it is exactly the case the open-rate
+comment at `:8148` claims never happens. The controller's own tick is folded
+into the plan as a re-publish (`after_tick` bumps the epoch, counts nothing),
+which keeps the plan a ~30 Hz object as crux (2) decided.
+
+**Scope — the VP9-444 pump and the RTP pump are NOT in M3a, by decision.**
+`media_pump_vp9_444_dc` shares `plan_dims`, `area_min_bitrate_bps`, the shared
+split and the governor, but has no byte budget, no make-before-break and a
+software pace; a shadow there would wire the same producer with three of seven
+fields structurally inert and prove nothing the FFmpeg pump's does not. M3b
+decides whether that pump reads the same `Plan` (it should, with the budget
+unbounded) — once the producer has a fleet read behind it. `media_pump` (the
+RTP track) runs its own controller with no `RateGovernor` at all (FR-112 P2b)
+and is outside this FR.
+
+**Verification, before the PR.** All on the default build unless noted:
+
+- `encode::plan::tests` — thirteen tests: each field's arithmetic against the
+  shipped constants (the 168 750-byte constrained budget at the nominal band
+  and 22 218 at FR-59 P2's 395 kbps field case; 806 250 / 5 375 000 at FR-74
+  P1's 43 Mbps direct ceiling, doubled for AV1's 200 % floor; the 16 KiB and
+  48 KiB floors; `usize::MAX` with no reference rate), the unified-gate
+  algebra, the pace, the geometry through the resampler's rule, the ladder,
+  the epoch, and the shadow's counting (each field counted on its own, the
+  first divergence reported once, dims skipped until the plan has geometry, a
+  build judged once against the controller's first target).
+- `encode::sim::tests::the_plan_producer_reproduces_the_b0_cells_budget_frame_for_frame`
+  (`sim.rs:3037`) — a `RateLaw` wrapper runs the producer beside the governor
+  law on every B0 fixture under the budget gate (AC0b corp VPN, airport
+  hotspot, DERP with stalls, LAN bursts, the early stall, the misremembered
+  fast pair, FR-70 P1's remembered-slow pair with the prior pinned and
+  decaying, the genuinely slow pair, FR-71's finding 4 — ten cells), with the
+  sim's constants explicit, and asserts the producer's budget equals the law's
+  own statement of the inline arithmetic on **every frame**: 0 divergences on
+  52 000+ frames.
+- **Negative control** (the counter must be shown to count): a planted `+ 1`
+  on the producer's constrained budget — see the record below — fails the B0
+  test on every cell's first frame and the constant test; reverted, both
+  green again. The committed half is
+  `the_shadow_counts_each_field_and_reports_the_first_once` (`plan.rs:786`),
+  which plants a divergence through the same `check_*` calls the pump makes.
+- The lanes that compile the pump wiring are the FFmpeg ones:
+  `cargo clippy -p roomlerd --features ffmpeg-encoder,vp9-444,vp9-444-bindgen --all-targets -- -D warnings`
+  and `cargo test -p roomlerd --features ffmpeg-encoder --lib`, run in WSL
+  against the vendored FFmpeg 9.0.1 tree CI uses (the `full` clippy job
+  deliberately leaves `ffmpeg-encoder` out); the rest of CI's clippy lines
+  verbatim.
+
+**Field-verification plan (the gate).** The counter does not exist on the
+current deploy, so the FAIL-first run for this phase is the planted
+divergence above (a shadow cannot be made to fail in the field without
+shipping a wrong plan). On the first release carrying M3a:
+
+1. `agent_logs` over one week, every FFmpeg DC session, every host:
+   `grep -o 'plan_divergences = [^}]*}'` — every field zero is the gate. A
+   session that logged `FR-70 M3a: the shadow plan diverged` names the field
+   and both values; that line, not the count, is what gets read.
+2. The three CORPLAP hosts (hevc_qsv relay, av1_nvenc relay, av1_qsv direct)
+   and one direct QSV host at native 2560×1600 (the floor-rise case the
+   `bitrate` check exists for) each get a driven session with a resolution
+   move each way, a Priority move, and a transport flip where one can be
+   provoked — the events that move the plan — read for `plan_epoch` moving
+   and `plan_divergences` not.
+3. Known legitimate one-frame lags the shadow WILL count, each attributable
+   from the log line and each a documented M3b design input rather than a
+   bug: a native-dims change under a live session (the atomic is the last
+   frame's), a refine flip during the pass's capture (inert on the fleet
+   default — `priority_relay_cap`'s dims-caps are off — so a count here means
+   an A/B host), a `target_resolution` or Priority write landing between the
+   snapshot and the inline read, and a `pipe_bps` TTL expiry between the two
+   reads (bounded at one per 15 s TTL). Anything else is a plan bug.
+
+**Negative control — the record (2026-10-18, WSL, default build).** Planted:
+`+ 1` on the producer's constrained budget (`produce`, the `(budget, budget,
+0)` arm), marked `NEGATIVE CONTROL` in the source for the run.
+`cargo test -p roomlerd --lib plan` → **FAILED, 3 failed / 22 passed**:
+
+| test | what it said |
+|---|---|
+| `the_plan_producer_reproduces_the_b0_cells_budget_frame_for_frame` | *AC0b corp VPN thin pipe (arm B): the producer's budget diverged on 1201 of 1201 frames — first: frame 1: plan 143438 vs inline 143437 (pipe None, target 2550000)* — the first cell, every frame, both numbers named |
+| `a_constrained_budget_is_the_reference_rate_s_window_floored_at_one_chunk` | `left: 168751, right: 168750` |
+| `no_reference_rate_means_no_gate` | the plant overflows `usize::MAX` on the disabled-gate path (a panic, caught as a failure) |
+
+Reverted (the `NEGATIVE CONTROL` marker gone, `grep -c` = 0): the same command
+→ **ok, 25 passed / 0 failed**, and `cargo fmt --all -- --check` clean. The
+counter counts; a zero from it is a measurement, not a default.
+
+## M3a.1 — a stale replacement counted apart, and the shadow's first genuine finding (2026-10-21)
+
+Anchors verified against branch `fr70-m3a-swap-judged-at-spawn` (master
+`268a74508` + this change). The 2026-10-18 section above keeps its own anchors.
+
+### The field's first read (interim)
+
+The gate's week is not over — the first full read is due 2026-10-26 — but two
+days of fleet sessions were already in `agent_logs`: the upload layer ships every
+event the filter passes, so the INFO heartbeat and the WARN both land there
+(7-day TTL). The read is #1330's method — the WARN line, plus the last
+`plan_divergences` of each FFmpeg DC session — run as server-side aggregations
+over `agent_logs` from 2026-10-19 07:33:52 UTC (0.4.144's publish):
+
+| | |
+|---|---|
+| sessions carrying M3a | **58**, on **9** hosts, 25 384 heartbeats |
+| releases | 0.4.144 (11) · 0.4.145 (15) · 0.4.146 (10) · 0.4.147 (12) · 0.4.148 (10) |
+| backends | `hevc_qsv` 18 · `hevc_nvenc` 14 · `av1_nvenc` 13 · `av1_qsv` 7 · `hevc_videotoolbox` 5 · `hevc_vaapi` 1 |
+| every field zero | **57** sessions — the busiest at `plan_epoch` 202 (CORPLAP-2, `av1_nvenc`, a 3¼-hour session) |
+| a divergence | **1**: `bitrate`, once, in a 2-hour `hevc_qsv` session on 0.4.148 |
+
+⚠️ This is the population the logs reach. The denominator from `remote_sessions`
+is owed by the full read; a host whose log never arrived is "not measured", not
+zero.
+
+**The one divergence, attributed.** `FR-70 M3a: the shadow plan diverged …
+field="bitrate" plan="3000000" inline="12000000"` at 06:54:43 UTC — a stall
+cascade on a rebuild-bound backend (QSV refuses an in-place rate change, so
+every rate move is a background open and a swap):
+
+| UTC | what happened |
+|---|---|
+| 06:54:36.96 | a stall; the AIMD cuts 19.7 M → **10.7 M**, and a rate replacement spawns at that rung, **12 M** |
+| 06:54:40.35 | another stall: **5.4 M** (the 6 M rung). A replacement is already in flight, so this one waits |
+| 06:54:40.54 | the 12 M replacement finishes opening — 3.6 s, on a host that was stalling |
+| 06:54:43.44 | adopted: better than the live 20 M encoder, 6.5 s after it was decided |
+| 06:54:43.44 | the controller's next tick says **2.74 M** (the 3 M rung), and the shadow judges the adoption against that: *plan 3 M, inline 12 M* |
+| 06:54:46.63 → 47.22 | the 3 M replacement opens and is adopted (`SWAP_MIN_INTERVAL` holds the next spawn 3 s after an adoption) |
+
+**It is not a plan bug.** The loop built that replacement at exactly the plan's
+rate at the moment it decided it: `rebuild_spec(bps)` coarsens the controller's
+applied rate onto the ladder, and `after_tick` folds the same
+`governor.applied_bps()` into the plan (`peer.rs:9959`). What the counter
+measured is the plan MOVING during a build that takes seconds — which is what
+make-before-break is, with one swap in flight and an encoder that cannot re-rate
+in place. M3b's loop, reading the plan, would do the same thing. The check
+assumed the build and the judgement are a pass apart; that holds for an inline
+open, and for a replacement whose open is milliseconds, but not for one adopted
+seconds after its spawn while the plan was moving.
+
+### A driven read: the shadow's first genuine finding
+
+The fleet read had **no** M2 dims swap in it at all (resolution moves: 1, on a
+host that did not rebuild; transport flips: 2, both on NVENC; every `rc:priority`
+line was the viewer's initial value), so the dims-replacement half of the check
+had never fired in the field. A session driven from the prod viewer to `zeus`
+(a headless fleet server, `hevc_vaapi`, direct, nobody at the screen), with the
+viewer's Fit mode and the stage shrunk below the DPR-1.5 native box:
+
+| UTC | move | agent side |
+|---|---|---|
+| 11:00:17.905 | resolution **down**, 1600×900 → 1050×590 | `FR-70 M2: dims change`, then adopted 4 ms later — `dims_swaps=1`, no stall |
+| 11:00:17.982 | — | `bitrate` divergence: **plan `8000000`, inline `25000000`** |
+| 11:02:24.715 | resolution **up**, back to 1600×900 | adopted in 8 ms, `dims_swaps=2` — **no** new divergence |
+| 11:03:04 | Priority Balanced → Smoother | `rc:priority updated`; no geometry move on a direct path with the dial's dims caps at their default (off); no divergence |
+
+**The plan held** through that 4 ms open — this is not a stale adoption. The dims
+replacement was opened at `min(last_ceiling, applied)` (`peer.rs:8977`): the
+**old** 1600×900 frame's ceiling and the applied 22.95 M, the 25 M rung. The plan
+already aimed at 1050×590. The controller's first tick after adoption clamped the
+target to the smaller frame's ceiling — 9.87 M, which is 0.43 × 23 M, the pixel
+ratio — the 8 M rung. On this backend `inplace_rate=false`, so that re-rate was a
+**second open** right behind the first. Going up there is no divergence because a
+rising ceiling does not clamp: the AIMD climbs to it.
+
+This is exactly what the `bitrate` check was built for — the open-rate claim
+(the comment above the inline open) asserts the loop never opens an encoder the
+controller re-rates on its first tick, and for a dims replacement going down it
+does, every time. It is a **plan bug** in the gate's sense: M3b's loop, reading
+the plan, would read the same 25 M — during a dims transition the plan's
+`bitrate_bps` is the controller's target under the OLD frame's ceiling while its
+`dims` already name the new one. On a relay session the cost is the IDR after the
+swap, sized for the old frame's rate, into the thin pipe — the lump FR-62's swap
+hold exists to avoid.
+
+**Fix, before M3b** (its own PR, its own red/green — this one reproduces on
+demand): open a dims replacement at the ceiling of the dims it is being opened
+FOR, and make the plan's `bitrate_bps` respect its own `dims`.
+
+### What I got wrong first
+
+The first cut of this change judged every replacement against the plan at its
+SPAWN and never at the next tick. It made the stale case read zero — and would
+also have made the `zeus` finding read zero: judged at its spawn, that
+replacement matched the plan (both said 25 M), and nothing judged the tick. The
+driven session found it before the merge. The judgement is now split on whether
+the plan held, and negative control 2 below locks the branch that would have
+been lost.
+
+### The change
+
+- `Shadow::swap_spawn` (`plan.rs:592`) captures the plan's rate and dims when a
+  replacement spawns, and the pump carries it beside the handle: `pending_swap`
+  is now `(handle, spawn)` (`peer.rs:7940`), and `PendingDimsOpen` gains a fifth
+  field (`peer.rs:7063`).
+- At adoption, `judge_swap` (`plan.rs:641`, through `note_rate_swap_adopted`
+  `:603` and `note_dims_swap_adopted` `:613`, wired at `peer.rs:7891` and
+  `:7799`) asks one question: **did the plan move while it opened?**
+  - **It held** — the common case; opens are milliseconds on most backends: the
+    replacement is judged exactly as an inline open is, against the
+    controller's first target after adoption (`after_tick`, `plan.rs:567`).
+    Re-rated there although the plan did not move is a divergence — the `zeus`
+    finding above.
+  - **It moved**: a **stale adoption**, counted apart — `plan_stale_swaps` on
+    the heartbeat (`peer.rs:10610`), and the session's first logs once at INFO
+    with its three rates (`log_plan_stale_swap`, `peer.rs:10769`): *`FR-70 M3a: a
+    replacement was adopted after the plan moved while it opened (built at the
+    plan of its spawn; first time this session)`*. Not judged at the tick. That
+    is the lag M4 will trade against an IDR per adoption.
+  - No plan at the spawn: nothing to have moved; judged as held.
+- A **rate** replacement is judged on its rate alone (`rebuild_spec` copies the
+  live encoder's dims, which M2's pin holds while a dims swap opens, so they are
+  not its decision, and a moved geometry does not stale it). A **dims**
+  replacement is judged on rate and dims.
+- Still M3a's rules: no behaviour change, no await, no env read in the frame
+  path, no kill switch.
+
+### Verification
+
+- `encode::plan::tests`, now 20 (13 + 7), on the default build (natively on
+  Windows). Both field cases verbatim: the QSV cascade → a stale adoption,
+  reported once, no divergence
+  (`a_replacement_adopted_after_the_plan_moved_is_stale_not_a_divergence`,
+  `plan.rs:1142`), and the same sequence judged the way M3a first shipped
+  reproduces that field's line — plan `3000000`, inline `12000000` (`:1167`);
+  the `zeus` dims swap → plan held, judged at the tick → plan `8000000`, inline
+  `25000000` (`a_dims_replacement_opened_at_the_old_frame_s_rate_is_a_divergence`,
+  `:1185`). Plus: a replacement built at a plan that held is clean (`:1210`); a
+  dims replacement is judged on its dims, a moved geometry stales a dims
+  replacement but not a rate one (`:1231`); nothing at the spawn → judged as held
+  (`:1279`); reported once, counted every time (`:1301`).
+- **Negative control 1 — the stale branch.** Every replacement treated as held
+  (`moved && false`, marked `NEGATIVE CONTROL 1`) → **FAILED, 3 failed / 17
+  passed**: exactly the three stale-branch tests (`None` where the stale report
+  was expected; `Some("dims")` missing).
+- **Negative control 2 — the held branch, the one the first cut lost.** A held
+  replacement never judged at the tick (`NEGATIVE CONTROL 2`) → **FAILED, 3
+  failed / 17 passed**: exactly the three held-branch tests, the `zeus` case
+  among them (`left: 0, right: 1` — the divergence gone).
+- Both reverted (`grep -c "NEGATIVE CONTROL"` = 0): 20 passed, `cargo fmt
+  --check` clean, `cargo clippy -p roomlerd --lib -- -D warnings` clean.
+- CI's FFmpeg lane, in WSL against the vendored tree:
+  `cargo clippy -p roomlerd --features ffmpeg-encoder,vp9-444,vp9-444-bindgen
+  --all-targets -- -D warnings` clean (the pump wiring compiles only here), and
+  `cargo test -p roomlerd --features ffmpeg-encoder --lib`. ⚠️ The test build
+  ICEs in this WSL (`check_mod_deathness`, module `media_share`, rendering an
+  existing `governor.rs` warning) — the known environmental one that master hits
+  too and CI does not; run with the lint-level workaround in its own target dir.
+
+### What it means for the gate (AC10)
+
+**The gate does not pass yet, and that is the finding working.** The stale QSV
+event is attributed (by hand up to 0.4.149; by `plan_stale_swaps` from the
+release carrying this change). The `zeus` divergence is real: it will recur on
+every backend whenever a dims swap goes down, until the dims replacement opens
+at the target frame's ceiling. So AC10 now waits on that fix, a fresh week after
+it, the full read with the `remote_sessions` denominator, and the driven moves
+the field read showed are missing — a dims swap on a QSV host, a Priority move
+on a relay (where the dial's link-physics cap moves the geometry), a transport
+flip on a rebuild-bound backend.
+
+**An M3b/M4 design input, measured.** A stale adoption is cheap to read and not
+free to have: here 3.8 s at 12 M while the controller wanted 2.7 M, inside a
+congestion event. Whether to start the next replacement sooner than
+`SWAP_MIN_INTERVAL` after a stale adoption — each adoption ships an IDR into the
+congested pipe — is M4's question, and `plan_stale_swaps` is the number it will
+be decided on.
+
+## M3a.2 — a dims replacement opens at the ceiling of the dims it is opened for (2026-10-21)
+
+Anchors verified against branch `fr70-m3a2-dims-replacement-target-ceiling`
+(master `03ae2483e`, which carries #2662, + this change). The sections above
+keep their own anchors.
+
+This is the fix §"M3a.1" named, done before M3b as that section requires.
+
+### What was wrong
+
+A dims replacement opened at `min(last_ceiling_bps, applied)`.
+`last_ceiling_bps` is the ceiling of the last frame the pump planned. M2's pin
+holds every frame at the OLD dims until the swap, so that is the old frame's
+ceiling. On a move down, the applied rate fits under the old ceiling but not the
+new one. The replacement opened at the old frame's rung, and the controller's
+first tick after adoption clamped the target to the new frame's ceiling and
+re-rated it. On a rebuild-bound backend (`inplace_rate=false`), that re-rate is
+a second open right behind the first. On a relay, the replacement's opening IDR
+is sized for the old frame's rate and goes into the thin pipe.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as pump (frame path)
+    participant O as blocking open
+    participant C as controller tick
+    Note over P: the plan moves 1600×900 → 1050×590<br/>M2's pin keeps frames at 1600×900
+    alt before — the old frame's ceiling (0.4.148, zeus)
+        P->>O: open at min(22.95 M ceiling, 22.95 M applied) → the 25 M rung
+        O-->>P: adopted 4 ms later
+        C->>P: target 9.87 M, the new frame's ceiling → the 8 M rung
+        P->>O: re-rate: a SECOND open (inplace_rate=false)
+    else after — the ceiling of the dims it is opened for
+        P->>O: open at min(9.87 M ceiling, 22.95 M applied) → the 8 M rung
+        O-->>P: adopted
+        C->>P: target 9.87 M → the 8 M rung, already applied: nothing to do
+    end
+```
+
+### The change
+
+| Where | What |
+|---|---|
+| `policy::replacement_open_bps` (`policy.rs:211`) | the applied rate (or, before the controller has applied one, the remembered seed), never above the ceiling of the dims the replacement is opened FOR |
+| the dims spawn (`peer.rs:8688`, the rate at `:8721`) | computes that ceiling at the plan dims with the same chain as the per-frame ceiling (`peer.rs:8846`–`8230`): `rate_plan` with the same native dims, fps, codec, chroma, encode factor, user-pick and dial factor → the learner's lift → the shared-pipeline split, floored at the plan dims' area floor |
+| `CeilingLearner::ceiling_for` (`ceiling_learn.rs:138`), `RateGovernor::ceiling_for` (`governor.rs:643`) | asks the learner instead of telling it: `effective_ceiling` without recording the nominal, so the learner's judgements stay on the frame actually encoded. `effective_ceiling` now delegates to it, so the two cannot drift |
+
+- **A move up changes nothing.** The applied rate already sits under the old
+  ceiling, and the old ceiling sits under the new one. Only a move down, whose
+  applied rate exceeds the new ceiling, opens lower: at the rung the controller's
+  first tick would apply anyway. `rebuild_spec_at_dims` (`rebuild_spec_at` since
+  FR-119 P2b-2, which also takes the frame rate) coarsens the rate the same way
+  `set_bitrate` does (`encoder.rs:2582`, `:2966`), so that tick finds
+  the encoder already on its rung and does nothing.
+- **No kill switch, on purpose.** The change moves one transient to the rate the
+  next tick applies anyway; it removes an open and adds no state. Its alarm is
+  the shadow's own `bitrate` field: a wrong target ceiling reads as a divergence
+  on the first adoption, in either direction. A switch would add a branch to the
+  frame path that M3b deletes.
+
+### What it does not change: the half that is M3b's
+
+§"M3a.1" named two halves: open the replacement at its own dims' ceiling, and
+make the plan's `bitrate_bps` respect its own `dims`. Only the first belongs to
+M3a. The plan's `bitrate_bps` is the controller's standing target, passed
+through (`produce`, `plan.rs:233`), because the producer does not own the
+controller until M4 (the module doc, "Facts and decisions"). The second half is
+therefore a **design requirement on M3b**: when the loop opens a dims
+replacement *from the plan*, the plan must name the rate under the plan dims'
+ceiling — the number this change computes — and not the controller's target
+under the old ceiling. Otherwise M3b ships this bug again. The `after_tick`
+judgement (`plan.rs:527`) would catch it, exactly as it caught this one.
+
+### Verification
+
+- **`encode::policy`, +2 tests, using the field's numbers.**
+  `rate_plan(1600, 900, …)` = 22 950 000 and `rate_plan(1050, 590, …)` =
+  9 873 281. Opening at the old frame's ceiling lands on the 25 M rung (the
+  field's inline value). Opening at the target dims' ceiling lands on the 8 M
+  rung (the field's plan value). A move up is unchanged
+  (`a_dims_replacement_opens_at_the_ceiling_of_the_dims_it_is_opened_for`,
+  `policy.rs:311`). Before any applied rate, the seed is used, capped by the
+  ceiling (`:332`).
+- **`encode::ceiling_learn`, +1 test.** `ceiling_for` answers as
+  `effective_ceiling` would and leaves the nominal on the frame being encoded
+  (`ceiling_learn.rs:309`). The no-side-effect half is enforced by the compiler
+  (`&self`). The test pins the equality, which a later re-implementation of
+  either function could break.
+- **Negative control A.** `replacement_open_bps` made to ignore its ceiling in
+  both arms (marked `NEGATIVE CONTROL A`) → **FAILED, 2 failed / 91 passed**:
+  exactly the two policy tests. The failures are the field's own pair
+  (`left: 25000000, right: 8000000`) and the seed case
+  (`left: 12000000, right: 9000000`).
+- **Negative control B (planted, then discarded as the wrong control).**
+  Breaking `ceiling_for`'s body failed 11 existing learner and governor tests,
+  which shows the delegation is exercised by the whole suite. It did **not**
+  fail the new test, because both sides of that test moved together. The
+  property that test guards is a type signature, and no planted body can break
+  it.
+- **Both reverted** (`grep -c "NEGATIVE CONTROL"` = 0): 93 passed across
+  policy, learner, governor and plan. `cargo fmt --check` and
+  `cargo clippy -p roomlerd --lib -- -D warnings` are clean.
+- **CI's FFmpeg lane, in WSL.** `cargo clippy -p roomlerd --features
+  ffmpeg-encoder,vp9-444,vp9-444-bindgen --all-targets -- -D warnings` is
+  clean; the pump wiring compiles only here. `cargo test -p roomlerd --features
+  ffmpeg-encoder --lib` (with the ICE workaround from §"M3a.1"): 1762 passed,
+  2 failed. The two failures are environmental and unrelated: an Xvfb display
+  already taken, and a WSL connect timeout.
+- ⚠️ **No unit test reaches the pump's call site.** The dims spawn sits inside
+  `media_pump_ffmpeg_dc`. The field verifies it: **red** on 0.4.148 (the `zeus`
+  move in §"M3a.1"'s table: plan `8000000`, inline `25000000`, reproducible on
+  demand), and **green owed** on the release that carries this change — the
+  same driven move with no `bitrate` divergence and no re-rate in the tick
+  after the adoption.
+
+### For the gate (AC10)
+
+This ships in 0.4.150 at the earliest; 0.4.149 was cut before #2662. The fresh
+week that AC10 needs starts when that release reaches the fleet, and the `zeus`
+move is its first driven check. Still owed: the full read with the
+`remote_sessions` denominator, and the three driven moves §"M3a.1" lists.
+
+## M3a.3 — lags counted apart, the first tick after an adoption, and the flip's open (2026-10-28)
+
+Anchors verified against branch `fr70-m3a3` (master `0c839df87` + this change).
+The sections above keep their own anchors.
+
+### What the week found
+
+AC10's week ran from 0.4.150's arrival (2026-10-21 16:55:30Z). The interim read
+at 2026-10-28 05:03Z had **713 sessions started, 706 with agent logs, 408 FFmpeg
+DC sessions with heartbeats on 13 hosts**. 351 read zero on every field; 57
+carried at least one divergence, in **66 first-divergence lines: 41 `dims`, 25
+`bitrate`**. The log windows around 21 of those lines were read by hand
+(`windows*.js`, FR-70 tools). Each fell into one of six classes:
+
+| Class | What happened | Cases | Against M3a's own list |
+|---|---|---|---|
+| **D1** | FR-108's display match switched the host's mode under the live session, so the capture reopened at a new native. The plan's native dims are the LAST frame's, read from `capture_native_dims` at the top of the pass | #1, #6, #14, #15, #16, #19, #26 | "a native-dims change under a live session": a documented lag |
+| **D2** | an `rc:resolution` landed between the plan's snapshot and the inline read (#9: the update at `.341`, the divergence at `.346`) | #9, #25 | "a target_resolution write landing between the snapshot and the inline read": a documented lag |
+| **D3** | a follower joined a shared pipeline, so the merged target moved between the two reads | #7, #24 (its `dims` line) | the same lag class, through the merge |
+| **B1** | a persisted transport flip dropped the encoder. The inline open ran at `ceiling.min(applied_bps)`, and `applied_bps` was still the OLD profile's target. The same pass's tick, under the new ceiling, re-rated it: a second open on QSV | #10, #23 | **a genuine defect**: it breaks the open-rate comment's own claim (`peer.rs:8691`) |
+| **B2** | a rate replacement adopted while the plan held, then a congestion decrease on the controller's very next tick (#18: 16 M adopted, 2 M one tick later) | #2, #4, #5, #18, #22 | M3a.1's stale adoption, one tick later |
+| **B3** | a session that started relayed held its first target (1.5 M) under the relay's IDR thrift. Relay-escape lifted the clamp, and the next target (2 M) went out through the direct background swap, which left the old hold in place. Two seconds of quiet later the hold was flushed: a third encoder at 1.5 M, re-rated to 2 M on its first tick | #24 (its `bitrate` line, 17:49:08–17:49:16) | **a genuine defect**: a superseded target applied after the controller moved on |
+
+So of the six classes, two are bugs. Three are the lags M3a's design said the
+shadow WOULD count, and one is the stale phenomenon M3a.1 already counts apart.
+Nothing could tell them apart mechanically. A week's read was therefore a hand
+attribution, and a gate that needs one cannot read zero.
+
+**The final read** covered exactly the week, 2026-10-21 16:55:30Z to 2026-10-28
+16:55:30Z, bounded at both ends, with server-side counts only (#1330). It had
+737 sessions started, 730 with agent logs, and **426 FFmpeg DC sessions with
+heartbeats on 13 hosts** (294 718 heartbeats). 364 read zero on every field,
+and **62 carried a divergence**: 36 in `dims` only, 20 in `bitrate` only, 6 in
+both. They wrote **71 first-divergence lines: 45 `dims`, 26 `bitrate`**.
+`budget`, `hard_budget`, `lag_bound`, `gate` and `fps` read zero in every
+session. By encoder: `hevc_qsv` 25, `av1_nvenc` 17, `hevc_videotoolbox` 10,
+`hevc_nvenc` 6, `av1_qsv` 2, `vp9_qsv` 2. The 12 hours after the interim read
+added 18 sessions and 5 divergences (4 `dims` lines, 1 `bitrate`), in the same
+two fields as the six classes. They were not attributed by hand. **AC10 does
+not hold for this week.**
+
+**Decided by the operator, 2026-10-28:** count the documented lags and B2 apart,
+and fix B1. B3 surfaced while this section's cases were re-read for it (the
+interim attribution had filed #24 under D3 by its `dims` line alone). It is
+fixed here too, on the same reasoning as M3a.2: a genuine bug the gate found is
+fixed before the week restarts, or the week reads it again.
+
+### The change
+
+```mermaid
+flowchart TD
+  A["check_dims: plan dims ≠ inline dims"] --> B{"did a geometry input move<br/>between the plan's snapshot<br/>and the inline read?"}
+  B -->|"yes: native, target, priority_cap,<br/>slow_link_cap, refine, soft_cap"| L["a LAG<br/>plan_lags += 1, logged once with the input"]
+  B -->|no| D["a dims DIVERGENCE"]
+  T["after_tick: a built encoder<br/>≠ the controller's first target"] --> S{"a replacement, re-rated on THIS tick,<br/>its rate within the ceiling<br/>the loop planned the frame at?"}
+  S -->|yes| ST["a STALE TICK<br/>plan_stale_ticks += 1, logged once"]
+  S -->|"no: an inline open, an unmoved tick,<br/>or built above the ceiling"| BD["a bitrate DIVERGENCE"]
+```
+
+| Where | What |
+|---|---|
+| `DimsInputs` gains `PartialEq` (`policy.rs:42`) | the shadow compares the inputs it was produced from with the ones the inline arithmetic read |
+| `Shadow::check_dims` takes the inline inputs (`plan.rs:617`), the pump passes them (`peer.rs:8545`) | a geometry difference whose inputs moved is a lag (`moved_input`, `plan.rs:388`, names the first that moved). One whose inputs held is still a `dims` divergence. The pump binds the inline `DimsInputs` once (`peer.rs:8512`), so the plan dims and the check read the same struct |
+| `Shadow::note_built` (`plan.rs:673`) | an inline open records whether it was built from moved inputs, so its dims at the tick are a lag too, not a divergence |
+| `Shadow::after_tick` takes the frame's ceiling (`plan.rs:696`, `peer.rs:9624`) | a REPLACEMENT this very tick re-rated, built within that ceiling, is a stale tick (`note_stale_tick`, `plan.rs:735`) |
+| the heartbeat (`peer.rs:10246`) | `plan_stale_ticks` and `plan_lags` beside `plan_stale_swaps`. The first of each logs once (`log_plan_stale_tick`, `peer.rs:10391`; `log_plan_lag`, `peer.rs:10415`) |
+| the flip's open (`flip_rebuild_pending`, `peer.rs:6645`, set at `:7778`; the open at `:8959`; the pass's tick at `:9473`) | **B1's fix.** On the rebuild a persisted flip forced, the controller ticks FIRST, with the pass's own arguments, and the encoder opens at what it decides. The pass's own tick is then skipped, so a pass still ticks once. A target deferred for the dropped encoder is cleared: the open supersedes it |
+| the tick's direct background-swap arm (`peer.rs:9492`), and both arms of the two congestion decreases (the backpressure skip, `peer.rs:8174`; the send overflow, `:9934`) | **B3's fix.** Applying or scheduling the controller's newest target clears any target still held, as the tick's in-place arm already did. The quiet flush can no longer apply a superseded rate, over a decrease or anywhere else. Only an arm that HOLDS sets the hold |
+
+- **Why only a replacement can be a stale tick.** The inline open runs in the
+  same pass as the tick, so the loop can consult the controller before it
+  opens. The flip's open now does. An inline open re-rated on its first tick
+  stays a divergence: that is how B1 was found, and how a regression of it would
+  show.
+- **Why the ceiling.** M3a.1's genuine finding, `hevc_vaapi`, was also a
+  replacement re-rated on its first tick. Its 25 M rung sat ABOVE the 9.87 M
+  ceiling of the frame it was opened for, so the loop could have known. That
+  case stays a divergence (`a_dims_replacement_opened_at_the_old_frame_s_rate_is_a_divergence`
+  now passes that ceiling and still fails the bitrate field). B2's were
+  congestion decreases within the ceiling, which nothing at the adoption could
+  have predicted.
+- **What a lag is not.** The rule cannot tell a lag from a bug that happens to
+  fire on the frame an input moved. It also cannot see a bug that fires only
+  while an input moves. Both are possible. The negative control below shows the
+  rule does not hide a divergence whose inputs held, which is every divergence
+  the week's read could not attribute.
+- **No kill switch.** The classification changes counters and log lines, not
+  behaviour. B1's fix changes one open's rate to the rate the next tick would
+  apply anyway, removes an open, and adds no state beyond a flag. B3's removes
+  an open at a rate nobody asked for any more. The alarm for both is the
+  shadow's own `bitrate` field: under the new rule each still reads as a
+  divergence (B1 is an inline open; B3's tick does not move the target), so a
+  regression of either is counted, not classified away.
+
+### Verification
+
+- **`encode::plan`, +5 tests, with the field's cases.** D1 (a native change: a
+  lag at the check and at the open's tick, clean the pass after), D2/D3 (a
+  target or a Priority write, named by the input that moved), B2 (a 6 M
+  replacement, then 1.5 M on its first tick within the ceiling: a stale tick),
+  and two negative controls: an open built from held inputs at other dims is
+  still a `dims` divergence, and an inline open re-rated on its first tick (B1's
+  shape) is still a `bitrate` divergence. The existing `hevc_vaapi` test now
+  passes its own ceiling and still diverges.
+- ⚠️ **No unit test reaches the pump's call sites**, B1's and B3's fixes
+  included: they sit inside `media_pump_ffmpeg_dc`. The field verifies them.
+  **Red** is the week read above (#10 and #23 for B1, #24 for B3, on
+  0.4.151–0.4.179). **Green owed** on the release that carries this change: a
+  persisted relay→direct flip whose open lands at the post-flip target, and a
+  relayed start that escapes to direct with no later swap at the start's held
+  rate. Neither may show a `bitrate` divergence or a re-rate in the tick after.
+
+### For the gate (AC10)
+
+The gate reads every `plan_divergences` field at zero. `plan_lags`,
+`plan_stale_swaps` and `plan_stale_ticks` are reported beside it and do not
+fail it. The week restarts on the release carrying M3a.3, agent 0.4.182
+(published 2026-10-28 17:04Z). Its read keeps the `remote_sessions`
+denominator, and a divergence there is a bug by construction: its inputs held.
+
+### The restarted week — interim read and the owed green checks (2026-10-29)
+
+The fleet ran onto 0.4.182 and climbed to 0.4.187 over the next day (the grox
+fleet is wholly on 0.4.187). An interim read 29 hours into the week, 2026-10-28
+17:04:30Z → 2026-10-29 22:13Z, bounded at both ends, server-side counts only:
+
+| | Count |
+|---|---|
+| sessions started (`remote_sessions`) | 53 |
+| … with any agent log | 53 |
+| … FFmpeg DC sessions with heartbeats (≥ 0.4.182) | **46**, on 9 hosts, 10 953 heartbeats |
+| … every `plan_divergences` field zero at the last heartbeat | **46** |
+| … with a divergence | **0** |
+| first-divergence WARN lines | **0** |
+| counted apart, not in the gate | 18 `plan_lags` (every one `native`), 0 `plan_stale_ticks`, 0 `plan_stale_swaps`, 13 dims swaps |
+
+By encoder the 46 are `hevc_qsv` 15, `av1_nvenc` 11, `hevc_videotoolbox` 9,
+`av1_qsv` 5, `hevc_nvenc` 3, `h264_nvenc` 3. The one pre-0.4.182 session in the
+window (0.4.181) also read zero. Every `plan_lags` line is a `native` change
+(FR-108's display match switching the host mode under a live session — M3a's
+documented D1 lag), named by the moved input, counted apart from the gate
+exactly as M3a.3 built it to be. Zero is the gate; this is the week **running
+clean so far**, not the week met — it runs to 2026-11-04 17:04Z at the earliest.
+
+**The three green checks the gate was owed, run against 0.4.182+.** The
+driven session is `zeus` on 0.4.187 (`hevc_vaapi`, rebuild-bound, headless,
+nobody at the screen), read back from the daemon's dated log file after the
+session; every number below is a log line, not a heartbeat summary.
+
+- **M3a.2 — a dims replacement opens at its own dims' ceiling** (the `zeus`
+  move, red on 0.4.148). `1600×900 → 1048×590`, with the controller sitting at
+  the old frame's full 27 M ceiling: the replacement **opened at the 12 M rung**
+  (`maxrate=12 000 000` — the ladder's rung for the new dims' ceiling,
+  11 593 500), where 0.4.148 had opened it at the 25 M rung; adopted in **3 ms**
+  off the frame path (`dims swap adopted — the picture never froze`,
+  `dims_swaps=1`); the controller's first tick named the same rung
+  (`set_bitrate ceiling=11 593 500 target=11 593 500`) and had **nothing to
+  re-rate — no swap followed** (none between 22:21:48 and the move back up).
+  The move back up opened at the same 12 M rung (the applied rate under the old
+  ceiling rides along, as designed), adopted in 8 ms (`dims_swaps=2`), and the
+  AIMD resumed its 5-s climb. Two inline rebuilds in the whole session (the
+  start and the flip below), none at either move; zero on every field
+  throughout, `plan_epoch` 10 → 22. **Met.**
+- **B1 — a persisted relay→direct flip opens at the post-flip target** (red on
+  0.4.151–179, week-1 cases #10 and #23). The driven session reproduced it on
+  a rebuild-bound backend: it **started relay-tier** (30 fps, ceiling 2.55 M —
+  this viewer's first nominated pair is a relay), **escaped** at the first 5-s
+  recheck (ceiling 13.5 M, target 3 393 750) and the flip **persisted** at the
+  second: the rebuild **opened at 3 393 750, the post-escape target** — before
+  the fix it opened at the old profile's 2.55 M and the same pass re-rated it.
+  The `set_bitrate` 141 ms after that open (target 5 081 250) is the AIMD's
+  5-s window step anchored at the escape (47.988 → 53.048), not a correction of
+  the open. Six such flips also occurred naturally in the window, every one on
+  `hevc_qsv`, each with its next step 5.0–5.06 s after the escape's — the
+  flip persists one recheck after the escape and the AIMD steps once a window,
+  so the two coincide by construction. **Not one produced a `bitrate`
+  divergence**, where the same event was red a week ago. **Met.**
+- **B3 — a relayed start that escapes to direct leaves no stale hold** (red on
+  the pre-fix releases, week-1 case #24). Seven relay→direct escapes occurred in
+  the window (the driven session's among them) with no stale hold and no
+  divergence — but every one started with **no thrift hold** (`deferred=false`
+  on the start's first tick), so the exact red-shape (a *held* target surviving
+  the escape) did not recur. The reason is in the tick's arms: `last_motion_at`
+  starts 60 s in the past, so a start whose screen is quiet takes the quiet
+  arm and applies at once; case #24's hold formed on a live desktop, where
+  motion inside `DEFER_QUIET` (1.2 s) at the first tick takes the holding arm.
+  No regression is shown; the driven green is **still owed**, and its recipe is
+  a relayed start on a rebuild-bound backend **with on-screen motion in its
+  first second**, then the escape (a reading of the arms, not yet measured).
+
+The window's 13 fleet dims swaps are all FR-119 refresh swaps at constant
+geometry (60 → 120/144 fps); the only geometry moves in it are the two driven
+ones above. Still owed before AC10 can be ticked: the full week to elapse (the
+final read on or after 2026-11-04 17:04Z with the `remote_sessions`
+denominator), the B3 driven green, and two driven moves the window did not
+contain — a geometry dims swap on a QSV host and a Priority move on a relay
+(both need a QSV / relay host that can be driven without interrupting a person at
+it; the headless Linux hosts are `vaapi`). M3b does not start before the week
+holds.
+
+## M3a.4: a full rebuild opens at the plan's size and rate (2026-11-19)
+
+Anchors verified against branch `fr70-m3a4-rebuild` (master `58e0c603f` plus
+this change). An anchor marked "master" is to `58e0c603f`, before the change.
+
+### What the week found
+
+The week's read went red. It covered the sessions created from 2026-11-11
+00:51Z to 2026-11-18 00:36Z: **5 of 177 FFmpeg DC sessions diverged** (95,685
+heartbeats), all on agents 0.4.216 to 0.4.218. Each divergence came in a burst
+where full rebuilds and M2 dims swaps ran within a second of each other, and in
+each burst an encoder was built at a size or a rate the plan no longer held.
+M3a.3 counts a moved input apart as a lag, so under this spec's own rule each
+one is a bug.
+
+| Shape | What happened | Why (master) |
+|---|---|---|
+| **S1**, an AMF host at its lock screen (4 sessions) | the capture flapped between DXGI (one display) and GDI (the virtual screen) about every 5 s. Full rebuilds opened at the virtual screen's uncapped native size while the plan held a capped size, and an M2 dims swap followed. First-divergence lines: 3 `dims`, 2 `bitrate` (an encoder built at 20 Mbit/s where the plan said 25, one at 16 where it said 20) | the move to GDI moved the plan to a capped box, and M2 opened a replacement at it behind the live encoder's `Native` pin (`peer.rs:8810-8813`). Under that pin the GDI frame passed the resampler unscaled (`:8866-8870`) and fit neither encoder, so with no stale-skip budget left (`:8948-8955`) the inline open built at the frame's native size (`:9043`), set `built_target` to the pin (`:9147`) and dropped the replacement opening at the plan's size (`:9148`). The next pass swapped again. The same open was rated before the pass's tick (`:8984-8992`), and the tick then ran under that uncapped frame's ceiling and area floor (`:8914-8929`, `encode/aimd.rs:203-208`) and moved the target a rung, so the shadow judged the open off the plan's rate |
+| **S2**, an NVENC laptop (1 session) | an encode-bound cap relaxed on an idle screen, and 0.3 s after the M2 swap to the native 2560x1600 was adopted, a full rebuild opened at the old 1920x1200; the rebuild after it opened at 2560x1600 | the 60 ms keepalive re-fed the last real frame, which DXGI-direct had scaled to 1920x1200 under the old cap (`system_context/dxgi_direct.rs:742-790`); the resampler never upscales (`encode/resample.rs:446-449`). The adoption lifted the cap, which reset the stale-skip budget to 3 (`peer.rs:8825-8829`); the keepalives spent it, and the next one took the inline open at 1920x1200. The native frame that the lift's duplication recycle redelivers (`dxgi_direct.rs:1179-1185`) then forced a second open |
+
+Releases 0.4.219 to 0.4.224 then read zero over 98 sessions, which is not a
+fix: `encode/plan.rs` did not change from 0.4.216 to 0.4.224, no pump commit
+between them names the rebuild or the swap, and no AMF session ran in that
+window.
+
+### The change
+
+One rule: **an inline open is built at the plan's current target and geometry,
+at the rate the controller hands out when its first frame encodes.** M2's pin
+exists so the live encoder can be served while its replacement opens. An inline
+open replaces that encoder and supersedes that replacement, so the pin
+describes an encoder that is going away, and it no longer decides anything
+about the open.
+
+```mermaid
+flowchart TD
+  F["a captured frame, or a keepalive's re-feed"] --> SV{"does the live encoder take it,<br/>resampled to M2's pin or else the plan's target?"}
+  SV -->|yes| SERVE["serve it, as before"]
+  SV -->|no| RE{"can it reach the plan's geometry?<br/>the resampler never upscales"}
+  RE -->|"no, a real frame; or yes, with an encoder live"| BU{"frame budget left?<br/>3, refilled at each cap change"}
+  RE -->|"no, and it is a keepalive"| KA{"keepalive allowance left?<br/>25, about 1.5 s, refilled with it"}
+  KA -->|yes| WAIT["drop it, spend one (S2)"]
+  KA -->|no| BU
+  BU -->|yes| SKIP["drop it, spend one"]
+  BU -->|no| OPEN
+  RE -->|"yes, and no encoder"| OPEN["open for the frame resampled to the PLAN's target (S1)<br/>tick the controller first and open at its target<br/>a replacement still opening is superseded"]
+```
+
+| Where | What |
+|---|---|
+| `encode::plan::frame_step` (`plan.rs:974`), called before the resample (`peer.rs:8858`) | serve, drop or open, from the frame's dims and native dims, whether the resampler can scale it, whether it is a keepalive, the plan's target, M2's pin and the live encoder's dims (`FrameFacts`, `plan.rs:890`). A frame the live encoder takes is served as before. An open is `FrameStep::Open` with the plan's target (`plan.rs:865`), and the frame is resampled to it (`peer.rs:8883`), never to the pin: **S1's fix** |
+| the stale rule inside it, and `encode::plan::StaleBudget` (`plan.rs:915`), refilled at each cap change (`peer.rs:8819`) | a frame that cannot reach the plan's geometry (scaled under a cap since raised) is stale. A keepalive of one is a copy of an old capture and says nothing about what the capture delivers now, so it waits for a fresh capture out of an allowance of its own: 25 keepalives, about 1.5 s at the pump's 60 ms keepalive (`StaleBudget::FULL`, `plan.rs:934`). **S2's fix.** That is longer than DXGI-direct took to capture again after S2's cap lift (about 0.4 s) and than DRM's idle gate holds a capture back (1 s, `capture/drm_idle.rs:48`), and well inside the viewer's keyframe probe after 6 s with no frames (`ui/src/composables/useRemoteControl.ts:321`). A real stale frame, and a keepalive past its allowance, spend the three-frame budget and, past it, open at their own size, as before M3a.4, so a backend that never delivers the plan's geometry still gets an encoder and the shadow counts its dims. A frame that does reach the plan's geometry spends the budget only while an encoder is live, as before. A dropped frame pauses the frame-rate state and goes round (`peer.rs:8870`) |
+| `encode::plan::open_rate` (`plan.rs:1024`), at the open (`peer.rs:8959`) | every rebuild ticks the controller first, with the pass's own arguments under the ceiling of the dims it opens at, and opens at what it hands out; the pass's own tick is then skipped (`peer.rs:9473`). M3a.3 did this for a persisted flip only. The session's first open has no controller yet, and still opens at the remembered seed under the ceiling (FR-59 P8). A target held for the old encoder is cleared, as on the flip: the open supersedes it |
+| `built_target` (`peer.rs:9132`) | the plan's target the encoder was opened for, so the pin and the capture cap follow the plan from the next pass |
+| `encode::plan::dims_move` (`plan.rs:996`, called at `peer.rs:8709`) | M2's own decision, unchanged, moved out of the pump beside the two above, so one rig drives all three in the pump's order |
+
+- **Why the plan and not the pin.** Built at the pin, an inline open is at the
+  size of the encoder it replaces or, with a `Native` pin, at whatever the
+  capture delivered: S1's virtual screen. Built at the plan, it is at the size
+  the replacement it supersedes was opening for.
+- **Why tick first.** The open's rate and the plan's rate meet only when the
+  controller cannot move between the open and the open's first frame. Ticked
+  after the open, a rung crossed on that tick re-rated the new encoder at once,
+  a second open on a rebuild-bound backend. It also opens at the controller's
+  target rather than `ceiling.min(target)`: where the controller's floor lifts
+  it over the frame's ceiling (`aimd.rs:370-381`), the next tick would apply that
+  target anyway.
+- **What it costs, or still does.** (1) After an M2 swap to a larger geometry
+  is adopted on a still screen, on a backend that scaled the last frame and
+  does not capture again, the keepalives wait out their allowance and the frame
+  budget (28 of them, about 1.7 s, with nothing encoded), and then one opens an
+  encoder at the old size, as on master, which the shadow counts as a `dims`
+  divergence. DXGI-direct captures again only when a cap is lifted to none
+  (`dxgi_direct.rs:1179-1185`), so a cap raised to a larger box at rest is that
+  case: a Priority move that raises the cap, an encode-bound tier relaxed to a
+  box below native, or an idle refine bounded by `idle_refine_max_edge`. The
+  viewer keeps its picture through the wait. FR-135's ledger carries it as
+  `m3a4:STALE-1`, to retire when a growing cap makes the backend capture again.
+  (2) S1 still opens three encoders a flap cycle
+  where master opened four: on the pass the GDI frame arrives, M2 still opens a
+  replacement toward the plan's geometry, and the inline open on the same pass
+  supersedes it. (3) A dropped frame no longer runs what follows the resample:
+  the resample, `encoded_dims`, the learner's nominal (`effective_ceiling`,
+  `encode/governor.rs:662`) and `last_ceiling_bps`. None of those describes a
+  frame that was not encoded.
+- **No kill switch**, for M3a.3's reason: the change picks which size and rate
+  an open takes and removes opens, and the alarm for a regression is the
+  shadow's own `dims` and `bitrate` fields, which judge every inline open at
+  the tick after it. The pump lost 15 lines (`pump_lines_ffmpeg_dc` 3903 to
+  3888).
+
+### Verification
+
+- **`encode::plan`, four cells, through one rig** (`Rig`, `plan.rs:1928`). It
+  runs a pass in the pump's order through the functions the pump calls: the
+  loop top's adoption, the shadow's plan, M2's `dims_move` and its pin, the
+  backend cap and the budget it refills, `frame_step`, `open_rate`, the
+  controller's tick and the shadow's judgment. Cells (a) to (c) assert the
+  rule: every open's size and rung equal the plan's when its first frame
+  encodes. Cell (d) asserts its one exception's bound.
+
+| cell | holds | red: master's arithmetic | green |
+|---|---|---|---|
+| (a) `a_rebuild_racing_a_dims_swap_opens_at_the_plan_s_size_and_rate` (`plan.rs:2094`) | a full rebuild racing a dims swap: a display-mode switch while a swap toward a Priority cap opens, and an idle screen's keepalives after a swap up to native is adopted | **2 of 3** opens off the plan: 1920x1200 where the plan held 1280x800, and 1920x1200 where it held 2560x1600 | 1 open, on the plan; the adopted swap serves the next native frame with nothing reopened |
+| (b) `a_rebuild_through_a_native_geometry_flap_opens_at_the_plan_s_size_and_rate` (`plan.rs:2149`) | DXGI's one display against GDI's virtual screen, flipping every 5 s under a cap that binds only the virtual screen | **2 of 2** opens at 3840x1080 where the plan held 2560x720 | 2 opens, both on the plan |
+| (c) `an_inline_open_is_built_at_the_rate_the_plan_holds_when_its_first_frame_encodes` (`plan.rs:2183`) | a rate move during an open: the controller's next target crosses a rung up, down, from the bottom, or holds | **3 of 4** opens off the plan's rung | 4 of 4 on it, and the shadow's `bitrate` field reads 0 |
+| (d) `a_capture_that_never_reaches_the_plan_s_geometry_still_gets_an_encoder` (`plan.rs:2234`) | a swap up to a larger box adopted on a still screen whose backend never captures again: the keepalives wait a bounded time, then an encoder opens | with the keepalive's wait unbounded (this change's first form): **0 opens** in 80 keepalives (4.8 s), past the viewer's keyframe probe | 1 open, at the capture's own size, after 28 drops (about 1.7 s), and the encoder serves the rest |
+
+The red column of (a) to (c) ran the same cells with `frame_step` and
+`open_rate` holding master's inline arithmetic (the pin, the resample, the
+budget and the open rate at `peer.rs:8810-8813`, `:8866-8870`, `:8933-8955`
+and `:8969-8992`, master): neither function exists on master, so there is no
+other way to run them against it. Cell (d) guards the keepalive's allowance,
+so its red ran against the form of this change that dropped such a keepalive
+with no bound; on master's arithmetic it opens after 3 drops. The other 25
+`encode::plan` tests pass unchanged.
+
+- ⚠️ **No unit test reaches the pump's call sites.** The cells drive the
+  functions it calls, in its order; that it calls them there is read from the
+  diff, and the field verifies it.
+
+### For the gate (AC10)
+
+The week restarts on the release that carries M3a.4, read as §"M3a.3" set it:
+bounded at both ends, with the `remote_sessions` denominator, every
+`plan_divergences` field at zero. Owed with it: each shape driven on that
+release after failing on the one before it (S2 is drivable on a DXGI-direct
+host with an idle screen: lift a cap to native, and read for an inline open at
+the old size after the adoption; S1 needs an AMF host at a lock screen with
+nobody at it), and what §"The restarted week" still owes: B3's driven green and
+the two driven moves. M3b does not start before the week holds.
+
+## M3a.5: a build is judged once, against the plan of its own moment (2026-11-27)
+
+Anchors verified against branch `fr70-m3a5` (master `500b556e4` plus this
+change). An anchor marked "master" is to `500b556e4`, before the change. Both
+sessions' releases have master's code at every place cited: `encode/plan.rs`
+has master's lines at `agent-v0.4.229` and `agent-v0.4.237`, `peer.rs` at
+`agent-v0.4.237` is master's, and at `agent-v0.4.229` it has the same code 12
+to 46 lines earlier.
+
+### What the week found
+
+The second week ran from 0.4.228, the first release with M3a.4, to 0.4.238,
+and was read on 2026-11-27: **2 of 150 FFmpeg DC sessions diverged**, in one
+field each. In both, every heartbeat after the divergence read that field
+non-zero until the session ended (173 of an NVENC session's 355 heartbeats, and
+2,094 of a QSV session's 2,177). That is the counter, not the encoder. A count
+only adds (`plan.rs:533`, master), and the heartbeat prints the session's
+counts whole (`peer.rs:10289`, master). Both counts still read 1 at the last
+heartbeat the read holds for each: **each session had one event**, and every
+later frame and build agreed with the plan. Both events were the shadow's own:
+a build judged on a later pass, against a plan that was not its own. **The
+plan was right both times.**
+
+| Shape | What happened | Why (master) |
+|---|---|---|
+| **S1**, an NVENC host over TURN (`av1_nvenc`, 0.4.229) | the primary output changed size: DXGI-direct rebound at 3440x1440, AccessLost came three times, and capture fell back to GDI's virtual screen, 6000x1440. The inline open for the first GDI frame was at the plan's geometry and at the controller's answer, 1,842,375 (the 2 M rung), on a pass that took 1.4 s, most of it in capture, and encoded nothing, while the viewer's frame-rate cap kept one delta frame in three. 136 ms later the shadow logged `bitrate`, plan 1,500,000 against inline 2,000,000. The encoder's first frame was at the 1.5 M rung, the plan's. About 4 s later capture returned to DXGI at 1920x1080, and the encoder reopened there, on the plan | the open's pass ended at the decode-pressure skip (`peer.rs:9402`), after the open and before the controller's tick, so `after_tick` (`plan.rs:696`) did not run on it, and the open's record (`Shadow::built`, `plan.rs:464`) waited. The next pass's tick was an AIMD decrease to 1,565,955, applied in place (`peer.rs:9536`), and `after_tick` then judged the open's 2 M rung against it. An inline open was never exempt (`plan.rs:713`), so the controller's own move read as a divergence. M3a.4's rule held: the open was at the plan's target and geometry, with the controller ticked first, and its first frame came a pass later |
+| **S2**, a QSV host on a direct path (`hevc_qsv`, 0.4.237) | the viewer resized in fit mode: five `rc:resolution` moves in 2.2 s, each an M2 swap that opened in about 200 ms. One move landed between the plan's snapshot and the inline read (M3a.3's lag line, a moved `target`: plan 1294x728, inline 1364x768), and M2 spawned the swap toward 1364x768 on that pass. 216 ms later that swap was adopted as stale, and 53 ms after that the shadow logged `dims`, plan (1364, 768) against inline (1294, 728), the values swapped against the lag line. The live encoder was at 1364x768, the plan's | the swap's spawn record took the plan snapshot's dims (`plan.rs:768-773`), not the dims M2 decided it for from the inline read, so at its adoption the plan seemed to have moved while it opened (`plan.rs:824-831`). The stale path returned without retiring the record (`plan.rs:841-854`) of the swap adopted 280 ms before, to 1294x728. The screen was idle: each pass re-fed a capture scaled under the old cap, which `frame_step` dropped out of M3a.4's keepalive allowance (`peer.rs:8896`) before any tick, so that record waited until the backend captured again. The first tick then judged the replaced encoder's dims against the plan |
+
+**One mechanism in both.** The shadow kept one record of the encoder the loop
+built last, and only the controller's tick retired it (`plan.rs:709`, master).
+Four ways to end a pass come before that tick: `frame_step`'s drop
+(`peer.rs:8896`), the drain (`:9395`), the decode-pressure skip (`:9402`) and
+no encoder (`:9409`), all master. A record carried past one of them, or past a
+stale adoption, which never touched it, was judged on a later pass against that
+pass's plan. S2's scenario reached the same class a second way too: a swap
+adopted while the plan held, whose first tick came after a later swap had been
+spawned, had its dims judged against the later plan.
+
+- **Neither is `m3a4:STALE-1`.** That row is an encoder opened at an old size
+  after the keepalives wait out their allowance. In S2 the wait ended in an
+  adoption, and no encoder opened. The allowance only lengthened the time the
+  record waited.
+- **FR-148 is in neither chain.** S1's decrease was the AIMD's own, and the
+  slow-link floor sat below every rate in it. S2 ran direct (no carrier rank),
+  on a rebuild-bound QSV with no `qsv_rate_mode` line, and its "relay
+  resolution cap engaged" lines all carry the reason `user-pick`: the line
+  logs any effective target other than the user's (`peer.rs:8862-8873`,
+  master), here the fit of the viewer's box and the pin while a swap opens.
+  From 0.4.228 to 0.4.229 the pump changed in two lines, FR-148 D46 B2's
+  shadow path model, and from 0.4.229 to 0.4.237 only in the send gate, the
+  send wait and the reason each target move carries. None of it touches the
+  open, `frame_step`, the drop gates, the tick, `after_tick` or a swap's
+  judgment.
+
+### The change
+
+One rule: **a build is judged once, against the plan of its own moment, and the
+next build replaces its record.**
+
+```mermaid
+flowchart TD
+  B["a build: an inline open, or an adopted replacement"] --> S{"a replacement whose plan moved while it opened?"}
+  S -->|yes| STALE["a stale swap (M3a.1), and no record:<br/>M2 builds toward the plan again"]
+  S -->|no| D["the dims it decided, judged now against the plan it was decided under:<br/>a lag if an input moved (M3a.3), else equal or a dims divergence"]
+  D --> REC["the record: its rate, and the rung its rate was decided at"]
+  REC --> P{"does the pass encode a frame?"}
+  P -->|"no: a drop gate ends it"| W["the record waits"]
+  W --> P
+  W -->|"the next build comes first"| GONE["replaced, never judged:<br/>that encoder served no frame"]
+  P -->|yes| T{"the tick: is the build on the plan's rung?"}
+  T -->|yes| OK["on the plan"]
+  T -->|"no: the controller moved since its rate was decided, within the ceiling"| ST["a stale tick (M3a.3)"]
+  T -->|"no, otherwise"| BR["a bitrate divergence"]
+```
+
+| What | Judged where, against which plan | Why there |
+|---|---|---|
+| an inline open's dims | in its own pass, by `Shadow::note_built` (`plan.rs:721`, called at `peer.rs:9147`), against this pass's plan under M3a.3's lag rule | the open builds from this pass's inline inputs; a later pass's plan is not its own |
+| a dims swap's dims | at its adoption, by `Shadow::note_dims_swap_adopted` (`plan.rs:842`, logged by `log_plan_adoption`, `peer.rs:10447`), against the plan of the inputs M2 decided it from: `Shadow::swap_spawn` (`plan.rs:820`) records the plan's geometry for the inline read's inputs (`plan.rs:309`), not the snapshot's | a target that lands between the snapshot and the inline read is a lag of that pass, counted there. Recorded as the snapshot's dims, it read at the adoption as a plan that moved while the swap opened (S2) |
+| every build's rate | at the first tick of a pass that encodes, by `Shadow::after_tick` (`plan.rs:759`, `peer.rs:9659`), against the rung the controller holds then. A move since the rate was decided, within the frame's ceiling, is a stale tick, for an inline open that consulted the controller (`OpenRate`, `plan.rs:1081`) as for a replacement | that tick is the controller's answer when the encoder's first frame encodes: an in-place encoder takes it before that frame, a rebuild-bound one through a rate swap after it. The controller's own move between the open and that frame is not the loop's decision (S1) |
+| the record | `Shadow::built` (`plan.rs:504`) holds only a rate waiting for its first frame. Every build replaces it, a stale adoption too (`plan.rs:899`) | an encoder replaced before it encoded a frame never served one, and nothing it was built from is the plan's any more |
+
+- **What stays a divergence.** The session's first open, which had no
+  controller to consult, re-rated on its first tick. A rate above the frame's
+  ceiling (M3a.2's `hevc_vaapi` finding). A replacement re-rated on a tick that
+  did not move. A geometry difference whose inputs held, wherever it is read.
+  The counts stay session-cumulative.
+- **The bound.** A counted-apart event leaves nothing for a later pass to
+  judge, so it never becomes a divergence, and the encoder meets the plan
+  again within a bound that does not depend on the session's length. A lag
+  lasts the pass whose input moved: the next snapshot holds that input. A
+  stale dims swap's encoder reaches the plan one replacement later: M2 decides
+  that replacement from the plan on the adoption's own pass, and it opens in
+  the backend's open time (0.2 to 3.6 s on QSV), with nothing judged
+  meanwhile. A stale rate swap, and a stale tick, meet the plan at the next
+  tick: in place at that tick, or through one rate swap on a rebuild-bound
+  backend, which is judged on its own. Every `plan_divergences` field
+  therefore stays at zero through all three.
+- **No kill switch**, for M3a.3's reason: the change is in the shadow alone. No
+  decision of the pump moves, and no env read is added. The pump lost 10 lines
+  (`pump_lines_ffmpeg_dc` 3862 to 3852): two call sites take the new results
+  (`peer.rs:9147`, `:7586`) and four comments shrank.
+- **What it costs, or still does.** A consulted inline open whose first frame
+  comes on a later pass, re-rated within the ceiling, is now counted apart (a
+  stale tick, `kind` `open-first-tick`) instead of judged. ⚠️ Seen, not
+  changed (#4513): the decode-pressure skip can drop the frame a new encoder
+  was opened for. Its gate keeps a forced key frame (`encode/governor.rs:2128-2142`),
+  but `force_keyframe_this_iter` (`peer.rs:9183`) is set by a lock
+  edge, a viewer's ask or the backstop, never by an open, so the gate
+  (`peer.rs:9399`) reads that frame as a delta frame, and the encoder's
+  first output comes a pass or more later. On a rebuild-bound backend S1's
+  shape then costs a second open, which the shadow now counts as a stale
+  tick.
+
+### Verification
+
+- **`encode::plan`, two cells, through M3a.4's rig** (`Rig`,
+  `plan.rs:2070`), extended with what the two shapes need: a drop gate
+  that ends a pass after its frame step and before the tick, a congestion
+  decrease on a tick, a target write that lands between the snapshot and the
+  inline read, a backend that re-rates in place or rebuilds, and each encoder's
+  first encoded frame beside the plan of its pass. `Rig::verdict`
+  (`plan.rs:2305`) reads the rule from a run: every encoder's size
+  and rung equal the plan's when its first frame encodes, every field reads
+  zero at every pass (what a heartbeat would read), and every lag falls on a
+  pass whose input moved.
+
+| cell | holds | red: master's shadow | green |
+|---|---|---|---|
+| (e) `a_native_move_through_the_capture_fallback_and_back_reads_zero_at_every_pass` (`plan.rs:2537`) | an in-place backend at a held rate: the primary output grows from 1920x1080 to 3440x1440, capture falls back to the 6000x1440 virtual screen, the open for it lands on a pass the decode-pressure skip drops, the next tick is a congestion decrease, and capture returns to 1920x1080 | **`bitrate: 1` from pass 92 to the end**, 181 of 272 passes, with no stale tick | every field zero at every pass; 3 opens, each first frame on the plan; the decrease after the dropped pass is 1 stale tick; lags on passes 31, 91 and 213 only, the three native moves |
+| (f) `a_viewer_resizing_in_fit_mode_reads_zero_at_every_pass` (`plan.rs:2582`) | a rebuild-bound backend on an idle screen: five fit-mode boxes from 1510x708 to 1758x830 in about 2.2 s (a pass is one 60 ms keepalive), each an M2 swap that opens in three passes, the third box landing between the snapshot and the inline read | **`dims: 1` from pass 33 to the end**, 118 of 150 passes, after 1 stale adoption | every field zero at every pass, and no stale adoption; first frames at 1258x708, 1364x768, 1440x810 and 1474x830, each the plan's (the swap to 1294x728 was replaced before any capture reached it); the one lag on pass 29, the landing |
+
+The red column ran the two cells and the extended rig against master's
+`Shadow`: master's `encode/plan.rs` with the rig and the cells written to its
+API. Only these two failed, and the other 29 `encode::plan` tests passed,
+M3a.4's four cells among them on the extended rig. Green: all 31. The tests
+that drive the shadow directly take the new signatures and assert what they
+did, each dims read where it is now judged.
+
+- ⚠️ **No unit test reaches the pump's call sites**, as in M3a.4: the cells
+  drive the functions it calls, in its order, and the two call sites compile
+  only with `ffmpeg-encoder`.
+
+### For the gate (AC10)
+
+The week restarts on the release that carries M3a.5, read as §"M3a.3" set it:
+bounded at both ends, with the `remote_sessions` denominator, every
+`plan_divergences` field at zero. A non-zero field is read from its first line,
+not from its heartbeats: a count only adds, so one event reads on every
+heartbeat after it. Read the count at the last heartbeat: the second week read
+one event in each of two sessions, not two sessions whose encoder never met the
+plan again. Owed with it, each shape driven on that release after it fails on
+the last release without it:
+
+| Shape | Host, and what to do | Red, the release before | Green, the release with M3a.5 |
+|---|---|---|---|
+| S1 | a Windows host with DXGI-direct capture and an encoder that re-rates in place (NVENC), with two displays to take S1's path; a session over TURN to a viewer the frame-rate cap holds at a skip divisor above 1 (a slow viewer device). Move the native geometry under the session: change the primary display's resolution, or lock the screen so that capture falls back to GDI's virtual screen, then unlock. The shape needs the open's pass dropped and the next tick to cross a rung, so repeat until it shows | `FFmpeg DC pump: encoder (re)built`, `FFmpeg DC pump: viewer-rate fps cap` lines with `skip_divisor` above 1 and `frames_skipped_decode` rising across the open, then at the next `FFmpeg DC pump set_bitrate (AIMD)` move `FR-70 M3a: the shadow plan diverged ...` with `field="bitrate"`, and `bitrate: 1` from there | `bitrate: 0`, and `plan_stale_ticks` up by one, with the `FR-70 M3a.3: the controller re-rated ...` line naming `kind="open-first-tick"` |
+| S2 | a rebuild-bound host (QSV or AMF), DXGI-direct capture, an idle screen, and the viewer in fit mode on a direct path. Drag the viewer's window through several sizes within about 2 s; repeat until the lag line logs | `FR-70 M3a.3: the plan's geometry lagged ...` with `moved="target"`, then `FR-70 M3a: a replacement was adopted after the plan moved ...` with `kind="dims"`, then `field="dims"` with the plan and inline values swapped against the lag line, and `dims: 1` from there | `dims: 0`; the lag line still logs and `plan_lags` rises, and `plan_stale_swaps` does not count that swap |
+
+M3b does not start before the week holds.
+
 ## Acceptance criteria
 
 - [ ] **AC1** — capture/scale/encode run on a dedicated thread; the async runtime
@@ -727,6 +1703,60 @@ reach fleet-zero and would gate nothing.
       log.
 - [ ] **AC7** — every phase carries a before/after from the same instrument, and
       each field test is shown to FAIL on the current deploy first.
+- [x] **AC8 (M3a)** — the plan's fields are produced by ONE pure function from
+      explicit inputs, compiled and tested on the default build, with every
+      knob resolved once per pump and no env read added to the frame path.
+      **Met 2026-10-18**: `encode::plan::produce` + `PlanKnobs`; the thirteen
+      `encode::plan::tests` and the three reader-equals-explicit-form tests
+      (§"M3a — as built").
+- [x] **AC9 (M3a)** — the producer reproduces the inline arithmetic on every
+      frame of every B0 cell, and the divergence counter is shown to COUNT
+      before it is trusted to read zero. **Met 2026-10-18**: 0 divergences on
+      every frame of ten cells
+      (`the_plan_producer_reproduces_the_b0_cells_budget_frame_for_frame`);
+      the planted `+ 1` fails every cell on its first frame and the shadow's
+      own counting test plants one through the pump's `check_*` calls (the
+      negative control record in §"M3a — as built").
+- [ ] **AC10 (M3a field gate)** — `plan_divergences` reads zero on every field
+      across the fleet's FFmpeg DC sessions over a week on the release carrying
+      M3a, and every driven plan move (resolution, Priority, transport) moves
+      `plan_epoch` without a divergence. The retirement gate for the inline
+      arithmetic: M3b does not start until it holds. *(2026-10-21: the fleet
+      read had 57 of 58 sessions zero; its one divergence was a stale
+      replacement — not a plan bug, counted apart from the release carrying
+      M3a.1. A driven session then found the first GENUINE plan bug: a dims
+      replacement going down opens at the old frame's rate and is re-rated on
+      the next tick. Owed: that fix, a week after it, the full read with the
+      `remote_sessions` denominator, and the missing driven moves — §"M3a.1".
+      The fix is §"M3a.2", in 0.4.150 at the earliest; the week starts there.
+      2026-10-28: that week's interim read found 57 of 408 FFmpeg DC sessions
+      with a divergence, in six classes. Three are the documented lags, one is
+      M3a.1's stale adoption a tick later, and two are genuine bugs, both fixed
+      in §"M3a.3", which also counts the lags and the first-tick re-rates apart.
+      The final read of the week found 62 of 426, every one in `dims` or
+      `bitrate`, so the week fails (§"What the week found"). The week restarts
+      on the release carrying M3a.3, 0.4.182. 2026-10-29: 29 h into the restarted
+      week, 46 of 46 FFmpeg DC sessions on 0.4.182–187 read zero on every field
+      (the fleet is wholly on 0.4.187); the M3a.2 and B1 green checks the gate
+      was owed are met, B3's and two driven moves are still owed, and the week
+      runs to 2026-11-04 17:04Z — §"The restarted week". 2026-11-18: the week
+      from 2026-11-11 read 5 of 177 FFmpeg DC sessions with a divergence, all on
+      0.4.216 to 0.4.218, every one a full rebuild built at a size or a rate the
+      plan had left while an M2 dims swap was in flight or just adopted. Fixed in
+      §"M3a.4"; the week restarts on the release that carries it. 2026-11-27:
+      the second week, 0.4.228 to 0.4.238, read 2 of 150 FFmpeg DC sessions
+      with a divergence, one event in each: a count only adds, so each read
+      non-zero on every heartbeat after its event, and both counts still read 1
+      at the last heartbeat read. Both events were the shadow judging a build
+      on a later pass against a plan that was not its own, and the plan was
+      right in both. Fixed in §"M3a.5"; the week restarts on the release that
+      carries it. 2026-12-05: the third week, 0.4.240 to 0.4.244, read 0 of
+      129 FFmpeg DC sessions with a divergence, on every field and at every
+      heartbeat, so the week holds. The read covered 161.5 of its 168 hours:
+      `agent_logs` keeps seven days, and the read ran after the week's end.
+      Still owed: S1 and S2 of §"M3a.5", each driven green on 0.4.240 or
+      later after it fails on the release before, and B3's driven green and
+      the two driven moves of §"The restarted week".)*
 
 ## P1 — as built (2026-09-04, PR #1333)
 
@@ -781,6 +1811,11 @@ the same memory, so it came along every time.
    the prior as it has decayed, else (as before) the applied rate. A
    misremembered fast pair records ≥ the band after one session and stops
    re-seeding slow; a genuinely slow pair records roughly the pipe.
+   *Reversed by [FR-79](FR-79-one-validity-gate.md) V5b rule (a), built 2026-11-03
+   and landed as [FR-148](FR-148-path-measured-plan-follows.md) P1's first step. The
+   decayed prior is no longer written: a session records a reading or nothing, so
+   its own stand-in cannot hold a key low. What that gives up, and why it was
+   already mostly gone, is in FR-79 §Key design.*
 4. **After the FR-59 P3 clamp releases, the floor stays at the last MEASURED
    rate** and decays from there, instead of snapping back to the 1.5 M
    constant — that snap forced the target 4× over a pipe just measured and

@@ -1,6 +1,11 @@
 # Linux self-update — design
 
-**Status:** design. Prerequisite [#456](https://github.com/gjovanov/roomler-ai/pull/456) (arch-aware asset picker + aarch64 `.deb`) must land first.
+**Status:** shipped for **system** installs: the tarball path landed in #462 (2026-08-15), after
+[#456](https://github.com/gjovanov/roomler-ai/pull/456) (the arch-aware picker and the aarch64 `.deb`). A
+**per-user** daemon cannot install its own update, whichever format, so a root update half installs for
+it: [FR-96](fr/FR-96-per-user-linux-installs-update-themselves.md) (#2052),
+[below](#the-update-half-of-a-per-user-install-fr-96). `install.sh` enables it for a per-user install (P3,
+0.4.137), and from 0.4.138 the `.deb` enables it too, however it was installed (P5).
 
 ## The problem
 
@@ -85,8 +90,16 @@ proxy for that. Falling back to the tarball when a Debian host somehow lacks the
 
 ## Installing the tarball
 
-New `install_tarball_linux` alongside `run_linux_install_candidates`, same
-privilege ladder (root direct; otherwise `sudo -n`, then `pkexec`).
+New `install_tarball_linux` alongside `run_linux_install_candidates`.
+
+⚠️ **It has no privilege ladder**, whatever this design first said. It refuses any
+non-root daemon (`agents/roomlerd/src/updater.rs:2498-2507`). It places the files
+in-process rather than running one command it could hand to `sudo`, so there is
+nothing to escalate. A per-user tarball install therefore never updated (#2046)
+until FR-96 gave it a root helper ([below](#the-update-half-of-a-per-user-install-fr-96)).
+The `.deb`'s ladder for a non-root daemon is `pkexec`, then `sudo -n`
+(`linux_install_candidates`, `updater.rs:2443-2458`). Every rung hands dpkg the options in
+[Every package install keeps an edited configuration file and asks nothing](#every-package-install-keeps-an-edited-configuration-file-and-asks-nothing-3932).
 
 1. Extract to a staging dir under the same filesystem as `/usr`.
 2. **Assert the expected members exist** before touching anything installed —
@@ -106,6 +119,61 @@ privilege ladder (root direct; otherwise `sudo -n`, then `pkexec`).
 Integrity is unchanged: the updater already verifies GitHub's `sha256:` `digest`
 per asset before install (`verify_sha256`), and that covers the tarball too.
 
+## `roomlerd self-update` beside a running service (#2724)
+
+Step 6 holds for the process that IS the service: the daemon's own updater exits,
+and systemd starts the new binary. An operator's `sudo roomlerd self-update` is
+another process, so its exit relaunches nothing. The service kept the image it
+started with while the verdict read `SucceededVerified`. Measured 2026-10-22 on
+the lab's Fedora Asahi box: still 0.4.151 after installing 0.4.153, and FR-117's
+companion sync had not run either. A root daemon has no P2b watch
+([below](#the-per-user-daemon-onto-the-new-binary-p2b)), so nothing noticed until
+its own updater's next check installed the release a second time.
+
+Since #2724, on Linux, the command restarts the daemon running beside it once its
+install has completed, the way `roomler restart` does
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7006`, called
+at `app.rs:6983`):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as operator
+    participant C as roomlerd self-update
+    participant D as the roomlerd service (old image)
+    participant S as systemd
+    O->>C: sudo roomlerd self-update
+    C->>C: install the release (synchronous: the tarball, or the .deb/.rpm waited on)
+    C->>C: does the file it started as answer --version as that release?
+    C->>D: RestartDaemon, on root's own LocalAPI socket
+    D-->>C: DaemonRestarting (the supervisor, the exit code)
+    D->>S: graceful exit
+    S->>D: starts the new binary
+    C->>D: Status, until a different pid answers
+    C-->>O: back: pid N after X s
+```
+
+- **Only onto a proven binary.** The file the command was started as, read before
+  the install replaces it, must answer `--version` as the release just installed
+  (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:1841`).
+  Otherwise the service keeps its image: P2b's rule for the same question.
+- **The daemon's refusals stand** (FR-84 D3, `roomler restart`'s client,
+  `agents/roomler-cli/src/localclient.rs:1657`): `local_restart_enabled = false`,
+  a recording, a restart in the last 30 s, no supervisor it can prove. A refusal,
+  a daemon older than the verb, or a binary that did not answer each end in one
+  line: what still runs, and `sudo systemctl restart roomlerd` (a per-user install:
+  `systemctl --user restart roomler`).
+- ⚠️ **It ends what the daemon serves**, as every update's restart does:
+  remote-control sessions, tunnel flows, a `roomler ssh` session the command may
+  be running in. The command says so before it asks. Through Fleet RPC
+  (`roomler exec … -- roomlerd self-update`) the daemon relaying the command is
+  the one restarting, so the caller sees "no answer" although it ran.
+- **Not changed:** an admin's `apt upgrade` or `dnf upgrade` on a system install
+  still leaves the root daemon on its old image until something restarts it or
+  its own updater next fires. Taking P2b to root daemons is FR-96's separate
+  decision. Windows (the MSI stops and starts the service) and macOS (the pkg's
+  postinstall bootstraps the daemon again) never had the gap.
+
 ## `scripts/install.sh`
 
 First install currently only handles x86_64 + `.deb`. Teach it the same two
@@ -114,6 +182,59 @@ axes:
 - arch from `uname -m` (`x86_64` → `x86_64`, `aarch64`/`arm64` → `aarch64`)
 - format from the same PATH probe, with the tarball extracted to `/` under
   `sudo` and the units enabled as today
+
+## Ownership: a tarball install never hands a system directory to anyone
+
+⚠️ **Up to 0.4.126 every tarball install left `/usr` another account's.** The
+archive was a plain `tar czf` of the staged tree, so it recorded every
+*directory* too (`usr/`, `usr/bin/`, `usr/lib/` …) under the CI builder's uid,
+1001. `install.sh` extracted it with `sudo tar -xzf … -C /`. GNU tar running as
+root restores each entry's owner from the archive, and applies a directory
+entry's metadata to a directory that already exists. On the FR-93 lab (Fedora 44,
+the released 0.4.126) that left these owned by UID 1001, a person's account on
+these distributions:
+- `/usr`, `/usr/bin`, `/usr/lib`, `/usr/lib/systemd/{system,user}`,
+  `/usr/share`, `/usr/share/doc`;
+- and roomler's own files.
+
+Write access to every binary and every unit is root. Three layers close it, and
+each one alone stops new damage:
+
+```mermaid
+flowchart LR
+    A["archive<br/>(stage-linux-tarball.sh)"] -->|"files + symlinks only<br/>--owner=0 --group=0"| E["extraction<br/>(install.sh)"]
+    E -->|"--no-same-owner<br/>--no-overwrite-dir"| H["host"]
+    E -->|"repair_tarball_owners():<br/>root:root, the rpm-recorded mode"| H
+    D["the root daemon, every start<br/>(tarball_owner.rs)"] -->|"openat O_NOFOLLOW walk from /,<br/>fchown/fchmod on the handle"| H
+```
+
+| layer | where | what |
+|---|---|---|
+| the archive | `scripts/stage-linux-tarball.sh` | files and symlinks only, owned by 0:0 in the archive. With no directory entries, extraction creates only missing parents, as root, and never touches an existing directory |
+| the extraction | `scripts/install.sh` | `--no-same-owner --no-overwrite-dir`, so even the already-published archives cannot do it again. Then `repair_tarball_owners()` repairs a host an earlier install damaged: parent before child, stops at a symlink, takes the mode `rpm -qf` records for the path (Fedora ships `/usr/bin` and `/usr/lib` 0555), and otherwise only strips group and other write |
+| the daemon | `agents/roomlerd/src/tarball_owner.rs`, called from `run_cmd` after the instance lock | a damaged host updates through its OLD updater, which copies files and never looks at a directory. So the root daemon repairs at every start: a dozen `fstat`s on a healthy host |
+
+⚠️ The daemon's walk is root changing directories another account may own:
+the case where a symlink swap becomes a write anywhere. So it never resolves a
+path by name:
+- it opens `/`, then each component with `openat(…, O_NOFOLLOW)` from the
+  previous component's descriptor;
+- it changes owner and mode through the opened descriptor;
+- parents go before children;
+- files are opened `O_NONBLOCK` and checked to be regular.
+
+A symlink anywhere ends that walk and everything below it. ⚠️ With
+`O_DIRECTORY|O_NOFOLLOW` the kernel answers a symlink with **ENOTDIR**, not
+ELOOP, because it checks the type first. The walk asks the entry itself
+(`fstatat(…, AT_SYMLINK_NOFOLLOW)`) before it reports why.
+
+**Detection on a host:** `rpm -V filesystem` flags the directories `UG` (user and
+group changed). `sudo rpm --setugids filesystem && sudo rpm --setperms
+filesystem` restores the package's own directories, but not roomler's
+(`/usr/lib/roomler-agent`, the units). Re-running the fixed `install.sh` repairs
+both. Measured on the lab: the fixed `install.sh` repaired a damaged guest to a
+clean `rpm -V filesystem`, and changed nothing at all on a pristine one, with the
+old archive.
 
 ## Verification
 
@@ -139,14 +260,408 @@ axes:
 4. `install.sh`: arch + format detection
 5. Field-verify on `scw-m2-asahi`, then re-enable `auto_update` there
 
+## The update half of a per-user install (FR-96)
+
+A per-user daemon runs as the user, and writing `/usr` needs root, whichever
+format the host takes. So a per-user install could never install its own update
+(#2046). The tarball path refuses outright, and the `.deb` ladder's `pkexec` puts
+a password prompt in front of whoever is at the screen. FR-96 gives it the root
+half macOS has had since FR-5: `roomlerd update-helper`, run as root by
+`roomler-update.service`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as per-user roomlerd
+    participant W as /var/tmp/roomler-update-check
+    participant P as roomler-update.path / .timer
+    participant U as roomlerd update-helper (root)
+    D->>W: touch: a wake, its content never read (P2a)
+    W-->>P: PathExists
+    Note over P: the timer fires too: 5 min after boot (at once if started later), then every 6 h
+    P->>U: start roomler-update.service
+    U->>U: consume/move-aside the wake, space ≥60 s from the last run, the opt-out, the cooldown
+    U->>U: check_once, then download_asset → a FRESH private dir (the pinned release key, then the version inside it = the tag's: FR-97 P6a)
+    U->>U: install as root: apt-get / dpkg, or the tarball
+    Note over D: notices its binary was replaced, restarts onto it once idle (P2b)
+```
+
+| unit | what | the macOS twin (`com.roomler.update.plist`) |
+|---|---|---|
+| `roomler-update.service` | `Type=oneshot`, `ExecStart=/usr/bin/roomlerd update-helper` | the program |
+| `roomler-update.timer` | `OnBootSec=5min` (already past for a timer started after boot, so that one fires at once), `OnUnitActiveSec=6h`, `RandomizedDelaySec=30min` | `RunAtLoad`, `StartInterval` |
+| `roomler-update.path` | `PathExists=/var/tmp/roomler-update-check` | `WatchPaths` |
+
+- **Shipped in both packages, disabled.**
+  - The `.deb` lists the three units as assets (`agents/roomlerd/Cargo.toml`).
+  - The tarball stages them (`scripts/stage-linux-tarball.sh`) and installs each
+    only where absent (`TARBALL_INSTALL_IF_ABSENT`, `updater.rs`).
+  - The `.deb`'s `postinst` enables nothing, by rule (`deb_postinst_is_a_unix_shell_script`,
+    `watchdog.rs`).
+- ⚠️ **One owner per host.** `install.sh` enables the timer and the path for a
+  **per-user** install only (FR-96 P3). A system install's root daemon updates
+  itself in-process, and two updaters must never race.
+- ⚠️ **The wake file is a wake, never an instruction.** Its content is never read,
+  and a symlink at its path is deleted, never followed. Whoever can write
+  `/var/tmp` can cause an update *check* as root, never choose what gets
+  installed: the helper resolves and verifies the release itself
+  (`update_trigger_path`, `queue_update_check`, `run_update_helper`, `updater.rs`).
+- **The opt-out** is the macOS one, `/etc/roomler/disable-auto-update`, honoured
+  by the helper itself. Since #2901 a daemon reads the same marker before it
+  arms its own updater (`updater::opt_out_marker`, one list for both). That
+  matters on a system install, whose root daemon installs its own updates:
+  before #2901 the marker stopped nothing there.
+- **Root only.** The helper refuses any other uid before it touches the wake
+  file, the network or the install.
+
+### A hostile local user cannot subvert the root helper (security review, #2055)
+
+The helper runs as root and is woken by a world-writable path, so its two
+exposures to an unprivileged local user were closed before P1 shipped.
+
+- ⚠️ **The download is staged where nobody else can reach it.** `/tmp` is sticky
+  but a *subdirectory* of it is not, so the old fixed `/tmp/roomlerd-update/<asset>`
+  let any user own the directory, wait for root's verified `.deb` to land, and
+  `rename` an attacker package over it before `apt-get install <path>` /
+  `tar -xzf <path>` re-read the path — root would then install it (dpkg maintainer
+  scripts run as root). Each download now goes to a FRESH private directory
+  (mkdtemp, 0755, owned by the caller; the write is `O_EXCL`), which a non-owner
+  cannot create, rename or unlink inside, and it is removed once the installer has
+  read it (`stage_dir`, `write_installer`, `discard_staging`, `updater.rs`). **The
+  verified bytes are the installed bytes.** macOS (per-user
+  `_CS_DARWIN_USER_TEMP_DIR`) and Windows (SYSTEM `GetTempPath2`) keep the shared
+  dir; Windows 10's `C:\Windows\Temp` has the same shape and is a separate
+  follow-up.
+- ⚠️ **A wake storm costs one check a minute and fails nothing.** `PathExists=` is
+  level-triggered and the service had systemd's default start limit (5/10 s), so —
+  measured on systemd 255 — six touches in 10 s, or a single `mkdir` at the wake
+  path, left `roomler-update.path` `failed (unit-start-limit-hit)` until reboot,
+  and a pushed update then silently degraded to the 6 h timer. The helper now
+  spaces its own runs ≥60 s (`UPDATE_HELPER_MIN_GAP`, launchd's `ThrottleInterval`
+  twin, `updater.rs`); the service carries `StartLimitIntervalSec=0` and
+  `Restart=on-failure`/`RestartSec=60s` (a helper that fails *before* its gate —
+  203/EXEC, a startup panic — would otherwise hit the path unit's own 200/2 s
+  trigger limit, which also fails it); and `consume_wake` unlinks a planted symlink
+  without following it and moves a planted directory aside into a fresh root-owned
+  dir. Never `PrivateTmp=` — it would hide `/var/tmp` and the wake could never be
+  consumed.
+
+| what a local user does to `/var/tmp/roomler-update-check` | what it costs |
+|---|---|
+| touches it in a tight loop | ≤ one root check per minute (the 60 s gate); no unit ever fails |
+| plants a symlink there | unlinked, never followed; the target is untouched |
+| plants a directory there | moved aside into a fresh root-owned dir and removed; the path re-arms |
+| plants a mount point there (`fusermount3`) | logged; the helper re-runs once per gap, the path unit stays `active` — same bounded residual as macOS (macFUSE) |
+| owns a pre-fix `/tmp/roomlerd-update/` | never touched (the guard matches only the `roomler-update.` mkdtemp prefix) |
+
+Even at its worst, a user who makes every check find "a newer release" is bounded
+by the 5-minute install cooldown to one verified ~100 MB download per 5 minutes,
+and can never choose *what* is installed — the helper resolves and verifies the
+release itself.
+
+### The per-user daemon steps aside (P2a)
+
+On a host whose helper is enabled, a per-user daemon installs nothing: a pushed
+`rc:agent.update`, and the daemon's own update recheck after a long
+control-socket outage (#4245), each become a touch of the wake file, and the
+helper's timer replaces the daemon's own periodic check. Its log names which of
+the two it queued. The daemon decides once, at its start
+(`run_periodic` → `decide_update_owner`, `updater.rs`):
+
+```mermaid
+flowchart TD
+    S([roomlerd run starts its updater]) --> R{running as root?}
+    R -->|yes| IP1[installs its own updates<br/>WARN if the helper is ALSO enabled:<br/>two updaters would race]
+    R -->|no| K{ROOMLERD_UPDATE_HELPER=0?}
+    K -->|yes| IP2[installs its own updates<br/>the kill switch: as before FR-96]
+    K -->|no| E{an enable link for<br/>roomler-update.path or .timer<br/>that leads to the unit?}
+    E -->|no| IP3[installs its own updates]
+    E -->|yes| H[forwards each push or recheck to<br/>/var/tmp/roomler-update-check<br/>and installs nothing]
+```
+
+- **"Enabled" is a file check**, not `systemctl is-enabled`: the `.wants` link
+  `systemctl enable` (or `enable --runtime`) leaves under `/etc` or `/run`,
+  followed, so a link a removed package left dangling does not count
+  (`UPDATE_HELPER_ENABLE_LINKS`). No bus and no child process, and it reads the
+  same inside the unit's sandbox.
+- ⚠️ **On doubt, in-process.** A wrong "helper" answer would freeze the host
+  (wakes nobody hears — #2046 again). A wrong "in-process" answer costs a failed
+  `pkexec`, and the helper's own timer still installs.
+- ⚠️ **The user unit grants `/var/tmp`** (`ReadWritePaths=-/var/tmp`,
+  `packaging/linux/roomler.service`). `ProtectSystem=strict` leaves it read-only
+  wherever the user manager applies the sandbox. Measured on Fedora 44 KDE: the
+  0.4.128 unit answered `Read-only file system` there, so every push would have
+  failed. Only the directory can be granted: the helper deletes the file each run,
+  and a `ReadWritePaths` entry binds only what exists when the sandbox is built.
+  A daemon still on an older unit logs the failure and names the cure: re-run
+  `install.sh`. The updater's own tarball install writes units only where absent.
+- **A per-user `auto_update = false` stops the forwarding too**, so a push is
+  dropped. The helper's timer still installs, so on a helper host the opt-out is
+  `/etc/roomler/disable-auto-update`. On a system install the marker turns off
+  the root daemon's own updater, the same as `auto_update = false` (#2901).
+- **Enabling the helper takes effect at the daemon's next start**, so `install.sh`
+  (P3) reloads the user manager (`systemctl --user daemon-reload`, or the old
+  sandbox stays) and restarts the per-user daemon after enabling the units.
+
+Field-verified on the lab's Fedora KDE guest. A real server push reached the
+daemon, which touched the wake file. The helper installed 0.4.133 as root 61 s
+later: its first run waits the full 60 s gap, because it has no stamp yet. The
+daemon logged no install attempt of its own
+([FR-96 §8](fr/FR-96-per-user-linux-installs-update-themselves.md#8-field-verification-log)).
+
+### The per-user daemon onto the new binary (P2b)
+
+Nothing else restarts a per-user daemon after its binary is replaced. The helper
+never speaks to it, and the `.deb`'s postinst never restarts anything, by rule.
+So the daemon watches its own binary (`replaced_binary.rs`), and restarts once
+nothing it serves would be cut. The same watch covers the helper's install, an
+admin's `apt upgrade` and a hand install:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running
+    Running --> Replaced: the exec path names another file (st_dev, st_ino)
+    Replaced --> Running: put back
+    Replaced --> Settled: unchanged for 2 min
+    Settled --> Ignored: --version says the same release, or it does not run (asked again in 10 min)
+    Settled --> Waiting: --version says another release
+    Waiting --> Waiting: a session, SSH, an exec run, a transfer or a recording (up to 24 h) — or a move of the control path, or its own install in flight (never forced)
+    Waiting --> Restart: idle, or the 24 h ceiling cuts the work
+    Restart --> [*]: graceful exit 9, and systemd starts the new binary
+```
+
+- **"Replaced" is an inode, not ` (deleted)`.** The tarball's install renames the
+  old binary to `.prev`, which `/proc/self/exe` then names. At start the exec
+  path and `/proc/self/exe` must be one file, or the watch stands down: that
+  filesystem cannot tell a replacement.
+- ⚠️ **A binary that does not run is never restarted onto.** Its `--version` is
+  asked first, so a replacement that cannot even load (a missing shared library)
+  leaves the daemon online on its old image instead of in a crash loop.
+- ⚠️ **An SSH session counts.** The likeliest replacement outside the helper is an
+  admin's `apt upgrade` typed into a roomler SSH session on that device, so open
+  SSH connections defer the restart like a remote-control session does.
+- **So does a Fleet RPC run** (#3429), for as long as it runs: 5 min at most. "Idle"
+  is one model, `Busy` (`agents/roomlerd/src/busy.rs`), and the periodic update
+  check reads it too, on every OS
+  ([installation.md](installation.md#an-update-waits-for-live-work-3429)).
+- **The restart is "Apply now"'s** (FR-84 D3): only under a supervisor that
+  relaunches the process, rate-limited by the persisted record, and checked
+  against systemd's own policy first. An orphan `roomlerd run` never exits for it.
+- **What does not stop it:** `auto_update = false`, because running what is
+  already installed is not an update. **What does:** `ROOMLERD_UPDATE_HELPER=0`,
+  FR-96's kill switch. A root daemon is not watched at all, since a system
+  install is unchanged.
+
+Field-verified on the lab's Fedora KDE guest, with the stock build failing
+first: four minutes after its binary was replaced, it was still running the
+deleted image. The run went:
+- A viewer session was held open across a real push, and the helper installed
+  0.4.134.
+- The daemon logged `restart deferred busy=1 remote-control session(s)`. The
+  session was never cut (32 of 32 checks connected).
+- At the first check after the viewer left, the daemon restarted onto 0.4.134,
+  and the server reported the new version
+  ([FR-96 §8](fr/FR-96-per-user-linux-installs-update-themselves.md#8-field-verification-log)).
+
+### The installers turn it on (P3)
+
+`install.sh` decides per install, from what the release's binary says it can
+do (`roomlerd update-helper --capabilities`: `wake-file`, `step-aside`,
+`restart-on-replace`):
+
+| install | the helper | the running daemon |
+|---|---|---|
+| per-user, the binary lists `step-aside` | enabled, BEFORE the daemon starts | a fresh install starts it; a re-run restarts it only when nothing else will (below) |
+| per-user, it does not | left off, with a NOTE | as before |
+| `--system` | turned off, if a per-user install left it on | the root daemon installs its own updates |
+
+A re-run finds the daemon already running. It decided at its start who
+installs its updates, and P2b restarts it only onto **another** version. So
+the script compares the running image (`/proc/<pid>/exe`) with the installed
+one, and reads the helper's state before and after by the daemon's own test
+(the same four enable links):
+
+| the running daemon | the helper | a re-run |
+|---|---|---|
+| the installed version | unchanged | leaves it |
+| the installed version | just turned on | restarts it, so that it decides again |
+| another version, lists `restart-on-replace` | either | leaves it: P2b restarts it once idle |
+| another version, older | either | restarts it (anyone connected drops for a few seconds) |
+| any, while the installed binary does not answer `--version` | either | leaves it, with a WARNING |
+
+- ⚠️ **A capability, not a version.** The script ships with a server
+  promote and the daemon with an agent release, and the two need not arrive
+  in order. Enabling the helper beside a daemon that still installs its own
+  updates would put two updaters on one host.
+- A non-root `roomlerd self-update` wakes the helper where it owns updates,
+  through the daemon's own decision, so the CLI and the daemon never disagree.
+- `README.Debian` describes the manual flow: check that the helper is on, then
+  start the user unit. With the system unit, the helper steps aside.
+
+### The package turns it on too (P5)
+
+A per-user daemon runs under its unit's `NoNewPrivileges=true`, so it can
+never install a release itself, on any distro. The kernel ignores the setuid
+bit of everything it spawns: pkexec exits 127 (*"must be setuid root"*), and
+sudo exits 1 (*"the 'no new privileges' flag is set"*). P3 turns the helper on
+through `install.sh` only, so a per-user `.deb` installed any other way (apt,
+the Software app, `dpkg -i`) never updated again. From P5 the package takes
+care of it.
+
+```mermaid
+flowchart LR
+    I["a .deb install,<br/>by any path"] -->|"postinst: deb-systemd-helper<br/>enable timer + path"| H["roomler-update.timer<br/>roomler-update.path"]
+    H -->|"at once, then every 6 h;<br/>or a push"| S{"roomlerd.service<br/>enabled?"}
+    S -->|"yes: a system install"| A["the helper steps aside;<br/>the root daemon updates itself"]
+    S -->|"no: a per-user install"| U["the helper installs as root;<br/>the daemon restarts onto it once idle"]
+```
+
+| what | how |
+|---|---|
+| `postinst` turns the update half on | `deb-systemd-helper` enables `roomler-update.timer` and `.path` on the first configure of a version that ships it, which is an existing host's first upgrade too. It never re-enables them over an administrator's `systemctl disable`. The daemon units stay untouched, as they always were. |
+| the helper steps aside on a system install | with `roomlerd.service` enabled, after its 60 s gate, so one updater per host holds however the units got enabled |
+| the timer it starts fires at once | an `OnBootSec` already in the past elapses immediately (`systemd.timer(5)`; measured, FR-96 §8), so the unit needs nothing more |
+| a daemon that cannot install says so | with the helper off it downloads nothing and logs `sudo systemctl enable --now roomler-update.timer roomler-update.path`. It hands its updates to the helper as soon as one is on, with no restart |
+
+⚠️ A host whose daemon is already stuck cannot receive this by itself: one
+install by a person heals it (`sudo apt install ./roomlerd.deb`, the Software
+app, or a re-run of `install.sh`). The running daemon then follows on its own
+only if it has P2b: once idle, and once its own last failed attempt is 10 min
+old. An older daemon runs its old image until its next start, a re-login or a
+reboot (`install.sh` restarts it). Details:
+[FR-96 §3.6](fr/FR-96-per-user-linux-installs-update-themselves.md#36-the-package-turns-on-its-own-update-half-p5-as-built).
+The devices page marks such a host **not updating** once the first release it
+missed has been out for a day, and its tooltip carries the same remedy
+([FR-106](fr/FR-106-devices-say-when-not-updating.md),
+[ui.md](ui.md#the-devices-lists-needs-a-person-chips)).
+
+The phases:
+
+| phase | ships |
+|---|---|
+| **P1** | the helper on Linux, and the three units in both packages, disabled |
+| **P2a** | the per-user daemon wakes the helper instead of installing, and its unit may write the wake file |
+| **P2b** | the per-user daemon onto its replaced binary once idle, whatever replaced it |
+| **P3** | `install.sh` enables the units for a per-user install, and turns them off for `--system`; a non-root `self-update` wakes the helper |
+| **P5** | the `.deb` enables them itself (`postinst`, the Debian way), the helper steps aside on a system install, and a daemon that cannot install waits for the helper |
+
+Status and evidence: [FR-96](fr/FR-96-per-user-linux-installs-update-themselves.md).
+
+## The desktop companion follows the daemon (FR-117)
+
+The companion (`roomler-desktop`) is a package of its own, a `.deb`, or an `.rpm` where rpm keeps
+the books ([desktop-companion.md §10.1](desktop-companion.md#101-the-linux-packages-fr-93-p6d-p6e)).
+`install.sh` or the wizard installs it once, from a release asset. With no apt or dnf repository
+nothing upgraded it, so every update below moved the daemon and left the companion where it was.
+FR-117 P1 gives it the daemon's version through the same owner, trust path and cadence:
+
+| Host | Who moves the companion | When |
+|---|---|---|
+| system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:3891`) | after every check that installs nothing; at the start after an update (`:3661`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3808`) |
+| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5548`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
+| per-user daemon itself | nobody: it cannot install | at its start, a skew it can see wakes the helper (`updater.rs:3570`, `package_needs_sync`) |
+| non-root daemon, no helper | nobody | one INFO line, never a password prompt |
+
+- **In the updater's loop, never beside it.** The daemon's own install and the companion's run in
+  the same task, one after the other, so two package-manager runs of ours can never fight over
+  dpkg's lock. When a check finds an update, the companion waits for the next daemon, which moves
+  it to ITS version at its start.
+- **The same trust path as the daemon:** `fetch_release_by_tag("agent-v<own>")`, which looks the
+  release up in the update feed on roomler.ai alone, never at GitHub's API (#3818), then
+  `download_asset`, which checks the digest, the `.asc` against the pinned key and the version
+  binding. A refusal discards the download, and the companion keeps its version. FR-117 adds the
+  `.rpm` reader (`rpm -qp --qf %{VERSION}`, `verify_rpm`, `artifact_version.rs:343`).
+- **The host's package manager installs it** (`install_commands`,
+  `companion/package_sync.rs:138`): `apt-get` with `--no-remove` (a dependency change that would
+  remove a package aborts instead), `-o DPkg::Lock::Timeout=60` (unattended-upgrades holds the
+  lock for minutes) and `-o Dpkg::Options::=--force-confold` (the package's login start is a
+  configuration file, [below](#every-package-install-keeps-an-edited-configuration-file-and-asks-nothing-3932));
+  for an `.rpm`, the first of `dnf`, `zypper` and `yum`, `install.sh`'s order. Each run is
+  bounded at 10 minutes.
+- ⚠️ **No `dpkg --install` fallback**, unlike the daemon's own ladder. The companion has real
+  dependencies (webkit2gtk, GTK, the tray library). dpkg with one of them unmet leaves the package
+  half-configured, and that breaks apt for the whole host, the daemon's own next update included.
+  A refusal costs one tick instead.
+- ⚠️ **`NEEDRESTART_SUSPEND=1`** on every run (`INSTALL_ENV`, `package_sync.rs:180`). Ubuntu's
+  needrestart runs after every apt transaction and, non-interactive, restarts the services it
+  finds on stale libraries. This daemon is one of them, so the companion's install would end in a
+  restart of the very process that ran it, cutting every session.
+- **Never a downgrade, never a new install**, and the kill switch `ROOMLERD_COMPANION_SYNC=0`.
+  Details and the restart of a running companion:
+  [desktop-companion.md §13](desktop-companion.md#13-one-version-the-companion-follows-the-daemon-fr-117).
+
+## Every package install keeps an edited configuration file and asks nothing (#3932)
+
+When the host's copy of a package's configuration file was edited or deleted, and the new
+package carries a different version of it, dpkg asks which one to keep and reads the answer
+from stdin. `apt-get -y` does not answer that question, and `DEBIAN_FRONTEND=noninteractive`
+does not reach it: that variable is debconf's. With nothing on stdin dpkg stops at the
+question (`end of file on stdin at conffile prompt`), exits 1 (`apt-get`: 100), and leaves the
+package unpacked and not configured (`iU`), with its new file beside the old one as
+`.dpkg-new`. The companion's package ships such a file, its login start
+`/etc/xdg/autostart/roomler-desktop.desktop`, and editing or deleting that file is how a person
+turns the login start off. The daemon's package and the CLI's ship none (read on 0.4.225 and
+tunnel-v0.4.215, amd64 and arm64). They take the same rule, so a file added later is covered.
+
+**The rule.** Every `.deb` install we run hands dpkg `--force-confold`, defined once as
+`tunnel_core::dpkg::OPTIONS` (`crates/tunnel-core/src/dpkg.rs:30`): to `dpkg` before its
+action, because dpkg stops reading options at its first argument that is not one, and to
+`apt-get` as `-o Dpkg::Options::=--force-confold`. And no install reads a question's answer from
+our stdin.
+
+| Road | Command | stdin |
+|---|---|---|
+| the daemon's own package, as root: a system daemon, or FR-96's helper (`linux_install_candidates`, `agents/roomlerd/src/updater.rs:2443-2458`) | `apt-get install -y -o Dpkg::Options::=--force-confold <deb>`, then `dpkg --force-confold --install <deb>` | `/dev/null` (`run_linux_install_candidates`, `:2640`) |
+| the daemon's own package, not root | `pkexec`, then `sudo -n`, in front of the same `apt-get` | `/dev/null` |
+| the companion's package (`install_commands`, `agents/roomlerd/src/companion/package_sync.rs:138`) | `apt-get install -y --no-remove -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold <deb>`, with `INSTALL_ENV` | `/dev/null` (`run_bounded`) |
+| the tunnel CLI's `self-update` (`dpkg_install_args`, `agents/roomler-cli/src/update.rs:740`) | `dpkg --force-confold -i <deb>` | the person's terminal; dpkg asks nothing there either |
+| `install.sh`'s `deb_install` (#3926, [installation.md](installation.md)) | `dpkg --force-confold -i`, then `apt-get … -o Dpkg::Options::=--force-confold` | `/dev/null` |
+
+**What a person finds afterwards:** their file as they left it, a deleted one still deleted,
+and the package's version beside it as `<file>.dpkg-dist`. The install's output says so in
+dpkg's words, ` ==> Using current old file as you requested.` A file nobody edited takes the
+package's version, as it always did. The daemon's installer reads its own `/dev/null`, keeps the
+daemon's stdout and stderr, and nothing else of the daemon's (`inherit_only_stdio`). Before
+#3932 it kept the daemon's stdin, which is a person's terminal for a daemon or a
+`roomlerd self-update` started by hand.
+
+⚠️ **Not `--force-confdef`:** for an edited file it adds nothing to `--force-confold`, and on
+its own it still asks where there is no default. **Not `--force-confnew`:** it would undo what a
+person chose.
+
+Measured on a real dpkg 1.21.23 and apt 2.6.2 (a `debian:12` container with no network, a
+package in two versions whose configuration file differs, the installed copy edited or
+deleted):
+
+| Run | Exit | Package | The person's file |
+|---|---|---|---|
+| the daemon's root ladder before #3932, stdin `/dev/null` | `apt-get` 100, then `dpkg` 1 | `iU` | in place, the new version beside it as `.dpkg-new` |
+| the companion's run before #3932, the file edited or deleted | 100 | `iU` | in place, `.dpkg-new` beside it |
+| the CLI's `dpkg -i` before #3932, a terminal that answers `Y` | 0 | `ii` | **replaced**, the edit moved to `.dpkg-old` |
+| each command in the table above, a stdin that would answer `Y` | 0 | `ii` | kept, `.dpkg-dist` beside it, all 6 bytes of stdin unread |
+
+**A package an older daemon left at the question** stays `iU`, and the old command fails the
+same way each time it runs. The companion's sync does not count a package in that state as
+installed (`dpkg_installed_version`, `package_sync.rs:56`), so it neither retries it nor
+reports a companion version for the device. The first `apt-get` run that carries the option
+finishes it, because apt configures every package left unconfigured in the same run, with the
+same options. On such a host that run is the daemon's own update by a daemon that has this
+change, so the companion is finished one release after the change arrives. Measured: the old
+root ladder's `apt-get` installed the daemon's package and then exited 100 on the companion's
+question, and only its `dpkg --install` rung got the update through; the new ladder's `apt-get`
+exited 0, with both packages `ii` and the person's file kept.
+
 ## Deliberately out of scope
 
-- **`.rpm` lane** — the tarball makes self-update work everywhere; an `.rpm`
-  only adds package-DB integration for one distro family. Revisit if a customer
-  needs `dnf` to own the install.
+- **`.rpm` lane for the daemon** — the tarball makes self-update work on every distro: for a
+  system install directly, and for a per-user one through FR-96's helper. An
+  `.rpm` only adds package-DB integration for one distro family. Revisit if a
+  customer needs `dnf` to own the install. (The COMPANION's `.rpm` is another matter:
+  it exists, and FR-117 moves it, above.)
 - **musl / Alpine** — the payload is glibc-linked. A musl target is a separate
   build, not a packaging change.
-- **arm64 FFmpeg** — the aarch64 build ships without `ffmpeg-encoder` (no
-  linux-arm64 vendored FFmpeg exists, and its encoders dispatch to
-  nvenc/qsv/amf, none of which exist on these hosts). Unrelated to install.
+- **arm64 FFmpeg** — from 0.4.170 the aarch64 build carries `ffmpeg-encoder`
+  with its own vendored tree (FR-97 P7a): nvenc, vaapi, vulkan and AAC. It is
+  bundled in the `.deb` and the tarball like x86_64's, so nothing changes about
+  installing. Before it, the aarch64 build shipped without FFmpeg.
 <!-- RETIRED-NAME-ANCHOR-END -->

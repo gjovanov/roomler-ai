@@ -1,5 +1,7 @@
 # FR-86: Tunnel routes return to the best transport — make-before-break re-upgrade, never cutting a connection
 
+**Anchors:** master `9883dbc7f` (closed 2026-09-29): this spec is the record of the work, and its line anchors read at that commit.
+
 Issue: [#1769](https://github.com/gjovanov/roomler-ai/issues/1769) · supersedes [#1768](https://github.com/gjovanov/roomler-ai/issues/1768) ·
 related [#1761](https://github.com/gjovanov/roomler-ai/issues/1761) (the churn cause, fixed in 0.4.113) and
 [#1754](https://github.com/gjovanov/roomler-ai/issues/1754) (the terminate guard and the exit-side reap).
@@ -28,7 +30,7 @@ transport it happened to land on. The flow supervisor even remembers that QUIC-o
 (`quic_over_turn_failing`, `agents/roomlerd/src/tunnel/client_mgr.rs:743`) — but only uses it to choose the
 NEXT session's first rung, and a healthy fallen-back session never ends on its own.
 
-## The mechanism, in the code (master `0806a1ed0`)
+## The mechanism, in the code (master `f089d9992`)
 
 | What | Where | Why it blocks a re-upgrade |
 |---|---|---|
@@ -79,7 +81,7 @@ sequenceDiagram
     S->>L: new connections → B
     Note over A: DRAINING — no new connections, established ones untouched
     A-->>S: last connection ended
-    S->>X: rc:tunnel.terminate (A) — the #1754 guard
+    S->>X: rc:tunnel.terminate (A) — the #35;1754 guard
 ```
 
 - **Probe:** only while the active carrier's transport is below the best allowed. The first probe goes 60 s
@@ -115,10 +117,10 @@ sequenceDiagram
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P0 | spec + ledger row + issue | — | **merged** #1770 `69fb66bba` |
-| P1 | flow-owned listener, `Carrier` split, held connections during reconnect; tests; docs | revert (pure refactor, no wire change) | **merged** #1771 `1ffc7bd94`: `establish_tunnel_session` + `Carrier` (`crates/tunnel-core/src/driver.rs`), `FlowListener` + `HoldPolicy` (`crates/tunnel-core/src/flow_listener.rs`, ≤ 64 held, ≤ 30 s), the daemon flow binds once (`agents/roomlerd/src/tunnel/client_mgr.rs` `run_flow_cycle`); 9 new tests, 5 negative controls shown red; `docs/tunnels.md` §"The flow owns the listener" |
-| P2 | re-upgrade probe, promotion, drain; tests; docs | `ROOMLERD_TUNNEL_REUPGRADE=0` / `tunnel_reupgrade = false` (the key applies on the next daemon restart) | **merged** #1773 `813231f44`: probe schedule (`ReupgradeBackoff`/`ProbeTimer`), ranking (`better_transports`/`below_best`), `spawn_candidate`/`establish_candidate` (background probe into a throwaway `FlowLive`), promotion + drain (`run_flow_cycle` serving loop, `drain_carrier`), `Carrier::drained` (`crates/tunnel-core/src/driver.rs`), the `ROOMLERD_TUNNEL_REUPGRADE` kill switch + `tunnel_reupgrade` config key, the `--start-transport` test lever (LocalAPI `CreateForward.start_transport`); 11 new tests, 6 negative controls shown red; `docs/tunnels.md` §"Re-upgrade: probe → promote → drain" |
-| P3 | agent release; field verification (AC7, AC8); close | as P2 | **shipped** `agent-v0.4.114` → `037e2c703` (#1774), published 2026-09-28 22:58:55Z; **field-verified** 2026-09-28/29, see the log |
+| P0 | spec + ledger row + issue | — | **merged** #1770 `ded37639c` |
+| P1 | flow-owned listener, `Carrier` split, held connections during reconnect; tests; docs | revert (pure refactor, no wire change) | **merged** #1771 `fc821f12a`: `establish_tunnel_session` + `Carrier` (`crates/tunnel-core/src/driver.rs`), `FlowListener` + `HoldPolicy` (`crates/tunnel-core/src/flow_listener.rs`, ≤ 64 held, ≤ 30 s), the daemon flow binds once (`agents/roomlerd/src/tunnel/client_mgr.rs` `run_flow_cycle`); 9 new tests, 5 negative controls shown red; `docs/tunnels.md` §"The flow owns the listener" |
+| P2 | re-upgrade probe, promotion, drain; tests; docs | `ROOMLERD_TUNNEL_REUPGRADE=0` / `tunnel_reupgrade = false` (the key applies on the next daemon restart) | **merged** #1773 `9b94da4a2`: probe schedule (`ReupgradeBackoff`/`ProbeTimer`), ranking (`better_transports`/`below_best`), `spawn_candidate`/`establish_candidate` (background probe into a throwaway `FlowLive`), promotion + drain (`run_flow_cycle` serving loop, `drain_carrier`), `Carrier::drained` (`crates/tunnel-core/src/driver.rs`), the `ROOMLERD_TUNNEL_REUPGRADE` kill switch + `tunnel_reupgrade` config key, the `--start-transport` test lever (LocalAPI `CreateForward.start_transport`); 11 new tests, 6 negative controls shown red; `docs/tunnels.md` §"Re-upgrade: probe → promote → drain" |
+| P3 | agent release; field verification (AC7, AC8); close | as P2 | **shipped** `agent-v0.4.114` → `696cd4caf` (#1774), published 2026-09-28 22:58:55Z; **field-verified** 2026-09-28/29, see the log |
 
 ## Acceptance criteria
 

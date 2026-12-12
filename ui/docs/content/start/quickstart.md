@@ -15,8 +15,9 @@ run a command on.
 Sign up at [roomler.ai](/register) and give the organization a name your team
 will recognise — it labels **every device and every invite** you issue from it.
 
-The free plan covers **three devices** with the private network, remote desktop,
-tunnels, chat and calls all included, so nothing below needs a card.
+The free plan covers **10 users and 100 devices**, commercial use included, with
+the private network, remote desktop, tunnels, chat and calls, so nothing below
+needs a card.
 
 ## 2 · Mint an enrollment token
 
@@ -28,10 +29,11 @@ join a machine to your organization. Paste it into a terminal, not into a chat
 room, and mint a fresh one if it goes astray.
 :::
 
-## 3 · Install the agent
+## 3 · Install the daemon
 
 Pick your operating system. The graphical installer and the one-line form do the
-same thing — the wizard just asks the questions instead of taking flags.
+same thing: the wizard just asks the questions instead of taking flags. That
+holds on Windows and, since 2026-10-30, on macOS and Linux too.
 
 :::enroll
 :::
@@ -46,7 +48,7 @@ Back in **Devices**, the machine appears within a few seconds.
 
 | Status | What it means |
 |---|---|
-| **Online** | The server holds a live socket to the agent. Everything works. |
+| **Online** | The server holds a live socket to the daemon. Everything works. |
 | **Stale** | The device is heartbeating, but no server holds its live socket. It self-heals, usually inside about two minutes. |
 | **Offline** | No heartbeat. The machine is off, asleep, or has no route to the server. |
 
@@ -73,7 +75,7 @@ command.
 
 ## 6 · Join it to the private network
 
-Remote desktop works on its own, but the same agent can also put the machine on
+Remote desktop works on its own, but the same daemon can also put the machine on
 your **private mesh**, giving it a stable address and a name that other enrolled
 machines can reach directly — no port forwarding, no public exposure.
 

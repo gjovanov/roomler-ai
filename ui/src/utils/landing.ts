@@ -26,17 +26,36 @@ export interface LandingPillar {
   features: LandingFeature[]
 }
 
+/** FR-115 — one seat's price for one interval and currency. */
+export interface PlanPrice {
+  interval: 'month' | 'year'
+  currency: 'usd' | 'eur'
+  unit_amount: number
+}
+
 export interface Plan {
   id: string
   name: string
+  /** One seat for one month, in US cents. */
   price_cents: number
   features: string[]
+  /** FR-115 — every interval and currency on sale; absent from an older server. */
+  prices?: PlanPrice[]
+  per_seat?: boolean
+  commercial_use?: boolean
 }
 
 export const HERO = {
   titleLead: 'Every device you own,',
   titleAccent: 'one secure network',
   lead: 'Remote desktop from any browser and a private WireGuard-style mesh between your machines — with team chat and video included.',
+}
+
+/** FR-88 P3: the video section under the capability chips. The video itself is
+ *  `FEATURED_VIDEO_ID` in `videos.ts`. */
+export const VIDEO_TOUR = {
+  title: 'See it in action',
+  lead: 'Install roomlerd on Windows, macOS and Linux, connect from a browser tab, and see what Roomler does that TeamViewer and AnyDesk do, and what they still do better.',
 }
 
 export const CAPABILITIES = [
@@ -112,7 +131,7 @@ export const PILLARS: LandingPillar[] = [
       {
         icon: 'mdi-video-outline',
         title: 'HD video conferencing',
-        description: 'Built-in SFU for crystal-clear meetings with screen sharing and recordings.',
+        description: 'Built-in SFU for crystal-clear meetings with screen sharing.',
         color: '#ef5350',
       },
       {
@@ -125,16 +144,41 @@ export const PILLARS: LandingPillar[] = [
   },
 ]
 
+/** The install section's copy. Its cards, the wizard among them, come from
+ *  `installCards` in `enrollCommands.ts`, which offers the wizard where it
+ *  installs the agent: Windows (FR-97 D5), and Linux and macOS each once the
+ *  server advertises that OS on `GET /api/setup/features` (FR-129 B1-s;
+ *  `wizard_linux_daemon`, `wizard_macos_daemon` since B1-s2). The lead follows
+ *  the same endpoint's `pairing` AND `wizard_pairing`, both: `downloadLead`. */
 export const DOWNLOAD = {
   title: 'Set up a device in minutes',
-  lead: 'Run the graphical installer or paste one command. Enrollment tokens come from your workspace (Devices → Enroll device).',
-  /** The wizard download each OS's button points at (the API streams it). */
-  wizard: { windows: '/api/setup/windows', linux: '/api/setup/linux', macos: '/api/setup/macos' } as Record<string, string>,
+  lead: 'Paste one command, or on Windows run the graphical installer. Enrollment tokens come from your workspace (Devices → Enroll device).',
+  /** FR-129 — once the server pairs AND the released wizard does, the wizard
+   *  needs no token to copy. The wording was agreed with the homepage film
+   *  (2026-10-28): character for character. */
+  leadPairing:
+    'Run Roomler Setup and sign in from your browser, with no token to copy. Or paste one command with a token from your workspace (Devices → Enroll device).',
+}
+
+/** FR-129 B1-s — the install section's lead for what the server advertises.
+ *  `wizardPairs` is `pairing && wizard_pairing` from `GET /api/setup/features`
+ *  (`useSetupFeaturesStore().wizardPairs`): the server answers `/api/pair/*`
+ *  AND the operator says the released wizard uses it. Either alone keeps the
+ *  token lead — `pairing` is on by default, and a server promoted before the
+ *  first `setup-v*` carrying A3 must not promise a flow the download cannot
+ *  do. False until the server has said both (an older server, a failed
+ *  request, the first paint). */
+export function downloadLead(wizardPairs: boolean): string {
+  return wizardPairs ? DOWNLOAD.leadPairing : DOWNLOAD.lead
 }
 
 export const PRICING = {
   title: 'Simple, per-user pricing',
-  lead: 'Every plan includes the private network and remote desktop. Start free, upgrade for more devices.',
+  lead:
+    'Free for up to 10 users and 100 devices, and that includes commercial use. ' +
+    // FR-115 — no interval or currency named here: each card says what the
+    // server has on sale (`/api/stripe/plans`), which a static line cannot.
+    'Paid plans are priced per user.',
 }
 
 /**
@@ -144,13 +188,69 @@ export const PRICING = {
  * the checkout will not honour.
  */
 export const FALLBACK_PLANS: Plan[] = [
-  { id: 'free', name: 'Free', price_cents: 0, features: ['3 devices', 'Private network (overlay mesh)', 'Chat: 10 members'] },
-  { id: 'pro', name: 'Pro', price_cents: 800, features: ['30 devices', 'Exit nodes + MagicDNS', 'Unlimited members'] },
-  { id: 'business', name: 'Business', price_cents: 1600, features: ['300 devices', 'Everything in Pro', 'Priority support'] },
+  {
+    id: 'free',
+    name: 'Free',
+    price_cents: 0,
+    commercial_use: true,
+    features: [
+      'Free for commercial use',
+      '10 users',
+      '100 devices with remote desktop',
+      'Private network with MagicDNS and exit nodes',
+      '1 remote session at a time',
+      'Meetings up to 60 minutes, 10 people',
+      'Unlimited chat, 1 GB storage',
+    ],
+  },
+  {
+    id: 'pro',
+    name: 'Pro',
+    price_cents: 800,
+    per_seat: true,
+    features: [
+      'Everything in Free, priced per user',
+      '1,000 devices',
+      '1 remote session at a time per user',
+      'Meetings with 50 people, no time limit',
+      '25 GB of relay traffic per user each month',
+      '10 GB storage per user',
+    ],
+  },
+  {
+    id: 'business',
+    name: 'Business',
+    price_cents: 1600,
+    per_seat: true,
+    features: [
+      'Everything in Pro',
+      '5,000 devices',
+      'Unlimited remote sessions',
+      'Meetings with 100 people',
+      '100 GB of relay traffic per user each month',
+      '50 GB storage per user',
+      'Priority support',
+    ],
+  },
 ]
+
+/** FR-115 — the annual line under a paid price: ten months for twelve. */
+export function annualLine(plan: Plan): string | null {
+  // A free plan has nothing to save by the year: never "or $0 per user per year".
+  if (plan.price_cents <= 0) return null
+  const year = (plan.prices || []).find((p) => p.interval === 'year' && p.currency === 'usd')
+  if (!year) return null
+  const eur = (plan.prices || []).find((p) => p.interval === 'year' && p.currency === 'eur')
+  const usd = `$${year.unit_amount / 100}`
+  return eur
+    ? `or ${usd} / €${eur.unit_amount / 100} per user per year (two months free)`
+    : `or ${usd} per user per year (two months free)`
+}
 
 export const CTA = {
   title: 'Take your devices with you',
-  lead: 'Free for up to 3 devices — remote desktop, private mesh, tunnels, chat and calls.',
+  lead:
+    'Free for up to 10 users and 100 devices, commercial use included: ' +
+    'remote desktop, a private mesh, tunnels, chat and calls.',
   button: 'Create Your Workspace — Free',
 }

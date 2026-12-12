@@ -1,0 +1,13 @@
+# anchor-range-baseline.txt — the inverted `file:N-M` anchors already on master when
+# scripts/anchor-range-audit.sh arrived (2026-10-21), one per occurrence, as
+# `doc<TAB>anchor`. Each is a half-shifted range: an older shift moved the start of
+# the range and not its end. They are pinned so the audit can fail on NEW ones.
+#
+# This file only shrinks. Fix a range (both ends, start ≤ end, pointing at what the
+# doc means) and delete its line here in the same commit; the audit fails while a
+# pinned range is gone, and it never accepts a new line. Regenerate nothing.
+docs/fr/FR-102-growth-observability.md	crates/db/src/models/tenant.rs:243-232
+docs/fr/FR-106-devices-say-when-not-updating.md	ui/src/components/admin/AgentsSection.vue:396-388
+docs/fr/FR-106-devices-say-when-not-updating.md	ui/src/components/admin/AgentsSection.vue:759-747
+docs/fr/FR-40-overlay-key-rotation.md	ui/src/components/admin/AgentsSection.vue:1918-1906
+docs/fr/FR-40-overlay-key-rotation.md	ui/src/stores/agents.ts:749-704

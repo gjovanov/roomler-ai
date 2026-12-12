@@ -14,7 +14,7 @@
  * newsletter form, and live prices. Without JavaScript the page is complete:
  * every section renders, and the newsletter block points at sign-up.
  */
-import { enrollCommands } from '../../src/utils/enrollCommands.ts'
+import { installCards, type DownloadAlt } from '../../src/utils/enrollCommands.ts'
 import {
   CAPABILITIES,
   CTA,
@@ -23,11 +23,15 @@ import {
   HERO,
   PILLARS,
   PRICING,
+  VIDEO_TOUR,
+  annualLine,
   type Plan,
 } from '../../src/utils/landing.ts'
+import type { SiteVideo } from '../../src/utils/videos.ts'
 import { BASE, SITE_ORIGIN } from '../site.ts'
 import { icon, OS_ICON } from './icons.ts'
 import { escapeHtml, type ResolvedImage } from './render.ts'
+import { videoFacade } from './video.ts'
 import {
   renderBodyScripts,
   renderFooter,
@@ -37,7 +41,7 @@ import {
   type ShellNav,
   type SiteAssets,
 } from './shell.ts'
-import { graph, organization, website } from './structured.ts'
+import { graph, organization, videoObject, website } from './structured.ts'
 
 export const HOME_TITLE = 'Roomler — remote desktop, private mesh network, chat & video'
 export const HOME_DESCRIPTION =
@@ -64,19 +68,28 @@ function iconFor(mdi: string): string {
   return icon(name, { size: 30 })
 }
 
+/** FR-115 — per user per month, the same number in USD and EUR; the euro
+ * figure only once the plan lists an EUR price, i.e. once EUR is on sale
+ * (`stripe.currencies`). `home.js` renders the identical label from the live
+ * plans. */
 export function priceLabel(plan: Plan): { amount: string; unit: string } {
   const dollars = plan.price_cents / 100
-  return { amount: `$${Number.isInteger(dollars) ? dollars : dollars.toFixed(2)}`, unit: plan.price_cents > 0 ? '/user/mo' : 'forever' }
+  const n = Number.isInteger(dollars) ? `${dollars}` : dollars.toFixed(2)
+  if (plan.price_cents <= 0) return { amount: `$${n}`, unit: 'forever' }
+  const eur = (plan.prices || []).some((p) => p.currency === 'eur')
+  return { amount: `$${n}`, unit: eur ? `/ €${n} per user / month` : 'per user / month' }
 }
 
 function planCard(plan: Plan): string {
   const featured = plan.id === 'pro'
   const { amount, unit } = priceLabel(plan)
+  const annual = annualLine(plan)
   return (
     `<div class="home-plan${featured ? ' home-plan--featured' : ''}" data-plan="${escapeHtml(plan.id)}">` +
     (featured ? `<p class="home-plan__badge">Most popular</p>` : '') +
     `<h3 class="home-plan__name">${escapeHtml(plan.name)}</h3>` +
     `<p class="home-plan__price"><span class="home-plan__amount" data-price>${amount}</span> <span class="home-plan__unit" data-unit>${unit}</span></p>` +
+    `<p class="home-plan__annual" data-annual${annual ? '' : ' hidden'}>${escapeHtml(annual ?? '')}</p>` +
     `<ul class="home-plan__features" data-features>${plan.features.map((f) => `<li>${icon('check', { size: 16 })}<span>${escapeHtml(f)}</span></li>`).join('')}</ul>` +
     `<a class="btn ${featured ? 'btn--primary' : 'btn--tonal'} home-plan__cta" href="/register">${plan.price_cents === 0 ? 'Get started free' : 'Start now'}</a>` +
     `</div>`
@@ -87,6 +100,8 @@ export interface HomeCtx {
   assets: SiteAssets
   nav: ShellNav
   hero: ResolvedImage
+  /** FR-88 P3: the featured video and its published poster; no section without it. */
+  video?: { video: SiteVideo; poster: ResolvedImage }
 }
 
 export function renderHome(ctx: HomeCtx): string {
@@ -96,7 +111,11 @@ export function renderHome(ctx: HomeCtx): string {
     canonical: `${SITE_ORIGIN}/`,
     noindex: false,
     og: { type: 'website', title: HOME_TITLE },
-    jsonLd: graph([organization(), website()]),
+    jsonLd: graph([
+      organization(),
+      website(),
+      ...(ctx.video ? [videoObject({ ...ctx.video.video, thumbnailUrl: `${SITE_ORIGIN}${ctx.video.poster.url}` })] : []),
+    ]),
     assets: ctx.assets,
     feed: ctx.nav.hasBlog,
     blogStyles: false,
@@ -121,13 +140,50 @@ export function renderHome(ctx: HomeCtx): string {
       `</div></div>`,
   ).join('')
 
-  const downloads = enrollCommands('agent', SITE_ORIGIN, null)
-    .map((os) => {
-      const cmd = os.blocks.find((b) => !b.isDownload)
+  // The wizard only where it installs the agent, as the SPA's copy: Windows
+  // (FR-97 D5), and Linux and macOS each once the server advertises that OS on
+  // `/api/setup/features` (FR-129 B1-s; per OS since B1-s2). This page is
+  // written at BUILD time, so it ships the Windows-only layout and carries the
+  // other two cards' button hidden — the Windows card's markup exactly, with
+  // the URL the switch unlocks, and `data-wizard-unix` naming the OS whose
+  // switch shows it — for `home.js` to show when the server says so. With
+  // JavaScript off, or on an older server, the page is as it was.
+  const unlocked = new Map(
+    installCards(SITE_ORIGIN, { wizardLinuxDaemon: true, wizardMacosDaemon: true }).map((card) => [
+      card.os,
+      card,
+    ]),
+  )
+  // #3202 — what the wizard needs first goes inside the button's own `<p>`, so
+  // `home.js` shows the two together.
+  // #3247 item 13: the ARM64 link rides in the same `<p>`, for the same reason.
+  const wizardButton = (
+    url: string,
+    gatedOn: string | null,
+    hint: string | null,
+    alt: DownloadAlt | null,
+  ) =>
+    `<p${gatedOn ? ` data-wizard-unix="${gatedOn}" hidden` : ''}><a class="btn btn--tonal" href="${escapeHtml(url)}">${icon('download', { size: 17 })}<span>Roomler Setup</span></a>` +
+    (hint ? `<small class="home-hint">${escapeHtml(hint)}</small>` : '') +
+    (alt
+      ? `<small class="home-hint home-alt"><a href="${escapeHtml(alt.url)}">${escapeHtml(alt.label)}</a></small>`
+      : '') +
+    `</p>`
+  const downloads = installCards(SITE_ORIGIN)
+    .map((card) => {
+      const gated = card.wizardUrl ? null : (unlocked.get(card.os) ?? null)
+      const gatedUrl = gated?.wizardUrl ?? null
       return (
-        `<div class="home-card home-card--os"><h3 class="home-card__title home-os">${icon(OS_ICON[os.os]!, { size: 22 })}<span>${escapeHtml(os.title)}</span></h3>` +
-        `<p><a class="btn btn--tonal" href="${escapeHtml(DOWNLOAD.wizard[os.os]!)}">${icon('download', { size: 17 })}<span>Roomler Setup</span></a></p>` +
-        (cmd ? `<p class="home-muted">Or from a terminal:</p><pre class="home-cmd"><code>${escapeHtml(cmd.command)}</code></pre>` : '') +
+        `<div class="home-card home-card--os" data-os="${card.os}"><h3 class="home-card__title home-os">${icon(OS_ICON[card.os]!, { size: 22 })}<span>${escapeHtml(card.title)}</span></h3>` +
+        (card.wizardUrl
+          ? wizardButton(card.wizardUrl, null, card.wizardHint, card.wizardAlt)
+          : gatedUrl
+            ? wizardButton(gatedUrl, card.os, gated?.wizardHint ?? null, gated?.wizardAlt ?? null)
+            : '') +
+        (card.wizardUrl
+          ? `<p class="home-muted">Or from a terminal:</p>`
+          : `<p class="home-muted" data-terminal-label data-with-wizard="Or from a terminal:">From a terminal:</p>`) +
+        `<pre class="home-cmd"><code>${escapeHtml(card.command)}</code></pre>` +
         `</div>`
       )
     })
@@ -148,7 +204,19 @@ export function renderHome(ctx: HomeCtx): string {
   <section class="home-caps" aria-label="What Roomler does">
     <ul class="chips home-wrap">${CAPABILITIES.map((c) => `<li><span class="chip">${escapeHtml(c)}</span></li>`).join('')}</ul>
   </section>
-
+${
+  ctx.video
+    ? `
+  <section id="video" class="home-section home-video">
+    <div class="home-wrap home-video__inner">
+      <h2 class="home-h2">${escapeHtml(VIDEO_TOUR.title)}</h2>
+      <p class="home-sub">${escapeHtml(VIDEO_TOUR.lead)}</p>
+      ${videoFacade(ctx.video.video, ctx.video.poster)}
+    </div>
+  </section>
+`
+    : ''
+}
   <section id="features" class="home-section">
     <div class="home-wrap">${pillars}</div>
   </section>
@@ -156,7 +224,7 @@ export function renderHome(ctx: HomeCtx): string {
   <section id="download" class="home-section home-section--soft">
     <div class="home-wrap">
       <h2 class="home-h2">${escapeHtml(DOWNLOAD.title)}</h2>
-      <p class="home-sub">${escapeHtml(DOWNLOAD.lead)}</p>
+      <p class="home-sub" data-download-lead data-pairing-lead="${escapeHtml(DOWNLOAD.leadPairing)}">${escapeHtml(DOWNLOAD.lead)}</p>
       <div class="home-cards">${downloads}</div>
       <p class="home-more"><a href="${BASE}/start/quickstart/">The complete getting-started guide for every platform</a></p>
     </div>
@@ -198,7 +266,7 @@ ${head}
 <body class="home-body">
 <a class="skip-link" href="#main">Skip to content</a>
 
-${renderTopbar(ctx.nav)}
+${renderTopbar(ctx.nav, ctx.assets.logo)}
 
 ${main}
 

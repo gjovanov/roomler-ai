@@ -12,14 +12,22 @@
     elevation="2"
     @dblclick="$emit('spotlight', streamKey)"
   >
-    <div class="video-container" style="aspect-ratio: 16/9; position: relative; overflow: hidden">
+    <div
+      class="video-container"
+      style="aspect-ratio: 16/9; position: relative; overflow: hidden"
+      @click="onTileTap"
+    >
       <!-- Video element — always in DOM and visible so Chrome autoplay works.
-           The avatar overlay covers it when there's no video track. -->
+           The avatar overlay covers it when there's no video track.
+           #3563 — always muted: a tile shows the picture only. The call's
+           audio owner (CallAudio) plays every remote participant, rendered
+           or not, so a tile that played too would be a second copy of the
+           same voice. -->
       <video
         ref="videoRef"
         autoplay
         playsinline
-        :muted="isLocal"
+        muted
         class="w-100 h-100"
         :style="{ objectFit: objectFit }"
         :data-stream-key="streamKey"
@@ -39,6 +47,41 @@
           <span :class="compact ? 'text-body-2' : 'text-h5'">{{ initial }}</span>
         </v-avatar>
       </div>
+
+      <!-- FR-124 — a picture that plays with nothing in it (a covered lens, a
+           closed privacy shutter) says so, in text. A black tile and a tile
+           that never started looked the same, and a covered webcam got blamed
+           on the other device of the same account. -->
+      <div
+        v-if="showBlackNotice"
+        class="black-picture-notice d-flex flex-column align-center justify-center text-center"
+        data-testid="black-picture-notice"
+      >
+        <v-icon :size="compact ? 18 : 28" color="warning">mdi-camera-off-outline</v-icon>
+        <div class="text-caption font-weight-medium">
+          {{ compact ? 'Black picture' : isLocal ? 'Your camera is sending a black picture' : 'Black picture from this camera' }}
+        </div>
+        <div v-if="!compact" class="text-caption text-medium-emphasis">
+          {{ isLocal ? 'Is the lens covered?' : 'Its lens may be covered' }}
+        </div>
+      </div>
+
+      <!-- FR-124 — the browser refused to start this tile's picture, even
+           muted (a phone's power saving, a browser set to block all media).
+           The next gesture anywhere, or this button, starts it. The sound is
+           not the tile's: CallAudio's "Tap for sound" covers a refused one. -->
+      <v-btn
+        v-if="playBlocked"
+        class="play-blocked-btn"
+        size="small"
+        variant="flat"
+        color="rgba(0,0,0,0.7)"
+        prepend-icon="mdi-play"
+        data-testid="tap-to-play"
+        @click.stop="resumePlayback"
+      >
+        Tap to play
+      </v-btn>
 
       <!-- Pin badge -->
       <v-icon
@@ -70,10 +113,14 @@
         mdi-microphone-off
       </v-icon>
 
-      <!-- Hover action overlay -->
+      <!-- Action overlay: shown on hover with a mouse, by a tap on a touch
+           screen (which has no hover). Inert while hidden — it used to sit
+           over the whole tile at opacity 0, so a tap in the middle hit an
+           invisible picture-in-picture button. -->
       <div
         v-if="showActions"
         class="action-overlay d-flex align-center justify-center ga-1"
+        :class="{ 'action-overlay--open': touchActionsOpen }"
       >
         <v-btn
           icon
@@ -85,6 +132,7 @@
           <v-icon size="18">{{ isPinned ? 'mdi-pin-off' : 'mdi-pin' }}</v-icon>
         </v-btn>
         <v-btn
+          v-if="pipSupported"
           icon
           size="small"
           variant="flat"
@@ -123,6 +171,8 @@
 
 <script setup lang="ts">
 import { ref, watch, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { watchBlackPicture } from '@/utils/blackPicture'
+import type { TileVisibility } from '@/utils/viewReport'
 
 const props = withDefaults(defineProps<{
   stream: MediaStream | null
@@ -138,6 +188,9 @@ const props = withDefaults(defineProps<{
   /** FR-30 P3 — the peer said their camera is off. Not derivable here: their
       track reads live+unmuted on this side either way. */
   videoPaused?: boolean
+  /** FR-124 — a shared screen. A black slide is not a covered camera, so its
+      picture is never judged. */
+  isScreenShare?: boolean
 }>(), {
   isPinned: false,
   isActiveSpeaker: false,
@@ -146,13 +199,22 @@ const props = withDefaults(defineProps<{
   showActions: false,
   streamKey: '',
   videoPaused: false,
+  isScreenShare: false,
 })
 
-defineEmits<{
+const emit = defineEmits<{
   'toggle-pin': [streamKey: string]
   'request-pip': [streamKey: string]
   /** FR-25 — double-click: make this tile the spotlight (toggles). */
   spotlight: [streamKey: string]
+  /** FR-124 — this tile's picture turned black, or stopped being black. Sent
+      once per change, and `false` on unmount if it was black. */
+  'picture-black': [black: boolean]
+  /** FR-127 P1 — this remote tile came on screen (with its size in device
+      pixels) or left it. Sent once per change, and `visible: false` on
+      unmount if it was on screen. A local tile never reports: nothing is
+      received for it. */
+  visible: [report: TileVisibility]
 }>()
 
 const videoRef = ref<HTMLVideoElement | null>(null)
@@ -162,6 +224,19 @@ const videoRef = ref<HTMLVideoElement | null>(null)
 // fullscreen with Esc rather than the button.
 const tileRef = ref<{ $el?: HTMLElement } | null>(null)
 const fullscreenSupported = typeof document !== 'undefined' && !!document.fullscreenEnabled
+// Like the call toolbar's own PiP button (`usePictureInPicture().isSupported`):
+// only where the browser has it. Elsewhere it was a dead control that answered
+// with "Picture-in-picture is disabled in this browser".
+const pipSupported = typeof document !== 'undefined' && !!document.pictureInPictureEnabled
+
+// FR-116 — a touch screen has no hover: a tap on the tile shows its actions,
+// another tap (or one on the dimmed background) hides them. The buttons stop
+// their own clicks, so pressing one never toggles the overlay.
+const hoverNone = typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)').matches
+const touchActionsOpen = ref(false)
+function onTileTap() {
+  if (hoverNone && props.showActions) touchActionsOpen.value = !touchActionsOpen.value
+}
 const isFullscreen = ref(false)
 const isPiP = computed(() =>
   typeof document !== 'undefined' && document.pictureInPictureElement === videoRef.value,
@@ -226,6 +301,64 @@ function cleanupTrackListeners(stream: MediaStream) {
   })
 }
 
+// FR-124 — the browser refused to START this tile. The refusal used to be
+// swallowed by `.catch(() => {})`, which left the tile black until its stream
+// changed. Since #3563 the tile is always muted, and muted playback is allowed
+// almost everywhere, so what is left here is a picture refused even muted:
+// "Tap to play", and the next gesture starts it. A refused SOUND is the call's
+// audio owner's (CallAudio), said once for the whole call.
+const playBlocked = ref(false)
+let gestureArmed = false
+
+async function startPlayback() {
+  const el = videoRef.value
+  if (!el || !props.stream) return
+  try {
+    // Called first and synchronously, so a call from inside a gesture plays
+    // inside that gesture.
+    await el.play()
+    playBlocked.value = false
+  } catch (err) {
+    const name = (err as { name?: string } | null)?.name
+    // A newer srcObject or play() took over; that one reports for itself.
+    if (name === 'AbortError') return
+    if (name !== 'NotAllowedError') {
+      console.warn('[VideoTile] play() failed:', err)
+      return
+    }
+    playBlocked.value = true
+    armGestureRetry()
+  }
+}
+
+/** From inside a gesture: start the tile's picture. */
+function resumePlayback() {
+  if (!videoRef.value) return
+  void startPlayback()
+}
+
+function onGesture() {
+  disarmGestureRetry()
+  resumePlayback()
+}
+
+// `click`, not `pointerdown`: on a touch screen the activation comes with the
+// pointer's release, so a play() at pointerdown would be refused again.
+// Capture phase, so a click a control stops on its way still counts.
+function armGestureRetry() {
+  if (gestureArmed || typeof document === 'undefined') return
+  gestureArmed = true
+  document.addEventListener('click', onGesture, true)
+  document.addEventListener('keydown', onGesture, true)
+}
+
+function disarmGestureRetry() {
+  if (!gestureArmed) return
+  gestureArmed = false
+  document.removeEventListener('click', onGesture, true)
+  document.removeEventListener('keydown', onGesture, true)
+}
+
 function attachStream() {
   if (recheckTimer) {
     clearTimeout(recheckTimer)
@@ -239,7 +372,7 @@ function attachStream() {
     el.onloadedmetadata = () => checkVideoTrack()
     el.onresize = () => checkVideoTrack()
     el.srcObject = props.stream
-    el.play().catch(() => {})
+    void startPlayback()
   }
   if (props.stream) {
     setupTrackListeners(props.stream)
@@ -278,13 +411,88 @@ watch(
 // Re-trigger play when video becomes visible (overlay hides)
 watch(hasVideoTrack, (val) => {
   if (val) {
-    nextTick(() => videoRef.value?.play().catch(() => {}))
+    nextTick(() => void startPlayback())
   }
 })
+
+// FR-124 — is this tile's picture black? Judged only while it can be a
+// camera's fault: a playing camera track that is enabled (your own camera
+// turned off renders black on purpose), live, and receiving (`muted` = no
+// media arriving), from a peer who hasn't said their camera is off (FR-30),
+// and never a shared screen.
+const pictureBlack = ref(false)
+let stopBlackWatch: (() => void) | null = null
+
+function cameraTrackLive(): boolean {
+  return !!props.stream?.getVideoTracks().some((t) => t.enabled && t.readyState === 'live' && !t.muted)
+}
+
+const showBlackNotice = computed(
+  () => pictureBlack.value && hasVideoTrack.value && !props.videoPaused && !props.isScreenShare,
+)
+
+// FR-127 P1 — is this tile on screen? An IntersectionObserver against the
+// viewport, which also applies the clip of every scrolling ancestor: a tile
+// scrolled out of the spotlight filmstrip or the sidebar strip is not
+// intersecting, a grid tile always is. The server pauses the video of a tile
+// that is not on screen, so the report must flip the moment the tile shows —
+// and `visible: false` goes out on unmount, while the parent still listens.
+// Only a remote tile reports; a local one receives nothing.
+let visibilityObserver: IntersectionObserver | null = null
+let reportedVisible = false
+// The observer's last word, and whether this tile's picture is in the
+// floating picture-in-picture window: a tile its strip has scrolled out is
+// still on the user's screen while it is the PiP element, so it stays in the
+// view and keeps playing there (found in review).
+let intersecting = false
+let intersectingRect: DOMRectReadOnly | undefined
+let inPictureInPicture = false
+
+function reportVisibility(visible: boolean, rect?: DOMRectReadOnly) {
+  if (visible === reportedVisible) return
+  reportedVisible = visible
+  const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1
+  emit('visible', {
+    visible,
+    w: rect ? Math.round(rect.width * dpr) : 0,
+    h: rect ? Math.round(rect.height * dpr) : 0,
+  })
+}
+
+function recomputeVisibility() {
+  reportVisibility(intersecting || inPictureInPicture, intersectingRect)
+}
+
+function onEnterPictureInPicture() {
+  inPictureInPicture = true
+  recomputeVisibility()
+}
+
+function onLeavePictureInPicture() {
+  inPictureInPicture = false
+  recomputeVisibility()
+}
 
 onMounted(() => {
   attachStream()
   if (fullscreenSupported) document.addEventListener('fullscreenchange', onFullscreenChange)
+  const root = tileRef.value?.$el
+  if (!props.isLocal && root && typeof IntersectionObserver !== 'undefined') {
+    visibilityObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        intersecting = entry.isIntersecting
+        intersectingRect = entry.boundingClientRect
+        recomputeVisibility()
+      }
+    })
+    visibilityObserver.observe(root)
+    const video = videoRef.value
+    if (video) {
+      inPictureInPicture = document.pictureInPictureElement === video
+      video.addEventListener('enterpictureinpicture', onEnterPictureInPicture)
+      video.addEventListener('leavepictureinpicture', onLeavePictureInPicture)
+    }
+  }
   // Also listen for track changes if stream is already set
   if (props.stream) {
     props.stream.onaddtrack = () => {
@@ -293,9 +501,31 @@ onMounted(() => {
     }
     props.stream.onremovetrack = () => checkVideoTrack()
   }
+  if (videoRef.value) {
+    stopBlackWatch = watchBlackPicture(videoRef.value, {
+      isActive: () =>
+        !props.isScreenShare && !props.videoPaused && hasVideoTrack.value && cameraTrackLive(),
+      onChange: (black) => {
+        pictureBlack.value = black
+        emit('picture-black', black)
+      },
+    })
+  }
 })
 
 onBeforeUnmount(() => {
+  // Before anything else, while the parent still listens: a black tile
+  // that goes away must say so, or the call page keeps its warning up —
+  // and a tile that was on screen must leave the view, or the server keeps
+  // sending its video to a page that no longer shows it.
+  stopBlackWatch?.()
+  stopBlackWatch = null
+  visibilityObserver?.disconnect()
+  visibilityObserver = null
+  videoRef.value?.removeEventListener('enterpictureinpicture', onEnterPictureInPicture)
+  videoRef.value?.removeEventListener('leavepictureinpicture', onLeavePictureInPicture)
+  reportVisibility(false)
+  disarmGestureRetry()
   if (fullscreenSupported) document.removeEventListener('fullscreenchange', onFullscreenChange)
   if (recheckTimer) {
     clearTimeout(recheckTimer)
@@ -377,7 +607,41 @@ defineExpose({ videoRef })
   z-index: 3;
 }
 
-.video-container:hover .action-overlay {
+.action-overlay {
+  pointer-events: none;
+}
+.video-container:hover .action-overlay,
+.action-overlay--open {
   opacity: 1;
+  pointer-events: auto;
+}
+/* A touch screen's sticky hover must not reveal (or arm) it: the tap does. */
+@media (hover: none) {
+  .video-container:hover .action-overlay:not(.action-overlay--open) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+/* FR-124 — over the black picture, under the hover actions: it explains, it
+   takes no clicks. */
+.black-picture-notice {
+  position: absolute;
+  inset: 0;
+  gap: 2px;
+  padding: 8px;
+  color: white;
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Above the hover actions (z 3): the one control that brings the tile back
+   has to stay reachable while a mouse is over the tile. */
+.play-blocked-btn {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 4;
 }
 </style>

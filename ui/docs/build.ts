@@ -36,7 +36,9 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { resolveDates } from './dates.ts'
 import { ATTRIBUTION_ENABLED } from '../src/utils/attribution.ts'
+import { FEATURED_VIDEO_ID, videoById } from '../src/utils/videos.ts'
 import {
+  ANALYTICS,
   BASE,
   BLOG_BASE,
   BLOG_DESCRIPTION,
@@ -350,7 +352,7 @@ function loadPage(file: string): DocPage {
     fail(`${rel} — directory "${sectionDir}" is not a declared section in ui/docs/site.ts`)
   }
 
-  const { html, headings } = renderMarkdown(md, body, rel, {
+  const { html, headings, videos } = renderMarkdown(md, body, rel, {
     resolveImage: (src) => publishImage(src, rel),
     fail,
   })
@@ -372,6 +374,7 @@ function loadPage(file: string): DocPage {
     noindex: optionalBoolean(data, 'noindex') ?? false,
     html,
     headings,
+    videos,
     plain: '',
     faq: optionalBoolean(data, 'faq') ?? false,
     // front-matter `updated` > git > manifest > nothing. `updated` exists for
@@ -697,6 +700,10 @@ function main(): void {
   // The static homepage's art, resolved with every other image so a missing
   // file is reported with the rest (P6).
   const homeHero = publishImage('hero-mesh.svg', 'ui/docs/theme/home-layout.ts')
+  // FR-88 P3: the homepage's video, a build error when the manifest lost it.
+  const homeVideo = videoById(FEATURED_VIDEO_ID)
+  if (!homeVideo) fail(`ui/src/utils/videos.ts — FEATURED_VIDEO_ID "${FEATURED_VIDEO_ID}" is not in VIDEOS`)
+  const homeVideoPoster = homeVideo ? publishImage(homeVideo.poster, 'ui/src/utils/videos.ts') : null
 
   // A post's `related:` pages are listed as cards, so each must exist.
   const pagesByUrl = new Map<string, { url: string; title: string; description: string }>(
@@ -809,6 +816,13 @@ function main(): void {
     attribution: ATTRIBUTION_ENABLED
       ? emitter.publishBytes('attribution.js', carryScript(readFileSync(join(THEME_DIR, 'attribution.js'), 'utf8'), installPages))
       : undefined,
+    // FR-102: the hosted-only analytics loader, on every page of whichever
+    // tree is being written (`/blog/assets/` in a blog-only build, so the lane
+    // depends on nothing under the image's `/docs/assets/`). `ANALYTICS = null`
+    // drops it, and with it every trace of the tracker.
+    analytics: ANALYTICS ? emitter.publishFile(join(THEME_DIR, 'analytics.js')) : undefined,
+    // The top bar's logo, from the SPA's own copy, so the two never drift.
+    logo: emitter.publishFile(join(UI_ROOT, 'src', 'assets', 'brand', 'roomler-logo.svg')),
   }
 
   const site: ShellNav = { current: 'docs', hasBlog }
@@ -844,7 +858,12 @@ function main(): void {
 
     // The static homepage (P6): nginx serves it at `/` to a request without the
     // session cookie, and `/home/` itself is internal (files/nginx-pod.conf).
-    const homeHtml = renderHome({ assets: siteAssets, nav: { current: 'home', hasBlog }, hero: homeHero! })
+    const homeHtml = renderHome({
+      assets: siteAssets,
+      nav: { current: 'home', hasBlog },
+      hero: homeHero!,
+      video: homeVideo && homeVideoPoster ? { video: homeVideo, poster: homeVideoPoster } : undefined,
+    })
     const homeLinks = checkLinks(
       [...linkPages, { id: 'the static homepage', url: '/', html: homeHtml, anchors: new Set([...homeHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!)) }],
       owns,
@@ -877,7 +896,7 @@ function main(): void {
   // a listing page never points into the image's `/docs/assets/`. Absent in
   // the full build, where the default is that same card's /docs/ URL.
   const blogOgImage: OgImage | undefined = BLOG_ONLY
-    ? { url: `${SITE_ORIGIN}${BLOG_BASE}/assets/social-preview.png`, ...OG_IMAGE_META }
+    ? { url: `${SITE_ORIGIN}${BLOG_BASE}/assets/social-preview.png?v=2`, ...OG_IMAGE_META }
     : undefined
   const blogUrls: UrlEntry[] = []
   if (hasBlog) {

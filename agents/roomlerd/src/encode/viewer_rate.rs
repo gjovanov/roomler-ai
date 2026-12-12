@@ -145,7 +145,16 @@ impl ViewerRateController {
     /// call so a mid-session capture-rate change (e.g. the SW auto-cap) re-seeds
     /// the ceiling.
     pub fn observe(&mut self, reported_fps: u32, struggling: bool, capture_fps: u32) -> u32 {
-        self.capture_fps = capture_fps.max(1);
+        let capture_fps = capture_fps.max(1);
+        // FR-119 — a cap at the capture rate is NO cap, and it stays no cap when
+        // the rate moves (the grant's 60 → 120 swap). Left at the old rate it
+        // clamped the new one for the whole recovery climb: every other frame
+        // dropped, and the rate trial measured nothing. A cap that was clamping
+        // keeps the viewer's number.
+        if self.cap_fps >= self.capture_fps {
+            self.cap_fps = capture_fps;
+        }
+        self.capture_fps = capture_fps;
         self.min_fps = self.min_fps.min(self.capture_fps);
         // Keep the cap within the (possibly changed) bounds before deciding.
         self.cap_fps = self.cap_fps.clamp(self.min_fps, self.capture_fps);
@@ -288,11 +297,11 @@ pub fn unpack_age_arrival(raw: u64) -> Option<u16> {
 /// - **viewer** = paint age − arrival age: decode queue + decode + paint,
 ///   entirely inside the browser;
 /// - **sender** = the agent's own send-queue wait for the window
-///   (`send_wait_avg_ms`: enqueue → wire-complete), when the pump has it;
+///   (`send_wait_avg_ms`: enqueue → wire-complete), when the pump hands it;
 /// - **transit** = arrival age − sender: the network, the relay, the
 ///   receiver's socket — everything between the wire and the worker.
 ///
-/// A `sender` of `None` (a pump with no send-wait figure) leaves `transit`
+/// A `sender` of `None` (a pump that hands none) leaves `transit`
 /// as the whole arrival age, an upper bound. Saturating throughout: the
 /// three averages come from the same window but not the same frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -356,6 +365,17 @@ pub struct ViewerFeedback {
     report: std::sync::atomic::AtomicU32,
     age: std::sync::atomic::AtomicU64,
     link: std::sync::atomic::AtomicU64,
+    /// FR-119 P1 — the frame rate this viewer asked for with `rc:fps`; `0` =
+    /// it never asked. Unlike the three reports above this is not a per-window
+    /// signal: it stands until the viewer asks again, so it is read, never taken.
+    fps_asked: std::sync::atomic::AtomicU32,
+    /// FR-119 P2b-17b — the viewer asked to trial its rate again
+    /// (`rc:fps {retry: true}`); taken by the pump's next decision.
+    retrial: std::sync::atomic::AtomicBool,
+    /// FR-135 R2 — how fast this viewer's screen refreshes, in Hz, as its decode
+    /// worker measured it (`rc:viewer-hz`); `0` = it never said. It stands until
+    /// the viewer says otherwise, like the ask.
+    viewer_hz: std::sync::atomic::AtomicU32,
 }
 
 impl ViewerFeedback {
@@ -372,6 +392,51 @@ impl ViewerFeedback {
     /// Consume the decode report, leaving "no signal" behind.
     pub fn take_report(&self) -> u32 {
         self.report.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// FR-119 P1 — record the viewer's frame-rate ask (`rc:fps`).
+    pub fn store_fps_ask(&self, fps: u32) {
+        self.fps_asked
+            .store(fps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// FR-119 P1 — the viewer's standing frame-rate ask, if it made one.
+    pub fn fps_ask(&self) -> Option<u32> {
+        match self.fps_asked.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            fps => Some(fps),
+        }
+    }
+
+    /// FR-135 R2 — record this viewer's refresh (`rc:viewer-hz`).
+    pub fn store_viewer_hz(&self, hz: u32) {
+        self.viewer_hz
+            .store(hz, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// FR-135 R2 — this viewer's refresh, if it has said.
+    pub fn viewer_hz(&self) -> Option<u32> {
+        match self.viewer_hz.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            hz => Some(hz),
+        }
+    }
+
+    /// FR-119 P2b-17b — record the ask an `rc:fps` message carries, and whether
+    /// it asks to trial that rate again (`retry: true`).
+    pub fn store_fps_ask_from(&self, fps: u32, msg: &serde_json::Value) {
+        self.store_fps_ask(fps);
+        if crate::encode::frame_rate::parse_retry(msg) {
+            self.retrial
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(fps, "FR-119: the viewer asked to trial this rate again");
+        }
+    }
+
+    /// FR-119 P2b-17b — consume a pending ask to trial again.
+    pub fn take_retrial(&self) -> bool {
+        self.retrial
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The reported fps WITHOUT consuming the report — session telemetry
@@ -566,6 +631,64 @@ impl LinkLoop {
     }
 }
 
+/// FR-79 V5b — how far the bytes written must run ahead of the arrival rate to
+/// count as the sender feeding the queue: [`QUEUE_GROWTH_MS`] of a one-second
+/// window. A FIFO that grew that much was fed at least 1.1 × what it delivered, so
+/// the rule stops only what the report itself says is not the sender's doing.
+///
+/// ⚠️ Not a wider slack. 1.2 × would also drop true reports between the two, and at
+/// the nominal 1.5 M floor the age loop cannot cut, so a path at 1.25–1.5 M would
+/// have no reading, no floor relief and an fps-cap sawtooth.
+pub const OFFERED_PCT: u64 = 110;
+
+/// FR-79 V5b — did this window's writes run ahead of what arrived? Strict, so a
+/// window that sent nothing and received nothing is no offer.
+pub fn offered_over_arrival(sent_bps: u32, rx_bps: u32) -> bool {
+    u64::from(sent_bps) * 100 > u64::from(rx_bps) * OFFERED_PCT
+}
+
+/// FR-79 V5b — the [`LinkLoop`]'s own warning, applied to its verdict: `rx_bps` is
+/// what the pipe carries only while the agent overdrives it, and `queue_ms` alone
+/// cannot show that it is. Field 2026-11-02, jupiter: an idle session wrote
+/// 9,120 bps, the viewer read 145 ms of growth twice at 9,489 bps arriving, and that
+/// trickle became the pipe. The target fell 6.2 M → 200 kbps, FR-59 P6 abandoned the
+/// ceiling, and the pair was remembered at 3.3 kbps. Why the queue read as growing
+/// is not known (a viewer at 96 % CPU reads as one), and this rule does not need it:
+/// a sender that offered no more than arrived has nothing to cut.
+///
+/// So a congested verdict counts once [`QUEUE_OVER_WINDOWS`] windows in a row each
+/// offered. Per window and not summed, and two and not one, for what a keyframe
+/// does: one sent at the end of a window offers 214 KB while the viewer still
+/// reports a trickle, and jupiter's report came 5 s after one. A real overdrive still
+/// passes, at worst a window later, and the age loop acts meanwhile. The caller asks
+/// only where a report exists, so a silent window keeps the streak, as
+/// `growth_streak` does.
+///
+/// ⚠️ What was written is not all that was offered. `bytes_written` counts what left
+/// the pump's own channel and the frames are stamped before it, so a queue growing
+/// INSIDE that channel reads sent ≈ rx. The caller counts a window the plane
+/// classifier calls `Overproduced` as an offer for that reason.
+///
+/// ⚠️ The two streaks can sit a queue apart: the growth a report reads is about
+/// frames made a queue's depth ago. A sustained overdrive lines them up; a burst
+/// shorter than the queue may not, and by then the sender has stopped.
+#[derive(Debug, Default)]
+pub struct OfferLoop {
+    streak: u8,
+}
+
+impl OfferLoop {
+    /// One reported window. True once the last [`QUEUE_OVER_WINDOWS`] each offered.
+    pub fn observe(&mut self, offering: bool) -> bool {
+        self.streak = if offering {
+            self.streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.streak >= QUEUE_OVER_WINDOWS
+    }
+}
+
 /// P2 — a session sitting at this multiple of its own one-way delay is
 /// over-queued no matter what floor it managed to learn. Without an
 /// absolute rule, a session that starts congested teaches the loop that
@@ -576,6 +699,16 @@ const AGE_OVER_QUEUE_MULTIPLE: u16 = 3;
 /// Absolute floor for that rule, so a very short path still needs a
 /// genuinely bad age before the loop fires on it.
 const AGE_OVER_QUEUE_MIN_MS: u16 = 250;
+
+/// P2 — is a window's age a reading? Its floor sample (`age_min_ms`) must be at
+/// least `one_way_ms`, half the viewer's own probe round trip: a frame cannot
+/// reach the screen faster than the wire allows, so a smaller one is the clock
+/// probe skewed by the congestion it rides through ([`AgeLoop::observe`]).
+/// FR-148 P1 (R1) reads the same test: a split built on such an age is not a
+/// reading of the window (`pair_memory::window_read`).
+pub fn age_is_plausible(age_min_ms: u16, one_way_ms: u16) -> bool {
+    age_min_ms >= one_way_ms
+}
 
 /// FR-15 — the constrained-transport age loop. Feed one `observe` per
 /// viewer window; it learns the session's age floor (min over the ring —
@@ -634,7 +767,23 @@ impl AgeLoop {
     /// session that begins congested — and therefore never sees a good
     /// window to learn from — is still caught.
     pub fn observe(&mut self, age_ms: u16, age_min_ms: u16, one_way_ms: u16) -> bool {
-        if age_min_ms >= one_way_ms {
+        self.observe_within(age_ms, age_min_ms, one_way_ms, 0)
+    }
+
+    /// FR-148 D51 B4a-2 — [`Self::observe`] beside an envelope: the age, in
+    /// ms, that the in-flight budget's own queue may add under `on`, on a
+    /// relay session (S and the window's largest frame at the budget's
+    /// rate). Both thresholds move up by it, so a lag past the budget's
+    /// queue still fires and the budget's queue alone does not. The floor
+    /// learns as before. `observe` is this with an envelope of 0.
+    pub fn observe_within(
+        &mut self,
+        age_ms: u16,
+        age_min_ms: u16,
+        one_way_ms: u16,
+        envelope_ms: u16,
+    ) -> bool {
+        if age_is_plausible(age_min_ms, one_way_ms) {
             self.ring[self.idx] = age_min_ms.max(1);
             self.idx = (self.idx + 1) % AGE_FLOOR_RING;
             if self.len < AGE_FLOOR_RING {
@@ -646,11 +795,12 @@ impl AgeLoop {
         // Fall back to the physical bound while nothing plausible has been
         // learned — never to the sample we just rejected.
         let floor = self.floor_ms().unwrap_or(one_way_ms.max(1));
-        let over_excess = age_ms.saturating_sub(floor) >= AGE_SLACK_MS;
+        let over_excess = age_ms.saturating_sub(floor) >= AGE_SLACK_MS.saturating_add(envelope_ms);
         let over_queued = age_ms
             >= one_way_ms
                 .saturating_mul(AGE_OVER_QUEUE_MULTIPLE)
-                .max(AGE_OVER_QUEUE_MIN_MS);
+                .max(AGE_OVER_QUEUE_MIN_MS)
+                .saturating_add(envelope_ms);
         self.over_streak = if over_excess || over_queued {
             self.over_streak.saturating_add(1)
         } else {
@@ -916,6 +1066,39 @@ mod tests {
         assert!(c.cap_fps() <= 30);
     }
 
+    /// FR-119 — a frame-rate move up (the grant's 60 → 120 swap adopted) must
+    /// not turn a cap that was not clamping into one that is. Left at the old
+    /// capture rate, "no cap" became a clamp at 60: divisor 2 for the whole
+    /// recovery climb, every other frame dropped, and the rate trial measured
+    /// nothing, because each drop ends its stretch. Field 2026-10-23, the
+    /// MacBook on 0.4.155: `cap_fps=60 skip_divisor=2` in the first window
+    /// after `to_fps=120`, divisor 1 only 3–5 s later.
+    #[test]
+    fn mid_session_capture_fps_rise_keeps_an_unclamped_cap_unclamped() {
+        for mut c in [ctrl(60), ctrl_ss(60)] {
+            assert_eq!(c.observe(60, false, 60), 1);
+            // The first window at 120 reports what the viewer was SENT in the
+            // window before (~60): a clean window, not a limit.
+            assert_eq!(c.observe(60, false, 120), 1);
+            assert_eq!(c.cap_fps(), 120);
+        }
+    }
+
+    /// The other half: a cap that WAS clamping stays where the viewer put it
+    /// when the capture rate rises. What the viewer managed has not changed
+    /// because the host can now capture faster.
+    #[test]
+    fn mid_session_capture_fps_rise_keeps_a_clamped_cap_clamped() {
+        let mut c = ctrl(60);
+        c.observe(35, true, 60); // cap 25 at 60 fps capture
+        assert_eq!(c.cap_fps(), 25);
+        let div = c.observe(25, false, 120);
+        assert_eq!(c.cap_fps(), 25);
+        // ceil(120/25) = 5 → 24 fps, still at or under the cap.
+        assert_eq!(div, 5);
+        assert!(120 / div <= c.cap_fps());
+    }
+
     // ── FR-15 — age packing + loop ──────────────────────────────────────
 
     /// Half of a 100 ms round trip — the shape of the relays this loop runs
@@ -1142,5 +1325,72 @@ mod tests {
         assert!(!l.observe(62, 2, 0));
         assert_eq!(l.floor_ms(), Some(2), "nothing to reject against");
         assert_eq!(l.implausible_samples(), 0);
+    }
+
+    /// FR-119 P2b-17b — a retry is stored with its ask and taken once; an
+    /// ordinary ask stores no retry.
+    #[test]
+    fn a_retry_is_taken_once() {
+        let f = ViewerFeedback::new();
+        f.store_fps_ask_from(144, &serde_json::json!({"t": "rc:fps", "fps": 144}));
+        assert_eq!(f.fps_ask(), Some(144));
+        assert!(!f.take_retrial(), "an ordinary ask");
+        f.store_fps_ask_from(
+            144,
+            &serde_json::json!({"t": "rc:fps", "fps": 144, "retry": true}),
+        );
+        assert_eq!(f.fps_ask(), Some(144));
+        assert!(f.take_retrial());
+        assert!(!f.take_retrial(), "taken once");
+    }
+
+    /// FR-135 R2 — a viewer that never said is `None`, and the last reading
+    /// stands until another: the window can move to another screen.
+    #[test]
+    fn a_viewers_refresh_stands_until_it_says_otherwise() {
+        let f = ViewerFeedback::new();
+        assert_eq!(f.viewer_hz(), None);
+        f.store_viewer_hz(144);
+        assert_eq!(f.viewer_hz(), Some(144));
+        assert_eq!(f.viewer_hz(), Some(144), "reading it takes nothing");
+        f.store_viewer_hz(60);
+        assert_eq!(f.viewer_hz(), Some(60));
+    }
+
+    /// FR-79 V5b — a week's congested reports across 10 agents, all three of them,
+    /// which is a thin sample. Only jupiter's idle session wrote less than arrived.
+    #[test]
+    fn the_offer_reads_the_fields_three_reports() {
+        assert!(!offered_over_arrival(9_120, 9_489), "jupiter, 2026-11-02");
+        assert!(
+            offered_over_arrival(1_107_067, 581_546),
+            "CORPLAP-2, 2026-10-30 12:04:05: false, and a later delivery says so"
+        );
+        assert!(
+            offered_over_arrival(145_305, 12_070),
+            "CORPLAP-2, 2026-10-30 12:19:50: a true collapse"
+        );
+    }
+
+    #[test]
+    fn the_offer_is_strict_at_its_edge() {
+        assert!(
+            !offered_over_arrival(0, 0),
+            "nothing sent, nothing received"
+        );
+        assert!(!offered_over_arrival(1_100_000, 1_000_000));
+        assert!(offered_over_arrival(1_100_001, 1_000_000));
+        assert!(!offered_over_arrival(u32::MAX, u32::MAX), "and no overflow");
+    }
+
+    #[test]
+    fn the_offer_takes_two_windows_running() {
+        let mut offer = OfferLoop::default();
+        assert!(!offer.observe(true), "one window is a keyframe");
+        assert!(offer.observe(true));
+        assert!(offer.observe(true), "it stands while the sender offers");
+        assert!(!offer.observe(false), "a window that does not resets it");
+        assert!(!offer.observe(true));
+        assert!(offer.observe(true));
     }
 }

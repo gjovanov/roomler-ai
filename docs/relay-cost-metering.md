@@ -29,6 +29,7 @@ flowchart LR
     subgraph measured["Server-measured — enters the ledger"]
         D1["API-pod DERP<br/>forward_frame"]
         D2["PoP DERP<br/>/stats per_network"]
+        C1["coturn totals<br/>cluster + PoPs"]
         S1["SFU participant-seconds"]
     end
     subgraph claimed["Endpoint-reported — analytics only"]
@@ -45,7 +46,7 @@ flowchart LR
 | Meter | What it counts |
 |---|---|
 | `derp_bytes` | relay bytes forwarded on this tenant's behalf |
-| `turn_bytes` | coturn-relayed bytes — **not collected today**, see [Point C](#c--coturn-turn--decided-not-built) |
+| `turn_bytes` | coturn-relayed bytes per org, from every coturn (the cluster's and each PoP's), **only behind `relay_allowance.turn_attribution`**; see [Point C](#c--coturn-turn--shipped-fr-115-p4b) |
 | `sfu_participant_seconds` | the SFU's real marginal cost |
 | `storage_bytes` | gauge |
 
@@ -54,6 +55,12 @@ flowchart LR
 > signalling; metering it would invert the growth model and charge for exactly the outcome
 > the whole NAT-traversal program exists to produce. The cheapest customer to serve is the
 > one whose peers connect directly, and the meter must say so.
+>
+> **Measured 2026-11-01:** a remote-control session that ends direct is close to that, not at
+> it. It books about 380 KB of `turn_bytes` while ICE settles, flat across one minute and
+> three, and nothing for the bytes on the direct pair. A viewer offering no relay candidate
+> booked 10 KB. Those bytes did cross a relay, so the meter is right. The numbers are in
+> [FR-52, decision 17](fr/FR-52-cross-org-remote-access.md#9-open-decisions).
 
 ## One ledger, and why it needs no lock
 
@@ -111,36 +118,96 @@ ticket's public key and no Mongo at all. It counts bytes per `network` in an in-
 map and exposes a `per_network` object in the `/stats` payload that `relay_load.rs`
 already polls every 30 s; the poller resolves network → tenant and writes the buckets.
 
-> ⚠️ These are **cumulative counters, so the poller diffs successive samples** — the same
-> shape `machine_series_pipeline` already uses for agent counters. A PoP restart resets
-> mid-bucket, so that bucket **under-reports rather than going negative**, the identical
-> trade the host-total `net_*_bytes` columns already make. Do not invent a different one.
+> ⚠️ These are **cumulative counters**, and **every API pod polls every PoP**. Until #2763
+> each pod diffed a counter against its *own* last sample, so every byte a PoP relayed was
+> booked **once per pod**: twice on the two-pod deployment. The diff is now against a
+> baseline **both pods share** in Redis, one per (region, endpoint, network), and one Lua
+> compare-and-advance decides which pod books the growth (`book_network_bytes`,
+> `crates/core/src/relay_load.rs:495`; `RedisPubSub::advance_baseline`,
+> `crates/core/src/ws/redis_pubsub.rs:314`).
+
+| The sample, against the shared baseline | Books | The baseline |
+|---|---|---|
+| same `boot`, higher | the difference | advances to it |
+| same `boot`, equal or lower: another pod's sample got there first | nothing | kept, its TTL refreshed |
+| another `boot`: the PoP restarted, or a late sample from the old process | nothing | restarts at this sample |
+| none: the first sample, or the PoP was unreachable for 7 days | nothing | starts at this sample |
+
+`boot` names the PoP process in `/stats` (`crates/derp-relay/src/main.rs:606`, the same id
+`turn_usage.boot` carries), and it is what tells a restart from a stale sample. Every row
+but the first **under-reports and never double-counts**, the same trade the host-total
+`net_*_bytes` columns make: a missing byte is recoverable, an invented one is a refund.
+
+```mermaid
+sequenceDiagram
+    participant A as API pod A
+    participant B as API pod B
+    participant P as PoP /stats
+    participant R as Redis baseline
+    A->>P: GET
+    P-->>A: boot b1, network n at 60,000
+    A->>R: advance to b1 at 60,000
+    R-->>A: 50,000 (the baseline was b1 at 10,000)
+    Note over A: books 50,000 to n's tenant
+    B->>P: GET
+    P-->>B: boot b1, network n at 60,000
+    B->>R: advance to b1 at 60,000
+    R-->>B: 0 (already there)
+    Note over B: books nothing
+```
+
+> ⚠️ **A stats URL must name ONE process.** Behind a load balancer the boots alternate,
+> every sample starts a new baseline, and nothing is ever booked.
+>
+> ⚠️ **Nothing is booked without Redis, or from a `derp-relay` that reports no `boot`**
+> (one from before #2763, warned once per endpoint). Roll the PoPs before the API.
+> Proof: `a_pops_network_bytes_are_booked_once_across_pods`
+> (`crates/tests/src/usage_ledger_tests.rs:183`): two pods and one fake PoP book 50,000
+> once, where each pod used to book it.
 
 > ⚠️ On the fleet as it stands, **DERP rides the API pods, not the regional PoPs** — all
 > five regions measured ≈0 traffic while the ledger moved 1.77 GB. A PoP-vs-ledger
 > reconciliation would compare two things that barely overlap.
 
-### C · coturn TURN — decided, not built
+### C · coturn TURN — shipped (FR-115 P4b)
 
-Per-tenant TURN attribution is **deliberately not implemented**, and this is a decision
-rather than a blockage.
+coturn publishes each allocation's totals when it ends, through its statistics database
+(`--redis-statsdb`), under the username the server issued. A credential issued for an org
+names it (`<expiry>:<principal>:org-<hex>`, `crates/remote_control/src/turn_creds.rs:387`),
+so its bytes go to that org's `turn_bytes`, counted as what coturn **sent**: toward the
+client plus toward the peer.
 
-The original design resolved *username → tenant* through a TTL'd grant map. Measured on
-the live fleet against coturn **4.17.2**, the entire label set it emits is
-`{realm}` and `{type}` — `grep -c 'user=|username='` over the whole payload returns **0**.
-Every `turn_traffic_*` series is a realm-level aggregate, so the grant map would have been
-a lookup that matches nothing.
+```mermaid
+flowchart LR
+    subgraph cluster["The cluster's coturn"]
+        CT["coturn<br/>redis-statsdb"] --> CR[("cluster Redis")]
+    end
+    subgraph pop["Each regional PoP"]
+        PT["coturn"] --> PR[("PoP Redis")] --> DR["derp-relay<br/>keeps totals 1 h"]
+    end
+    CR -->|every pod subscribes| REC["turn_bytes::record<br/>once per leg"]
+    DR -->|every pod pulls, signed| REC
+    REC -->|names an org| L[("stats_usage<br/>turn_bytes")]
+    REC -.->|names none| U["unattributed,<br/>never guessed"]
+```
 
-Two mechanisms exist in 4.17.2, and choosing between them is an operational decision:
-
-| Option | Cost |
+| Path | Where |
 |---|---|
-| `--prometheus-username-labels` | Minimal code. ⚠️ But usernames are `{expiry}:{id}`, unique per issuance and never reused, so **every credential mints a new time series** — an unbounded label set, and the timestamp cannot be dropped because it is HMAC input. |
-| `-O, --redis-statsdb` | Per-session records with username and byte counts; no cardinality growth, and Redis is already deployed. Needs a new integration and its schema verified. |
+| The cluster's coturn (P4b-1) | every pod subscribes, `crates/modules/network/src/turn_usage.rs:124`; the subscription probes its own connection and subscribes again when it goes deaf, and the totals published in between are not booked (#3952, `docs/multi-pod-scale-out.md` "The subscriptions") |
+| Each PoP's coturn (P4b-2) | derp-relay keeps an hour of totals (`crates/derp-relay/src/main.rs:579`), and every pod pulls them with a request signed for that region (`crates/core/src/relay_load.rs:314`); its subscribe to the PoP's Redis gives up after 3 s and tries again (`STATS_REDIS_BOUND`, `crates/derp-relay/src/main.rs:717`) |
+| The booking | `crates/core/src/turn_bytes.rs:86`: the first pod to claim a leg books it, and a username naming no org is counted as unattributed |
 
-**Prefer `redis-statsdb` if this is ever taken up.** Per-tenant TURN attribution buys
-nothing until a tenant relays material TURN volume, and the fleet-total TURN cost is
-already visible through each region's `rx_mbps`/`tx_mbps`.
+> ⚠️ **`turn_bytes` is monitored only behind `relay_allowance.turn_attribution`**, which
+> is off by default and on in production since 2026-10-22. With it off, the cost surfaces
+> report the meter `monitored: false` with a null total, never a zero nobody measured
+> (`crates/api/src/routes/cost.rs:59`). Turn it on only where every coturn publishes: the
+> cluster's with `redis-statsdb`, each PoP's with `TURN_STATS_REDIS`. A range reaching back
+> before the switch is a partial total.
+
+Why `redis-statsdb`: coturn's Prometheus labels carry no user (4.17.2 emits `{realm}` and
+`{type}` only), and `--prometheus-username-labels` would mint a time series per credential,
+because the expiry in every username is HMAC input. The gates, the allowance and the kill
+switch are in [`plans-and-limits.md` §4](plans-and-limits.md#4-the-gates).
 
 ## The cost model
 

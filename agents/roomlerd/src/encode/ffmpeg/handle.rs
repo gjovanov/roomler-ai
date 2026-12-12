@@ -26,6 +26,9 @@ impl EncoderOps for FfmpegEncoder {
     // P5; the inline path keeps that verbatim.
     const INLINE_BLOCK_IN_PLACE: bool = true;
 
+    // Every name in the dispatch tables is a hardware backend (`is_hardware`).
+    const HARDWARE: bool = true;
+
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<EncodedPacket>> {
         FfmpegEncoder::encode_sync(self, frame)
     }
@@ -41,9 +44,9 @@ impl EncoderOps for FfmpegEncoder {
     fn rebuild_spec(&self, bps: u32) -> Option<RebuildSpec> {
         FfmpegEncoder::rebuild_spec(self, bps)
     }
-    fn rebuild_spec_at_dims(&self, width: u32, height: u32, bps: u32) -> Option<RebuildSpec> {
-        Some(FfmpegEncoder::rebuild_spec_at_dims(
-            self, width, height, bps,
+    fn rebuild_spec_at(&self, width: u32, height: u32, fps: u32, bps: u32) -> Option<RebuildSpec> {
+        Some(FfmpegEncoder::rebuild_spec_at(
+            self, width, height, fps, bps,
         ))
     }
     fn caps(&self) -> EncoderCaps {
@@ -59,5 +62,8 @@ impl EncoderOps for FfmpegEncoder {
     }
     fn rate_stats(&self) -> RateStats {
         FfmpegEncoder::rate_stats(self)
+    }
+    fn is_fresh(&self) -> bool {
+        FfmpegEncoder::is_fresh(self)
     }
 }

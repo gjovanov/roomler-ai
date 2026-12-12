@@ -4,7 +4,13 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
 import { useTenantStore } from '@/stores/tenant'
-import { canManageOrgSettings } from '@/utils/permissions'
+import { canManageOrgSettings, canReadDeviceDiagnostics } from '@/utils/permissions'
+import { isKeepBusyPattern, type KeepBusyPattern } from '@/composables/keepBusy'
+import type { AgentReleaseBrief } from '@/utils/updateStall'
+import type { PowerBrief, SleepView } from '@/utils/devicePresence'
+import type { CrashHealth, LastInstallWord } from '@/utils/deviceHealth'
+import type { ExternalAuditEntry, ExternalPrincipal } from '@/utils/externalAudit'
+import { sentPush, type PushResult, type SentPush, type UpdateWaitWord } from '@/utils/updateWait'
 
 /**
  * The three org-level switches (`exec-settings`, `ssh-settings`,
@@ -34,6 +40,99 @@ async function mayReadOrgSettings(tenantId: string): Promise<boolean> {
   return canManageOrgSettings(tenants.myPermissions, tenants.isOwner)
 }
 
+/** A device's crash reports and uploaded logs are `MANAGE_AGENTS` on the
+ *  server. Gated here, in the store, for the reason above; it awaits the
+ *  membership for the same reason, and fails OPEN when the mask could not be
+ *  read (see `canReadDeviceDiagnostics`), so the server still decides. */
+async function mayReadDeviceDiagnostics(tenantId: string): Promise<boolean> {
+  const tenants = useTenantStore()
+  await tenants.ensureMyMembership(tenantId)
+  return canReadDeviceDiagnostics(tenants.myPermissions, tenants.isOwner)
+}
+
+/** #4257 — what one org setting needs to follow the page's org, as `agents`
+ *  does (#4248). It records the org the value describes (`null`: never
+ *  fetched, so a first or test-seeded value is not dropped). A fetch for
+ *  another org drops the value at once, back to unknown, and only the latest
+ *  fetch writes. A save writes its answer only while the value is its org's,
+ *  so a save answered after the page moved on to another org is dropped.
+ *  Made once per store instance, inside the store.
+ *
+ *  #4332 — a fetch made through `run` is also recorded for an ensure: its
+ *  promise, and whether it ended with an answer. A page asks the ensure
+ *  whether the store holds THIS org's value, never whether the value is
+ *  unset: a value that is another org's is not unset. */
+function orgSettingTracker(drop: () => void) {
+  let seq = 0
+  let valueTenantId: string | null = null
+  // #4332 — the latest fetch `run` made (`null`: none, or a newer `begin`),
+  // and how it ended: `null` while in flight, `true` with an answer, `false`
+  // unknown (refused, failed, or a caller who may not read org settings).
+  // Never read off the value: an answer can hold `null` (`orgExecRequireSystem`
+  // from an older server).
+  let latestRun: Promise<void> | null = null
+  let latestAnswered: boolean | null = null
+
+  /** A fetch for `tenantId` starts; the check it returns holds while that
+   *  fetch is the latest. */
+  function begin(tenantId: string): () => boolean {
+    const mine = ++seq
+    if (valueTenantId !== null && valueTenantId !== tenantId) drop()
+    valueTenantId = tenantId
+    latestRun = null
+    return () => mine === seq
+  }
+
+  return {
+    begin,
+    /** Whether the value held is `tenantId`'s (or no org's yet). */
+    holds(tenantId: string): boolean {
+      return valueTenantId === null || valueTenantId === tenantId
+    },
+    /** #4332 — a fetch for `tenantId`, begun at once (no `await` before the
+     *  drop). `fetch` writes only while its check holds, and answers whether
+     *  it ended with an answer. A fetch that a newer one superseded settles
+     *  with the newest, as `fetchAgents` does: a caller that awaits it then
+     *  reads the newest value. */
+    run(tenantId: string, fetch: (latest: () => boolean) => Promise<boolean>): Promise<void> {
+      const latest = begin(tenantId)
+      const settled: Promise<void> = fetch(latest).then(
+        (answered) => {
+          if (!latest()) return latestRun ?? undefined
+          latestAnswered = answered
+          return undefined
+        },
+        (e: unknown) => {
+          if (!latest()) return latestRun ?? undefined
+          latestAnswered = false
+          throw e
+        },
+      )
+      latestRun = settled
+      latestAnswered = null
+      return settled
+    },
+    /** #4332 — this org's value, or `fetch` for it: the latest fetch's
+     *  promise while that fetch is `tenantId`'s and is in flight or landed
+     *  with an answer. Otherwise it fetches: no fetch yet, a value no fetch
+     *  recorded (a test's seed), another org's value, or this org's latest
+     *  fetch ended unknown. */
+    ensure(tenantId: string, fetch: () => Promise<void>): Promise<void> {
+      if (valueTenantId === tenantId && latestRun !== null && latestAnswered !== false) {
+        return latestRun
+      }
+      return fetch()
+    },
+  }
+}
+
+/** FR-82 — a 403 is an answer: "you may not read this", never a failed
+ *  session. Read structurally, so it holds for any client error that carries
+ *  the status. */
+function isRefusal(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { status?: unknown }).status === 403
+}
+
 export type AgentOs = 'linux' | 'macos' | 'windows'
 export type AgentStatusValue = 'online' | 'offline' | 'unenrolled' | 'quarantined'
 
@@ -41,6 +140,26 @@ export type AgentStatusValue = 'online' | 'offline' | 'unenrolled' | 'quarantine
  *  Rust `ConsentMode` (snake_case). `null` = inherit the system default
  *  (`prompt` — attended). Replaces the legacy `require_consent` bool. */
 export type ConsentMode = 'auto' | 'prompt' | 'email' | 'push' | 'prompt_then_email'
+
+/** FR-99 P3 — whether a device locks its screen when the last remote session
+ *  ends. Mirrors the Rust `LockOnEnd` (lowercase on the wire). */
+export type LockOnEnd = 'never' | 'auto' | 'always'
+
+/** FR-128 — how a device's remote-desktop sessions may use the mesh: the
+ *  stored `rc_overlay` / `rc_overlay_auto` pair read as one choice (the Rust
+ *  `RcOverlayMode`). Never on the wire as such. */
+export type RcOverlayMode = 'off' | 'auto' | 'on'
+
+/** FR-101 P2 — one sensitive session feature, as an org allows it. Mirrors the
+ *  Rust `RcFeaturePolicy` (lowercase on the wire). */
+export type RcFeaturePolicy = 'on' | 'ask' | 'off'
+
+/** FR-101 P2 — the org's remote-session policy (`GET/PUT …/rc-session-policy`). */
+export interface RcSessionPolicy {
+  clipboard: RcFeaturePolicy
+  files: RcFeaturePolicy
+  audio: RcFeaturePolicy
+}
 
 export interface AccessPolicy {
   consent_mode: ConsentMode | null
@@ -69,6 +188,26 @@ export interface AccessPolicy {
    *  the best one (it can be the only working path between two hostile NATs,
    *  but it inherits the mesh's failure modes). */
   rc_overlay?: boolean | null
+  /** FR-128 — `auto`: each session decides at the agent's offer. It takes
+   *  the mesh when the mesh link to the browser's own device is direct, and
+   *  not otherwise. `rc_overlay: true` wins over it. `null`/absent/`false`
+   *  is not auto. */
+  rc_overlay_auto?: boolean | null
+  /** FR-99 P3b — what this device's sessions ask of it when the last one
+   *  ends: `auto` (lock again if it was locked, or nobody was at it, when the
+   *  session began) or `always`. The device takes the stricter of this and its
+   *  owner's own setting, so an ask can only tighten it. `null`/absent/`never`
+   *  asks nothing. */
+  lock_on_end?: LockOnEnd | null
+}
+
+/** S1a / FR-2 / FR-67 P7 / FR-156 P2a — the bulk update's answer: one row
+ *  per target, each with its wait (`waits`, `push_id`, `deadline_secs`). */
+export interface BulkUpdateResponse {
+  requested: number
+  delivered: number
+  refused: number
+  results: PushResult[]
 }
 
 /** Codec + HW backend availability advertised by the agent in its
@@ -79,6 +218,20 @@ export interface AccessPolicy {
  *  Defaults to empty arrays for agents that haven't reconnected since
  *  the 2A.1 schema landed (server back-fills `Default::default()`). */
 export interface AgentCapabilities {
+  /** FR-67 P7 — whether this enrollment acts on an update ordered from this
+   *  organization: 'self' (it does), 'primary_org' (a secondary enrollment:
+   *  only the machine's primary drives its updater), 'off' (auto-update off
+   *  on the device). Absent on older agents. See utils/updateRefusal.ts. */
+  update_mode?: string
+  /** FR-67 P5 — the last install's verdict, as the device's post-install
+   *  watcher recorded it. Absent on older agents. See utils/deviceHealth.ts. */
+  last_install?: LastInstallWord
+  /** #3332 — the crash ladder's state on the host. Absent on older agents. */
+  crash_health?: CrashHealth
+  /** FR-156 — the device's report of the last update push it took: the push
+   *  it answers and its state for it. Only the machine's primary enrollment
+   *  carries it; absent on older agents. See utils/updateWait.ts. */
+  update_wait?: UpdateWaitWord
   /** mime-style codec names: 'h264', 'h265', 'av1'. */
   codecs: string[]
   /** Descriptive backend labels: 'openh264-sw', 'mf-h264-hw', 'mf-h265-hw',
@@ -120,7 +273,8 @@ export interface AgentCapabilities {
   supports_file_transfer: boolean
   max_simultaneous_sessions: number
   /** File-DC v2 (0.3.0+) per-feature capability list. Recognised
-   *  values: 'upload', 'download', 'download-folder', 'browse'.
+   *  values: 'upload', 'download', 'download-folder', 'resume', 'browse',
+   *  'dir-pages' (#4121: a large listing comes in pages; with 'browse').
    *  Empty / unset on older agents — browsers fall back to
    *  `supports_file_transfer` as the upload-only marker. */
   files?: string[]
@@ -157,15 +311,15 @@ export interface AgentCapabilities {
   rpc?: string[]
   /** Remote app selection & launch (FR-56). Known values, matched by
    *  equality: 'list', 'focus', 'launch' — the agent could manage a desktop
-   *  when it announced itself (a Linux virtual desktop or a logged-in
-   *  X11/Xwayland session, or Windows) and the feature is enabled there;
+   *  when it announced itself (a Linux virtual desktop or a logged-in X11/Xwayland
+   *  session, Windows, or a Mac's GUI session) and the feature is enabled there;
    *  'status' (AC10) — this build has a Remote Apps backend and answers
    *  rc:apps.list honestly, with the list or with `unavailable: {code,
    *  reason}`. The viewer shows the Apps entry for 'list' OR 'status' and
    *  lets the live reply say what is true now — the hello is a boot-time
    *  snapshot, so 'status' without 'list' can just mean nobody had logged in
-   *  yet when the daemon started. Empty / unset on older agents and macOS —
-   *  the browser hides the Apps menu. Mirrors `AgentCaps.apps` in
+   *  yet when the daemon started. Empty / unset on older agents, and on macOS
+   *  agents before FR-97 P2c — the browser hides the Apps menu. Mirrors `AgentCaps.apps` in
    *  `crates/remote_control/src/models.rs`. */
   apps?: string[]
   /** Clipboard-DC protocol v2. Known values: 'ack' (write-ack replies
@@ -185,6 +339,13 @@ export interface AgentCapabilities {
    *  Empty / unset on older agents / non-Windows hosts — the browser
    *  hides the layout chip + picker. Mirrors `AgentCaps.layout`. */
   layout?: string[]
+  /** P6 input arbitration, FR-92 and FR-109. Known values, matched by
+   *  equality: 'arbiter', 'exclusive', 'ghost-cursor', 'keep-busy' (this
+   *  agent can run keep busy here and its owner allows it, so the viewer
+   *  offers the Keep busy menu), and 'mouse-rel' (it takes `mouse_rel` and
+   *  `mouse_press`, so the viewer offers relative mouse). Mirrors
+   *  `AgentCaps.input`. */
+  input?: string[]
   /** FR-77 — every cell (codec × chroma format) the host can produce, one
    *  entry per encoder (codec × backend) the start-up probe actually opened.
    *  Absent on agents older than FR-77: `cellsFromCaps()` then derives the
@@ -196,6 +357,14 @@ export interface AgentCapabilities {
   probe_ms?: number
   /** FR-77 P3 — the cells came from the daemon's probe cache (probe_ms is the cached probe's duration). */
   probe_cached?: boolean
+  /** FR-97 P0c — what this host cannot serve, and why: feature →
+   *  `{code, reason}`. Known features, matched by equality: 'audio',
+   *  'clipboard', 'clipboard-image-events', 'sas'. The lists above still
+   *  decide what works; this says why a control does not, and
+   *  `not-applicable` hides it. Absent on older agents, which never means
+   *  "unavailable". Read it through `utils/hostUnavailable`, never directly.
+   *  Mirrors `AgentCaps.unavailable`. */
+  unavailable?: Record<string, { code: string; reason: string }>
 }
 
 /** FR-77 — one encoder and the chroma formats it opened in. Wire strings:
@@ -210,6 +379,28 @@ export interface VideoCell {
   hw: boolean
 }
 
+/** FR-92 P5b — what a device says about its keep busy on each heartbeat. A
+ *  CLAIM by the device, shown, never enforced on. `phase` and `reason` are the
+ *  agent's own wire words; an unknown one from a newer agent is printed as is. */
+export interface KeepBusyBrief {
+  on: boolean
+  phase: string
+  reason?: string
+  /** While on: the pattern drawn. */
+  pattern?: string
+  /** While on: who turned it on. */
+  set_by?: string
+}
+
+/** #3565 — the program that enrolled a device and the version it was built
+ *  as. `name` is one of `roomlerd`, `roomler-setup`, `roomler-desktop`,
+ *  `other` (a name the server did not know) or `unknown` (an enroller from
+ *  before the field); `version` is `""` when the server kept none. */
+export interface EnrollingProgram {
+  name: string
+  version: string
+}
+
 export interface Agent {
   id: string
   tenant_id: string
@@ -222,7 +413,15 @@ export interface Agent {
   tags?: string[]
   machine_id: string
   os: AgentOs
+  /** The version the device's daemon reported in its hello. #3565: `""`
+   *  until the daemon first connects (an enrollment writes none): read it
+   *  through `utils/deviceVersion`, which shows "not reported yet". */
   agent_version: string
+  /** #3565 — the program that enrolled the device, and its version, as the
+   *  latest enrollment named them: how the device was enrolled, never its
+   *  version. `unknown` for an enroller from before the field; absent on a
+   *  row whose latest enrollment came before it. */
+  enrolling_program?: EnrollingProgram | null
   /** FR-27 — the `roomler-desktop` version installed on the host, reported on
    *  the heartbeat. Absent means one of three things and the UI must not
    *  flatten them: a pre-FR-27 agent, no companion installed, or a probe that
@@ -230,6 +429,18 @@ export interface Agent {
    *  mechanisms on every platform, so `agent_version` moving says nothing
    *  about this one. */
   companion_version?: string
+  /** FR-92 P5b — keep busy as the device last reported it on a heartbeat.
+   *  Absent = the device does not say (no keep busy there, an older agent,
+   *  or a supervised Mac's daemon): unknown, never "off". */
+  keep_busy?: KeepBusyBrief
+  /** FR-55 P4 — the device's power posture as its last heartbeat reported
+   *  it: `power_policy`, the power source, whether its keeper holds it awake.
+   *  Absent = the device does not say (an agent before P4): unknown, never
+   *  `never`. */
+  power?: PowerBrief
+  /** FR-55 P4 — on a device that is not online: it announced a sleep, since
+   *  when, and its posture then. Absent = no reason given. */
+  sleep?: SleepView
   /** FR-51 — enrolled as temporary: the server reaps it after silence, and a
    *  clean stop removes it immediately. Removal is FINAL (hard delete) — a
    *  later enrollment is a NEW device. The grid badges it so nobody is
@@ -247,6 +458,10 @@ export interface Agent {
   /** Back-compat: `presence === 'online'`. */
   is_online: boolean
   last_seen_at: string
+  /** FR-103 — when the agent token the device last connected with expires
+   *  (RFC 3339). Absent until the device connects to a server with FR-103,
+   *  and on older API bodies: "not reported", never "does not expire". */
+  token_expires_at?: string | null
   access_policy: AccessPolicy
   /** Subnet-router CIDRs this agent advertises for the mesh subnet-router
    *  (Phase 2). Managed via the Subnet-routes dialog; the `roomler`
@@ -268,6 +483,10 @@ export interface Agent {
    *  feature. Either way consumers must read it as `mode: 'off'`, never as
    *  permissive. */
   exec_policy?: ExecPolicy
+  /** FR-94 — present when an administrator anchored this Windows device, so
+   *  its commands run as SYSTEM through its service. Who and when; the
+   *  credential never leaves the device. */
+  exec_anchor?: { anchored_at: string; anchored_by: string } | null
   /** Roomler SSH gate 3. Same rule as `exec_policy`: absent means OFF.
    *
    *  ⚠️ Absent is also the ONLY correct reading for an unconfigured device:
@@ -277,6 +496,14 @@ export interface Agent {
    *  dialog's own default is `console_user` for exactly that reason — don't
    *  "helpfully" fill this in. */
   ssh_policy?: SshPolicy
+  /** FR-52 gate 2 — approval for control by someone OUTSIDE this org.
+   *
+   *  Absent = never approved, which is also the correct reading for every
+   *  device that predates the feature. Unlike {@link ssh_policy} there is no
+   *  hazard in an absent value here: the server's default is `approved:
+   *  false`, so a spread of `undefined` yields a closed dialog rather than an
+   *  open door. */
+  external_access_policy?: ExternalAccessPolicy
   /** Remote config: what an operator asked this device to run, what the device
    *  said it did, and where that leaves things (`docs/remote-config.md`).
    *
@@ -290,6 +517,12 @@ export interface Agent {
   /** FR-40 — the standing rotation order and where it stands. Absent = a
    *  rotation was never ordered for this device. */
   key_rotation?: KeyRotation
+  /** FR-100 P1a — the public half of the device key this enrollment last said
+   *  hello with (a P-256 point, standard base64), and its fingerprint as a
+   *  person reads it. Both absent until the device sends a key. A hint for a
+   *  browser's first pin, never an authority. */
+  peer_auth_key?: string
+  peer_auth_fingerprint?: string
   /** Multi-region relay PoPs: the agent's nearest relay region id (derived
    *  server-side from its STUN probe reports), e.g. "us-east". Absent/null =
    *  never probed or all probes timed out — the default region serves it. */
@@ -305,9 +538,11 @@ export type ExecMode = 'off' | 'on'
  *
  *  Deliberately separate from {@link AccessPolicy}: that grants screen-view,
  *  and "may watch your screen" must never be the same checkbox as "may run a
- *  root shell". Commands inherit the daemon's identity — SYSTEM on a
- *  perMachine Windows install, root under systemd — so turning `mode` on is
- *  granting root on that device, which the dialog says in those words. */
+ *  root shell". A command runs as root under systemd; on Windows as SYSTEM
+ *  through the device's service once it is anchored (FR-94), and otherwise as
+ *  the console-session worker: the signed-in user on an attended install,
+ *  SYSTEM in SystemContext mode. So turning `mode` on is granting that identity
+ *  on that device, which the dialog says in those words. */
 export interface ExecPolicy {
   mode: ExecMode
   /** May this device ORIGINATE commands against others (`roomler exec` from
@@ -321,6 +556,12 @@ export interface ExecPolicy {
   consent_mode: ConsentMode | null
   /** Empty = any shell the host supports. */
   shells: string[]
+  /** FR-94 P4 — the account a Windows device's SYSTEM service runs a command
+   *  as. FR-97 P5a: on Linux and macOS, root (`system`) or the person at the
+   *  device's screen, for an agent that says `console-user`. Absent when
+   *  saving = keep what the device has (the server never resets it), which is
+   *  why the dialog's closed default leaves it out. */
+  run_as?: 'system' | 'console_user'
 }
 
 /** Roomler SSH — whether a device accepts interactive sessions at all.
@@ -328,9 +569,13 @@ export interface ExecPolicy {
 export type SshMode = 'off' | 'on'
 
 /** Which local account a session runs as. Mirrors the Rust
- *  `SshAccountMode`. `daemon` means SYSTEM on Windows and root under
- *  systemd — the dialog says so in those words rather than leaving an admin
- *  to infer it. */
+ *  `SshAccountMode`. `daemon` means root under systemd. On Windows it means
+ *  the console-session worker — the signed-in user on an attended install,
+ *  SYSTEM in SystemContext mode — and `console_user` is refused on an
+ *  attended install (it needs SYSTEM's `WTSQueryUserToken`), unless the device
+ *  serves SSH through its SYSTEM service (FR-105), as the SSH dialog says. On
+ *  Linux and macOS `console_user` is the person at the device's screen
+ *  (FR-97 P5a), for an agent that says `console-user`. */
 export type SshAccountMode = 'daemon' | 'console_user' | 'named'
 
 /** Roomler SSH gate 3 — the per-device session policy.
@@ -353,6 +598,45 @@ export interface SshPolicy {
   /** Only `auto` (unattended) and `prompt` are honoured. `null` = prompt —
    *  an absent directive means ask, the fail-safe the agent also applies. */
   consent_mode: ConsentMode | null
+}
+
+/** FR-52 gate 2 — a device's approval for control by someone OUTSIDE the org.
+ *
+ *  ⚠️ Approving grants nothing on its own. The device must still opt in
+ *  locally, the outsider must still prove the device-held password, and the
+ *  person at the machine still consents. What this DOES decide is the ceiling
+ *  — and an absent `max_permissions` is the NARROW one (`VIEW | INPUT`), never
+ *  "unrestricted". */
+export interface ExternalAccessPolicy {
+  approved: boolean
+  /** Pipe-separated names (`"VIEW | INPUT"`), matching the rest of the `rc:*`
+   *  surface. `null`/absent = the server's built-in ceiling. */
+  max_permissions?: string | null
+  /** ISO instant, or absent for an approval that stands until cleared. */
+  expires_at?: string | null
+}
+
+/** One approved device as the external-access settings view lists it. */
+export interface ExternalDevice {
+  id: string
+  name: string
+  status: AgentStatusValue
+  /** Display form, `XXXX-XXXX-XXXX`. `null` when no code has been minted —
+   *  an approved device with no code is not reachable, which is the most
+   *  common "why can they not connect?" answer. */
+  connect_code: string | null
+  connect_code_rotated_at: string | null
+  /** Always the RESOLVED ceiling, never an unset placeholder. */
+  max_permissions: string
+  expires_at: string | null
+  /** Whether the device's agent understands cross-org access at all. An
+   *  approved device on an old agent is approved and unreachable. */
+  supported: boolean
+}
+
+export interface ExternalAccessSettings {
+  enabled: boolean
+  devices: ExternalDevice[]
 }
 
 /** What the device did with a pushed desired-config. Mirrors the Rust
@@ -378,8 +662,9 @@ export type RemoteConfigState =
   | 'refused'
   /** The device tried and failed; `report.detail` says why. */
   | 'failed'
-  /** Waiting on the device to answer about THIS revision (includes "it has
-   *  not reconnected yet" — delivery is reconcile-on-connect). */
+  /** Waiting on the device to answer about THIS revision. A connected device
+   *  answers within seconds; an offline one when it next connects, which is
+   *  how every device converges (reconcile-on-connect). */
   | 'pending'
   /** The agent applies pushed config but predates `config-report`, so it will
    *  never say what it did. Distinct from `pending` because waiting is futile
@@ -404,6 +689,11 @@ export interface ConfigReport {
   reported_at: string
 }
 
+/** FR-130 P1b — how a pushed tribool travels: the server stores one of these
+ *  three words (`remote_config::pushed_tribool`), and the device reads them
+ *  as `roomler config set` would. `''` clears the device's key. */
+export type PushedTribool = 'on' | 'off' | ''
+
 /** The keys under management. `undefined` means NOT MANAGED — the device
  *  keeps whatever it has locally — which is a different thing from `false`.
  *
@@ -419,6 +709,24 @@ export interface DesiredConfig {
   ssh_port?: number
   /** FR-77 P3 — the cell denylist (`name:chroma` list or `none`); MANAGE_AGENTS only. */
   encoder_cells_deny?: string
+  /** FR-119 P2b — the frame-rate denylist (`name:fps` list, `*` for every
+   *  encoder, or `none`); MANAGE_AGENTS only. */
+  fps_deny?: string
+  /** FR-130 P1b — the colour-description switch; MANAGE_AGENTS only. `''` is
+   *  a request to CLEAR the device's key (back to its built-in default, on),
+   *  which is not the same as leaving it unmanaged (`undefined`). */
+  color_description?: PushedTribool
+  /** FR-132 P1 — the GPU-input denylist (`name:gpu` list, or `none`), the kill
+   *  switch of FR-118's GPU-input cells; MANAGE_AGENTS only. `''` is a request
+   *  to clear the device's key (deny nothing). `zero_copy` itself is never
+   *  pushable (FR-132 decision 1). */
+  zero_copy_deny?: string
+  /** FR-135 §7.1 — the media paths a session runs on their OLD code (path
+   *  names such as `media_plan`, or `none`), every FR-135 phase's kill switch;
+   *  MANAGE_AGENTS only, live from the device's next session. `''` is a request
+   *  to clear the device's key. `rc_media_canary`, which turns new code on
+   *  early, is never pushable. */
+  rc_media_legacy?: string
   updated_by?: string
   updated_at?: string
 }
@@ -503,9 +811,46 @@ export type ExecDenyReason =
   | 'consent_denied'
   | 'rate_limited'
   | 'agent_disabled'
+  // FR-94 — the org requires SYSTEM and this Windows device cannot take that
+  // path; and a device's SYSTEM service asked for a command not pending for it.
+  | 'system_required'
+  | 'claim_refused'
+  // FR-94 P4 — the policy names the signed-in user, which only the device's
+  // SYSTEM service can run as, and this command cannot take that path.
+  | 'run_as_unavailable'
 
 /** One row of the Fleet-RPC attempt log. Every attempt lands here, allowed
  *  or denied — a refused exec is the interesting one. */
+/** FR-92 P7 — what one history row records. Mirrors the Rust
+ *  `KeepBusyEventKind`; a word a newer server adds must still render. */
+export type KeepBusyEventKind = 'on' | 'off' | 'org_denied' | 'org_allowed' | 'org_default_pattern'
+/** `server` = the server's own decision, authoritative; `device` = a claim
+ *  the device reported on a heartbeat. The `ssh_audit` / `ssh_activity`
+ *  trust split, in one collection. */
+export type KeepBusyEventSource = 'server' | 'device'
+
+export interface KeepBusyHistoryEntry {
+  id: string
+  tenant_id: string
+  /** Absent on an org-level row. */
+  agent_id?: string
+  /** The device's label when the row was written — it outlives the device. */
+  agent_name?: string
+  at: string
+  kind: KeepBusyEventKind | string
+  source: KeepBusyEventSource | string
+  /** Server rows only: the admin who changed it. */
+  actor_user_id?: string
+  /** Server rows: the admin's display name. Device rows: who the device
+   *  SAID turned it on (`set_by`), a claim. */
+  actor_name?: string
+  /** `on`: the pattern drawn. `org_default_pattern`: the new default, absent
+   *  when cleared to the product default. */
+  pattern?: string
+  /** `off`: the device's reason code. */
+  reason?: string
+}
+
 export interface ExecAuditEntry {
   id?: string
   tenant_id: string
@@ -524,6 +869,11 @@ export interface ExecAuditEntry {
   output_sha256?: string
   output_bytes?: number
   truncated?: boolean
+  /** FR-94 — where the server sent the command: `system` (a Windows device's
+   *  SYSTEM service), `console_user` (the same service, as the signed-in
+   *  user) or `worker` (the agent's own process). Absent on a refusal and on
+   *  rows from before FR-94. */
+  ran_as?: string | null
 }
 
 /** Why a roomler-SSH request was refused. Mirrors the Rust `SshDenyReason`. */
@@ -544,6 +894,8 @@ export type SshDenyReason =
   | 'grant_expired_on_arrival'
   | 'grant_refused'
   | 'grant_unconfirmed'
+  // FR-105 — a SYSTEM service's claim of a grant not pending for it.
+  | 'claim_refused'
 
 /** One SSH grant DECISION.
  *
@@ -570,6 +922,12 @@ export interface SshAuditEntry {
   /** The refusal in the words the caller was given, straight from the server
    *  so the UI never has to keep its own copy of the enum's meanings. */
   denied_message?: string | null
+  /** FR-105 — where the server sent the grant: `system` (a Windows device's
+   *  SYSTEM service, as SYSTEM), `console_user` (the same service, as the
+   *  signed-in user) or `worker` (the agent's own process, whose identity
+   *  depends on the install). Absent on a refusal and on rows from before
+   *  FR-105. Read with `account_mode` through `sshAsChip`. */
+  ran_as?: string | null
 }
 
 /** What a device REPORTED doing inside an SSH session (P8).
@@ -617,6 +975,9 @@ export interface EnrollmentToken {
   enrollment_token: string
   expires_in: number
   jti: string
+  /** FR-104 — the token may also anchor the Windows device it enrolls, once.
+   *  Absent from a server older than FR-104, which reads as "it may not". */
+  anchor?: boolean
 }
 
 /** FR-51 — one ephemeral enrollment key, as listed (no secret here). */
@@ -717,30 +1078,101 @@ interface AgentLogsListResponse {
   batches: AgentLogBatch[]
 }
 
+/** FR-106 — how long the release list is kept before it is fetched again. */
+export const RELEASES_TTL_MS = 30 * 60 * 1000
+
 export const useAgentStore = defineStore('agents', () => {
   const agents = ref<Agent[]>([])
   const total = ref(0)
   const loading = ref(false)
   const error = ref<string | null>(null)
+  /** #4248 — which org `agents` describes: the org of the latest list fetch,
+   *  answered or not. A fetch for another org drops the rows first, so one
+   *  org's devices never show (or fill a picker) under another org's page. */
+  const agentsTenantId = ref<string | null>(null)
+  // Only the latest list fetch writes: the answer for an org asked before it
+  // (the page moved on to another org) is dropped.
+  let listSeq = 0
+  // The latest list fetch failed: `ensureAgents` asks again.
+  let listFailed = false
+  // The latest list fetch. One that a newer fetch superseded settles with it,
+  // not with its own dropped answer, as in the rooms store (#4257): a caller
+  // that reads the devices right after its await then reads the newest ones.
+  // The remote viewer takes its device's row so, and the welcome tour counts.
+  let latestFetch: Promise<void> = Promise.resolve()
 
-  async function fetchAgents(tenantId: string) {
-    loading.value = true
-    error.value = null
-    try {
-      // per_page=100 (the server cap): with no param the server defaulted to
-      // 25 and every consumer of this store silently saw a truncated fleet —
-      // the devices grid's menus, the dashboard tile, the pickers. Above 100
-      // agents the rich-store lookups degrade again; the unified /device
-      // endpoint is the paginated path for that scale.
-      const resp = await api.get<AgentListResponse>(`/tenant/${tenantId}/agent?per_page=100`)
-      agents.value = resp.items
-      total.value = resp.total
-    } catch (e) {
-      error.value = (e as Error).message
+  function fetchAgents(tenantId: string): Promise<void> {
+    const mySeq = ++listSeq
+    if (agentsTenantId.value !== null && agentsTenantId.value !== tenantId) {
       agents.value = []
       total.value = 0
-    } finally {
-      loading.value = false
+    }
+    agentsTenantId.value = tenantId
+    listFailed = false
+    loading.value = true
+    error.value = null
+    const run = (async (): Promise<void> => {
+      try {
+        // per_page=100 (the server cap): with no param the server defaulted to
+        // 25 and every consumer of this store silently saw a truncated fleet —
+        // the devices grid's menus, the dashboard tile, the pickers. Above 100
+        // agents the rich-store lookups degrade again; the unified /device
+        // endpoint is the paginated path for that scale.
+        const resp = await api.get<AgentListResponse>(`/tenant/${tenantId}/agent?per_page=100`)
+        if (mySeq !== listSeq) return latestFetch
+        agents.value = resp.items
+        total.value = resp.total
+      } catch (e) {
+        if (mySeq !== listSeq) return latestFetch
+        listFailed = true
+        error.value = (e as Error).message
+        agents.value = []
+        total.value = 0
+      } finally {
+        if (mySeq === listSeq) loading.value = false
+      }
+    })()
+    latestFetch = run
+    return run
+  }
+
+  /** #4248 — the org's devices for a page that only names or picks them,
+   *  fetched only when the store does not hold them already: the shell loads
+   *  them for its nav, and the Devices page with its grid. A store that holds
+   *  another org's devices, or whose last fetch failed, fetches. One that holds
+   *  this org's, or is loading them, answers with that fetch (#4257), as
+   *  `ensureRooms` does: it settles once the devices have landed, so the
+   *  remote viewer then takes the store's own row of its device. It replaces a
+   *  check of an empty list, which never reloaded a list holding another org's
+   *  devices. */
+  function ensureAgents(tenantId: string): Promise<void> {
+    if (agentsTenantId.value === tenantId && !listFailed) return latestFetch
+    return fetchAgents(tenantId)
+  }
+
+  /** FR-106 — the agent releases, newest first, each with its publish time:
+   *  `GET /api/agent/latest-release`, the server's cached copy of GitHub's
+   *  list (~560 KB, ~90 KB gzipped). Fetched at most once per
+   *  {@link RELEASES_TTL_MS}, and kept slim: only what the "not updating" chip
+   *  reads. A failed fetch leaves the list empty, and an empty list shows no
+   *  chip anywhere — the absence of a signal never invents a problem. */
+  const releases = ref<AgentReleaseBrief[]>([])
+  let releasesFetchedAt = 0
+  async function fetchReleases() {
+    if (releases.value.length && Date.now() - releasesFetchedAt < RELEASES_TTL_MS) return
+    try {
+      const list = await api.get<AgentReleaseBrief[]>('/agent/latest-release')
+      releases.value = Array.isArray(list)
+        ? list.map((r) => ({
+            tag_name: r.tag_name,
+            published_at: r.published_at ?? null,
+            draft: !!r.draft,
+            prerelease: !!r.prerelease,
+          }))
+        : []
+      releasesFetchedAt = Date.now()
+    } catch {
+      releases.value = []
     }
   }
 
@@ -748,12 +1180,16 @@ export const useAgentStore = defineStore('agents', () => {
    *  ACTIVE org. `status` is left alone (it's the Mongo lifecycle field);
    *  `presence`/`is_online` are the reachability truth the list renders.
    *  Unknown agent ids are ignored — the next fetch converges. */
-  function applyPresence(updates: Array<{ agent_id: string; presence: 'online' | 'stale' | 'offline' }>) {
+  function applyPresence(
+    updates: Array<{ agent_id: string; presence: 'online' | 'stale' | 'offline'; sleep?: SleepView }>,
+  ) {
     for (const u of updates) {
       const a = agents.value.find((x) => x.id === u.agent_id)
       if (!a) continue
       a.presence = u.presence
       a.is_online = u.presence === 'online'
+      // FR-55 P4 — the reason rides the offline row it came with.
+      a.sleep = u.presence === 'offline' ? u.sleep : undefined
     }
   }
 
@@ -779,8 +1215,16 @@ export const useAgentStore = defineStore('agents', () => {
     return agents.value[idx]!
   }
 
-  async function issueEnrollmentToken(tenantId: string): Promise<EnrollmentToken> {
-    return api.post<EnrollmentToken>(`/tenant/${tenantId}/agent/enroll-token`)
+  async function issueEnrollmentToken(
+    tenantId: string,
+    opts: { anchor?: boolean } = {},
+  ): Promise<EnrollmentToken> {
+    const url = `/tenant/${tenantId}/agent/enroll-token`
+    // FR-104 — a body only when asked: the plain token stays the body-less
+    // request every server version answers.
+    return opts.anchor
+      ? api.post<EnrollmentToken>(url, { anchor: true })
+      : api.post<EnrollmentToken>(url)
   }
 
   async function rename(tenantId: string, agentId: string, name: string) {
@@ -855,24 +1299,83 @@ export const useAgentStore = defineStore('agents', () => {
   /** Tenant members — for the owner-reassign picker + resolving an agent's
    *  `owner_user_id` to a display name. Fetched on demand by AgentsSection. */
   const tenantMembers = ref<TenantMember[]>([])
+  /** #4257 — which org `tenantMembers` describes: the org of the latest
+   *  fetch, answered or not. A fetch for another org drops the rows first, so
+   *  one org's people never fill a picker (or name a row) under another org. */
+  const tenantMembersTenantId = ref<string | null>(null)
+  // Only the latest fetch writes: the answer for an org asked before it is
+  // dropped, a failure too.
+  let membersSeq = 0
+  // The latest fetch failed: `ensureTenantMembers` asks again.
+  let membersFailed = false
   async function fetchTenantMembers(tenantId: string) {
+    const mySeq = ++membersSeq
+    if (tenantMembersTenantId.value !== null && tenantMembersTenantId.value !== tenantId) {
+      tenantMembers.value = []
+    }
+    tenantMembersTenantId.value = tenantId
+    membersFailed = false
     try {
       const resp = await api.get<{ items: TenantMember[] }>(`/tenant/${tenantId}/member`)
+      if (mySeq !== membersSeq) return
       tenantMembers.value = resp.items
     } catch {
+      if (mySeq !== membersSeq) return
+      membersFailed = true
       tenantMembers.value = []
     }
   }
 
-  /** S1a — push an immediate self-update to one agent (`rc:agent.update`).
-   *  Returns whether the message reached a live agent WS; offline agents
-   *  pick the release up on their own periodic check. MANAGE_AGENTS. */
-  async function triggerUpdate(tenantId: string, agentId: string): Promise<boolean> {
-    const resp = await api.post<{ agent_id: string; delivered: boolean }>(
+  /** #4257 — the org's members for a dialog or a log that only names or picks
+   *  them, fetched only when the store does not hold them: AgentsSection loads
+   *  them with the Devices page. A store that holds another org's members, or
+   *  whose last fetch failed, fetches; one that holds this org's (or is
+   *  loading them) does not. It replaces a check of an empty list, which
+   *  never reloaded a list holding another org's people. */
+  function ensureTenantMembers(tenantId: string): Promise<void> {
+    if (tenantMembersTenantId.value === tenantId && !membersFailed) return Promise.resolve()
+    return fetchTenantMembers(tenantId)
+  }
+
+  /** FR-156 P2a — the pushes this page sent, by device id, each kept until a
+   *  word on the device's caps names it (`pushChip`). A newer push to a
+   *  device replaces the one before. Not kept across a reload: a push sent
+   *  from elsewhere shows once the device's word names it. */
+  const sentPushes = ref<Record<string, SentPush>>({})
+
+  function notePushes(results: PushResult[]): void {
+    const now = Date.now()
+    const next = { ...sentPushes.value }
+    for (const r of results) {
+      const kept = sentPush(r, now)
+      if (kept) next[r.agent_id] = kept
+    }
+    sentPushes.value = next
+  }
+
+  /** The deadline a push's body names: none (the server's 900 s) when the
+   *  caller names none. */
+  function pushBody(deadlineSecs?: number): { deadline_secs?: number } {
+    return deadlineSecs === undefined ? {} : { deadline_secs: deadlineSecs }
+  }
+
+  /** S1a / FR-156 P2a — push a self-update to one agent (`rc:agent.update`),
+   *  with the deadline the device may wait for its live work (`deadline_secs`;
+   *  `0` is at once, none is the server's 15 min). Returns the target's whole
+   *  result: `delivered` (a live agent WS took it; an offline agent picks the
+   *  release up on its own periodic check), `waits`, `push_id`,
+   *  `deadline_secs`, or a refusal. MANAGE_AGENTS. */
+  async function triggerUpdate(
+    tenantId: string,
+    agentId: string,
+    deadlineSecs?: number,
+  ): Promise<PushResult> {
+    const resp = await api.post<PushResult>(
       `/tenant/${tenantId}/agent/${agentId}/update`,
-      {},
+      pushBody(deadlineSecs),
     )
-    return resp.delivered
+    notePushes([resp])
+    return resp
   }
 
   /** FR-40 — order a device to retire its overlay (WireGuard) key
@@ -891,15 +1394,19 @@ export const useAgentStore = defineStore('agents', () => {
     )
   }
 
-  /** S1a — push an immediate self-update to every agent in the tenant
-   *  (or a selected subset via `agent_ids`). MANAGE_AGENTS. */
-  async function triggerUpdateAll(
-    tenantId: string,
-  ): Promise<{ requested: number; delivered: number }> {
-    return api.post<{ requested: number; delivered: number }>(
+  /** S1a / FR-156 P2a — push a self-update to every agent in the tenant
+   *  (or a selected subset via `agent_ids`), with one deadline for all, as
+   *  `triggerUpdate`. MANAGE_AGENTS. A row the server did not push carries
+   *  `refused` (a sentence) and `refused_code`: `pin_downgrade` (FR-2),
+   *  `version_unreported` (#3565: a pin to a row with no reported version,
+   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7). */
+  async function triggerUpdateAll(tenantId: string, deadlineSecs?: number): Promise<BulkUpdateResponse> {
+    const resp = await api.post<BulkUpdateResponse>(
       `/tenant/${tenantId}/agent/update`,
-      {},
+      pushBody(deadlineSecs),
     )
+    notePushes(resp.results ?? [])
+    return resp
   }
 
   /** Multi-org — the organizations this device could be added to: every org
@@ -956,36 +1463,50 @@ export const useAgentStore = defineStore('agents', () => {
     total.value = Math.max(0, total.value - 1)
   }
 
-  /** Fetch the most-recent 50 crash reports for an agent. No store
-   *  caching — callers (AgentCrashesDialog) hold the result locally
-   *  and refresh on demand via the modal's Refresh button. The
-   *  endpoint is tenant-scoped on both sides; a foreign agentId
-   *  returns an empty array, not an error. */
+  /** Fetch the most-recent 50 crash reports for an agent, or `null` when the
+   *  caller may not read them (`MANAGE_AGENTS` on the server): a mask that
+   *  lacks the bit sends no request, and the server's 403 is the same answer.
+   *  No store caching — callers (AgentCrashesDialog) hold the result locally
+   *  and refresh on demand via the modal's Refresh button. The device
+   *  resolves within the tenant: a foreign or unknown agentId is a 404, which
+   *  throws, and a removed device still reads (an audit view). */
   async function fetchCrashes(
     tenantId: string,
     agentId: string,
-  ): Promise<AgentCrash[]> {
-    const resp = await api.get<AgentCrashListResponse>(
-      `/tenant/${tenantId}/agent/${agentId}/crash`,
-    )
-    return resp.items
+  ): Promise<AgentCrash[] | null> {
+    if (!(await mayReadDeviceDiagnostics(tenantId))) return null
+    try {
+      const resp = await api.get<AgentCrashListResponse>(
+        `/tenant/${tenantId}/agent/${agentId}/crash`,
+      )
+      return resp.items
+    } catch (e) {
+      if (isRefusal(e)) return null
+      throw e
+    }
   }
 
   /** Fetch the most-recent uploaded log batches for an agent (rc.58/
-   *  rc.59 centralized log backbone). `limit` is the number of
-   *  BATCHES, not lines (the server clamps to 1..=500; default 50).
-   *  No store caching — the AgentLogsDialog holds the result and
-   *  refreshes on demand. Tenant-scoped on both sides; a foreign
-   *  agentId yields an empty list, not an error. */
+   *  rc.59 centralized log backbone), or `null` when the caller may not
+   *  read them — the same gate and answer as `fetchCrashes`. `limit` is the
+   *  number of BATCHES, not lines (the server clamps to 1..=500; default
+   *  50). No store caching — the AgentLogsDialog holds the result and
+   *  refreshes on demand. */
   async function fetchLogs(
     tenantId: string,
     agentId: string,
     limit = 50,
-  ): Promise<AgentLogBatch[]> {
-    const resp = await api.get<AgentLogsListResponse>(
-      `/tenant/${tenantId}/agent/${agentId}/logs?limit=${limit}`,
-    )
-    return resp.batches
+  ): Promise<AgentLogBatch[] | null> {
+    if (!(await mayReadDeviceDiagnostics(tenantId))) return null
+    try {
+      const resp = await api.get<AgentLogsListResponse>(
+        `/tenant/${tenantId}/agent/${agentId}/logs?limit=${limit}`,
+      )
+      return resp.batches
+    } catch (e) {
+      if (isRefusal(e)) return null
+      throw e
+    }
   }
 
   // ── Fleet RPC ────────────────────────────────────────────────────
@@ -995,31 +1516,76 @@ export const useAgentStore = defineStore('agents', () => {
    *  policy says — the console shows that as the reason rather than letting
    *  an admin hunt through per-device settings. */
   const orgExecEnabled = ref<boolean | null>(null)
+  /** FR-94 — whether the org refuses a Windows command a device would run as
+   *  the signed-in user rather than as SYSTEM. `null` until fetched, and on a
+   *  server from before FR-94, which never names it. */
+  const orgExecRequireSystem = ref<boolean | null>(null)
 
-  async function fetchOrgExecEnabled(tenantId: string) {
-    if (!(await mayReadOrgSettings(tenantId))) {
-      orgExecEnabled.value = null
-      return
-    }
-    try {
-      const resp = await api.get<{ remote_exec_enabled: boolean }>(
-        `/tenant/${tenantId}/exec-settings`,
-      )
-      orgExecEnabled.value = resp.remote_exec_enabled
-    } catch {
-      // A 403 here means "not an admin", not "disabled" — leave it unknown
-      // rather than claiming the org is off.
-      orgExecEnabled.value = null
-    }
+  type OrgExecSettings = { remote_exec_enabled: boolean; exec_require_system?: boolean }
+
+  function applyOrgExecSettings(resp: OrgExecSettings) {
+    orgExecEnabled.value = resp.remote_exec_enabled
+    orgExecRequireSystem.value =
+      typeof resp.exec_require_system === 'boolean' ? resp.exec_require_system : null
   }
 
-  /** Flip gate 1. MANAGE_TENANT server-side. */
+  const execSettings = orgSettingTracker(() => {
+    orgExecEnabled.value = null
+    orgExecRequireSystem.value = null
+  })
+
+  function fetchOrgExecEnabled(tenantId: string): Promise<void> {
+    return execSettings.run(tenantId, async (latest) => {
+      if (!(await mayReadOrgSettings(tenantId))) {
+        if (!latest()) return false
+        orgExecEnabled.value = null
+        orgExecRequireSystem.value = null
+        return false
+      }
+      try {
+        const resp = await api.get<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`)
+        if (latest()) applyOrgExecSettings(resp)
+        return true
+      } catch {
+        if (!latest()) return false
+        // A 403 here means "not an admin", not "disabled" — leave it unknown
+        // rather than claiming the org is off.
+        orgExecEnabled.value = null
+        orgExecRequireSystem.value = null
+        return false
+      }
+    })
+  }
+
+  /** #4332 — the org's exec switch for a dialog that shows it: fetched
+   *  unless the store holds this org's or is fetching it, and again after a
+   *  fetch that ended unknown. It replaces a check of `null`, which never
+   *  fetched while the switch held another org's value. */
+  function ensureOrgExecEnabled(tenantId: string): Promise<void> {
+    return execSettings.ensure(tenantId, () => fetchOrgExecEnabled(tenantId))
+  }
+
+  /** Flip gate 1. MANAGE_TENANT server-side. Names only the kill-switch: the
+   *  server leaves `exec_require_system` as it is when a PUT omits it. */
   async function setOrgExecEnabled(tenantId: string, enabled: boolean) {
-    const resp = await api.put<{ remote_exec_enabled: boolean }>(
-      `/tenant/${tenantId}/exec-settings`,
-      { remote_exec_enabled: enabled },
-    )
-    orgExecEnabled.value = resp.remote_exec_enabled
+    const resp = await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
+      remote_exec_enabled: enabled,
+    })
+    if (execSettings.holds(tenantId)) applyOrgExecSettings(resp)
+  }
+
+  /** FR-94 — flip `exec_require_system`. The PUT must carry the kill-switch
+   *  too (the server reads it as required), so this sends the value it holds
+   *  and refuses to guess one it does not, another org's included (#4257). */
+  async function setOrgExecRequireSystem(tenantId: string, required: boolean) {
+    if (orgExecEnabled.value === null || !execSettings.holds(tenantId)) {
+      throw new Error('The organization settings are not loaded yet')
+    }
+    const resp = await api.put<OrgExecSettings>(`/tenant/${tenantId}/exec-settings`, {
+      remote_exec_enabled: orgExecEnabled.value,
+      exec_require_system: required,
+    })
+    if (execSettings.holds(tenantId)) applyOrgExecSettings(resp)
   }
 
   /** Replace a device's exec policy (gate 3). MANAGE_AGENTS server-side. */
@@ -1027,6 +1593,15 @@ export const useAgentStore = defineStore('agents', () => {
     await api.put(`/tenant/${tenantId}/agent/${agentId}/exec-policy`, policy)
     const idx = agents.value.findIndex((a) => a.id === agentId)
     if (idx !== -1) agents.value[idx]!.exec_policy = policy
+  }
+
+  /** FR-94 — revoke a Windows device's SYSTEM service without removing the
+   *  device: its commands go to the worker again, or are refused where the
+   *  org requires SYSTEM. MANAGE_AGENTS server-side. */
+  async function unanchorDevice(tenantId: string, agentId: string) {
+    await api.delete(`/tenant/${tenantId}/agent/${agentId}/exec-anchor`)
+    const idx = agents.value.findIndex((a) => a.id === agentId)
+    if (idx !== -1) agents.value[idx]!.exec_anchor = null
   }
 
   // ── Roomler SSH ──────────────────────────────────────────────────
@@ -1041,19 +1616,31 @@ export const useAgentStore = defineStore('agents', () => {
    *  the org is off would send an admin hunting through device settings. */
   const orgSshEnabled = ref<boolean | null>(null)
 
-  async function fetchOrgSshEnabled(tenantId: string) {
-    if (!(await mayReadOrgSettings(tenantId))) {
-      orgSshEnabled.value = null
-      return
-    }
-    try {
-      const resp = await api.get<{ remote_ssh_enabled: boolean }>(
-        `/tenant/${tenantId}/ssh-settings`,
-      )
-      orgSshEnabled.value = resp.remote_ssh_enabled
-    } catch {
-      orgSshEnabled.value = null
-    }
+  const sshSettings = orgSettingTracker(() => (orgSshEnabled.value = null))
+
+  function fetchOrgSshEnabled(tenantId: string): Promise<void> {
+    return sshSettings.run(tenantId, async (latest) => {
+      if (!(await mayReadOrgSettings(tenantId))) {
+        if (latest()) orgSshEnabled.value = null
+        return false
+      }
+      try {
+        const resp = await api.get<{ remote_ssh_enabled: boolean }>(
+          `/tenant/${tenantId}/ssh-settings`,
+        )
+        if (latest()) orgSshEnabled.value = resp.remote_ssh_enabled
+        return true
+      } catch {
+        if (latest()) orgSshEnabled.value = null
+        return false
+      }
+    })
+  }
+
+  /** #4332 — the org's SSH switch for a dialog that shows it, as
+   *  `ensureOrgExecEnabled` asks for the exec switch. */
+  function ensureOrgSshEnabled(tenantId: string): Promise<void> {
+    return sshSettings.ensure(tenantId, () => fetchOrgSshEnabled(tenantId))
   }
 
   /** Flip gate 1. MANAGE_TENANT server-side. */
@@ -1062,7 +1649,304 @@ export const useAgentStore = defineStore('agents', () => {
       `/tenant/${tenantId}/ssh-settings`,
       { remote_ssh_enabled: enabled },
     )
-    orgSshEnabled.value = resp.remote_ssh_enabled
+    if (sshSettings.holds(tenantId)) orgSshEnabled.value = resp.remote_ssh_enabled
+  }
+
+  // ── FR-92 — keep busy, the org deny ─────────────────────────────
+  //
+  // Keep busy is ON by default; an org owner can deny it org-wide (some
+  // orgs ban mouse jigglers because they defeat a screen-lock policy). The
+  // device enforces it and a deny also stops one already running.
+
+  /** Whether the org DENIES keep busy. `null` until fetched / on a 403 —
+   *  same "not an admin ≠ a value" rule as the exec and SSH switches. */
+  const orgKeepBusyDenied = ref<boolean | null>(null)
+  /** FR-92 P8 — the org's default pattern as STORED: `null` = the product
+   *  default (circle). Known whenever `orgKeepBusyDenied` is (one fetch
+   *  carries both), so "unknown" is read off that flag, not off this one. */
+  const orgKeepBusyDefaultPattern = ref<string | null>(null)
+
+  /** FR-92 P8 — the body the settings route speaks. Absent = leave alone;
+   *  `keep_busy_default_pattern: null` = clear to the product default. */
+  interface OrgKeepBusySettingsPatch {
+    keep_busy_denied?: boolean
+    keep_busy_default_pattern?: string | null
+  }
+  interface OrgKeepBusySettingsResponse {
+    keep_busy_denied: boolean
+    keep_busy_default_pattern: string | null
+  }
+
+  /** The ADMIN card's read: gated like the other org switches, so a
+   *  non-owner's card shows "unknown" and sends nothing. (Any member may
+   *  read the route since P8 — `fetchKeepBusyDefaultPattern` is the
+   *  ungated read a viewer uses.) */
+  const keepBusySettings = orgSettingTracker(() => {
+    orgKeepBusyDenied.value = null
+    orgKeepBusyDefaultPattern.value = null
+  })
+
+  async function fetchOrgKeepBusyDenied(tenantId: string) {
+    const latest = keepBusySettings.begin(tenantId)
+    if (!(await mayReadOrgSettings(tenantId))) {
+      if (latest()) orgKeepBusyDenied.value = null
+      return
+    }
+    try {
+      const resp = await api.get<OrgKeepBusySettingsResponse>(
+        `/tenant/${tenantId}/keep-busy-settings`,
+      )
+      if (!latest()) return
+      orgKeepBusyDenied.value = resp.keep_busy_denied
+      orgKeepBusyDefaultPattern.value = resp.keep_busy_default_pattern ?? null
+    } catch {
+      if (latest()) orgKeepBusyDenied.value = null
+    }
+  }
+
+  /** Change one or both settings. MANAGE_TENANT server-side; a deny in the
+   *  body is pushed to online devices at once and to the rest at their next
+   *  connect, and every actual change lands in the history. */
+  async function setOrgKeepBusySettings(tenantId: string, patch: OrgKeepBusySettingsPatch) {
+    const resp = await api.put<OrgKeepBusySettingsResponse>(
+      `/tenant/${tenantId}/keep-busy-settings`,
+      patch,
+    )
+    if (!keepBusySettings.holds(tenantId)) return
+    orgKeepBusyDenied.value = resp.keep_busy_denied
+    orgKeepBusyDefaultPattern.value = resp.keep_busy_default_pattern ?? null
+  }
+
+  /** Set the deny alone — the pre-P8 body, unchanged. */
+  async function setOrgKeepBusyDenied(tenantId: string, denied: boolean) {
+    await setOrgKeepBusySettings(tenantId, { keep_busy_denied: denied })
+  }
+
+  /** FR-92 P8 — set the org's default pattern; `null` clears it. */
+  async function setOrgKeepBusyDefaultPattern(tenantId: string, pattern: string | null) {
+    await setOrgKeepBusySettings(tenantId, { keep_busy_default_pattern: pattern })
+  }
+
+  /** FR-92 P8 — the org's default pattern for a VIEWER's menu. Deliberately
+   *  ungated (the route is readable by any member) and it never throws:
+   *  unset, a word this viewer cannot draw, a 403 or a network failure all
+   *  mean `circle`, the product default. A person's own remembered choice
+   *  for a device wins over it in the menu. */
+  async function fetchKeepBusyDefaultPattern(tenantId: string): Promise<KeepBusyPattern> {
+    try {
+      const resp = await api.get<OrgKeepBusySettingsResponse>(
+        `/tenant/${tenantId}/keep-busy-settings`,
+      )
+      return isKeepBusyPattern(resp.keep_busy_default_pattern)
+        ? resp.keep_busy_default_pattern
+        : 'circle'
+    } catch {
+      return 'circle'
+    }
+  }
+
+  /** FR-92 P7 — one row of the permanent keep-busy history. `source` tells
+   *  the server's own decision (`server`: an admin changed a setting) from a
+   *  device's CLAIM (`device`: derived from its heartbeats, so an on and an
+   *  off inside one ~30 s beat are not seen). */
+  async function fetchKeepBusyHistory(
+    tenantId: string,
+    opts: { agentId?: string; before?: string; limit?: number } = {},
+  ): Promise<KeepBusyHistoryEntry[]> {
+    const q = new URLSearchParams()
+    if (opts.agentId) q.set('agent_id', opts.agentId)
+    if (opts.before) q.set('before', opts.before)
+    q.set('limit', String(opts.limit ?? 50))
+    return api.get<KeepBusyHistoryEntry[]>(
+      `/tenant/${tenantId}/keep-busy-history?${q.toString()}`,
+    )
+  }
+
+  // ── FR-101 P2 — the org's session policy (clipboard, files, audio) ──
+  //
+  // Each `on` | `ask` | `off`. The hub strips what the policy refuses and
+  // names why, and the device enforces it again; this is the admin card's
+  // read and write.
+
+  /** `null` until fetched, and for a member who may not manage org
+   *  settings — the "not an admin ≠ a value" rule of the switches above. */
+  const orgRcSessionPolicy = ref<RcSessionPolicy | null>(null)
+
+  const rcSessionPolicy = orgSettingTracker(() => (orgRcSessionPolicy.value = null))
+
+  async function fetchOrgRcSessionPolicy(tenantId: string) {
+    const latest = rcSessionPolicy.begin(tenantId)
+    if (!(await mayReadOrgSettings(tenantId))) {
+      if (latest()) orgRcSessionPolicy.value = null
+      return
+    }
+    try {
+      const resp = await api.get<RcSessionPolicy>(`/tenant/${tenantId}/rc-session-policy`)
+      if (latest()) orgRcSessionPolicy.value = resp
+    } catch {
+      if (latest()) orgRcSessionPolicy.value = null
+    }
+  }
+
+  // ── FR-111 P4 — the org's on-screen control presets ───────────────
+  //
+  // Read by ANY member (`GET …/touch-preset`): every viewer in the org offers
+  // them beside the built-ins. The rows go to the overlay as the server sends
+  // them, and `orgPresets` (touchControls.ts) turns them into presets.
+
+  /** The org's presets, as the server sent them. */
+  const orgTouchPresets = ref<unknown[]>([])
+
+  /** An older server without the route, or any error, is none: the built-ins
+   *  are still offered. */
+  async function fetchOrgTouchPresets(tenantId: string) {
+    try {
+      const r = await api.get<{ items?: unknown[] }>(`/tenant/${tenantId}/touch-preset`)
+      orgTouchPresets.value = Array.isArray(r?.items) ? r.items : []
+    } catch {
+      orgTouchPresets.value = []
+    }
+  }
+
+  /** The refusal code a write answered (`name_taken`, `key_invalid`, …), or a
+   *  generic one: the editor says what it means. */
+  function touchPresetRefusal(e: unknown): string {
+    const data = (e as { data?: { error?: unknown } } | null)?.data
+    return typeof data?.error === 'string' ? data.error : 'unavailable'
+  }
+
+  /** FR-111 P4b-2 — publish a layout to the org (MANAGE_TENANT server-side):
+   *  `serverId` null creates one, else it replaces that one. Resolves to
+   *  `null`, or the refusal code; the list is fetched again either way. */
+  async function saveOrgTouchPreset(
+    tenantId: string,
+    body: { name: string; controls: unknown[] },
+    serverId: string | null,
+  ): Promise<string | null> {
+    try {
+      if (serverId) await api.put(`/tenant/${tenantId}/touch-preset/${serverId}`, body)
+      else await api.post(`/tenant/${tenantId}/touch-preset`, body)
+      return null
+    } catch (e) {
+      return touchPresetRefusal(e)
+    } finally {
+      await fetchOrgTouchPresets(tenantId)
+    }
+  }
+
+  /** FR-111 P4b-2 — remove an org layout (MANAGE_TENANT server-side). */
+  async function deleteOrgTouchPreset(tenantId: string, serverId: string): Promise<string | null> {
+    try {
+      await api.delete(`/tenant/${tenantId}/touch-preset/${serverId}`)
+      return null
+    } catch (e) {
+      return touchPresetRefusal(e)
+    } finally {
+      await fetchOrgTouchPresets(tenantId)
+    }
+  }
+
+  /** Set one or more features (MANAGE_TENANT server-side). The route leaves
+   *  a feature the body does not name alone, and answers with all three. */
+  async function setOrgRcSessionPolicy(tenantId: string, patch: Partial<RcSessionPolicy>) {
+    const resp = await api.put<RcSessionPolicy>(`/tenant/${tenantId}/rc-session-policy`, patch)
+    if (rcSessionPolicy.holds(tenantId)) orgRcSessionPolicy.value = resp
+  }
+
+  // ── FR-52 — cross-org remote access ──────────────────────────────
+  //
+  // A THIRD org switch, separate from exec's and SSH's, because those two
+  // govern what a MEMBER may do and this one governs whether a stranger may
+  // do anything at all. Nothing about letting employees run commands implies
+  // letting outsiders onto a screen.
+
+  /** Whether the ORG can be reached from outside at all (gate 1). `null`
+   *  until fetched, and left `null` on a 403 — the same "not an admin is not
+   *  disabled" rule as the exec and SSH switches. */
+  const orgExternalAccessEnabled = ref<boolean | null>(null)
+  /** Devices approved under gate 2, with their connect codes. Only ever
+   *  populated for a `MANAGE_AGENTS` holder — the ordinary device list
+   *  deliberately omits connect codes. */
+  const externalDevices = ref<ExternalDevice[]>([])
+
+  const externalAccess = orgSettingTracker(() => {
+    orgExternalAccessEnabled.value = null
+    externalDevices.value = []
+  })
+
+  function fetchExternalAccess(tenantId: string): Promise<void> {
+    return externalAccess.run(tenantId, async (latest) => {
+      try {
+        const resp = await api.get<ExternalAccessSettings>(`/tenant/${tenantId}/external-access`)
+        if (!latest()) return true
+        orgExternalAccessEnabled.value = resp.enabled
+        externalDevices.value = resp.devices
+        return true
+      } catch {
+        if (!latest()) return false
+        orgExternalAccessEnabled.value = null
+        externalDevices.value = []
+        return false
+      }
+    })
+  }
+
+  /** #4332 — the org's external-access switch, and its approved devices, for
+   *  a dialog that shows the switch, as `ensureOrgExecEnabled` asks for the
+   *  exec switch. */
+  function ensureExternalAccess(tenantId: string): Promise<void> {
+    return externalAccess.ensure(tenantId, () => fetchExternalAccess(tenantId))
+  }
+
+  /** Flip gate 1. MANAGE_TENANT server-side. */
+  async function setOrgExternalAccessEnabled(tenantId: string, enabled: boolean) {
+    const resp = await api.put<{ enabled: boolean }>(`/tenant/${tenantId}/external-access`, {
+      enabled,
+    })
+    if (externalAccess.holds(tenantId)) orgExternalAccessEnabled.value = resp.enabled
+  }
+
+  /** Replace a device's external-access approval (gate 2).
+   *
+   *  MANAGE_AGENTS + REMOTE_CONTROL to grant, MANAGE_AGENTS alone to clear.
+   *  A rejected save must leave the caller's dialog OPEN — the server refuses
+   *  an approval on a device whose agent is too old to say "this controller is
+   *  from outside your organization", and silently closing would look like it
+   *  worked. */
+  async function updateExternalAccessPolicy(
+    tenantId: string,
+    agentId: string,
+    policy: ExternalAccessPolicy,
+  ) {
+    await api.put(`/tenant/${tenantId}/agent/${agentId}/external-access-policy`, policy)
+    const idx = agents.value.findIndex((a) => a.id === agentId)
+    if (idx !== -1) agents.value[idx]!.external_access_policy = policy
+  }
+
+  /** Read one device's connect code, approved or not: `null` when it has none.
+   *  This one throws, unlike `fetchExternalAccess`. "Could not read it" and
+   *  "there is none" must stay different answers, because the second is what
+   *  offers Create, and Create replaces a code. */
+  async function fetchConnectCode(tenantId: string, agentId: string): Promise<string | null> {
+    const resp = await api.get<{ connect_code: string | null }>(
+      `/tenant/${tenantId}/agent/${agentId}/connect-code`,
+    )
+    return resp.connect_code
+  }
+
+  /** Mint or rotate a device's connect code. One call for both, because
+   *  rotation IS the revocation story for a leaked code. */
+  async function rotateConnectCode(tenantId: string, agentId: string): Promise<string> {
+    const resp = await api.post<{ connect_code: string; rotated_at: string }>(
+      `/tenant/${tenantId}/agent/${agentId}/connect-code`,
+      {},
+    )
+    const dev = externalDevices.value.find((d) => d.id === agentId)
+    if (dev) {
+      dev.connect_code = resp.connect_code
+      dev.connect_code_rotated_at = resp.rotated_at
+    }
+    return resp.connect_code
   }
 
   // ── FR-51 — ephemeral enrollment keys ────────────────────────────
@@ -1076,18 +1960,21 @@ export const useAgentStore = defineStore('agents', () => {
    *  and SSH switches. */
   const orgEphemeralKeysEnabled = ref<boolean | null>(null)
 
+  const ephemeralKeys = orgSettingTracker(() => (orgEphemeralKeysEnabled.value = null))
+
   async function fetchOrgEphemeralKeysEnabled(tenantId: string) {
+    const latest = ephemeralKeys.begin(tenantId)
     if (!(await mayReadOrgSettings(tenantId))) {
-      orgEphemeralKeysEnabled.value = null
+      if (latest()) orgEphemeralKeysEnabled.value = null
       return
     }
     try {
       const resp = await api.get<{ ephemeral_keys_enabled: boolean }>(
         `/tenant/${tenantId}/ephemeral-key-settings`,
       )
-      orgEphemeralKeysEnabled.value = resp.ephemeral_keys_enabled
+      if (latest()) orgEphemeralKeysEnabled.value = resp.ephemeral_keys_enabled
     } catch {
-      orgEphemeralKeysEnabled.value = null
+      if (latest()) orgEphemeralKeysEnabled.value = null
     }
   }
 
@@ -1098,7 +1985,65 @@ export const useAgentStore = defineStore('agents', () => {
       `/tenant/${tenantId}/ephemeral-key-settings`,
       { ephemeral_keys_enabled: enabled },
     )
-    orgEphemeralKeysEnabled.value = resp.ephemeral_keys_enabled
+    if (ephemeralKeys.holds(tenantId)) orgEphemeralKeysEnabled.value = resp.ephemeral_keys_enabled
+  }
+
+  // ── FR-101 P4b — the org's session limits ──────────────────────────
+  //
+  // The maximum length of a remote-desktop session, in seconds; the hub ends
+  // a session that reaches it. P4b-2: and how long one may sit idle (no input
+  // and no change on the screen), which the device ends. `null` = no limit.
+
+  /** `undefined` until fetched, and for a member who may not manage org
+   *  settings; `null` = no limit. */
+  const orgRcMaxSessionSecs = ref<number | null | undefined>(undefined)
+  /** P4b-2 — the idle limit, in seconds; the same states. */
+  const orgRcIdleSecs = ref<number | null | undefined>(undefined)
+
+  type RcSessionLimitsResp = { max_secs: number | null; idle_secs?: number | null }
+  function applyRcSessionLimits(resp: RcSessionLimitsResp) {
+    orgRcMaxSessionSecs.value = resp.max_secs ?? null
+    // A server from before P4b-2 does not send the field: no idle limit.
+    orgRcIdleSecs.value = resp.idle_secs ?? null
+  }
+
+  function clearRcSessionLimits() {
+    orgRcMaxSessionSecs.value = undefined
+    orgRcIdleSecs.value = undefined
+  }
+  const rcSessionLimits = orgSettingTracker(clearRcSessionLimits)
+
+  async function fetchOrgRcSessionLimits(tenantId: string) {
+    const latest = rcSessionLimits.begin(tenantId)
+    if (!(await mayReadOrgSettings(tenantId))) {
+      if (latest()) clearRcSessionLimits()
+      return
+    }
+    try {
+      const resp = await api.get<RcSessionLimitsResp>(`/tenant/${tenantId}/rc-session-limits`)
+      if (latest()) applyRcSessionLimits(resp)
+    } catch {
+      if (latest()) clearRcSessionLimits()
+    }
+  }
+
+  /** Set the maximum length (`null` clears it). MANAGE_TENANT server-side;
+   *  applies to sessions that go live after the change. */
+  async function setOrgRcMaxSessionSecs(tenantId: string, maxSecs: number | null) {
+    const resp = await api.put<RcSessionLimitsResp>(`/tenant/${tenantId}/rc-session-limits`, {
+      max_secs: maxSecs,
+    })
+    if (rcSessionLimits.holds(tenantId)) applyRcSessionLimits(resp)
+  }
+
+  /** P4b-2 — set the idle limit (`null` clears it). The body names only this
+   *  limit, so the maximum length is left as it is. Kept by devices that
+   *  advertise `idle-timeout`; applies to sessions requested after it. */
+  async function setOrgRcIdleSecs(tenantId: string, idleSecs: number | null) {
+    const resp = await api.put<RcSessionLimitsResp>(`/tenant/${tenantId}/rc-session-limits`, {
+      idle_secs: idleSecs,
+    })
+    if (rcSessionLimits.holds(tenantId)) applyRcSessionLimits(resp)
   }
 
   /** List the org's keys (secrets are never in the list — mint-once only). */
@@ -1138,9 +2083,10 @@ export const useAgentStore = defineStore('agents', () => {
 
   /** Record the device config an operator wants (`docs/remote-config.md`).
    *
-   *  This writes an INTENT, never a fact. The device reconciles it when it
-   *  next connects and is free to refuse — so the response must NOT be read
-   *  back as "this device now has exec on". Re-fetch and read
+   *  This writes an INTENT, never a fact. A connected device hears at once,
+   *  an offline one when it next connects, and either is free to refuse — so
+   *  the response must NOT be read back as "this device now has exec on".
+   *  Re-fetch and read
    *  `remote_config.state` for that; until the device answers, the honest
    *  answer is `pending`.
    *
@@ -1241,6 +2187,47 @@ export const useAgentStore = defineStore('agents', () => {
     return { items: resp.items, total: resp.total }
   }
 
+  /** FR-52 P5 — every decision about letting someone from outside the org onto
+   *  a device, the refusals included. Requires `VIEW_REMOTE_AUDIT`. */
+  async function fetchExternalAudit(
+    tenantId: string,
+    opts: { page?: number; perPage?: number } = {},
+  ): Promise<{ items: ExternalAuditEntry[]; total: number }> {
+    const q = new URLSearchParams()
+    q.set('page', String(opts.page ?? 1))
+    q.set('per_page', String(opts.perPage ?? 50))
+    const resp = await api.get<{ items: ExternalAuditEntry[]; total: number }>(
+      `/tenant/${tenantId}/external-rc-audit?${q.toString()}`,
+    )
+    return { items: resp.items, total: resp.total }
+  }
+
+  /** FR-52 P5 — who has come in from outside, device by device. The same
+   *  `VIEW_REMOTE_AUDIT` as the log it sits beside. */
+  async function fetchExternalPrincipals(
+    tenantId: string,
+    opts: { page?: number; perPage?: number } = {},
+  ): Promise<{ items: ExternalPrincipal[]; total: number }> {
+    const q = new URLSearchParams()
+    q.set('page', String(opts.page ?? 1))
+    q.set('per_page', String(opts.perPage ?? 50))
+    const resp = await api.get<{ items: ExternalPrincipal[]; total: number }>(
+      `/tenant/${tenantId}/external-principals?${q.toString()}`,
+    )
+    return { items: resp.items, total: resp.total }
+  }
+
+  /** FR-52 P5 — bar a person from a device, or let them back. `MANAGE_AGENTS` to
+   *  bar; letting back is a grant, so that takes `REMOTE_CONTROL` too. */
+  async function setExternalPrincipal(
+    tenantId: string,
+    agentId: string,
+    userId: string,
+    revoked: boolean,
+  ): Promise<void> {
+    await api.put(`/tenant/${tenantId}/agent/${agentId}/external-principals/${userId}`, { revoked })
+  }
+
   /** P8 — what devices reported doing inside their sessions.
    *
    *  `grantId` narrows to ONE session, which is how a reader gets from an
@@ -1265,8 +2252,12 @@ export const useAgentStore = defineStore('agents', () => {
     total,
     loading,
     error,
+    agentsTenantId,
+    releases,
     fetchAgents,
+    ensureAgents,
     fetchAgent,
+    fetchReleases,
     applyPresence,
     issueEnrollmentToken,
     rename,
@@ -1275,9 +2266,12 @@ export const useAgentStore = defineStore('agents', () => {
     updateRoutes,
     updateOwner,
     tenantMembers,
+    tenantMembersTenantId,
     fetchTenantMembers,
+    ensureTenantMembers,
     triggerUpdate,
     triggerUpdateAll,
+    sentPushes,
     rotateOverlayKey,
     fetchJoinTargets,
     joinOrg,
@@ -1286,20 +2280,56 @@ export const useAgentStore = defineStore('agents', () => {
     fetchLogs,
     orgExecEnabled,
     fetchOrgExecEnabled,
+    ensureOrgExecEnabled,
     setOrgExecEnabled,
+    orgExecRequireSystem,
+    setOrgExecRequireSystem,
     updateExecPolicy,
+    unanchorDevice,
     orgSshEnabled,
     fetchOrgSshEnabled,
+    ensureOrgSshEnabled,
     setOrgSshEnabled,
+    orgKeepBusyDenied,
+    orgKeepBusyDefaultPattern,
+    fetchOrgKeepBusyDenied,
+    setOrgKeepBusySettings,
+    setOrgKeepBusyDenied,
+    setOrgKeepBusyDefaultPattern,
+    fetchKeepBusyDefaultPattern,
+    fetchKeepBusyHistory,
+    orgRcSessionPolicy,
+    fetchOrgRcSessionPolicy,
+    setOrgRcSessionPolicy,
+    orgTouchPresets,
+    fetchOrgTouchPresets,
+    saveOrgTouchPreset,
+    deleteOrgTouchPreset,
+    orgExternalAccessEnabled,
+    externalDevices,
+    fetchExternalAccess,
+    ensureExternalAccess,
+    setOrgExternalAccessEnabled,
+    updateExternalAccessPolicy,
+    fetchConnectCode,
+    rotateConnectCode,
     orgEphemeralKeysEnabled,
     fetchOrgEphemeralKeysEnabled,
     setOrgEphemeralKeysEnabled,
+    orgRcMaxSessionSecs,
+    orgRcIdleSecs,
+    fetchOrgRcSessionLimits,
+    setOrgRcMaxSessionSecs,
+    setOrgRcIdleSecs,
     listEnrollKeys,
     mintEnrollKey,
     revokeEnrollKey,
     updateSshPolicy,
     updateDesiredConfig,
     fetchSshAudit,
+    fetchExternalAudit,
+    fetchExternalPrincipals,
+    setExternalPrincipal,
     fetchSshActivity,
     execOnAgent,
     execOnFleet,

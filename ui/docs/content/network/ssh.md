@@ -15,9 +15,9 @@ ssh dev-box
 
 ## Why there is no listening port
 
-The agent intercepts SSH traffic **below the operating system's socket layer**:
+The daemon intercepts SSH traffic **below the operating system's socket layer**:
 packets addressed to the machine's own mesh address on the SSH port are diverted
-into the agent before the OS ever sees them.
+into `roomlerd` before the OS ever sees them.
 
 That is not cleverness for its own sake — it is what makes the feature possible
 at all:
@@ -56,7 +56,7 @@ true. Each is owned by a different party, and any one of them refuses:
 1. **The organization** enables remote SSH. It is a separate switch from remote command execution.
 2. **The user** has the SSH permission. Also separate — and not included in the default administrator role.
 3. **The device** has an SSH policy allowing it.
-4. **The machine itself** has SSH enabled in its own configuration, with an authorised key list. Enabling SSH without listing a key grants nobody anything.
+4. **The machine itself** has SSH enabled in its own configuration. A session the server grants (`roomler ssh`) needs no key list there: a list of authorised keys is a separate, break-glass route for when the server cannot be reached, and it is empty by default.
 :::
 
 :::danger The machine's own setting is the one that survives a compromised server
@@ -67,11 +67,30 @@ holds. That is what makes the whole chain worth having.
 
 ## Which account a session runs as
 
-A session runs as **what was actually asked for, never more**. The device
-decides which accounts are permitted, and an unset value means *authenticate,
+A session runs as **what was actually asked for, never more**. A session the server
+grants runs as the account its policy names, and the device refuses one above its own ceiling. For the device's own break-glass keys, an unset account mode means *authenticate,
 then run nothing* — rather than quietly handing over a root shell.
 
 An unparseable setting is a refusal, not a fallback.
+
+| Account mode | Linux and macOS | Windows |
+|---|---|---|
+| `daemon` | root | the daemon's own account: SYSTEM on a service install, the signed-in user on an attended one |
+| `named` | that local account | refused: becoming another user needs their password |
+| `console_user` | the person signed in at the machine's own screen | the user signed in at the console |
+
+`console_user` is refused while nobody is signed in at the screen, and never
+means root. On Linux "the screen" is the machine's own seat, so someone in a
+remote desktop session does not count; on a Mac it is whoever is logged in to
+the desktop. The session gets that person's account, not their desktop
+session, so a program that needs the desktop (a window, a notification) does
+not reach their screen.
+
+A person's session, `named` or `console_user`, starts in their home folder (on
+Windows, their profile), as an ordinary SSH server starts it. That holds for the
+shell, a command and file transfers, so `scp file node:` lands in the home. If
+the home is missing or cannot be entered, the session starts in `/` instead of
+failing.
 
 ## Port forwarding is default-deny
 

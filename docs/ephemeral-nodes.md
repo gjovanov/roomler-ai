@@ -23,13 +23,16 @@ roomlerd run          … the device works like any other …
         │     • Unix: SIGTERM / SIGINT (e.g. `docker stop`, `systemctl stop`)
         │     • Windows SCM service: SCM Stop / Preshutdown — the service host
         │       signals the worker's stop event and waits (#1683)
-        │       (an update's OWN service stop is not a leave — the device
-        │        stays enrolled; see below)
+        │       (an auto-update's OWN service stop is not a leave — the
+        │        device stays enrolled; see below)
+        │     • Windows per-user install (the Scheduled Task): `roomlerd service
+        │       stop`, sign-out, shutdown (FR-97 P4d; see below)
         │       → the daemon calls POST /api/agent/self/unenroll
         │       → removed within seconds
         │
-        └── unclean stop (SIGKILL, power loss, network partition, or a Windows
-            worker that did not exit inside the host's graceful-stop budget)
+        └── unclean stop (SIGKILL, `schtasks /End`, power loss, network
+            partition, a Windows worker that did not exit inside the host's
+            graceful-stop budget, or a per-user daemon past its 5 s at sign-out)
                 → the server-side reaper removes it once it has been
                   silent past its TTL (default 15 min, 60 s floor)
 ```
@@ -78,6 +81,20 @@ org switch needs `MANAGE_TENANT` — deciding the credential class exists is an
 org-owner decision, minting within it is fleet administration). The response's
 `key` is shown **exactly once** and is not stored; the list can never return it.
 
+A key acts for the admin who minted it: every device it enrolls is theirs. So
+each use asks again whether that person may still enroll devices in the org
+(`MANAGE_AGENTS`, the mint's own check):
+
+- **They leave the org, or are removed from it**: their live keys there are
+  revoked, and the list shows them revoked.
+- **They stay a member but lose Manage devices**: their keys are refused but
+  not revoked, and work again if they regain it.
+- A refused use answers **403** and enrolls nothing, and the key's `uses` stay
+  as they were. Mint a new key from an account that manages the org's devices.
+
+The devices a key already enrolled are not touched, and each still ends by its
+own TTL ([`security-baseline.md`](security-baseline.md#an-enrollment-credential-ends-with-its-issuers-right-to-enroll-devices)).
+
 The ephemeral property **rides the credential, never the request body**: a
 device cannot declare itself permanent (and evade the reaper), and a permanent
 device cannot be flipped ephemeral (and be scheduled for silent deletion) by
@@ -122,7 +139,10 @@ exec roomlerd run
   #1683 the hard kill was the only path and a Windows-service ephemeral device
   always waited out the reaper's TTL. Mechanism: `docs/remote-control.md`
   (service host) and `agents/roomlerd/src/win_service/stop_event.rs`.
-- **An update's own service stop never unenrolls.** The MSI stops the service
+- **A per-user Windows install** (the perUser MSI's Scheduled Task) has no
+  service host to ask it, so it holds a stop channel of its own and listens for
+  the session's end: [below](#a-per-user-windows-install-fr-97-p4d).
+- **An auto-update's own service stop never unenrolls.** The MSI stops the service
   while it replaces the binary — by then the worker that spawned the installer
   has already exited 0 and the SCM host has respawned a fresh one, which receives
   that stop as an OS-initiated stop, indistinguishable from `sc stop`. So the
@@ -132,8 +152,199 @@ exec roomlerd run
   `spawn_installer_with_watch` touches, rollbacks included) keeps the device
   enrolled and logs why. An operator stop inside that window leaves the row to
   the reaper — which is what every Windows-service stop did before #1683.
+- **A perMachine MSI the updater did not launch still unenrolls**
+  ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand
+  (`msiexec`), by `install.ps1`, by the setup wizard or by an RMM push, it writes
+  no marker: the updater writes one right before it spawns the installer
+  ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)). Every run that
+  is not a full removal restarts the service through the SCM
+  (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
+  [`wix-perMachine/main.wxs:689-697`](../agents/roomlerd/wix-perMachine/main.wxs#L689-L697)),
+  which stops it when it is running and then starts it
+  ([`win_service/environment.rs:401-408`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
+  A major upgrade stops it earlier, when the old product's removal runs
+  `service uninstall --as-service`
+  ([`wix-perMachine/main.wxs:698-700`](../agents/roomlerd/wix-perMachine/main.wxs#L698-L700),
+  [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
+  The worker takes either stop as an OS-initiated stop
+  ([`app.rs:6160-6167`](../agents/roomlerd/src/app.rs#L6160-L6167)), finds no
+  update in flight, and an ephemeral device deletes its own row, the one its
+  run started as
+  ([`app.rs:6274-6283`](../agents/roomlerd/src/app.rs#L6274-L6283)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
+
+## A per-user Windows install (FR-97 P4d)
+
+The perUser MSI runs the daemon from a Scheduled Task, as the person signed in.
+No service host stands in front of it, so before P4d nothing ever told it that
+it was stopping: `schtasks /End` is a `TerminateProcess`, and sign-out and
+shutdown end it with the rest of the session. An ephemeral device installed that
+way always waited out the reaper. Two channels now carry a clean stop to it,
+into the same `os_initiated_stop` arm a Unix SIGTERM takes:
+
+```mermaid
+flowchart LR
+  A["roomlerd service stop"] -->|"SetEvent on<br/>Local\roomler-user-stop-&lt;config id&gt;"| W
+  S["sign-out · shutdown · restart"] -->|"WM_ENDSESSION to<br/>a hidden window"| W
+  R["an installer's Restart Manager<br/>(ENDSESSION_CLOSEAPP)"] -.->|ignored| K["the daemon runs on"]
+  W["terminate_signal:<br/>the OS-initiated arm"] --> U["self-unenroll, ≤ 3 s<br/>(ephemeral, no update in flight)"]
+  U --> D["clean shutdown on disk"]
+  D -->|"the window lets go of<br/>WM_ENDSESSION (≤ 5 s)"| E["Windows ends the session"]
+```
+
+| What ends the per-user daemon | Before P4d | Since P4d |
+|---|---|---|
+| `roomlerd service stop` | (no such command) | A clean stop: an ephemeral device unenrolls. It waits up to 15 s for the daemon to leave, then falls back to `schtasks /End` |
+| Sign-out, shutdown, restart | Killed with the session; the reaper collects an ephemeral device | A clean stop, which the window holds the session's end for, at most 5 s (`SESSION_END_BUDGET`) |
+| An installer's Restart Manager (`ENDSESSION_CLOSEAPP`) | — | Ignored: never a leave |
+| `roomlerd service stop` from an SSH login (session 0) | (no such command) | A hard stop (`schtasks /End`), and it says why: the person's event lives in their own session, which session 0 cannot see |
+| `schtasks /End`, Task Manager's End task, `taskkill /F` | A hard kill; the reaper | The same |
+| `taskkill` without `/F` (`WM_CLOSE`) | Refused: "can only be terminated forcefully" | In the person's session, taskkill reports that it sent the signal, and the daemon keeps running. Use `roomlerd service stop` |
+| An auto-update | The internal arm: stays enrolled | The same |
+
+- **Which daemon.** The event is keyed by the config's instance id, the
+  fingerprint the single-instance lock already uses
+  ([`instance_lock.rs:100`](../agents/roomlerd/src/instance_lock.rs#L100)). So
+  `service stop` reaches the daemon of the config it resolved, and no other.
+  `Local\` keeps the event in the person's own session, and its default DACL
+  lets that person and SYSTEM signal it, which Task Manager already allows them.
+- **Why a window.** A console program hears `CTRL_LOGOFF_EVENT` only until it
+  loads `user32.dll`, and the daemon loads it for capture and input. Windows
+  tells such a process through `WM_QUERYENDSESSION` and `WM_ENDSESSION`, sent to
+  its top-level windows, so a hidden one listens
+  ([`session_end.rs`](../agents/roomlerd/src/win_service/session_end.rs)). A
+  message-only window would hear nothing: the session's end is a broadcast.
+  `WM_QUERYENDSESSION` is answered yes and never acted on, because another
+  program can still cancel the end. Only `WM_ENDSESSION` with `wParam` TRUE
+  stops the daemon.
+- **Why Restart Manager is ignored.** An installer that finds the daemon's files
+  in use asks it to close with `ENDSESSION_CLOSEAPP`. Read as a leave, a manual
+  MSI upgrade would delete an ephemeral device. The service has the same trap,
+  and #1683 closed it for the auto-updater's installer. A perMachine MSI run by
+  hand, by `install.ps1`, by the setup wizard or by an RMM push still deletes the
+  row ([above](#the-ci--container-recipe),
+  [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
+  auto-updater's own exit is the internal arm, which never unenrolls
+  ([`updater.rs:3503`](../agents/roomlerd/src/updater.rs#L3503)). A stop its
+  installer issues after that takes the OS-initiated arm, and the
+  `update-attempt` marker written before the spawn is what keeps the row
+  ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)).
+- **`service uninstall` does not stop the daemon, on purpose.** On a major
+  upgrade, Windows Installer runs the old product's uninstall, which runs
+  `service uninstall` from the outgoing binary (`UnregisterAutostart` in
+  `wix/main.wxs`). A stop there would unenroll an ephemeral device on every
+  manual upgrade.
+- **The MSI's own stops tell an upgrade from an uninstall (#3292).** Since neither
+  of the above stops a running daemon, the per-user MSI does. An upgrade's
+  `StopOldDaemon` runs `service stop --for-upgrade`, which records an update attempt
+  first, so `updater::should_self_unenroll` says no and the device stays enrolled.
+  An uninstall's `StopDaemon` is a plain `service stop`: the device is leaving, and
+  it removes itself. `REMOVE="ALL"` alone also holds for the old product during a
+  major upgrade, so that action's condition adds `NOT UPGRADINGPRODUCTCODE`.
+- **A daemon started while the last one is leaving** never takes that one's
+  event, which may already be signaled: it would stop the moment it started. It
+  takes the name as soon as the old daemon is gone.
+- Kill switch: `ROOMLERD_SESSION_END=0` makes no window, and a sign-out ends the
+  daemon unannounced again. `service stop` needs none: it acts only when asked.
+
+## Enrolling again over an existing config (#4331)
+
+A device's `ephemeral` (`crates/agent-core/src/config.rs:45-55`) is what the
+server answered the enrollment that wrote the file, on every enrollment. One
+that folds into a file already there keeps that file's settings and takes the
+rest from the fresh enrollment: the identity fields, and `ephemeral`
+(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1206-1219`).
+That covers the three folds of `apply_enrollment` into the primary: onto a file
+with no enrollment in it (a one-row Mac person's), a `--replace`, and a
+re-enrollment into the same server and org. Before #4331 a fold kept the old
+file's flag, so a device enrolled again with the other kind of key disagreed
+with its row. A fold into a second organization never takes an ephemeral
+answer ([below](#a-second-organization-is-never-ephemeral-4352)).
+
+The answer is the row's nature (`EnrollResponse::ephemeral`,
+`crates/modules/fleet/src/agent.rs:337-341`, answered at `:497`), and a row's
+nature is fixed when the row is made:
+
+| The enrollment | The row it gets | The answer, and so the file |
+|---|---|---|
+| An ephemeral key | a new row, always: the key path is create-only, and a known machine id is a 409 | ephemeral |
+| A standard token, and the machine id has no live row | a new device: a new row, or a removed permanent row brought back as one (`revive`). A removed ephemeral row left nothing | permanent |
+| A standard token, and the machine id's row is live and permanent | that row, refreshed (`rehydrate`, `crates/services/src/dao/agent.rs:274-314`) | permanent |
+| A standard token, and the machine id's row is live and **ephemeral** | none: **409**, decided before the single-use token is spent, as the plan cap is (#4352: `refuse_live_ephemeral`, `crates/modules/fleet/src/agent.rs:642-656`, at `:408-410`, and again in every later round of `enroll_row`, `:568`) | nothing; the file is not written |
+
+A re-enrollment keeps the config's machine id
+(`agents/roomlerd/src/app.rs:2979-2986`), so the live row is the one it finds.
+An ephemeral device that enrolls again with a standard token while its row
+lives is therefore refused, and the token stays unused. Refreshed, the row
+would stay ephemeral, and the device, which records the row's kind, would
+remove it at its next stop: a person who meant to make it permanent would lose
+it at the next reboot. To make it permanent, remove it first (the Devices page,
+or a clean stop, on which it deletes itself), then enroll it again: the same
+token still works within its 10 minutes, the same config keeps its settings,
+and the new row is permanent. Before #4352 the token refreshed the live row,
+which stayed ephemeral; before #4331 the server also answered permanent for it,
+the token's kind rather than the row's.
+
+`--ephemeral` beside an existing config is still refused
+(`agents/roomlerd/src/app.rs:2970-2978`): the flag mints a random machine id,
+and a fold would put it on a real device's row.
+
+### A second organization is never ephemeral (#4352)
+
+A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
+`crates/agent-core/src/config.rs:2046-2104`), and a stop removes only the row
+its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
+so nothing would ever remove an ephemeral secondary's row. An enrollment whose
+answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is
+refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:953-974`,
+decided in `apply_enrollment` at `:1096-1102`):
+
+| The answer | The config file | The row |
+|---|---|---|
+| a NEW row (another `agent_id` than the file holds for that server and org, or an org the file does not hold) | unchanged, byte for byte | removed again with the answer's own server and token (`remove_refused_row`, `:798-829`; the server lets it, since the row is ephemeral). The reaper is off by default, so a row left behind would stay |
+| the row the file already holds for that org | unchanged | kept: it is the device's own. Only a server without the 409 above answers this |
+| permanent | folded, as before | the answer's |
+
+The message names the org, says why, says what became of the row, and gives
+the way on: join the org again with a standard token, or enroll it on a config
+of its own. The enrollment has already used its token (or one use of the
+ephemeral key). Every caller of the fold passes its error through the one
+helper, so each refuses and removes alike: `enroll`, `re-enroll`,
+`adopt-enrollment` (the root half of the Linux system and macOS installs),
+`org join`, the setup wizard (in its own process, and in the Windows
+administrator step) and the companion's re-enroll. The primary is unchanged: a
+first enrollment, `--replace`, and the same server and org again take
+`ephemeral` from the answer. A secondary made ephemeral before #4352 stays as it
+is: the device does not know it as ephemeral, and the reaper, where it runs,
+collects its row. `org set-primary` promotes such a secondary as any other,
+since the device cannot tell it, but refuses while the primary is ephemeral
+(#4370, [multi-org.md](multi-org.md#3-p1--the-foundation-orgs-shipped-313)):
+that swap would put an ephemeral row beside another org.
+
+### A stop removes only the row its run started as (#4352)
+
+The daemon keeps the row it started as: its primary's server, org, `agent_id`
+and `ephemeral` (`updater::RunRow`, taken at
+`agents/roomlerd/src/app.rs:4906`). On an OS stop the gate
+(`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
+unchanged) reads the run's own `ephemeral`, and the removal targets the run's
+own row (`updater::stop_removal`, `:6203-6232`, at
+`agents/roomlerd/src/app.rs:6274-6302`):
+
+| The file at the stop | The stop removes |
+|---|---|
+| still names the run's row, as the primary (a renewed token, a re-enrollment of the same row) or as an `[[orgs]]` entry (an `org set-primary` that moved it: since #4370 that command refuses while the primary is ephemeral, so only a file an older agent wrote holds the run's row there) | the run's row, with the file's token, the newest |
+| names another row: a re-enrollment written while the daemon ran, in this org or another | the run's row, with the run's own token; never the file's row |
+| does not load | the run's row, with the run's own token |
+| anything, on a run that started permanent | nothing |
+
+Before #4352 the stop removed the row the FILE named, with the file's token.
+So a re-enrollment written while a daemon ran, followed by any OS stop, removed
+the new row before it ever ran: `enroll` on a Linux system install prints
+`sudo systemctl restart roomlerd`, and that restart was such a stop. The
+internal arm, an update in flight, and a worker with no enrollment remove
+nothing, as before.
 
 ## Quota
 
@@ -168,6 +379,13 @@ device left").
 - A reaped-but-still-running device (unclean-stop survivor, network partition)
   hears **401** on its next control-plane call — its credential died with the
   row — and its self-unenroll treats 401/404 as "already gone".
+- **`sudo roomlerd one-row` refuses an ephemeral row on a Mac** before it
+  changes anything (#4312, [FR-147](fr/FR-147-root-out-of-homes-macos.md)'s
+  "Refusals at Plan"): its restart and its bootout are stops, on which the row
+  deletes itself, and a row it retires sits offline for the reaper, so
+  `--revert` could bring neither back. The way on is the same file: remove the
+  row, then enroll that half again with a standard token
+  ([above](#enrolling-again-over-an-existing-config-4331)).
 - Every reap logs
   `ephemeral device reaped` with tenant, device, silence and TTL; every
   self-removal logs `ephemeral device unenrolled itself`. The lifecycle also

@@ -4,8 +4,14 @@ pub mod cluster;
 pub mod compose;
 pub mod core_state;
 pub mod extractors;
+#[cfg(test)]
+mod gate_before_body;
+pub mod growth;
 pub mod logging;
+#[cfg(test)]
+mod message_writer_guard;
 pub mod middleware;
+mod request_log;
 pub mod routes;
 pub mod stall_watchdog;
 pub mod state;
@@ -31,7 +37,7 @@ use std::sync::Arc;
 use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tower_http::{
     cors::{Any, CorsLayer},
-    trace::TraceLayer,
+    trace::{DefaultOnRequest, TraceLayer},
 };
 
 fn build_cors_layer(origins: &[String], frontend_url: &str) -> CorsLayer {
@@ -146,6 +152,22 @@ pub fn build_router(state: AppState) -> Router {
             middleware::auth_rate_limit::auth_rate_limit,
         ));
 
+    // #3199 — its own bucket, keyed on the client address alone: this route
+    // mails whoever the body names, so a per-account budget would let one
+    // client walk a list of addresses.
+    let resend_route = Router::new()
+        .route("/resend-activation", post(routes::auth::resend_activation))
+        .layer(axum::middleware::from_fn_with_state(
+            AuthRateLimitState {
+                limiter: Arc::new(AuthRateLimiter::new(
+                    middleware::auth_rate_limit::RESEND_PERIOD_MS,
+                    middleware::auth_rate_limit::RESEND_BURST,
+                )),
+                trusted_hops: state.settings.app.rate_limit_trusted_hops,
+            },
+            middleware::auth_rate_limit::ip_rate_limit,
+        ));
+
     // Auth routes (no tenant prefix)
     let auth_routes = Router::new()
         .route("/logout", post(routes::auth::logout))
@@ -153,7 +175,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/activate", post(routes::auth::activate))
         .route("/me", get(routes::auth::me))
         .route("/me", put(routes::auth::me))
-        .merge(credential_routes);
+        .merge(credential_routes)
+        .merge(resend_route);
 
     // Tenant routes
     let tenant_routes = Router::new()
@@ -322,7 +345,8 @@ pub fn build_router(state: AppState) -> Router {
         // FR-69 — what this server is composed of; the module list one UI
         // build and one daemon read before offering a pillar.
         .route("/capabilities", get(routes::capabilities::get))
-        // C-6 — per-pod cluster status (identity, counters, gauges).
+        // C-6 — per-pod cluster status (identity, counters, gauges), for
+        // platform admins only (404 otherwise, like `/admin/*`).
         .route("/cluster/status", get(routes::cluster::status))
         .nest("/auth", auth_routes)
         .nest("/user", user_routes)
@@ -331,6 +355,11 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/push", push_routes)
         .nest("/notification", notification_routes)
         .nest("/admin/stats", admin_stats_routes)
+        // FR-102 — growth observability: the exclusion list (P1c) and, from
+        // P1d, the daily digest. A composition view over core and whichever
+        // modules are mounted, so the host's, next to `/admin/stats`; the
+        // same platform-admin gate, plus `growth.enabled`.
+        .nest("/admin/growth", growth::admin_routes(&state))
         // `/stripe/*`, `/admin/newsletter/*`, `/admin/plan-compliance`,
         // `/user/newsletter` and `/subscribe*` are the `saas` module's
         // (FR-69 P2), merged in by `state.modules.mount` below.
@@ -399,23 +428,30 @@ pub fn build_router(state: AppState) -> Router {
 
     root.route("/ws", get(ws::handler::ws_upgrade))
         // Security — never let a bearer-carrying query string into the logs:
-        // `/ws?token=<jwt>&role=agent` and `/derp?token=<jwt>` authenticate
-        // via the query (WS clients can't set headers), and TraceLayer's
-        // default span records the FULL uri at DEBUG — pod logs held live
-        // long-lived agent JWTs (field 2026-08-18, task #15). Queries that
-        // carry no token stay logged verbatim (pagination etc. is useful).
-        .layer(TraceLayer::new_for_http().make_span_with(
-            |req: &axum::http::Request<axum::body::Body>| {
-                let uri = req.uri();
-                let shown = match uri.query() {
-                    Some(q) if q.contains("token") => {
-                        format!("{}?<token redacted>", uri.path())
-                    }
-                    _ => uri.to_string(),
-                };
-                tracing::debug_span!("request", method = %req.method(), uri = %shown)
-            },
-        ))
+        // `/ws?token=<jwt>&role=agent` and `/derp?token=<jwt>` still authenticate via the
+        // query from browsers and from clients older than 0.4.210 (newer ones send
+        // `Authorization: Bearer`, which no span records; #3656), and TraceLayer's default
+        // span records the FULL uri at DEBUG — pod logs held live long-lived agent JWTs (field
+        // 2026-08-18, task #15). Queries that carry no token stay logged verbatim (pagination).
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+                    let uri = req.uri();
+                    let shown = match uri.query() {
+                        Some(q) if q.contains("token") => {
+                            format!("{}?<token redacted>", uri.path())
+                        }
+                        _ => uri.to_string(),
+                    };
+                    tracing::debug_span!("request", method = %req.method(), uri = %shown)
+                })
+                // #4402 — the two lines every request wrote at DEBUG were 30 %
+                // of the busier pod's log: the started line at TRACE, the
+                // finished line at DEBUG only for a refusal, an error or a
+                // slow answer (`request_log`).
+                .on_request(DefaultOnRequest::new().level(tracing::Level::TRACE))
+                .on_response(request_log::ResponseLine),
+        )
         .layer(cors)
         .with_state(state)
 }

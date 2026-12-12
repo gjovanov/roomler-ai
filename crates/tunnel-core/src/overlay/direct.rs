@@ -23,7 +23,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::{UdpSocket, lookup_host};
+use tokio::net::UdpSocket;
 
 /// `ROOMLERD_OVERLAY_DIRECT` (the older `ROOMLER_NODE_OVERLAY_DIRECT` still
 /// honoured — see [`crate::env::node_env`]) — default **ON**. Set
@@ -288,6 +288,19 @@ pub fn netchange_poke_enabled() -> bool {
         }
         None => true,
     }
+}
+
+/// FR-65 P3 — how long a no-delta burst waits behind the last forced poke
+/// (`ROOMLERD_OVERLAY_NETCHANGE_POKE_QUIET_SECS`, config
+/// `overlay_netchange_poke_quiet_secs`). Default
+/// [`super::lifecycle::NETCHANGE_POKE_QUIET`]. `0` restores the arm as it was
+/// before the gate. The worst case with the gate is
+/// `POKE_SILENCE_AFTER` plus a tier deadline, and only for a no-delta burst
+/// right behind another one.
+pub(crate) fn netchange_poke_quiet() -> Duration {
+    crate::env::node_env("OVERLAY_NETCHANGE_POKE_QUIET_SECS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(super::lifecycle::NETCHANGE_POKE_QUIET, Duration::from_secs)
 }
 
 /// rc.275 hygiene — gate for the LAN-gather virtual-interface filter
@@ -670,11 +683,11 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 /// NAT-traversal Phase A — opt-in gate for the **direct-to-public** carrier
 /// tier (`ROOMLERD_OVERLAY_PUBLIC_DIRECT` — see [`crate::env::node_env`]).
 /// **Default OFF** until field-proven, mirroring the QUIC gate's arc (CC8 in
-/// the NAT-traversal plan). Gates the whole tier: dialing a peer's public
-/// endpoint, AND the accept side (the runtime only wires the inbound-handshake
-/// receiver when this is on). The accept path doubles as a roaming fix for
-/// restarted same-LAN peers, but it rides this flag too so the fleet default
-/// stays byte-identical until the tier is field-proven per-host.
+/// the NAT-traversal plan). It gates dialing a peer's public endpoint; the
+/// accept side is not its alone. The runtime wires the inbound-handshake
+/// receiver when this or [`srflx_enabled`] is on, and srflx defaults on, so
+/// the accept path (also a roaming fix for restarted same-LAN peers) runs
+/// with this flag off.
 pub fn public_direct_enabled() -> bool {
     match crate::env::node_env("OVERLAY_PUBLIC_DIRECT") {
         Some(v) => {
@@ -1096,32 +1109,6 @@ pub async fn gather_srflx(
     out
 }
 
-/// Phase B — resolve the FIRST usable STUN server from the netmap's `stun_urls`
-/// to a concrete v4 `SocketAddr`. An IP-literal URL is parsed synchronously
-/// ([`parse_stun_url`], no DNS); a hostname URL (the fleet's
-/// `stun:coturn.roomler.ai:3478`) is resolved via DNS and the first IPv4 answer
-/// taken (v4-only, CC7). Tries each URL in order; `None` if none resolve to an
-/// IPv4 endpoint. Any single reachable STUN worker suffices — srflx doesn't need
-/// the coturn worker-pinning that the relay hairpin does.
-/// FR-48 — how long a resolved STUN/TURN vantage stays cached.
-///
-/// The three `resolve_stun_*` fns below run on the periodic carrier/srflx probe
-/// cycle and used to resolve their `stun:` hostnames FRESH on every pass. Each
-/// `lookup_host` is a blocking `getaddrinfo` dispatched to tokio's blocking
-/// pool, and glibc keeps the nameserver socket in *that thread's* `_res` state
-/// — so spread across the pool's threads the resolver sockets accumulate for
-/// the life of the process. Field-traced on 0.4.42 with bpftrace
-/// (`__socket ← __res_context_send ← getaddrinfo ← to_socket_addrs`): a settled
-/// overlay node grew **~+6.5 UDP sockets/hour** with no remote-control traffic
-/// at all, on every host in the fleet. Region endpoints change on a timescale
-/// of days, so a short TTL removes essentially all of those lookups while still
-/// following a real DNS change within one TTL.
-const STUN_DNS_TTL: Duration = Duration::from_secs(300);
-
-type StunDnsCache =
-    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<SocketAddr>)>>;
-static STUN_DNS_CACHE: std::sync::OnceLock<StunDnsCache> = std::sync::OnceLock::new();
-
 /// The `host:port` a `stun:`/`turn:` URL resolves through — scheme stripped,
 /// `?transport=` / `#frag` removed.
 ///
@@ -1138,40 +1125,26 @@ fn stun_hostport(url: &str) -> &str {
     s.split(['?', '#']).next().unwrap_or(s)
 }
 
-/// `lookup_host` behind a [`STUN_DNS_TTL`] cache. Returns an empty vec when
-/// resolution fails, matching the old `if let Ok(..)` call sites.
+/// A STUN/TURN name through [`crate::ctl_dns`]. Two rules come with it:
+/// - FR-48: within its TTL a name is not looked up again. A settled node used to
+///   grow ~6.5 UDP sockets/hour, because each `getaddrinfo` pins its resolver
+///   socket to a blocking-pool thread for the life of the process.
+/// - #2187: a remembered name never waits on a resolver that has stopped
+///   answering. These run on the overlay loop, and a dead exit DNS once held it
+///   for 48 s on a direct-plane rebuild.
 ///
-/// ⚠️ Only **successful, non-empty** results are cached: a DNS failure must be
-/// retried on the next probe pass, not remembered for the whole TTL — a node
-/// that lost DNS for one pass would otherwise stay vantage-less for 5 minutes.
+/// Empty = no answer, matching the old `if let Ok(..)` call sites.
 async fn lookup_host_cached(hostport: &str) -> Vec<SocketAddr> {
-    let cache = STUN_DNS_CACHE.get_or_init(StunDnsCache::default);
-    // Scoped so the guard is dropped before the await below.
-    let hit = {
-        cache.lock().ok().and_then(|map| {
-            map.get(hostport)
-                .filter(|(at, _)| at.elapsed() < STUN_DNS_TTL)
-                .map(|(_, addrs)| addrs.clone())
-        })
-    };
-    if let Some(addrs) = hit {
-        return addrs;
-    }
-    let addrs: Vec<SocketAddr> = match lookup_host(hostport).await {
-        Ok(it) => it.collect(),
-        Err(_) => return Vec::new(),
-    };
-    if !addrs.is_empty()
-        && let Ok(mut map) = cache.lock()
-    {
-        map.insert(
-            hostport.to_string(),
-            (std::time::Instant::now(), addrs.clone()),
-        );
-    }
-    addrs
+    crate::ctl_dns::resolve(hostport).await
 }
 
+/// Phase B — resolve the FIRST usable STUN server from the netmap's `stun_urls`
+/// to a concrete v4 `SocketAddr`. An IP-literal URL is parsed synchronously
+/// ([`parse_stun_url`], no DNS); a hostname URL (the fleet's
+/// `stun:coturn.roomler.ai:3478`) is resolved via DNS and the first IPv4 answer
+/// taken (v4-only, CC7). Tries each URL in order; `None` if none resolve to an
+/// IPv4 endpoint. Any single reachable STUN worker suffices — srflx doesn't need
+/// the coturn worker-pinning that the relay hairpin does.
 pub async fn resolve_stun_server(stun_urls: &[String], exclude: &[Ipv4Addr]) -> Option<SocketAddr> {
     // Never STUN a coturn worker that is one of THIS host's own IPs: on the
     // fleet the coturn workers ARE the hosts (buildhost `.74`, fleet-host-1 `.221`, fleet-host-2
@@ -1225,12 +1198,12 @@ pub fn session_trace_enabled() -> bool {
 /// counter proves. A prober shipped before that measures nothing but its own
 /// deployment order, which is why it waited.
 ///
-/// It costs one small UDP frame per DIRECT peer per 5 s tick and cannot
-/// disturb a relay-parked pair, because [`disco_round`] only walks carriers
-/// that are already direct. ⚠️ That is also its present LIMIT: it can measure
-/// a direct path in use, but it cannot yet tell you whether a CANDIDATE path
-/// would work for a pair currently parked on relay — which is exactly the
-/// question the neo16↔MacBook investigation needed. Probing candidates is A2.
+/// It costs one small UDP frame per DIRECT peer per 5 s tick, plus (A2) one
+/// per CANDIDATE path (LAN, public, srflx) of each peer parked on a relay,
+/// which tells whether a direct path would work for a pair on relay. Neither
+/// disturbs a pair: a disco ping is a stateless echo the peer answers to the
+/// packet's observed source, so it creates no carrier and leaves the relay
+/// one in use alone (`disco_round` in the overlay runtime).
 pub fn disco_probe_enabled() -> bool {
     crate::env::flag("OVERLAY_DISCO_PROBE", true)
 }
@@ -1603,11 +1576,22 @@ pub fn srflx_hairpin_pointless(
 ///
 /// `base == 0` skips straight to ephemeral (explicit opt-out). `None` only
 /// when even the ephemeral bind fails.
+///
+/// FR-110: every socket this returns has asked for carrier-sized buffers
+/// ([`super::sockbuf::tune_carrier`]). At the OS default the kernel dropped
+/// bursts before the daemon read them.
 pub(crate) async fn bind_direct_socket(
     ip: Ipv4Addr,
     base: u16,
     what: &'static str,
 ) -> Option<UdpSocket> {
+    let sock = bind_on_band(ip, base, what).await?;
+    super::sockbuf::tune_carrier(&sock, what);
+    Some(sock)
+}
+
+/// The stable-port policy itself (the three tiers above), unchanged by FR-110.
+async fn bind_on_band(ip: Ipv4Addr, base: u16, what: &'static str) -> Option<UdpSocket> {
     let mut candidates = direct_port_candidates(base);
     if let Some(first) = candidates.next() {
         for attempt in 0u8..3 {
@@ -2141,6 +2125,10 @@ mod tests {
     /// The connect()-trick resolves a plausible source IP for a routable dst on
     /// any platform (no packet is sent; we only read the bound local address).
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, os_src_ip_for, binds the socket of its connect() trick on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn os_src_ip_for_returns_a_source_on_a_routable_dst() {
         // 8.8.8.8 resolves via the default route on any host with networking;
         // loopback is the fallback that always works in a sandbox.
@@ -2435,23 +2423,6 @@ mod tests {
                 "hostport for {url:?}"
             );
         }
-    }
-
-    /// The cache must NOT remember a failed lookup: a node that loses DNS for
-    /// one probe pass would otherwise stay vantage-less for a whole TTL.
-    #[tokio::test]
-    async fn a_failed_lookup_is_not_cached() {
-        // `.invalid` is reserved by RFC 2606 and never resolves.
-        let host = "fr48-cache-test.invalid:3478";
-        assert!(lookup_host_cached(host).await.is_empty());
-        let cached_anything = STUN_DNS_CACHE
-            .get()
-            .and_then(|c| c.lock().ok().map(|m| m.contains_key(host)))
-            .unwrap_or(false);
-        assert!(
-            !cached_anything,
-            "a failed resolution must not be inserted into the cache"
-        );
     }
 
     /// Minimal STUN Binding Success carrying an XOR-MAPPED-ADDRESS (IPv4), so

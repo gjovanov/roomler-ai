@@ -31,20 +31,24 @@
 //!
 //! ## Privilege
 //!
-//! Commands inherit the daemon's identity: SYSTEM under a perMachine Windows
-//! install, root under systemd. Enabling gate 3 on a device is granting root
-//! on it, and the admin UI says so in those words.
+//! Root under systemd. On Windows, SYSTEM through the device's service once
+//! an administrator anchored it, or the signed-in user if its policy says
+//! `console_user` (FR-94, `crate::exec_service`); a device that is not
+//! anchored runs commands as its console-session worker, the signed-in user
+//! on an attended install and SYSTEM in SystemContext mode. Enabling gate 3 on
+//! a device is granting root on it, and the admin UI says so in those words.
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
 };
 use bson::{DateTime, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
 use roomler_ai_remote_control::{
     error::Error as HubError,
     models::{
-        Agent, ExecAuditEvent, ExecDenyReason, ExecMode, ExecOutcome, ExecPolicy, exec_limits,
+        Agent, ExecAuditEvent, ExecDenyReason, ExecMode, ExecOutcome, ExecPending, ExecPolicy,
+        ExecRunAs, OsKind, RpcCap, exec_limits,
     },
     signaling::ServerMsg,
 };
@@ -56,6 +60,7 @@ use tracing::{info, warn};
 use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
 use crate::FleetState;
+use crate::access::ExecDecision;
 
 /// How long the server waits for a device's answer beyond the command's own
 /// budget. Generous on purpose: the agent answers its OWN timeout, and
@@ -138,6 +143,12 @@ pub struct ExecPolicyBody {
     pub consent_mode: Option<roomler_ai_remote_control::models::ConsentMode>,
     #[serde(default)]
     pub shells: Vec<String>,
+    /// FR-94 P4 — `system` or `console_user`. Always present when read back.
+    /// In a PUT, absent means "leave it as it is": this PUT is a full replace,
+    /// and a client from before FR-94 (or a stale tab) saving the policy must
+    /// not turn `console_user` back into SYSTEM, a quiet escalation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<ExecRunAs>,
 }
 
 impl From<ExecPolicy> for ExecPolicyBody {
@@ -158,6 +169,7 @@ impl From<ExecPolicy> for ExecPolicyBody {
             allowed_role_ids,
             consent_mode,
             shells,
+            run_as,
         } = p;
         Self {
             mode,
@@ -166,6 +178,7 @@ impl From<ExecPolicy> for ExecPolicyBody {
             allowed_role_ids: allowed_role_ids.iter().map(|i| i.to_hex()).collect(),
             consent_mode,
             shells,
+            run_as: Some(run_as),
         }
     }
 }
@@ -200,6 +213,10 @@ pub struct ExecAuditRow {
     pub output_sha256: String,
     pub output_bytes: u64,
     pub truncated: bool,
+    /// FR-94 — `system` / `console_user` / `worker`; absent on a refusal at
+    /// the gates and on rows written before FR-94 (`ExecAuditEvent::ran_as`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ran_as: Option<String>,
 }
 
 impl From<ExecAuditEvent> for ExecAuditRow {
@@ -222,6 +239,7 @@ impl From<ExecAuditEvent> for ExecAuditRow {
             output_sha256: e.output_sha256,
             output_bytes: e.output_bytes,
             truncated: e.truncated,
+            ran_as: e.ran_as,
         }
     }
 }
@@ -248,8 +266,10 @@ pub struct Caller {
     pub source: &'static str,
 }
 
-/// Evaluate gates 1–3. `Ok(())` means the command may be pushed; `Err` carries
-/// the reason, which the caller must audit before returning it.
+/// Evaluate gates 1–3. `Ok` means the command may be pushed, and carries the
+/// org's display name for the consent prompt (#2815): gate 1 has the tenant
+/// row in hand already. `Err` carries the reason, which the caller must audit
+/// before returning it.
 ///
 /// Split out from [`dispatch`] so the whole decision is testable as a table
 /// and so no path can accidentally skip a gate by taking a different route
@@ -260,7 +280,7 @@ pub async fn authorize(
     agent: &Agent,
     caller: &Caller,
     shell: &str,
-) -> Result<(), ExecDenyReason> {
+) -> Result<String, ExecDenyReason> {
     // Gate 1 — the org kill-switch. Checked first because it is the cheapest
     // and the most likely reason a fleet says no.
     let tenant = match state.tenants.base.find_by_id(tenant_id).await {
@@ -271,14 +291,16 @@ pub async fn authorize(
         return Err(ExecDenyReason::OrgDisabled);
     }
 
-    // Gate 2 — the caller's role.
-    let perms = state
+    // Gate 2 — the caller's role. FR-163 P2: the rule an access end decides a
+    // call in flight by (`crate::access::the_right`); a read that fails
+    // admits nothing here.
+    let member = state
         .tenants
         .get_member_permissions(tenant_id, caller.user_id)
-        .await
-        .unwrap_or(0);
-    if !permissions::has(perms, permissions::EXEC_DEVICE) {
-        return Err(ExecDenyReason::NoPermission);
+        .await;
+    match crate::access::the_right(&member) {
+        ExecDecision::Keep => {}
+        ExecDecision::End(reason, _) | ExecDecision::Unknown(reason, _) => return Err(reason),
     }
 
     // Gate 3 — the target device's own policy.
@@ -286,17 +308,27 @@ pub async fn authorize(
     if policy.mode != ExecMode::On {
         return Err(ExecDenyReason::DeviceDisabled);
     }
-    if !policy.allowed_user_ids.is_empty() && !policy.allowed_user_ids.contains(&caller.user_id) {
-        return Err(ExecDenyReason::CallerNotAllowed);
-    }
-    if !policy.allowed_role_ids.is_empty() {
-        let role_ids = state
-            .tenants
-            .member_role_ids(tenant_id, caller.user_id)
-            .await
-            .unwrap_or_default();
-        if !role_ids.iter().any(|r| policy.allowed_role_ids.contains(r)) {
-            return Err(ExecDenyReason::CallerNotAllowed);
+    // The allow-list, by the rule an access end decides a call in flight by
+    // (`crate::access::the_allow_list`). Live: the roles the caller holds in
+    // this org now, as this org has them. A role deleted since, or one of
+    // another org, matches no entry, and a failed read matches none.
+    let roles = if crate::access::wants_roles(policy, caller.user_id) {
+        Some(
+            state
+                .tenants
+                .member_live_role_ids(tenant_id, caller.user_id)
+                .await,
+        )
+    } else {
+        None
+    };
+    match crate::access::the_allow_list(policy, caller.user_id, roles.as_ref()) {
+        ExecDecision::Keep => {}
+        ExecDecision::End(reason, _) => return Err(reason),
+        ExecDecision::Unknown(reason, why) => {
+            warn!(tenant = %tenant_id, user = %caller.user_id, %why,
+                "fleet-rpc: the caller's roles could not be read; role entries of the allow-list will not match");
+            return Err(reason);
         }
     }
     if !policy.allows_shell(shell) {
@@ -314,6 +346,38 @@ pub async fn authorize(
         }
     }
 
+    // FR-94 — the org requires Windows commands to run as SYSTEM, and this
+    // Windows device cannot: refuse rather than run as the signed-in user.
+    // Here, inside `authorize`, so every entry point (the HTTP route, a bulk
+    // fan-out, a device's `rc:rpc.request`) obeys it. A gate applied at one
+    // entry point only would be a courtesy.
+    if matches!(agent.os, OsKind::Windows)
+        && !crate::exec_service::routes_via_service(state, agent)
+        && state
+            .tenants
+            .base
+            .find_by_id(tenant_id)
+            .await
+            .map(|t| t.settings.exec_require_system)
+            // A failed read cannot prove the org allows the worker. Refuse.
+            .unwrap_or(true)
+    {
+        return Err(ExecDenyReason::SystemRequired);
+    }
+
+    // FR-94 P4 — a policy that runs commands as the signed-in user needs the
+    // device's SYSTEM service on Windows: only SYSTEM may ask for the console
+    // user's token. Without that path the command would run as the worker,
+    // which in SystemContext mode is SYSTEM, the opposite of what the policy
+    // says. FR-97 P5a — a Linux or macOS daemon drops to the person at its
+    // screen itself, which only a build advertising `console-user` does.
+    if agent.exec_policy.run_as == ExecRunAs::ConsoleUser
+        && !crate::exec_service::routes_via_service(state, agent)
+        && !drops_to_console_user(state, agent)
+    {
+        return Err(ExecDenyReason::RunAsUnavailable);
+    }
+
     // Ceiling, enforced LAST so a refusal is attributable to an identity that
     // already passed the gates (and is audited by `dispatch`) rather than an
     // anonymous throttle. This is the one place both the HTTP route and the
@@ -327,7 +391,7 @@ pub async fn authorize(
         return Err(ExecDenyReason::RateLimited);
     }
 
-    Ok(())
+    Ok(tenant.name)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -371,6 +435,8 @@ pub async fn dispatch(
         output_sha256: String::new(),
         output_bytes: 0,
         truncated: false,
+        // Set once the command runs; a refusal names no identity.
+        ran_as: None,
     };
 
     let deny = |mut audit: ExecAuditEvent, reason: ExecDenyReason, message: String| {
@@ -386,15 +452,25 @@ pub async fn dispatch(
 
     let (audit, outcome) = match authorize(state, tenant_id, agent, caller, &shell).await {
         Err(reason) => {
-            let message = deny_message(reason);
+            let message = deny_message(reason, agent.os);
             warn!(
                 %agent_id, user = %caller.user_id, ?reason,
                 "fleet-rpc: refused"
             );
             deny(audit, reason, message)
         }
-        Ok(()) => {
+        Ok(org_name) => {
             let consent_mode = agent.exec_policy.effective_consent_mode();
+            // FR-94 — a Windows device anchored for SYSTEM exec gets the
+            // command through its service; every other device, as before.
+            let via_service = crate::exec_service::routes_via_service(state, agent);
+            let run_as = agent.exec_policy.run_as;
+            // FR-97 P5a — a `console_user` command that takes no SYSTEM
+            // service goes to a Linux or macOS daemon that drops to the person
+            // at its screen (`authorize` refused every other device), told so
+            // in the frame. The hub refuses the push to a connection without
+            // the word.
+            let as_person = run_as == ExecRunAs::ConsoleUser && !via_service;
             let msg = ServerMsg::RpcExec {
                 request_id: request_id.clone(),
                 shell: shell.clone(),
@@ -404,6 +480,11 @@ pub async fn dispatch(
                 cwd: body.cwd.clone(),
                 caller: caller.display.clone(),
                 consent_mode: Some(consent_mode),
+                via_service,
+                run_as: as_person.then(|| run_as.wire().to_string()),
+                // #2815 — the prompt names the org by this, not by the
+                // enrollment's label (`primary` on the primary enrollment).
+                tenant_name: Some(org_name),
             };
             // An attended device spends up to the prompt window waiting for a
             // human BEFORE the command's own budget starts, so the two are
@@ -412,12 +493,49 @@ pub async fn dispatch(
             if consent_mode != roomler_ai_remote_control::models::ConsentMode::Auto {
                 deadline += CONSENT_GRACE;
             }
-            match state
-                .rc_hub
-                .exec_on_agent(agent_id, tenant_id, request_id.clone(), msg, deadline)
+            // FR-94 — the server's own routing decision: the identity the
+            // row names for a command sent to the device. The device's claim
+            // about its identity rides in `outcome.ran_as`. FR-97 P5a — a
+            // daemon told to drop to the person at its screen runs it as
+            // `console_user`.
+            let sent_as = if via_service || as_person {
+                run_as.wire()
+            } else {
+                "worker"
+            };
+            // FR-163 P2 — how long an ended call was out, for its row.
+            let pushed_at = std::time::Instant::now();
+            let result = if via_service {
+                run_via_service(
+                    state,
+                    tenant_id,
+                    agent_id,
+                    &request_id,
+                    &shell,
+                    body,
+                    caller,
+                    (timeout_ms, max_output_bytes),
+                    run_as,
+                    msg,
+                    deadline,
+                )
                 .await
-            {
+            } else {
+                state
+                    .rc_hub
+                    .exec_on_agent(
+                        agent_id,
+                        tenant_id,
+                        caller.user_id,
+                        request_id.clone(),
+                        msg,
+                        deadline,
+                    )
+                    .await
+            };
+            match result {
                 Ok(outcome) => {
+                    audit.ran_as = Some(sent_as.to_string());
                     audit.exit_code = outcome.exit_code;
                     audit.duration_ms = Some(outcome.duration_ms);
                     audit.truncated = outcome.truncated;
@@ -433,6 +551,14 @@ pub async fn dispatch(
                     );
                     (audit, outcome)
                 }
+                // FR-97 P5a — the connection the push found does not drop to
+                // the person at the screen (a rollback since `authorize`
+                // looked), so the hub sent nothing.
+                Err(HubError::ExecUnsupported(_)) if as_person => deny(
+                    audit,
+                    ExecDenyReason::RunAsUnavailable,
+                    deny_message(ExecDenyReason::RunAsUnavailable, agent.os),
+                ),
                 // The device is online but too old to understand the frame.
                 // A distinct reason, because "upgrade the agent" is a
                 // completely different action from "turn the feature on".
@@ -440,9 +566,9 @@ pub async fn dispatch(
                     audit,
                     ExecDenyReason::Unsupported,
                     format!(
-                        "device runs agent {} which predates Fleet RPC — update it to use \
+                        "device runs roomlerd {} which predates Fleet RPC — update it to use \
                          the device console",
-                        agent.agent_version
+                        agent.reported_version().unwrap_or("(unknown version)")
                     ),
                 ),
                 Err(HubError::ExecTimeout(_)) => deny(
@@ -455,6 +581,18 @@ pub async fn dispatch(
                     ExecDenyReason::Offline,
                     "device is offline".to_string(),
                 ),
+                // FR-163 P2 — the caller's access to the device ended while it
+                // waited (`crate::access`): refused with the reason a new call
+                // would be, and the command ended on the device. The row also
+                // names the identity it was sent to and how long it was out,
+                // so it reads as a call that was sent to the device
+                // (`ExecAuditEvent::ran_as`), never as a refusal at the gates.
+                Err(HubError::AccessEnded(reason)) => {
+                    audit.ran_as = Some(sent_as.to_string());
+                    audit.duration_ms =
+                        Some(u64::try_from(pushed_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    deny(audit, reason, HubError::AccessEnded(reason).to_string())
+                }
                 Err(e) => deny(audit, ExecDenyReason::Offline, e.to_string()),
             }
         }
@@ -475,7 +613,105 @@ pub async fn dispatch(
     }
 }
 
-fn deny_message(reason: ExecDenyReason) -> String {
+/// FR-94 — how long a pending row outlives its claim deadline, so that a
+/// result arriving late still finds it before the TTL monitor deletes it.
+const PENDING_RETAIN_MS: i64 = 10 * 60 * 1000;
+
+/// FR-94 — how long after the dispatch (and after any consent prompt) the
+/// SYSTEM service may still claim a command. Shorter than [`RESULT_GRACE`]
+/// on purpose: a command claimed at the last moment still gets its full
+/// `timeout_ms`, and its result the difference, before the caller gives up.
+const CLAIM_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// FR-94 — the SYSTEM-service path: queue the command where the service
+/// will claim it, push the frame, and wait on both this pod's waiter and the
+/// shared row ([`crate::exec_service::await_service_result`]).
+///
+/// The claim closes early enough that whatever starts can also finish while
+/// the caller still waits: the consent window if there is one, then
+/// [`CLAIM_WINDOW`]. Nothing may start that nobody will hear the end of.
+#[allow(clippy::too_many_arguments)]
+async fn run_via_service(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+    request_id: &str,
+    shell: &str,
+    body: &ExecRequestBody,
+    caller: &Caller,
+    (timeout_ms, max_output_bytes): (u64, u64),
+    run_as: ExecRunAs,
+    msg: ServerMsg,
+    deadline: std::time::Duration,
+) -> Result<ExecOutcome, HubError> {
+    let now_ms = DateTime::now().timestamp_millis();
+    let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4);
+    // `deadline` is `timeout + RESULT_GRACE`, plus `CONSENT_GRACE` when a
+    // prompt comes first; take the command's own budget and the result
+    // grace back out, and what is left is the prompt.
+    let prompt =
+        deadline.saturating_sub(std::time::Duration::from_millis(timeout_ms) + RESULT_GRACE);
+    let claim_by_ms = now_ms + ms(prompt + CLAIM_WINDOW);
+    let row = ExecPending {
+        id: None,
+        request_id: request_id.to_string(),
+        tenant_id,
+        agent_id,
+        shell: shell.to_string(),
+        command: body.command.clone(),
+        timeout_ms,
+        max_output_bytes,
+        cwd: body.cwd.clone(),
+        caller: caller.display.clone(),
+        run_as: run_as.wire().to_string(),
+        state: ExecPending::PENDING.to_string(),
+        created_at: DateTime::from_millis(now_ms),
+        claim_by: DateTime::from_millis(claim_by_ms),
+        expires_at: DateTime::from_millis(now_ms + ms(deadline) + PENDING_RETAIN_MS),
+        claimed_at: None,
+        outcome: None,
+    };
+    if let Err(e) = state.exec_pending.insert(&row).await {
+        // Nothing was pushed, so nothing can run. Reported as a failed send,
+        // which is what it is from the caller's side.
+        warn!(
+            %agent_id, %request_id, %e,
+            "fleet-rpc: could not queue the command for the device's SYSTEM service"
+        );
+        return Err(HubError::SendFailed);
+    }
+    let started = match state.rc_hub.start_exec(
+        agent_id,
+        tenant_id,
+        caller.user_id,
+        request_id.to_string(),
+        msg,
+    ) {
+        Ok(started) => started,
+        Err(e) => {
+            // The frame never left, so no doorbell can ring; withdraw the row
+            // anyway, so "pending" only ever means "may still run".
+            if let Err(ce) = state.exec_pending.cancel(request_id, tenant_id).await {
+                warn!(%request_id, %ce, "fleet-rpc: could not withdraw an unsent command");
+            }
+            return Err(e);
+        }
+    };
+    crate::exec_service::await_service_result(
+        state,
+        started,
+        tenant_id,
+        agent_id,
+        caller.user_id,
+        request_id,
+        deadline,
+    )
+    .await
+}
+
+/// What the caller reads for a refusal. `os` is the device's: FR-97 P5a's
+/// `console_user` is a different path on Windows and off it.
+fn deny_message(reason: ExecDenyReason, os: OsKind) -> String {
     match reason {
         ExecDenyReason::OrgDisabled => {
             "remote execution is disabled for this organization".to_string()
@@ -502,7 +738,46 @@ fn deny_message(reason: ExecDenyReason) -> String {
         ExecDenyReason::AgentDisabled => {
             "remote execution is disabled on the device itself".to_string()
         }
+        ExecDenyReason::SystemRequired => {
+            "this organization requires Windows commands to run as SYSTEM, and this device \
+             cannot: an administrator has not anchored it (`roomlerd anchor`), or its service \
+             is not running"
+                .to_string()
+        }
+        ExecDenyReason::ClaimRefused => {
+            "the device's service claimed a command that is not pending for it".to_string()
+        }
+        ExecDenyReason::RunAsUnavailable if matches!(os, OsKind::Windows) => {
+            "this device's policy runs commands as the signed-in user, which only its SYSTEM \
+             service can do: an administrator has not anchored it (`roomlerd anchor`), or its \
+             service is not running"
+                .to_string()
+        }
+        // FR-97 P5a — off Windows the daemon itself drops to that person, and
+        // only a build that advertises `console-user` does.
+        ExecDenyReason::RunAsUnavailable => {
+            "this device's policy runs commands as the person at its screen, and the daemon it \
+             runs cannot: update roomlerd"
+                .to_string()
+        }
     }
+}
+
+/// FR-97 P5a — may a `console_user` command go to this device's own process,
+/// which drops to the person at its screen? A Linux or macOS device whose
+/// connection here advertises `console-user`, or one connected to no pod
+/// here: its push answers "offline", which is the truth, and the hub checks
+/// the word again at the push (`Hub::exec_on_agent`). Windows reaches that
+/// person only through its SYSTEM service (FR-94).
+fn drops_to_console_user(state: &FleetState, agent: &Agent) -> bool {
+    if matches!(agent.os, OsKind::Windows) {
+        return false;
+    }
+    // Not connected here (`None`): let the push say "offline".
+    agent
+        .id
+        .and_then(|id| state.rc_hub.agent_supports_console_user(id))
+        .unwrap_or(true)
 }
 
 /// Trim the persisted output sample on a CHARACTER boundary — a byte-slice of
@@ -679,6 +954,13 @@ pub async fn cancel(
     .await?;
     let agent = load_agent(&state, tid, &agent_id).await?;
     let aid = agent.id.unwrap_or_default();
+    // FR-94 — withdraw a command no SYSTEM service has claimed yet, so a late
+    // doorbell can never start it. A claimed one is the device's to stop,
+    // through the `rc:rpc.cancel` below. Best-effort: there is no row unless
+    // the command took the service path.
+    if let Err(e) = state.exec_pending.cancel(&request_id, tid).await {
+        warn!(%aid, %request_id, %e, "fleet-rpc: could not withdraw a pending command");
+    }
     match state.rc_hub.cancel_exec(aid, tid, request_id) {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
         Err(e) => Err(ApiError::BadRequest(e.to_string())),
@@ -690,11 +972,16 @@ pub async fn cancel(
 /// `MANAGE_AGENTS`, like every other device-policy edit. Note this does NOT
 /// require `EXEC_DEVICE`: deciding a device may be exec'd is a management act,
 /// performing the exec is a separate power.
+///
+/// The bit is decided before the body is read, and the body before the
+/// device is looked up (#4254): a caller without the bit gets the gate's
+/// answer whatever the body is, and a holder is answered one that does not
+/// parse as the `Json` extractor answered it, whatever the device id.
 pub async fn set_policy(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, agent_id)): Path<(String, String)>,
-    Json(body): Json<ExecPolicyBody>,
+    body: Result<Json<ExecPolicyBody>, JsonRejection>,
 ) -> Result<Json<ExecPolicyBody>, ApiError> {
     let tid = tenant_of(&tenant_id).await?;
     require_permission(
@@ -705,6 +992,7 @@ pub async fn set_policy(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
     let agent = load_agent(&state, tid, &agent_id).await?;
 
     let parse_ids = |v: &[String], what: &str| -> Result<Vec<ObjectId>, ApiError> {
@@ -716,6 +1004,22 @@ pub async fn set_policy(
             .collect()
     };
 
+    // FR-94 P4 — absent keeps what is stored (see `ExecPolicyBody::run_as`).
+    let run_as = body.run_as.unwrap_or(agent.exec_policy.run_as);
+    // FR-97 P5a — off Windows the daemon drops to the person at the screen
+    // itself, which only a build advertising `console-user` does. Read from
+    // the stored hello: a policy is a standing rule, and the hub checks the
+    // live connection again at every command.
+    if run_as == ExecRunAs::ConsoleUser
+        && !matches!(agent.os, OsKind::Windows)
+        && !agent.capabilities.has_rpc(RpcCap::ConsoleUser)
+    {
+        return Err(ApiError::BadRequest(
+            "this device's daemon cannot run commands as the person at its screen: update it, \
+             or run commands as root"
+                .into(),
+        ));
+    }
     let policy = ExecPolicy {
         mode: body.mode,
         can_originate: body.can_originate,
@@ -723,21 +1027,50 @@ pub async fn set_policy(
         allowed_role_ids: parse_ids(&body.allowed_role_ids, "role id")?,
         consent_mode: body.consent_mode,
         shells: body.shells.clone(),
+        run_as,
     };
-    state
+    // Roles of this org only; an id the stored policy already names is
+    // accepted back (`require_org_roles`).
+    roomler_core::guards::require_org_roles(
+        &state,
+        tid,
+        &policy.allowed_role_ids,
+        &agent.exec_policy.allowed_role_ids,
+    )
+    .await?;
+    let written = state
         .agents
         .update_exec_policy(tid, agent.id.unwrap_or_default(), &policy)
-        .await?;
+        .await;
+    // FR-163 P2 — an allow-list write changes who may run commands on the
+    // device, so fleet's own pass over the org's Fleet RPC calls is queued
+    // right after the write is tried, whatever it answers: a write that
+    // answers an error may still have landed. A pass that finds nothing
+    // changed ends nothing. None while `rc.device_access_ends` is off.
+    let was = &agent.exec_policy;
+    if policy.allowed_user_ids != was.allowed_user_ids
+        || policy.allowed_role_ids != was.allowed_role_ids
+    {
+        crate::access::roles_changed(&state, tid);
+    }
+    written?;
     info!(
-        agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode,
+        agent = %agent_id, admin = %auth.user_id, mode = ?policy.mode, run_as = run_as.wire(),
         "fleet-rpc: exec policy updated"
     );
-    Ok(Json(body))
+    // The policy as stored, so a PUT that left `run_as` out still hears it.
+    Ok(Json(ExecPolicyBody::from(policy)))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OrgExecSettings {
     pub remote_exec_enabled: bool,
+    /// FR-94 — refuse a Windows command that cannot run as SYSTEM rather than
+    /// run it as the signed-in user. Always present in a response. In a PUT,
+    /// absent means "leave it as it is": every client written before FR-94
+    /// sends only the kill-switch, and must not reset this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_require_system: Option<bool>,
 }
 
 /// `GET /api/tenant/{tenant_id}/exec-settings` — gate 1's current state.
@@ -761,6 +1094,7 @@ pub async fn get_org_settings(
     let tenant = state.tenants.base.find_by_id(tid).await?;
     Ok(Json(OrgExecSettings {
         remote_exec_enabled: tenant.settings.remote_exec_enabled,
+        exec_require_system: Some(tenant.settings.exec_require_system),
     }))
 }
 
@@ -768,12 +1102,15 @@ pub async fn get_org_settings(
 ///
 /// `MANAGE_TENANT`, not `MANAGE_AGENTS`: this one switch decides whether the
 /// org's devices can be shelled into at all, which is an org-owner decision
-/// rather than a fleet-admin one.
+/// rather than a fleet-admin one. It is decided before the body is read
+/// (#4254): a caller without it gets the gate's answer whatever the body is,
+/// and a holder is answered one that does not parse as the `Json` extractor
+/// answered it.
 pub async fn set_org_settings(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<OrgExecSettings>,
+    body: Result<Json<OrgExecSettings>, JsonRejection>,
 ) -> Result<Json<OrgExecSettings>, ApiError> {
     let tid = tenant_of(&tenant_id).await?;
     require_permission(
@@ -784,7 +1121,8 @@ pub async fn set_org_settings(
         "MANAGE_TENANT",
     )
     .await?;
-    let tenant = state
+    let Json(body) = body?;
+    let mut tenant = state
         .tenants
         .set_remote_exec_enabled(tid, body.remote_exec_enabled)
         .await?;
@@ -793,8 +1131,16 @@ pub async fn set_org_settings(
         enabled = body.remote_exec_enabled,
         "fleet-rpc: org kill-switch changed"
     );
+    if let Some(required) = body.exec_require_system {
+        tenant = state.tenants.set_exec_require_system(tid, required).await?;
+        warn!(
+            tenant = %tenant_id, admin = %auth.user_id, required,
+            "fleet-rpc: org exec_require_system changed"
+        );
+    }
     Ok(Json(OrgExecSettings {
         remote_exec_enabled: tenant.settings.remote_exec_enabled,
+        exec_require_system: Some(tenant.settings.exec_require_system),
     }))
 }
 
@@ -964,12 +1310,66 @@ mod tests {
             ExecDenyReason::ConsentDenied,
             ExecDenyReason::RateLimited,
             ExecDenyReason::AgentDisabled,
+            ExecDenyReason::SystemRequired,
+            ExecDenyReason::ClaimRefused,
+            ExecDenyReason::RunAsUnavailable,
         ] {
-            let m = deny_message(r);
-            assert!(!m.is_empty(), "{r:?} has no message");
-            // "Forbidden" tells an operator nothing about which of four gates
-            // said no, which is the entire diagnostic value here.
-            assert!(m.len() > 15, "{r:?} message is too terse: {m}");
+            for os in [OsKind::Windows, OsKind::Linux, OsKind::Macos] {
+                let m = deny_message(r, os);
+                assert!(!m.is_empty(), "{r:?} has no message");
+                // "Forbidden" tells an operator nothing about which of four
+                // gates said no, which is the entire diagnostic value here.
+                assert!(m.len() > 15, "{r:?} message is too terse: {m}");
+            }
         }
+    }
+
+    /// FR-97 P5a — `console_user` unavailable reads as the path that device
+    /// takes: its SYSTEM service on Windows, its agent's own drop elsewhere.
+    #[test]
+    fn console_user_unavailable_names_the_path_its_os_takes() {
+        let windows = deny_message(ExecDenyReason::RunAsUnavailable, OsKind::Windows);
+        assert!(windows.contains("roomlerd anchor"), "{windows}");
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let m = deny_message(ExecDenyReason::RunAsUnavailable, os);
+            assert!(m.contains("person at its screen"), "{m}");
+            assert!(!m.contains("anchor"), "{m}");
+        }
+    }
+
+    /// FR-133 P2e: every exec refusal reaches a person (the device console
+    /// and `roomler exec` print it), on every OS, so none calls the daemon an
+    /// "agent". The one that says what to update names roomlerd.
+    #[test]
+    fn exec_refusals_say_device_or_roomlerd_never_agent() {
+        for r in [
+            ExecDenyReason::OrgDisabled,
+            ExecDenyReason::NoPermission,
+            ExecDenyReason::DeviceDisabled,
+            ExecDenyReason::CallerNotAllowed,
+            ExecDenyReason::ShellNotAllowed,
+            ExecDenyReason::OriginNotAllowed,
+            ExecDenyReason::Unsupported,
+            ExecDenyReason::Offline,
+            ExecDenyReason::ConsentDenied,
+            ExecDenyReason::RateLimited,
+            ExecDenyReason::AgentDisabled,
+            ExecDenyReason::SystemRequired,
+            ExecDenyReason::ClaimRefused,
+            ExecDenyReason::RunAsUnavailable,
+        ] {
+            for os in [OsKind::Windows, OsKind::Linux, OsKind::Macos] {
+                let m = deny_message(r, os);
+                assert!(
+                    !m.to_ascii_lowercase().contains("agent"),
+                    "{r:?} on {os:?} says agent: {m}"
+                );
+            }
+        }
+        assert_eq!(
+            deny_message(ExecDenyReason::RunAsUnavailable, OsKind::Linux),
+            "this device's policy runs commands as the person at its screen, and the daemon it \
+             runs cannot: update roomlerd"
+        );
     }
 }

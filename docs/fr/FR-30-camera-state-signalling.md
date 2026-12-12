@@ -1,5 +1,7 @@
 # FR-30 — Camera/mic state is never signalled, so peers cannot see who turned their camera off
 
+**Anchors:** master `566b78bc9` (closed 2026-08-29): this spec is the record of the work, and its line anchors read at that commit.
+
 **Issue:** [#884](https://github.com/gjovanov/roomler-ai/issues/884)
 **Status:** **complete** — P1–P4 shipped (#886, #913, #918) and field-verified 2026-08-29 on prod `v20260829-4e22ba66a099`
 

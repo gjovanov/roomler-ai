@@ -59,6 +59,9 @@ pub struct ScrapCapture {
     monitor: u8,
     target_frame_period: Duration,
     last_frame_at: Option<Instant>,
+    /// FR-119 P2b-6 — `Some` above 60: the bucket paces the asks
+    /// (`gate::pull_gate`); `None` keeps the legacy period above.
+    slot_first: Option<super::gate::SlotFirst>,
     /// Phase B — the encode box the pump wants, published to the capture
     /// worker. An atomic rather than a new command variant deliberately: the
     /// command channel is the per-frame hot path and a cap change is rare, so
@@ -79,6 +82,8 @@ pub struct ScrapCapture {
         allow(dead_code)
     )]
     origin: (i32, i32),
+    /// FR-119 P2b-3 — the captured display's refresh rate, read at the open.
+    refresh_hz: Option<u16>,
 }
 
 /// FR-85 P1d — where a display sits in screen coordinates. DXGI's first
@@ -107,8 +112,10 @@ impl ScrapCapture {
         if !crate::tcc::screen_recording_granted() && !crate::tcc::request_screen_recording() {
             tracing::warn!(
                 "macOS Screen Recording permission MISSING — capture will deliver blank/wallpaper-only frames. \
-                 Grant it under System Settings → Privacy & Security → Screen Recording, then restart the agent \
-                 (launchctl kickstart -k gui/$UID/com.roomler.agent)"
+                 Turn on roomlerd under System Settings → Privacy & Security → Screen & System Audio Recording, \
+                 then restart the agent: macOS applies it to a freshly started process only (its own Quit & \
+                 Reopen, Restart in the Roomler menu-bar app, or launchctl kickstart -k \
+                 gui/$UID/com.roomler.agent) (#3164)"
             );
         }
 
@@ -126,10 +133,37 @@ impl ScrapCapture {
         let desired = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(target_os = "macos")]
         let desired_worker = desired.clone();
+        // FR-118 P5 — read once, when the backend opens. On macOS the switch
+        // hands each frame's IOSurface on instead of its bytes (unset, only with
+        // a proven VideoToolbox cell listed: FR-132 P2); elsewhere this arm has
+        // no GPU form.
+        let zero_copy =
+            cfg!(target_os = "macos") && super::zero_copy_capture(&super::gpu_input_cells());
+        if zero_copy {
+            tracing::info!(
+                "FR-118: zero-copy ON — each frame's IOSurface goes on, read back only if a consumer asks"
+            );
+        }
 
         thread::Builder::new()
             .name("roomlerd-capture".into())
             .spawn(move || {
+                // FR-112 P3 — the frame's bytes leave CoreGraphics on this
+                // thread, on every frame's path, and Apple silicon's efficiency
+                // cores are the same trap as the encoder's. This arm stays as it
+                // was on Linux and Windows, which FR-112 measured without it.
+                #[cfg(target_os = "macos")]
+                crate::encode::clock::ask_for_this_thread("capture");
+                // macOS — a sleeping display composites nothing, so a stream
+                // opened on it never delivers a frame and the viewer hangs up
+                // (`power::DisplayAwake`). Taken here, on the thread that owns
+                // the capturer, so it lives exactly as long as the capture.
+                #[cfg(target_os = "macos")]
+                let display_awake = crate::power::DisplayAwake::acquire();
+                // Set only when the display was asleep: the field check that
+                // waking it is what brought the picture back.
+                #[cfg(target_os = "macos")]
+                let mut woke_at = display_awake.was_asleep().then(Instant::now);
                 let mut attempt: u32 = 0;
                 let init_outcome = loop {
                     attempt += 1;
@@ -174,7 +208,7 @@ impl ScrapCapture {
                     }
                 };
                 #[allow(unused_mut)]
-                let (mut cap, mut w, mut h, _origin) = match init_outcome {
+                let (mut cap, mut w, mut h, origin) = match init_outcome {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok((v.1, v.2, v.3)));
                         v
@@ -204,6 +238,10 @@ impl ScrapCapture {
                 let mut native_h = h;
                 #[cfg(target_os = "macos")]
                 let mut last_reopen = Instant::now();
+                // FR-97 P2d-2b — display match switched the Mac's mode under the
+                // stream, which keeps the geometry it opened with: open it again.
+                #[cfg(target_os = "macos")]
+                let mut seen_mode = crate::display_match::mode_generation();
 
                 // FR-29 P1 — built HERE, on the capture worker, because an
                 // X11 connection has the same thread affinity the XShm
@@ -211,9 +249,74 @@ impl ScrapCapture {
                 // off, in which case every tick captures exactly as before.
                 #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
                 let mut damage = super::x11_damage::DamageTracker::open();
+                // FR-97 P3a — XShm frames carry no pointer, so the worker reads
+                // it from XFixes for the cursor channel, on a connection of its
+                // own, built here for the same thread affinity. `None` = no
+                // XFixes or switched off: the viewer draws its stand-in.
+                #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                let mut x11_cursor = super::x11_cursor::X11Cursor::open(origin);
+                #[cfg(not(all(target_os = "linux", feature = "scrap-capture")))]
+                let _ = origin;
+                // FR-108 P2 — the X11 capturer takes its size when it opens, so
+                // a display-match switch on the virtual desktop opens it again.
+                #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                let mut seen_mode = crate::display_match::mode_generation();
+                #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                let mut reopen_tried: Option<Instant> = None;
+                // #3671 — the X server this capturer was opened on went away.
+                // XShm then hands back the last picture in shared memory for
+                // ever, and the damage watcher, blind on its dead connection,
+                // called every tick a change: the frozen picture went out at
+                // the full rate. Once set, every ask is answered "no frame",
+                // which the pump treats as an idle screen. Nothing here opens
+                // the capture again: a session sees the desktop's next server
+                // by reconnecting, and the supervisor tells it so.
+                #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                let mut lost = false;
 
                 // Wait for capture requests.
                 while let Ok(res_tx) = cmd_rx.recv() {
+                    // #3671 — before the display-mode check below: a mode
+                    // change (another session's display match ending) would
+                    // open the capture again, on whatever server answers now.
+                    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                    if lost {
+                        let _ = res_tx.send(Ok(None));
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                    {
+                        let now_mode = crate::display_match::mode_generation();
+                        if now_mode != seen_mode
+                            && reopen_tried.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                        {
+                            reopen_tried = Some(Instant::now());
+                            match Display::primary().and_then(Capturer::new) {
+                                Ok(c) => {
+                                    let (was_w, was_h) = (w, h);
+                                    w = c.width() as u32;
+                                    h = c.height() as u32;
+                                    native_w = w;
+                                    native_h = h;
+                                    cap = c;
+                                    damage = super::x11_damage::DamageTracker::open();
+                                    seen_mode = now_mode;
+                                    reopen_tried = None;
+                                    tracing::info!(
+                                        was_w,
+                                        was_h,
+                                        w,
+                                        h,
+                                        "capture: the display mode changed — opened again at the new size (FR-108 P2)"
+                                    );
+                                }
+                                Err(e) => tracing::warn!(
+                                    %e,
+                                    "capture: the display mode changed but the capturer did not open again — retrying"
+                                ),
+                            }
+                        }
+                    }
                     // Phase B (macOS) — re-open the CGDisplayStream at the
                     // encode box so CoreGraphics does the reduction on the GPU.
                     // Capturing native and CPU-resampling to the same size cost
@@ -229,7 +332,12 @@ impl ScrapCapture {
                         // degrades to one rebuild per second (a survivable
                         // stream + a visible log cadence) instead of a rebuild
                         // per frame (a dead session on every codec).
-                        if want != applied && last_reopen.elapsed() >= Duration::from_secs(1) {
+                        let now_mode = crate::display_match::mode_generation();
+                        let mode_changed = now_mode != seen_mode;
+                        if (want != applied || mode_changed)
+                            && last_reopen.elapsed() >= Duration::from_secs(1)
+                        {
+                            seen_mode = now_mode;
                             let (nw, nh) = ((want >> 32) as u32, (want & 0xFFFF_FFFF) as u32);
                             // Query the panel's true pixel size BEFORE the
                             // display is consumed by the capturer build; a
@@ -274,6 +382,7 @@ impl ScrapCapture {
                                         height = h,
                                         native_w,
                                         native_h,
+                                        mode_changed,
                                         "capture: re-opened the stream at the encode box (CoreGraphics scales; no CPU resample)"
                                     );
                                 }
@@ -292,6 +401,14 @@ impl ScrapCapture {
                                 }
                             }
                         }
+                    }
+                    // FR-97 P3a — the pointer, on every request and before the
+                    // damage check below can skip the frame: a pointer moving
+                    // over an unchanged screen damages nothing, and must still
+                    // move on the viewer's side.
+                    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                    if let Some(c) = x11_cursor.as_mut() {
+                        c.publish();
                     }
                     // FR-29 P1 — skip the full-screen XShm readback when the
                     // server says nothing changed. `Ok(None)` is the pump's
@@ -321,8 +438,39 @@ impl ScrapCapture {
                         }
                     }
                     #[allow(unused_mut)]
-                    let mut reply =
-                        capture_one_blocking(&mut cap, w, h, (native_w, native_h), start, downscale);
+                    let mut reply = capture_one_blocking(
+                        &mut cap,
+                        w,
+                        h,
+                        (native_w, native_h),
+                        start,
+                        downscale,
+                        zero_copy,
+                    );
+                    // #3671 — the grab's wait for its reply is what finds a
+                    // server that went away, and the frame it returned is
+                    // shared memory's last picture, not a new one: never sent.
+                    // Said once; the damage watcher and the cursor reader go
+                    // with it, since they read the same dead server.
+                    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+                    if cap.connection_lost() {
+                        lost = true;
+                        damage = None;
+                        x11_cursor = None;
+                        tracing::warn!(
+                            "capture: the X server closed the capture's connection — this session shows no new picture until it reconnects (#3671)"
+                        );
+                        let _ = res_tx.send(Ok(None));
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let (Some(since), Ok(Some(_))) = (woke_at, reply.as_ref()) {
+                        tracing::info!(
+                            ms = since.elapsed().as_millis() as u64,
+                            "capture: the first frame after waking the display"
+                        );
+                        woke_at = None;
+                    }
                     // The tracker reports in ROOT coordinates; a delivered
                     // frame may have been downscaled on the way out, so the
                     // rects have to follow it or every consumer would point at
@@ -344,16 +492,30 @@ impl ScrapCapture {
             .recv()
             .context("capture thread never responded")??;
 
+        // FR-119 P2b-3 — the captured display's refresh rate, read once: the
+        // primary output on Windows (DXGI) and X11, the main display on macOS.
+        #[cfg(target_os = "windows")]
+        let refresh_hz = super::refresh::of_primary();
+        #[cfg(target_os = "macos")]
+        let refresh_hz = super::refresh::of_main_display();
+        #[cfg(target_os = "linux")]
+        let refresh_hz = super::refresh::of_x11_primary();
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let refresh_hz = None;
+        tracing::info!(?refresh_hz, "scrap capture: the display's refresh rate");
+
         Ok(Self {
             cmd_tx,
             width,
             height,
             monitor: 0,
-            target_frame_period: Duration::from_millis(1000 / target_fps.max(1) as u64),
+            target_frame_period: super::gate::legacy_period(target_fps),
             last_frame_at: None,
+            slot_first: super::gate::pull_gate(target_fps),
             desired,
             unchanged,
             origin,
+            refresh_hz,
         })
     }
 
@@ -407,6 +569,32 @@ fn native_source(native: (u32, u32), out: (u32, u32)) -> Option<(u32, u32)> {
     (native != out && native.0 > 0 && native.1 > 0).then_some(native)
 }
 
+/// FR-118 P5 — a delivered frame at its own size, as a frame's pixels: on
+/// macOS with the switch on, the IOSurface itself, which VideoToolbox takes on
+/// the GPU and every other consumer reads back through `Frame::cpu()`;
+/// otherwise its bytes, copied into memory.
+fn whole_frame(
+    buf: scrap::Frame<'_>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    zero_copy: bool,
+) -> (super::FrameData, u32, u32, u32) {
+    #[cfg(target_os = "macos")]
+    if zero_copy {
+        let surface = buf.into_surface();
+        // SAFETY: `into_surface` hands over a live BGRA surface of the
+        // stream's output size, with the retain and the use count `adopt`
+        // takes over.
+        let frame =
+            unsafe { super::iosurface_frame::IoSurfaceFrame::adopt(surface, width, height) };
+        let stride = frame.stride().max(width.saturating_mul(4));
+        return (super::FrameData::IoSurface(frame), width, height, stride);
+    }
+    let _ = zero_copy;
+    (buf.to_vec().into(), width, height, stride)
+}
+
 fn capture_one_blocking(
     cap: &mut Capturer,
     width: u32,
@@ -414,6 +602,7 @@ fn capture_one_blocking(
     native: (u32, u32),
     start: Instant,
     downscale: DownscalePolicy,
+    zero_copy: bool,
 ) -> CaptureReply {
     // Give the compositor a budget — if nothing is ready within ~100 ms we
     // return None and let the async side decide whether to retry.
@@ -433,9 +622,9 @@ fn capture_one_blocking(
                 };
                 let (data, out_w, out_h, out_stride) = if should_downscale {
                     let (dst, dw, dh) = downscale_bgra_2x(&buf, width, height, stride);
-                    (dst, dw, dh, dw * 4)
+                    (dst.into(), dw, dh, dw * 4)
                 } else {
-                    (buf.to_vec(), width, height, stride)
+                    whole_frame(buf, width, height, stride, zero_copy)
                 };
                 return Ok(Some(Frame {
                     width: out_w,
@@ -476,6 +665,26 @@ impl ScreenCapture for ScrapCapture {
         self.unchanged.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// FR-119 P2b — the pace is this side's sleep, so it moves in place. This
+    /// backend has no slot to look at first (the worker grabs when the pump
+    /// asks), so above 60 the bucket paces the ASKS instead (P2b-6,
+    /// `gate::pull_gate`): the legacy whole-millisecond period was meant to run
+    /// a little fast at 120, but each sleep overshoots by more than its margin.
+    /// The macOS stream itself is unthrottled, so a 120 Hz panel delivers what
+    /// this asks for.
+    fn set_target_fps(&mut self, fps: u32) {
+        self.target_frame_period = super::gate::legacy_period(fps);
+        self.slot_first = super::gate::pull_gate(fps);
+    }
+
+    fn backend(&self) -> &'static str {
+        "scrap"
+    }
+
+    fn refresh_hz(&self) -> Option<u16> {
+        self.refresh_hz
+    }
+
     /// Phase B — honour the pump's encode box by re-opening the capture
     /// stream at that size, so CoreGraphics scales on the GPU instead of the
     /// pump resampling on the CPU.
@@ -502,14 +711,24 @@ impl ScreenCapture for ScrapCapture {
     }
 
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        // FPS gate.
-        if let Some(last) = self.last_frame_at {
+        // FPS gate. Above 60 the bucket (P2b-6): what a sleep overshoots by is
+        // credit the next ask already holds, so the long-run rate is the target.
+        if let Some(gate) = self.slot_first.as_ref() {
+            let wait = gate.wait(Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        } else if let Some(last) = self.last_frame_at {
             let elapsed = last.elapsed();
             if elapsed < self.target_frame_period {
                 tokio::time::sleep(self.target_frame_period - elapsed).await;
             }
         }
 
+        let asked_at = Instant::now();
+        if let Some(gate) = self.slot_first.as_mut() {
+            gate.took(asked_at);
+        }
         let (res_tx, res_rx) = oneshot::channel();
         self.cmd_tx
             .send(res_tx)
@@ -517,7 +736,19 @@ impl ScreenCapture for ScrapCapture {
         let reply = res_rx
             .await
             .map_err(|_| anyhow!("capture worker dropped reply"))?;
-        self.last_frame_at = Some(Instant::now());
+        // FR-107's P2b, for X11, and FR-119's P2b-5, for macOS: the frame
+        // period runs from when this frame was ASKED for. Timed from its
+        // arrival, every period also paid for the grab (XShm's, or the CG
+        // stream's wait and copy), so a 30 fps target ran at
+        // 1000 / (33.3 + grab), as the DRM backend did until P2b. Measured on
+        // the MacBook (a 120 Hz panel, 3024×1964): 54 fps at 60 and 97 at 120.
+        // Windows keeps the arrival: there this backend is the fallback, and
+        // DXGI's wait was never measured against the change.
+        self.last_frame_at = Some(if cfg!(any(target_os = "linux", target_os = "macos")) {
+            asked_at
+        } else {
+            Instant::now()
+        });
         let _ = self.monitor; // (exercised below by `monitor_count`)
         reply
     }
@@ -555,6 +786,12 @@ impl ScreenCapture for ScrapCapture {
         {
             RecordedPointer::Absent
         }
+    }
+
+    /// FR-93 P2 — on Linux this is the X11 arm. The other platforms have no
+    /// arm worth naming to the controller.
+    fn arm(&self) -> Option<super::CaptureArm> {
+        cfg!(target_os = "linux").then_some(super::CaptureArm::X11)
     }
 }
 
@@ -642,7 +879,7 @@ mod tests {
         assert_eq!(frame.height, expected_h);
         assert_eq!(frame.pixel_format, PixelFormat::Bgra);
         assert!(
-            frame.data.len() >= (frame.width * frame.height * 3) as usize,
+            frame.cpu().len() >= (frame.width * frame.height * 3) as usize,
             "unexpectedly small capture buffer"
         );
 
@@ -666,11 +903,147 @@ mod tests {
         );
         // Every row the encoder will read has to be inside the buffer.
         assert!(
-            (frame.stride as u64) * u64::from(frame.height) <= frame.data.len() as u64,
+            (frame.stride as u64) * u64::from(frame.height) <= frame.cpu().len() as u64,
             "stride {} x height {} overruns the {}-byte buffer",
             frame.stride,
             frame.height,
-            frame.data.len()
+            frame.cpu().len()
+        );
+    }
+}
+
+/// #3671 — a session's capture whose X server went away, against an Xvfb of
+/// the test's own, SIGKILLed (`ROOMLERD_TEST_X11=1`, CI's X11 step).
+#[cfg(all(test, target_os = "linux", feature = "scrap-capture"))]
+mod x11_exit_tests {
+    use super::*;
+
+    /// Everything this process logs, kept, with each line's thread: the
+    /// capture logs from its own worker thread, which a subscriber set for
+    /// the test's thread does not hear. Set once for the process; the X11
+    /// step runs one test at a time.
+    #[derive(Clone, Default)]
+    struct ProcessLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for ProcessLog {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ProcessLog {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
+        )]
+        fn get() -> &'static ProcessLog {
+            static LOG: std::sync::OnceLock<ProcessLog> = std::sync::OnceLock::new();
+            LOG.get_or_init(|| {
+                let log = ProcessLog::default();
+                let writer = log.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_target(false)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_thread_names(true)
+                    .with_writer(move || writer.clone())
+                    .finish();
+                // Refused when another test set one first: the test then
+                // finds nothing logged at the open, and says so.
+                let _ = tracing::subscriber::set_global_default(subscriber);
+                log
+            })
+        }
+
+        fn len(&self) -> usize {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        /// The lines logged since `from` (a [`Self::len`]).
+        fn since(&self, from: usize) -> Vec<String> {
+            let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&all[from.min(all.len())..])
+                .lines()
+                .map(String::from)
+                .collect()
+        }
+    }
+
+    /// The frames `cap` delivers in `window`, asked as a pump asks.
+    async fn frames_in(cap: &mut ScrapCapture, window: Duration) -> usize {
+        let until = Instant::now() + window;
+        let mut frames = 0;
+        while Instant::now() < until {
+            if let Ok(Some(_)) = cap.next_frame().await {
+                frames += 1;
+            }
+        }
+        frames
+    }
+
+    /// XShm handed back its last picture for ever and the blind damage
+    /// watcher called every tick a change, so the frozen picture went out at
+    /// the full rate, with a warning per frame (the field: 57 fps and 56
+    /// warnings a second). Now the capture sends no frame after the exit,
+    /// and its worker warns twice in all: once for the damage watcher's
+    /// connection, once for its own. Its frame rate falls to nothing instead
+    /// of rising, and the supervisor's notice tells the person to reconnect.
+    #[tokio::test]
+    async fn a_capture_whose_server_went_away_sends_nothing_and_says_so_once() {
+        if !crate::virtual_desktop::TestX::opted_in() {
+            eprintln!("ROOMLERD_TEST_X11 unset — skipping (the Xvfb lane sets it)");
+            return;
+        }
+        let log = ProcessLog::get();
+        let x = crate::virtual_desktop::TestX::start()
+            .expect("ROOMLERD_TEST_X11=1 but no Xvfb came up");
+        let from = log.len();
+        // The worker makes every connection it keeps before its first frame.
+        let display = x.point_display();
+        let mut cap = ScrapCapture::primary(30, DownscalePolicy::Auto)
+            .expect("the capture opens on the test's own Xvfb");
+        // A live (idle) second: the first frame, then the damage watcher's
+        // valve. DISPLAY goes back once the worker has made its connections.
+        let before = frames_in(&mut cap, Duration::from_secs(1)).await;
+        drop(display);
+        x.kill();
+        let after = frames_in(&mut cap, Duration::from_secs(3)).await;
+        let lines = log.since(from);
+        let ours: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("roomlerd-capture"))
+            .collect();
+        let warned: Vec<&&String> = ours
+            .iter()
+            .filter(|l| l.trim_start().starts_with("WARN"))
+            .collect();
+
+        assert!(
+            ours.iter()
+                .any(|l| l.contains("X11 damage tracking active")),
+            "the capture worker's log was not heard: {lines:#?}"
+        );
+        assert!(before >= 1, "no frame while the server lived");
+        // One grab may have been answered before the server died.
+        assert!(
+            after <= 1,
+            "{after} frames in the 3 s after the X server went away ({before} in the second before)"
+        );
+        assert!(
+            warned.len() <= 2,
+            "{} warnings after the X server went away: {warned:#?}",
+            warned.len()
+        );
+        println!(
+            "x11-real: a capture whose X server went away sent {after} frames in 3 s ({before} in the live second before), with {} warnings",
+            warned.len()
         );
     }
 }

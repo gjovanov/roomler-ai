@@ -1,7 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog :model-value="modelValue" max-width="700" @update:model-value="$emit('update:modelValue', $event)">
+  <v-dialog
+    :model-value="modelValue"
+    max-width="700"
+    :fullscreen="fullscreen"
+    @update:model-value="$emit('update:modelValue', $event)"
+  >
     <v-card>
       <v-card-title class="d-flex align-center">
         <v-icon class="mr-2">mdi-email-multiple</v-icon>
@@ -13,8 +18,14 @@
           Add multiple email invites at once. Each invite can have a different role assigned.
         </p>
 
-        <!-- Invite rows -->
-        <div v-for="(row, idx) in rows" :key="idx" class="d-flex align-center ga-3 mb-3">
+        <!-- Invite rows. FR-116: on a phone the email takes a line of its
+             own — beside a 180 px role picker it was ~60 px wide. -->
+        <div
+          v-for="(row, idx) in rows"
+          :key="idx"
+          class="d-flex align-center ga-3 mb-3"
+          :class="{ 'flex-wrap': fullscreen }"
+        >
           <v-text-field
             v-model="row.email"
             label="Email"
@@ -23,6 +34,7 @@
             hide-details
             :rules="[emailRule]"
             class="flex-grow-1"
+            :style="fullscreen ? 'flex-basis: 100%' : undefined"
           />
           <v-select
             v-model="row.role_id"
@@ -32,7 +44,7 @@
             label="Role"
             density="compact"
             hide-details
-            style="max-width: 180px"
+            :style="fullscreen ? undefined : 'max-width: 180px'"
           />
           <v-btn
             icon
@@ -107,9 +119,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useInviteStore } from '@/stores/invite'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import type { Role } from '@/stores/role'
 
 interface InviteRow {
@@ -134,6 +147,7 @@ const emit = defineEmits<{
 
 const inviteStore = useInviteStore()
 const { showSuccess, showError } = useSnackbar()
+const { fullscreen } = useResponsiveDialog()
 
 const rows = ref<InviteRow[]>([{ email: '', role_id: '' }])
 const expiresInHours = ref<number | undefined>(undefined)
@@ -165,7 +179,23 @@ function removeRow(idx: number) {
   rows.value.splice(idx, 1)
 }
 
+// #4257 — the rows, their roles and a result belong to the org the dialog was
+// filled under. When the page moves on to another org (which closes the
+// dialog without `close()`), none of them is kept for the next opening.
+watch(
+  () => props.tenantId,
+  () => {
+    rows.value = [{ email: '', role_id: '' }]
+    expiresInHours.value = undefined
+    results.value = []
+    resultMessage.value = ''
+  },
+)
+
 async function send() {
+  // #4257 — the org the batch was sent for. Its answer, landing after the page
+  // moved on to another org, shows no result or toast there.
+  const tid = props.tenantId
   sending.value = true
   results.value = []
   resultMessage.value = ''
@@ -176,7 +206,8 @@ async function send() {
       assign_role_ids: row.role_id ? [row.role_id] : [],
     }))
 
-    const response = await inviteStore.batchCreateInvites(props.tenantId, params)
+    const response = await inviteStore.batchCreateInvites(tid, params)
+    if (tid !== props.tenantId) return
     results.value = response.results.map((r) => ({
       target_email: r.target_email,
       error: r.error,
@@ -210,6 +241,7 @@ async function send() {
       resultMessage.value = `${response.created} created, ${response.failed} failed.${sentNote}`
     }
   } catch {
+    if (tid !== props.tenantId) return
     resultType.value = 'error'
     resultMessage.value = 'Failed to send batch invites.'
     showError('Failed to send batch invites')

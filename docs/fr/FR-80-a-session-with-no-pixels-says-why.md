@@ -2,6 +2,8 @@
 
 **Issue:** [#1532](https://github.com/gjovanov/roomler-ai/issues/1532) · **Status:** **closed 2026-09-08** — shipped `agent-v0.4.94` + `hosted-20260908-aa36044`; both halves field-verified, with the failure cell created deliberately · **Glossary:** [`CONTEXT.md`](../../CONTEXT.md) · **Related:** [FR-27](FR-27-host-consent-prompt-surfaces.md) · [FR-77](FR-77-encoder-chroma-matrix.md) · [`docs/remote-control.md`](../remote-control.md)
 
+**Anchors:** master `da587fad3` (closed 2026-09-08): this spec is the record of the work, and its line anchors read at that commit.
+
 ## Goal
 
 When a session produces no pixels, the operator learns **why, in the viewer**,
@@ -90,7 +92,7 @@ operator's to restore; the product's job is to say so.
    turned out to have a GUI session and to capture fine. The ordering is right;
    the evidence for it was wrong, and no fleet host currently exercises it.
 3. **One new control-DC message**, `rc:media-unavailable`, built by a sibling of
-   `video_info_payload` (`peer.rs:4475`) and sent with the same
+   `video_info_payload` (`peer.rs:5607`) and sent with the same (2026-11-24)
    retry-until-delivered discipline both pumps already use for `rc:video-info`
    (rc.87: a once-only send races the control-DC open and is silently lost).
    It is peer-to-peer JSON on the control channel, **not** a `ClientMsg` /
@@ -145,7 +147,7 @@ operator's to restore; the product's job is to say so.
 
 | Date | Where | Phase | Read |
 |---|---|---|---|
-| 2026-09-08 | release + deploy | P1–P4 | `agent-v0.4.94` (#1534 → bump #1536 → `bba7c793a`; release run 34274486566, 28 assets) rolled to all seven hosts in 6 min. The viewer half went to production as `hosted-20260908-aa36044` (promote run 34273234756; both pods confirmed on the image, `/health` 200) |
+| 2026-09-08 | release + deploy | P1–P4 | `agent-v0.4.94` (#1534 → bump #1536 → `4a6e5ef35`; release run 34274486566, 28 assets) rolled to all seven hosts in 6 min. The viewer half went to production as `hosted-20260908-aa36044` (promote run 34273234756; both pods confirmed on the image, `/health` 200) |
 | 2026-09-08 | MacBook-1 (macOS, grant restored), an H.264 session — **the positive control** | P3 | **PASS, and it is the string that started this.** Pill: `H.264 4:2:0 HW (h264_videotoolbox) · direct · dec HW · FSR`, 17.7 Mbps, 31 fps, real picture at 1940×1260 of a 3024×1964 desktop; `rc:video-info` names `h264_videotoolbox`; **no `rc:media-unavailable` at all** — a healthy session says nothing. The same session on 0.4.92 reported `VP9 4:4:4` |
 | 2026-09-08 | zeus, `ROOMLERD_VIRTUAL_DESKTOP=0` via a drop-in — **the failure cell, created deliberately** | P1–P3 | **PASS on every half.** Agent: `scrap capture unavailable — falling back to NoopCapture error=no primary display: connection refused code="no_display"` → `capture unavailable — this session will produce no pixels; telling the controller … code="no_display"`. Wire: `{"t":"rc:media-unavailable","code":"no_display","detail":"no primary display: connection refused","hint":"This host has no display to capture…"}`. Viewer: the canvas reads *This device cannot capture its screen*, the hint, `Reported by the device as no_display`, scrap's own words, and *Remote shell, file transfer and the other channels are unaffected*; the health label reads **`connected · no screen capture`**, not "video stalled"; and **the word VP9 appears nowhere** (the pill names H.265, the codec its decoder was configured with). The classification is the right one of four: `no_display`, not `permission` and not `backend_error` |
 | 2026-09-08 | zeus, drop-in removed | — | Restored and re-verified: `ROOMLERD_VIRTUAL_DESKTOP=1`, only `virtual-desktop.conf` remains, and a session streams `H.265 4:2:0 HW (hevc_vaapi) · relay`, 1600×900, with no overlay. The host was left exactly as it was found |

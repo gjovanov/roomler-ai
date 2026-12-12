@@ -38,6 +38,32 @@ pub(crate) fn fingerprint() -> Option<String> {
     }
 }
 
+/// FR-99 — the Windows build number (`CurrentBuildNumber`, e.g. `19041` for
+/// 10 2004), read from the same key the fingerprint reads. `None` when it
+/// cannot be read, which callers treat as "too old for the feature".
+///
+/// Gated on the overlay feature because the privacy curtain is its only
+/// caller: in a Windows build without it the function is dead, and CI's
+/// `-D warnings` lanes say so.
+#[cfg(all(target_os = "windows", feature = "viewer-indicator"))]
+pub(crate) fn windows_build() -> Option<u32> {
+    win::build_number()
+}
+
+/// FR-135 R17 — the OS build, as the fingerprint spells it (`CurrentBuildNumber.UBR`
+/// on Windows), for `gpu-cross.json`'s key: the D3D12 runtime and the
+/// duplication path ship with the OS. `None` elsewhere.
+pub(crate) fn os_build() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        win::os_build()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// The one shape both platforms produce: `platform;os=<build>;hw=<sorted parts>`.
 fn compose(platform: &str, os: &str, parts: &[String]) -> String {
     format!("{platform};os={os};hw={}", parts.join(";"))
@@ -181,6 +207,12 @@ mod win {
             .then(|| u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
     }
 
+    #[cfg(feature = "viewer-indicator")]
+    pub(super) fn build_number() -> Option<u32> {
+        let k = open(HKEY_LOCAL_MACHINE, NT_VERSION)?;
+        string_value(&k, "CurrentBuildNumber")?.trim().parse().ok()
+    }
+
     pub(super) fn fingerprint() -> Option<String> {
         let class = open(HKEY_LOCAL_MACHINE, DISPLAY_CLASS)?;
         let mut adapters: Vec<String> = Vec::new();
@@ -207,16 +239,20 @@ mod win {
         }
         adapters.sort();
         adapters.dedup();
-        let os = open(HKEY_LOCAL_MACHINE, NT_VERSION)
-            .map(|k| {
-                format!(
-                    "{}.{}",
-                    string_value(&k, "CurrentBuildNumber").unwrap_or_default(),
-                    dword_value(&k, "UBR").unwrap_or(0)
-                )
-            })
-            .unwrap_or_default();
+        let os = os_build().unwrap_or_default();
         Some(super::compose("windows", &os, &adapters))
+    }
+
+    /// `CurrentBuildNumber.UBR`, e.g. `26300.1`. `None` when the key cannot be
+    /// opened.
+    pub(super) fn os_build() -> Option<String> {
+        open(HKEY_LOCAL_MACHINE, NT_VERSION).map(|k| {
+            format!(
+                "{}.{}",
+                string_value(&k, "CurrentBuildNumber").unwrap_or_default(),
+                dword_value(&k, "UBR").unwrap_or(0)
+            )
+        })
     }
 }
 

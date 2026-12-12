@@ -44,6 +44,10 @@ impl TenantLifecycle for FleetTenantHooks {
                     .unwrap_or(false)
             {
                 devices_revoked += 1;
+                // #2267 — and a connected one is kicked and told, as a removal
+                // does. Before, its socket and even its hub entry outlived the
+                // revocation until something else dropped the socket.
+                crate::removal::kick(&self.state, id, self.state.settings.rc.removal_goodbye).await;
             }
         }
         Ok(TenantArchived {
@@ -53,13 +57,15 @@ impl TenantLifecycle for FleetTenantHooks {
     }
 }
 
-/// What fleet registers with the core registry: the tenant cascade only —
-/// fleet is the CALLER of the agent cascade, never a holder.
+/// Fleet's tenant-cascade hook. `FleetState::hooks` registers it beside the
+/// membership hook (`crate::membership`); fleet is the CALLER of the agent
+/// cascade, never a holder.
 pub fn hooks(state: &FleetState) -> roomler_core::Hooks {
     roomler_core::Hooks {
         tenant: Some(Arc::new(FleetTenantHooks {
             state: state.clone(),
         })),
         fleet: None,
+        membership: None,
     }
 }

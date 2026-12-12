@@ -41,6 +41,27 @@ pub mod companion_spawn;
 pub mod desktop;
 pub mod environment;
 pub mod firewall;
+/// FR-119 P2b-16 — the host's half of the GPU clock pin: locking the clocks
+/// needs admin, and the worker that encodes runs as the person, so it renews
+/// a lease here and the host pins them.
+pub mod gpu_pin_relay;
+/// #2886 — test support: whether a child holds a handle of ours, read from
+/// its own handle table rather than timed on a pipe's EOF.
+#[cfg(test)]
+pub(crate) mod inherited_handle;
+/// #3115 — registering and retiring the SCM entry so that an MSI run never
+/// leaves the machine without it: reconfigured in place, never deleted while
+/// it runs, waits derived from the host's own shutdown.
+pub mod lifecycle;
+/// #2465 — the worker an earlier host of this service left running: found
+/// and ended before this host spawns its own.
+pub mod orphan;
+/// FR-97 P4a — the host's half of the real Ctrl+Alt+Del: `SendSAS` is
+/// honoured only from the service process, so the worker asks it here.
+pub mod sas_relay;
+/// FR-97 P4d — a per-user daemon's clean stop at sign-out and shutdown: a
+/// hidden window hears `WM_ENDSESSION`, which no console handler does here.
+pub mod session_end;
 /// #1683 — the graceful-stop event the SCM host signals so a worker (an
 /// ephemeral device especially) self-unenrolls before it is TerminateProcess'd.
 pub mod stop_event;
@@ -51,15 +72,19 @@ pub mod system_context_probe;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -79,23 +104,64 @@ pub const NEW_SERVICE_NAME: &str = "Roomler";
 // pre-rename service to retire, leaving two services or none. See docs/fr/FR-21.
 pub const LEGACY_SERVICE_NAME: &str = "RoomlerAgentService";
 
-/// The SCM service to operate on: the NEW `Roomler` service if registered,
-/// else the LEGACY `RoomlerAgentService` (a pre-rename host mid-migration).
-/// Used by the env-block R/W and status so they follow the service across the
-/// takeover. NOT cached — the name changes during an in-process install().
+/// The SCM service to operate on: the LEGACY `RoomlerAgentService` only on a
+/// pre-rename host that has it and not the NEW `Roomler` one; the NEW name
+/// otherwise, registered or not. Used by the env-block R/W and status so they
+/// follow the service across the takeover. NOT cached — the name changes
+/// during an in-process install().
+///
+/// #3115 — it used to answer LEGACY whenever NEW was missing, so an install
+/// that had lost the `Roomler` service failed naming the registry key of a
+/// service retired months before (`RegOpenKeyExW` … `error 2`).
 pub fn resolved_service_name() -> &'static str {
-    if service_present(NEW_SERVICE_NAME) {
-        NEW_SERVICE_NAME
-    } else {
+    let new_present = service_present(NEW_SERVICE_NAME);
+    // Asked only when it can matter: one SCM open on every current host.
+    let legacy_present = !new_present && service_present(LEGACY_SERVICE_NAME);
+    pick_service_name(new_present, legacy_present)
+}
+
+/// [`resolved_service_name`]'s decision, pure.
+fn pick_service_name(new_present: bool, legacy_present: bool) -> &'static str {
+    if !new_present && legacy_present {
         LEGACY_SERVICE_NAME
+    } else {
+        NEW_SERVICE_NAME
     }
 }
 
 fn service_present(name: &str) -> bool {
-    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .ok()
-        .and_then(|m| m.open_service(name, ServiceAccess::QUERY_STATUS).ok())
-        .is_some()
+    registration(name) == Registration::Registered
+}
+
+/// #3115 — what the SCM says of a service name, for a path that must not act
+/// on a service that is not there (the env-block R/W) and must say which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registration {
+    Registered,
+    /// 1060: no service by that name.
+    Absent,
+    /// 1072: deleted, and still held by its host or a handle somewhere; the
+    /// SCM removes it once that lets go.
+    MarkedForDelete,
+    /// The SCM could not be asked, or refused (the Win32 code; -1 when not one).
+    Unknown(i32),
+}
+
+pub fn registration(name: &str) -> Registration {
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return Registration::Unknown(-1);
+    };
+    match manager.open_service(name, ServiceAccess::QUERY_STATUS) {
+        Ok(_) => Registration::Registered,
+        Err(windows_service::Error::Winapi(e)) => match e.raw_os_error() {
+            Some(1060) => Registration::Absent,
+            Some(1072) => Registration::MarkedForDelete,
+            Some(code) => Registration::Unknown(code),
+            None => Registration::Unknown(-1),
+        },
+        Err(_) => Registration::Unknown(-1),
+    }
 }
 
 /// Display name shown in services.msc, Get-Service output, and Server Manager.
@@ -122,30 +188,10 @@ pub fn default_log_dir() -> Option<PathBuf> {
     Some(roomler_node_core::appdirs::service_log_dir())
 }
 
-/// Transactional takeover install (P3D rename).
-///
-/// Register the NEW `Roomler` service (AutoStart, LocalSystem via
-/// `account_name: None`), then **start it and wait until Running BEFORE
-/// retiring the LEGACY `RoomlerAgentService`**. If the new service never
-/// reaches Running, we return `Err` and DO NOT touch the legacy service —
-/// the MSI custom action swallows the error and the host keeps its old
-/// daemon. That ordering is the no-serviceless-window guarantee: at no
-/// point is a controlled host left with no running daemon.
-///
-/// If the new service already exists (ERROR_SERVICE_EXISTS = 1073, from an
-/// earlier install/repair), we open it and (re)start it rather than fail.
-///
-/// Requires elevation (admin token). The MSI's custom action is the
-/// natural caller; manual install via `roomlerd service install
-/// --as-service` will surface `Access is denied (os error 5)` from a
-/// filtered token.
-pub fn install(exe_path: &std::path::Path) -> Result<()> {
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )
-    .context("opening Service Control Manager")?;
-    let service_info = ServiceInfo {
+/// The SCM configuration of the `Roomler` service: AutoStart, LocalSystem
+/// (`account_name: None`), `<exe> service-run`.
+fn service_info(exe_path: &Path) -> ServiceInfo {
+    ServiceInfo {
         name: OsString::from(NEW_SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
@@ -165,96 +211,157 @@ pub fn install(exe_path: &std::path::Path) -> Result<()> {
         // would need WTSQueryUserToken privileges we don't get there.
         account_name: None,
         account_password: None,
-    };
-    // Clean slate BEFORE creating. Retire any prior NEW service (a leftover from
-    // an interrupted upgrade) AND the LEGACY service first, so create_service
-    // always writes a fresh registry entry — reusing a half-broken / marked-for-
-    // deletion NEW entry is what wedged the P3d devbox smoke (StartServiceW then
-    // returned error 87). Deleting LEGACY first also frees its display name so
-    // the create can't hit ERROR_DUPLICATE_SERVICE_NAME during the migration
-    // overlap. Both tolerate "absent" (1060) / "marked-for-deletion" (1072).
-    let _ = delete_service(NEW_SERVICE_NAME);
-    let _ = delete_service(LEGACY_SERVICE_NAME);
+    }
+}
 
-    let access = ServiceAccess::CHANGE_CONFIG;
-    match manager.create_service(&service_info, access) {
-        Ok(s) => {
-            let _ = s.set_description(SERVICE_DESCRIPTION);
-        }
-        // ERROR_SERVICE_EXISTS — a prior NEW service is still marked-for-deletion
-        // (a handle is open, e.g. services.msc), so we couldn't recreate it this
-        // cycle. It clears on reboot; the AutoStart service comes up then.
-        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1073) => {
-            tracing::warn!(
-                service = NEW_SERVICE_NAME,
-                "service exists + marked-for-deletion; clean recreate deferred to next boot"
-            );
-        }
-        Err(e) => return Err(anyhow::anyhow!(e).context("create_service")),
-    };
-    // Do NOT start the service from inside this deferred MSI custom action.
-    // StartServiceW mid-transaction wedged the service (error 87) in the P3d
-    // devbox smoke. The service is AutoStart and is brought up by the
-    // `DisableSystemContext` -> `environment::restart_service` action (a fresh
-    // SCM handle on a now-clean service — the proven rc.190 path) or on next boot.
+/// Register the `Roomler` service (AutoStart, LocalSystem), and never by
+/// deleting it (#3115, [`lifecycle::register`]):
+///
+/// - an existing entry is **reconfigured in place** (`ChangeServiceConfigW`, the
+///   description, the recovery actions) and a running service keeps running:
+///   no window without a registered service, and its `Environment` (the
+///   SystemContext switch) survives;
+/// - a missing one is created;
+/// - one an earlier delete still holds (1072: a major upgrade's removal of the
+///   old product, whose binary waited only 5 s for the stop) is waited out,
+///   then created.
+///
+/// A host that still has the pre-rename LEGACY `RoomlerAgentService` has it
+/// retired first, with the same bounded waits ([`lifecycle::retire`]); its
+/// failure is logged and never keeps `Roomler` from being registered.
+///
+/// Up to 0.4.189 this deleted and re-created `Roomler` on every run, after a
+/// stop it waited at most 5 s for — less than the worker's own 8 s graceful
+/// budget, so a slow but healthy stop left the machine with no service at all
+/// (#3115, `lifecycle`'s module docs).
+///
+/// It does NOT start the service. P3d's devbox smoke saw StartServiceW fail
+/// with error 87 from inside the deferred custom action (traced one rc later
+/// to a malformed empty `Environment` value, `environment::write_service_env`),
+/// and starting here is not needed: the `*SystemContext` action that follows
+/// restarts it through a fresh handle (`environment::restart_service`), the
+/// MSI's StartServices starts it, and it is AutoStart.
+///
+/// Requires elevation (admin token). The MSI's custom action is the
+/// natural caller; manual install via `roomlerd service install
+/// --as-service` will surface `Access is denied (os error 5)` from a
+/// filtered token.
+pub fn install(exe_path: &Path) -> Result<lifecycle::Registered> {
+    let scm = lifecycle::LiveScm::connect(
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let bounds = lifecycle::Bounds::PRODUCTION;
+    match lifecycle::retire(&scm, LEGACY_SERVICE_NAME, bounds) {
+        Ok(lifecycle::Retired::Absent) => {}
+        Ok(retired) => log_retired(LEGACY_SERVICE_NAME, &retired),
+        Err(e) => tracing::warn!(
+            error = %format!("{e:#}"),
+            service = LEGACY_SERVICE_NAME,
+            "could not retire the pre-rename service; registering the new one anyway"
+        ),
+    }
+    let registered = lifecycle::register(&scm, &service_info(exe_path), bounds)
+        .with_context(|| format!("registering the {NEW_SERVICE_NAME} service"))?;
+    tracing::info!(
+        ?registered,
+        service = NEW_SERVICE_NAME,
+        "service registered"
+    );
+    Ok(registered)
+}
+
+/// #2087 — the restart delays after the 1st, 2nd and every later failure.
+const RECOVERY_RESTART_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// #2087 — a day without a failure resets the count to the first delay.
+const RECOVERY_RESET_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// #2087 — what the SCM does when the host fails: restart it, only ever
+/// restart (never reboot the machine, never run a command), on a backoff.
+fn recovery_actions() -> ServiceFailureActions {
+    ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(RECOVERY_RESET_PERIOD),
+        reboot_msg: None,
+        command: None,
+        actions: Some(
+            RECOVERY_RESTART_DELAYS
+                .iter()
+                .map(|&delay| ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay,
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// #2087 — write [`recovery_actions`], and have them apply to a non-crash
+/// failure too: a `STOPPED` reported with a non-zero exit code, which is how
+/// the host says it ended on its own ([`exit_code_for`]). The handle needs
+/// `CHANGE_CONFIG` and `START`.
+fn apply_recovery_actions(service: &windows_service::service::Service) -> Result<()> {
+    service
+        .update_failure_actions(recovery_actions())
+        .context("update_failure_actions")?;
+    service
+        .set_failure_actions_on_non_crash_failures(true)
+        .context("set_failure_actions_on_non_crash_failures")?;
     Ok(())
 }
 
-/// Stop (best-effort) and delete a single named service. Tolerates
-/// "service not installed" (ERROR_SERVICE_DOES_NOT_EXIST = 1060) so an
-/// idempotent uninstall works from MSI's symmetric custom action and from
-/// operator scripts. Extracted from the old `uninstall()` body so both the
-/// NEW and LEGACY names can be retired independently.
-fn delete_service(name: &str) -> Result<()> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .context("opening SCM for uninstall")?;
-    let service = match manager.open_service(
-        name,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) {
-        Ok(s) => s,
-        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {
-            // ERROR_SERVICE_DOES_NOT_EXIST — already gone. Idempotent
-            // uninstall is what we want from MSI's symmetric custom
-            // action and from operator scripts.
-            tracing::info!(
-                service = name,
-                "uninstall: service not present, nothing to do"
-            );
-            return Ok(());
-        }
-        Err(e) => return Err(anyhow::anyhow!(e).context("open_service")),
-    };
-
-    if let Ok(s) = service.query_status()
-        && s.current_state != ServiceState::Stopped
-    {
-        // Best-effort stop; if it doesn't reach Stopped within ~5 s we
-        // proceed to delete anyway and let the SCM mark it pending.
-        let _ = service.stop();
-        for _ in 0..50 {
-            std::thread::sleep(Duration::from_millis(100));
-            if let Ok(s) = service.query_status()
-                && s.current_state == ServiceState::Stopped
-            {
-                break;
+/// Remove BOTH the NEW and LEGACY services (#3115, [`lifecycle::retire`]):
+/// each is stopped, waited for — STOPPED and its host process gone, within a
+/// bound derived from the host's own shutdown — deleted, and waited for until
+/// the SCM no longer knows it. Used by `service uninstall --as-service` and the
+/// MSI's `UnregisterService` (a full uninstall, and the old product's removal
+/// during a major upgrade). Both tolerate "not installed", so a
+/// partially-migrated or partially-installed machine still uninstalls
+/// cleanly, and a failure on one does not skip the other.
+pub fn uninstall() -> Result<()> {
+    let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT)?;
+    let mut first_err = None;
+    for name in [NEW_SERVICE_NAME, LEGACY_SERVICE_NAME] {
+        match lifecycle::retire(&scm, name, lifecycle::Bounds::PRODUCTION) {
+            Ok(retired) => log_retired(name, &retired),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), service = name, "uninstall failed");
+                first_err.get_or_insert(e);
             }
         }
     }
-
-    service.delete().context("delete service")?;
-    tracing::info!(service = name, "uninstalled");
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
-/// Delete BOTH the NEW and LEGACY services. Used by `service uninstall
-/// --as-service` and the MSI's `UnregisterAutostart` symmetric custom
-/// action. Both deletes tolerate "not installed", so a partially-migrated
-/// or partially-installed machine still uninstalls cleanly.
-pub fn uninstall() -> Result<()> {
-    delete_service(NEW_SERVICE_NAME)?;
-    delete_service(LEGACY_SERVICE_NAME)?;
-    Ok(())
+fn log_retired(name: &str, retired: &lifecycle::Retired) {
+    use lifecycle::Retired;
+    match retired {
+        Retired::Absent => {
+            tracing::info!(
+                service = name,
+                "uninstall: service not present, nothing to do"
+            )
+        }
+        Retired::Removed { stopping } => {
+            tracing::info!(service = name, ?stopping, "uninstalled")
+        }
+        Retired::Held { stopping } => tracing::warn!(
+            service = name,
+            ?stopping,
+            "deleted, but a handle elsewhere still holds it (services.msc, a monitoring \
+             tool); Windows removes it once that closes"
+        ),
+        Retired::DeletedWhileRunning { stopping } => tracing::warn!(
+            service = name,
+            ?stopping,
+            bound_secs = lifecycle::STOP_WAIT_BOUND.as_secs(),
+            "did not stop within the bound; deleted anyway, and Windows removes it when its \
+             host exits (or at the next boot)"
+        ),
+    }
 }
 
 /// Whether the service is currently registered with the SCM. Cheap —
@@ -340,23 +447,40 @@ fn service_main_inner() -> Result<()> {
     let (sup_tx, sup_rx) = mpsc::channel::<supervisor::SupervisorEvent>();
     let sup_tx_for_handler = sup_tx.clone();
 
+    // #2010 — the handler reports STOP_PENDING itself, through a status handle
+    // that `register` only returns once the handler is installed. It is stored
+    // before `Running` is reported, and the SCM sends no Stop before that.
+    let status_cell: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let status_for_handler = Arc::clone(&status_cell);
+
+    // #2087 — whether the SCM asked us to stop. It decides the exit code the
+    // host reports with STOPPED: see `exit_code_for`.
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_requested_by_handler = Arc::clone(&stop_requested);
+
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
-        match control_event {
-            ServiceControl::Stop | ServiceControl::Preshutdown => {
-                tracing::info!(?control_event, "service stop requested");
-                let _ = sup_tx_for_handler.send(supervisor::SupervisorEvent::Shutdown);
-                ServiceControlHandlerResult::NoError
-            }
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::SessionChange(_) => {
-                let _ = sup_tx_for_handler.send(supervisor::SupervisorEvent::SessionChanged);
-                ServiceControlHandlerResult::NoError
-            }
-            _ => ServiceControlHandlerResult::NotImplemented,
+        if matches!(
+            control_event,
+            ServiceControl::Stop | ServiceControl::Preshutdown
+        ) {
+            stop_requested_by_handler.store(true, Ordering::SeqCst);
         }
+        let mut report = |status: ServiceStatus| match status_for_handler.get() {
+            Some(handle) => {
+                if let Err(e) = handle.set_service_status(status) {
+                    tracing::warn!(error = %e, "control handler: set_service_status failed");
+                }
+            }
+            None => tracing::warn!("control handler: no status handle yet; status not reported"),
+        };
+        let mut notify = |event| {
+            let _ = sup_tx_for_handler.send(event);
+        };
+        on_control(control_event, &mut report, &mut notify)
     };
     let status_handle = service_control_handler::register(NEW_SERVICE_NAME, event_handler)
         .context("register control handler")?;
+    let _ = status_cell.set(status_handle);
 
     status_handle
         .set_service_status(running_status())
@@ -389,16 +513,97 @@ fn service_main_inner() -> Result<()> {
                         )
                         .await;
                         crate::companion::scm_host_startup().await;
+                        // FR-117 P2 — and again on every tick for the life of
+                        // this host, so a refresh that failed at the start is
+                        // retried within hours, not at the next restart.
+                        crate::companion::refresh_periodically(
+                            crate::companion::RespawnContext::SystemService,
+                        )
+                        .await;
                     });
                 }
             });
     }
 
+    // FR-94 — the doorbell and the runner for commands that run as SYSTEM.
+    // Its own thread and runtime: nothing here waits on it, and it serves
+    // nothing until an administrator anchors the device.
+    crate::exec_service::spawn_service_runner();
+
+    let outcome = run_host(sup_rx);
+    let exit_code = exit_code_for(stop_requested.load(Ordering::SeqCst), outcome);
+    tracing::info!(?outcome, ?exit_code, "service stopping");
+    status_handle
+        .set_service_status(stopped_status(exit_code))
+        .context("set_service_status(Stopped)")?;
+    Ok(())
+}
+
+/// #2087 — how the host's run ended, after `Running` was reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostOutcome {
+    /// The supervisor returned. It does that only after a stop was posted (or
+    /// its control channel closed), so without a stop request it is unexpected.
+    SupervisorReturned,
+    SupervisorFailed,
+    SupervisorPanicked,
+    /// No supervisor at all: the worker path or the startup sequence failed.
+    StartupFailed,
+    /// #2465 — the worker found another daemon holding this config's
+    /// single-instance lock, and the orphan check read every roomlerd process
+    /// without finding an earlier host's worker: a second installed flavour.
+    /// The service stops CLEANLY, as the supervisor's `Stop` arm intends. A
+    /// failure code would have the SCM restart a service that can only stop
+    /// again, every minute, for as long as that flavour runs.
+    Redundant,
+    /// #2465 — the same refusal, but the orphan check could not read every
+    /// roomlerd process, so an earlier host's worker cannot be ruled out. A
+    /// failure on purpose: the SCM's retry is what recovers the device once a
+    /// worker this host could not see has gone.
+    RedundantUnconfirmed,
+}
+
+/// #2087 — the exit code the host reports with STOPPED.
+///
+/// A stop someone asked for (Stop / Preshutdown: an operator, an MSI, the OS)
+/// always ends `0`. The service applies its failure actions to non-crash
+/// failures too, so any other code would have the SCM undo that stop. A host
+/// that ends on its own reports a distinct non-zero code (`sc query` shows it
+/// as `SERVICE_EXIT_CODE`), and the SCM restarts it. Before #2087 every path
+/// reported `0`, and a dead supervisor left the device dark until a reboot.
+///
+/// The one end of its own that is `0` is [`HostOutcome::Redundant`] (#2465):
+/// the service is not needed while another flavour serves the device, and
+/// restarting it could only repeat the refusal.
+fn exit_code_for(stop_requested: bool, outcome: HostOutcome) -> ServiceExitCode {
+    if stop_requested {
+        return ServiceExitCode::Win32(0);
+    }
+    let code = match outcome {
+        HostOutcome::Redundant => return ServiceExitCode::Win32(0),
+        HostOutcome::SupervisorReturned => 1,
+        HostOutcome::SupervisorFailed => 2,
+        HostOutcome::SupervisorPanicked => 3,
+        HostOutcome::StartupFailed => 4,
+        HostOutcome::RedundantUnconfirmed => 5,
+    };
+    ServiceExitCode::ServiceSpecific(code)
+}
+
+/// Everything the host does after reporting `Running`: resolve the worker,
+/// run the once-per-start sequence, and wait out the supervisor's whole life.
+fn run_host(sup_rx: mpsc::Receiver<supervisor::SupervisorEvent>) -> HostOutcome {
     // Resolve the worker binary path once. `current_exe` is the same
     // EXE the SCM launched (the service host); we relaunch it with
     // a `run` subcommand to drive the existing user-mode signaling /
     // capture pipeline in the active session's context.
-    let worker_exe = std::env::current_exe().context("resolving current_exe for worker spawn")?;
+    let worker_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "resolving current_exe for worker spawn");
+            return HostOutcome::StartupFailed;
+        }
+    };
     let worker_args = worker_args();
 
     tracing::info!(
@@ -418,23 +623,34 @@ fn service_main_inner() -> Result<()> {
         sup_rx: Some(sup_rx),
         handle: None,
     };
-    run_startup_sequence(&mut steps, worker_exe, worker_args)?;
-    let sup_handle = steps
-        .handle
-        .take()
-        .context("supervisor thread handle missing after spawn")?;
+    if let Err(e) = run_startup_sequence(&mut steps, worker_exe, worker_args) {
+        tracing::error!(error = %e, "service: the startup sequence failed");
+        return HostOutcome::StartupFailed;
+    }
+    let Some(sup_handle) = steps.handle.take() else {
+        tracing::error!("supervisor thread handle missing after spawn");
+        return HostOutcome::StartupFailed;
+    };
 
     match sup_handle.join() {
-        Ok(Ok(())) => tracing::info!("supervisor exited cleanly"),
-        Ok(Err(e)) => tracing::error!(error = %e, "supervisor returned error"),
-        Err(_) => tracing::error!("supervisor thread panicked"),
+        Ok(Ok(supervisor::SupervisorEnd::Shutdown)) => {
+            tracing::info!("supervisor exited cleanly");
+            HostOutcome::SupervisorReturned
+        }
+        // The supervisor logged why at ERROR before it returned.
+        Ok(Ok(supervisor::SupervisorEnd::Redundant)) => HostOutcome::Redundant,
+        Ok(Ok(supervisor::SupervisorEnd::RedundantUnconfirmed)) => {
+            HostOutcome::RedundantUnconfirmed
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "supervisor returned error");
+            HostOutcome::SupervisorFailed
+        }
+        Err(_) => {
+            tracing::error!("supervisor thread panicked");
+            HostOutcome::SupervisorPanicked
+        }
     }
-
-    tracing::info!("service stopping");
-    status_handle
-        .set_service_status(stopped_status())
-        .context("set_service_status(Stopped)")?;
-    Ok(())
 }
 
 /// The argv the supervisor spawns every worker with — the user-session worker
@@ -451,6 +667,24 @@ pub fn worker_args() -> Vec<String> {
         "--supervisor".to_string(),
         "scm".to_string(),
     ]
+}
+
+/// #3387 — set by a worker the host started with `--system-context-waiting`:
+/// SystemContext is on, SYSTEM can open no machine enrollment yet, and this
+/// worker runs the signed-in person's own enrollment as that person.
+static SYSTEM_CONTEXT_WAITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// #3387 — the worker's half of `--system-context-waiting`: remembered once,
+/// at start, for `roomler status` and the hello.
+pub fn note_system_context_waiting() {
+    SYSTEM_CONTEXT_WAITING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// #3387 — whether this worker runs the person's own enrollment while
+/// SystemContext waits for a machine one ([`note_system_context_waiting`]).
+pub fn system_context_waiting() -> bool {
+    SYSTEM_CONTEXT_WAITING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The service host's once-per-start steps between `Running` and the worker
@@ -486,7 +720,7 @@ pub(crate) fn run_startup_sequence<S: StartupSteps>(
 /// dispatcher thread waits on the handle to observe the supervisor's exit).
 struct HostSteps {
     sup_rx: Option<mpsc::Receiver<supervisor::SupervisorEvent>>,
-    handle: Option<thread::JoinHandle<Result<()>>>,
+    handle: Option<thread::JoinHandle<Result<supervisor::SupervisorEnd>>>,
 }
 
 impl StartupSteps for HostSteps {
@@ -522,14 +756,67 @@ fn running_status() -> ServiceStatus {
     }
 }
 
-fn stopped_status() -> ServiceStatus {
+fn stopped_status(exit_code: ServiceExitCode) -> ServiceStatus {
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
+        exit_code,
         checkpoint: 0,
         wait_hint: Duration::default(),
+        process_id: None,
+    }
+}
+
+/// #2010 — what the host does with one SCM control. A seam so the ORDER can be
+/// asserted with recorders: on Stop/Preshutdown, `STOP_PENDING` is reported
+/// BEFORE the supervisor hears of it. The other order lets a fast supervisor
+/// report `STOPPED` first and have this overwrite it with a pending state for
+/// a process that is already gone.
+fn on_control(
+    control_event: ServiceControl,
+    report: &mut dyn FnMut(ServiceStatus),
+    notify: &mut dyn FnMut(supervisor::SupervisorEvent),
+) -> ServiceControlHandlerResult {
+    match control_event {
+        ServiceControl::Stop | ServiceControl::Preshutdown => {
+            tracing::info!(?control_event, "service stop requested");
+            report(stop_pending_status());
+            notify(supervisor::SupervisorEvent::Shutdown);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        ServiceControl::SessionChange(_) => {
+            notify(supervisor::SupervisorEvent::SessionChanged);
+            ServiceControlHandlerResult::NoError
+        }
+        _ => ServiceControlHandlerResult::NotImplemented,
+    }
+}
+
+/// #2010 — the wait hint `STOP_PENDING` carries: the supervisor's whole
+/// shutdown bound (netd's reap included since #2087) plus slack for a loaded
+/// box. A stop that outlives its own hint reads as hung to services.msc.
+const STOP_PENDING_WAIT_HINT: Duration =
+    supervisor::SHUTDOWN_BOUND.saturating_add(Duration::from_secs(10));
+
+/// #2010 — reported the moment the host accepts Stop or Preshutdown.
+///
+/// PowerShell's `Stop-Service`/`Restart-Service` wait for `Stopped` in 2 s
+/// slices and give up on a service that is still `RUNNING` after one
+/// (`DoWaitForStatus` accepts only the pending state) — and `Restart-Service`
+/// then never starts it. Before this the host stayed `RUNNING` through the whole
+/// graceful stop (#1683, up to [`supervisor::SHUTDOWN_BOUND`]), so a 2.3 s stop
+/// left a device stopped, and offline, for over ten minutes. No controls are
+/// accepted while stopping.
+fn stop_pending_status() -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::StopPending,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 1,
+        wait_hint: STOP_PENDING_WAIT_HINT,
         process_id: None,
     }
 }
@@ -548,6 +835,38 @@ mod tests {
         assert_eq!(NEW_SERVICE_NAME, "Roomler");
         assert_eq!(LEGACY_SERVICE_NAME, "RoomlerAgentService");
         assert_eq!(RUN_SUBCOMMAND, "service-run");
+    }
+
+    /// #3115 — the LEGACY name only where the LEGACY service is the one there.
+    /// A host that has lost `Roomler` is told about `Roomler`, not about a
+    /// service retired months before.
+    #[test]
+    fn the_legacy_name_is_resolved_only_where_the_legacy_service_is() {
+        assert_eq!(pick_service_name(true, false), NEW_SERVICE_NAME);
+        assert_eq!(pick_service_name(true, true), NEW_SERVICE_NAME);
+        assert_eq!(pick_service_name(false, true), LEGACY_SERVICE_NAME);
+        assert_eq!(
+            pick_service_name(false, false),
+            NEW_SERVICE_NAME,
+            "neither registered: the error must name the service that is missing"
+        );
+    }
+
+    /// #3115 — the service the MSI registers: what `install` writes, whether it
+    /// creates the entry or reconfigures it in place.
+    #[test]
+    fn the_registered_configuration_is_an_autostart_localsystem_service_run() {
+        let info = service_info(Path::new(r"C:\Program Files\Roomler\roomlerd.exe"));
+        assert_eq!(info.name, NEW_SERVICE_NAME);
+        assert_eq!(info.display_name, SERVICE_DISPLAY_NAME);
+        assert_eq!(info.service_type, ServiceType::OWN_PROCESS);
+        assert_eq!(info.start_type, ServiceStartType::AutoStart);
+        assert_eq!(info.launch_arguments, [RUN_SUBCOMMAND]);
+        assert!(info.dependencies.is_empty());
+        assert!(
+            info.account_name.is_none() && info.account_password.is_none(),
+            "None = LocalSystem on a create, and the account left as it is on a reconfigure"
+        );
     }
 
     /// FR-84 D3 — the worker must be told it is ours. `supervision::detect`
@@ -656,6 +975,162 @@ mod tests {
             "SESSION_CHANGE must be accepted for M2 to receive logon notifications"
         );
         assert_eq!(s.current_state, ServiceState::Running);
+    }
+
+    /// #2010 — Stop and Preshutdown are answered with `STOP_PENDING`, and it is
+    /// reported BEFORE the supervisor is told. Without it `Restart-Service`
+    /// took a 2.3 s stop for a failure and never started the service again.
+    #[test]
+    fn stop_reports_stop_pending_before_the_supervisor_hears_of_it() {
+        for control in [ServiceControl::Stop, ServiceControl::Preshutdown] {
+            let calls = std::cell::RefCell::new(Vec::<String>::new());
+            let result = on_control(
+                control,
+                &mut |s| {
+                    calls
+                        .borrow_mut()
+                        .push(format!("report {:?}", s.current_state))
+                },
+                &mut |e| calls.borrow_mut().push(format!("notify {e:?}")),
+            );
+            assert!(matches!(result, ServiceControlHandlerResult::NoError));
+            assert_eq!(
+                *calls.borrow(),
+                ["report StopPending", "notify Shutdown"],
+                "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn interrogate_reports_nothing_and_tells_the_supervisor_nothing() {
+        let calls = std::cell::RefCell::new(0u32);
+        let result = on_control(
+            ServiceControl::Interrogate,
+            &mut |_| *calls.borrow_mut() += 1,
+            &mut |_| *calls.borrow_mut() += 1,
+        );
+        assert!(matches!(result, ServiceControlHandlerResult::NoError));
+        assert_eq!(*calls.borrow(), 0);
+    }
+
+    /// The pending status takes no further controls and carries a hint that
+    /// covers the supervisor's whole shutdown — derived from it, so raising
+    /// the graceful budget raises the hint.
+    #[test]
+    fn stop_pending_status_covers_the_supervisors_whole_shutdown() {
+        let s = stop_pending_status();
+        assert_eq!(s.current_state, ServiceState::StopPending);
+        assert!(s.controls_accepted.is_empty());
+        assert_eq!(s.checkpoint, 1);
+        assert_eq!(s.exit_code, ServiceExitCode::Win32(0));
+        assert!(
+            supervisor::SHUTDOWN_BOUND > supervisor::WORKER_GRACEFUL_STOP_BUDGET,
+            "the bound includes the graceful budget"
+        );
+        assert!(
+            s.wait_hint > supervisor::SHUTDOWN_BOUND,
+            "hint {:?} must outlast the shutdown bound {:?}",
+            s.wait_hint,
+            supervisor::SHUTDOWN_BOUND
+        );
+    }
+
+    /// #2087 — the SCM restarts a failed host, and only ever restarts it: a
+    /// reboot or a command would act on the whole machine.
+    #[test]
+    fn recovery_only_restarts_on_a_backoff_and_resets_after_a_quiet_day() {
+        let r = recovery_actions();
+        let actions = r.actions.expect("actions are set");
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.action_type == ServiceActionType::Restart),
+            "{actions:?}"
+        );
+        let delays: Vec<Duration> = actions.iter().map(|a| a.delay).collect();
+        assert_eq!(
+            delays,
+            [
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                Duration::from_secs(60)
+            ]
+        );
+        assert_eq!(
+            r.reset_period,
+            ServiceFailureResetPeriod::After(Duration::from_secs(86_400))
+        );
+        assert!(r.command.is_none() && r.reboot_msg.is_none());
+    }
+
+    /// The ends that are failures when nobody asked for a stop.
+    const FAILURES: [HostOutcome; 5] = [
+        HostOutcome::SupervisorReturned,
+        HostOutcome::SupervisorFailed,
+        HostOutcome::SupervisorPanicked,
+        HostOutcome::StartupFailed,
+        HostOutcome::RedundantUnconfirmed,
+    ];
+
+    /// Every end a host's run can have.
+    const OUTCOMES: [HostOutcome; 6] = [
+        HostOutcome::SupervisorReturned,
+        HostOutcome::SupervisorFailed,
+        HostOutcome::SupervisorPanicked,
+        HostOutcome::StartupFailed,
+        HostOutcome::RedundantUnconfirmed,
+        HostOutcome::Redundant,
+    ];
+
+    /// #2087 — a stop someone asked for ends `0` whatever happened during it,
+    /// or the SCM's non-crash failure actions would undo an operator's stop.
+    #[test]
+    fn a_requested_stop_always_ends_zero() {
+        for o in OUTCOMES {
+            assert_eq!(exit_code_for(true, o), ServiceExitCode::Win32(0), "{o:?}");
+        }
+    }
+
+    /// #2465 — a service another flavour makes redundant stops cleanly, and the
+    /// SCM leaves it stopped: #2087 had turned this end into a restart every
+    /// minute. Only a CONFIRMED redundancy: one the orphan check could not
+    /// vouch for stays a failure, so the SCM's retry can still recover a
+    /// device whose lock is held by an earlier host's worker.
+    #[test]
+    fn a_redundant_service_stops_cleanly() {
+        assert_eq!(
+            exit_code_for(false, HostOutcome::Redundant),
+            ServiceExitCode::Win32(0)
+        );
+        assert!(matches!(
+            exit_code_for(false, HostOutcome::RedundantUnconfirmed),
+            ServiceExitCode::ServiceSpecific(n) if n != 0
+        ));
+    }
+
+    /// #2087 — a host that ends on its own reports non-zero, so the SCM brings
+    /// it back, and each cause is told apart in `sc query`.
+    #[test]
+    fn a_host_that_ends_on_its_own_reports_a_distinct_failure() {
+        let codes: Vec<ServiceExitCode> =
+            FAILURES.iter().map(|&o| exit_code_for(false, o)).collect();
+        for (o, c) in FAILURES.iter().zip(&codes) {
+            assert!(
+                matches!(c, ServiceExitCode::ServiceSpecific(n) if *n != 0),
+                "{o:?} -> {c:?}"
+            );
+        }
+        let unique: std::collections::HashSet<ServiceExitCode> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), codes.len(), "{codes:?}");
+    }
+
+    #[test]
+    fn stopped_status_carries_the_exit_code() {
+        let s = stopped_status(ServiceExitCode::ServiceSpecific(3));
+        assert_eq!(s.current_state, ServiceState::Stopped);
+        assert_eq!(s.exit_code, ServiceExitCode::ServiceSpecific(3));
+        assert!(s.controls_accepted.is_empty());
     }
 }
 // RETIRED-NAME-ANCHOR-END

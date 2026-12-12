@@ -61,9 +61,9 @@ impl OwnedDesktop {
 impl Drop for OwnedDesktop {
     fn drop(&mut self) {
         // SAFETY: we own the handle (constructed via OpenDesktopW or
-        // OpenInputDesktop). CloseDesktop on a valid HDESK is the
-        // canonical cleanup; failure is logged and ignored — there's
-        // nothing to do about it from a Drop impl.
+        // OpenInputDesktop). ⚠️ CloseDesktop fails with ERROR_BUSY, and
+        // the handle stays open, while a thread of this process is bound
+        // to it: a bound handle must outlive its binding.
         unsafe {
             CloseDesktop(self.h);
         }
@@ -135,6 +135,10 @@ pub fn open_input_desktop() -> Result<Option<OwnedDesktop>> {
     Ok(OwnedDesktop::new(h))
 }
 
+/// [`open_input_desktop_for_injection`]'s ACCESS_DENIED WARN (#4849).
+static ACCESS_DENIED_LINE: crate::capture::pace::LineEvery =
+    crate::capture::pace::LineEvery::new(crate::capture::pace::FLOOD_LINE_EVERY);
+
 /// `OpenInputDesktop(0, FALSE, GENERIC_READ | GENERIC_WRITE)`. Same as
 /// [`open_input_desktop`] but with the WRITE access mask, which the
 /// SystemContext input thread needs in order for `SendInput` /
@@ -169,11 +173,18 @@ pub fn open_input_desktop_for_injection() -> Result<Option<OwnedDesktop>> {
         // SAFETY: GetLastError is a thread-local read.
         let err = unsafe { GetLastError() };
         if err == ERROR_ACCESS_DENIED {
-            tracing::warn!(
-                "open_input_desktop_for_injection: ACCESS_DENIED — caller likely \
-                 isn't SYSTEM. SystemContext path requires LocalSystem token to \
-                 obtain GENERIC_WRITE on Winlogon."
-            );
+            // #4849 — one line per `FLOOD_LINE_EVERY` across the process, with
+            // how many it stood in for: the cursor thread rebinds before every
+            // poll, 125 times a second, and its caller's own WARN is the
+            // rate-limited one.
+            if let Some(skipped) = ACCESS_DENIED_LINE.due(std::time::Instant::now()) {
+                tracing::warn!(
+                    skipped,
+                    "open_input_desktop_for_injection: ACCESS_DENIED — caller likely \
+                     isn't SYSTEM. SystemContext path requires LocalSystem token to \
+                     obtain GENERIC_WRITE on Winlogon."
+                );
+            }
             return Ok(None);
         }
         bail!("OpenInputDesktop(GENERIC_READ|GENERIC_WRITE) failed (err {err})");

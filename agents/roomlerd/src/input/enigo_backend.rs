@@ -21,17 +21,48 @@ use enigo::{
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
-use super::{Button, InputInjector, InputMsg, WheelMode};
+use super::{Button, InputInjector, InputMsg, PxJob, WheelMode};
 use tunnel_core::env::node_env;
 
 pub struct EnigoInjector {
-    tx: std_mpsc::Sender<InputMsg>,
+    tx: std_mpsc::Sender<Job>,
     has_perm: bool,
+    /// #3918 — the virtual desktop generation whose X server this injector
+    /// connected to, when it is that desktop's (`x_follow::opened_under`).
+    #[cfg(target_os = "linux")]
+    x_generation: Option<u64>,
 }
 
 impl EnigoInjector {
     pub fn new() -> Result<Self> {
-        let (tx, rx) = std_mpsc::channel::<InputMsg>();
+        // #3787 — with no `DISPLAY`, x11rb answers `DisplayNotSet` before any
+        // I/O (`enigo_settings` names no display, so enigo reads `DISPLAY`),
+        // and x11rb is enigo's only backend here: such an open cannot succeed,
+        // and enigo logs it at ERROR twice. So it is not tried. The caller says
+        // why, once a session, at the level of what a look at the seat sees,
+        // or of this brief's kind when the look has no answer in time. An
+        // EMPTY `DISPLAY` counts as set: x11rb answers it `MalformedValue`, not
+        // `DisplayNotSet`, so that open still runs and its failure stays
+        // enigo's ERROR.
+        #[cfg(target_os = "linux")]
+        {
+            let brief = crate::desktop_brief::current_read();
+            let seat = brief
+                .as_ref()
+                .map(|(_, b)| (b.session.as_str(), b.kind.as_str()));
+            let display_set = std::env::var_os("DISPLAY").is_some();
+            if let Some(kind) = super::no_display::NoDisplay::of(display_set, seat) {
+                let read = brief.as_ref().map(|(read, _)| *read);
+                return Err(super::no_display::NoDisplayToOpen { kind, read }.into());
+            }
+        }
+        // #3918 — read BEFORE the connection: a server that comes back in
+        // between is then a newer generation than the one recorded, and the
+        // arbiter opens again for nothing, where the other order would keep
+        // a connection to a dead server as if it were the new one.
+        #[cfg(target_os = "linux")]
+        let x_generation = super::x_follow::opened_under();
+        let (tx, rx) = std_mpsc::channel::<Job>();
         // Construct Enigo on the worker thread — we never want to move it
         // between threads. Use a ready-ack channel to surface init errors.
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
@@ -39,7 +70,7 @@ impl EnigoInjector {
         thread::Builder::new()
             .name("roomlerd-input".into())
             .spawn(move || {
-                let settings = Settings::default();
+                let settings = enigo_settings();
                 let enigo = match Enigo::new(&settings) {
                     Ok(e) => {
                         let _ = ready_tx.send(Ok(()));
@@ -56,17 +87,22 @@ impl EnigoInjector {
 
         ready_rx.recv().context("input thread never responded")??;
 
-        // macOS: Enigo::new succeeds even when Accessibility is denied —
-        // the OS then swallows every CGEventPost with no error anywhere
-        // ("the mouse doesn't move and nothing logs"). Probe honestly.
+        // macOS: Enigo::new used to succeed even when Accessibility was
+        // denied — the OS then swallows every CGEventPost with no error
+        // anywhere ("the mouse doesn't move and nothing logs"). Probe
+        // honestly. ⚠️ The enigo we ship now refuses to construct instead
+        // ("the application does not have the permission to simulate
+        // input", field, macOS 27), so a denied Mac never gets here: it
+        // gets `open_default`'s Noop, and keep busy reads the grant from
+        // the OS itself (`arbiter::classify_unpermitted`).
         #[cfg(target_os = "macos")]
         let has_perm = {
             let trusted = crate::tcc::accessibility_trusted();
             if !trusted {
                 tracing::warn!(
                     "macOS Accessibility permission MISSING — injected input will be silently dropped. \
-                     Grant it under System Settings → Privacy & Security → Accessibility, then restart the \
-                     agent (launchctl kickstart -k gui/$UID/com.roomler.agent)"
+                     Turn on roomlerd under System Settings → Privacy & Security → Accessibility; the \
+                     injector opens again once macOS grants it, no restart needed (#3164)"
                 );
             }
             trusted
@@ -74,15 +110,60 @@ impl EnigoInjector {
         #[cfg(not(target_os = "macos"))]
         let has_perm = true;
 
-        Ok(Self { tx, has_perm })
+        Ok(Self {
+            tx,
+            has_perm,
+            #[cfg(target_os = "linux")]
+            x_generation,
+        })
     }
 }
 
-fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
-    while let Ok(msg) = rx.recv() {
-        if let Err(e) = dispatch(&mut enigo, msg) {
-            tracing::debug!(%e, "input event dropped");
+fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<Job>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Input(msg) => {
+                if let Err(e) = dispatch(&mut enigo, msg) {
+                    tracing::debug!(%e, "input event dropped");
+                }
+            }
+            Job::Px(job) => run_px_job(&mut enigo, job),
+            #[cfg(target_os = "linux")]
+            Job::Gone => {
+                // #3918 — enigo's `Drop` releases every key it holds and
+                // unmaps every keycode it mapped, and on a dead connection
+                // each one fails with an ERROR of its own. They all went with
+                // the server: drop it with nothing listening on this thread.
+                // The arbiter has said why, once.
+                let quiet = tracing::Dispatch::none();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "production, not a capture: enigo's drop logs to nobody on a dead connection (#3918; root clippy.toml, #3403)"
+                )]
+                tracing::dispatcher::with_default(&quiet, move || drop(enigo));
+                return;
+            }
         }
+    }
+}
+
+/// FR-109 — the settings every `Enigo` this agent builds starts from, the
+/// user worker's and the SystemContext worker's alike.
+///
+/// ⚠️ enigo 0.6 sends `Coordinate::Rel` on Windows as an ABSOLUTE move unless
+/// `windows_subject_to_mouse_speed_and_acceleration_level` is set: it reads the
+/// cursor and moves it to cursor + delta, so that pointer speed and acceleration
+/// do not apply. Raw input, which is what a game or a 3D viewport reads, then
+/// sees one absolute event and no motion at all. Field, agent 0.4.140: ten
+/// `mouse_rel {dx: 100}` frames reached the host as 0 relative counts and 10
+/// absolute events. With the flag set, `Rel` is `SendInput` with
+/// `MOUSEEVENTF_MOVE`, the relative event FR-109's P0 measured arriving 1:1.
+/// The visible cursor then follows pointer speed and acceleration, as a real
+/// mouse does. Absolute moves ignore the flag, and no other caller sends `Rel`.
+pub(super) fn enigo_settings() -> Settings {
+    Settings {
+        windows_subject_to_mouse_speed_and_acceleration_level: true,
+        ..Settings::default()
     }
 }
 
@@ -104,7 +185,10 @@ pub(super) fn dispatch_for_external(enigo: &mut Enigo, msg: InputMsg) -> Result<
     dispatch(enigo, msg)
 }
 
-fn dispatch(enigo: &mut Enigo, msg: InputMsg) -> Result<()> {
+/// Generic over enigo's two traits only so a test can record which calls an
+/// event makes (`tests::a_release_never_moves_the_pointer`); production
+/// passes the one concrete `Enigo`.
+fn dispatch<E: Mouse + Keyboard>(enigo: &mut E, msg: InputMsg) -> Result<()> {
     match msg {
         InputMsg::MouseMove { x, y, mon } => {
             // rc.227 — coarse layout sampling (every 32nd event) so a
@@ -145,6 +229,30 @@ fn dispatch(enigo: &mut Enigo, msg: InputMsg) -> Result<()> {
                 .button(map_button(btn), direction)
                 .map_err(|e| anyhow!("button: {e}"))?;
         }
+        // #1945 — the arbiter's release-all: let go where the pointer IS.
+        // Moving first, as a click does, threw the cursor to (0,0) — GNOME's
+        // Activities hot corner — whenever a viewer vanished mid-drag.
+        InputMsg::MouseRelease { btn } => {
+            enigo
+                .button(map_button(btn), Direction::Release)
+                .map_err(|e| anyhow!("button: {e}"))?;
+        }
+        // FR-109 — relative motion, as a mouse moves: `SendInput` with
+        // `MOUSEEVENTF_MOVE` and no `ABSOLUTE` on Windows, XTest relative
+        // motion on X11. Nothing to verify against: the host app owns where
+        // the cursor is, and usually recentres it.
+        InputMsg::MouseRel { dx, dy } => {
+            enigo
+                .move_mouse(dx, dy, Coordinate::Rel)
+                .map_err(|e| anyhow!("move_mouse rel: {e}"))?;
+        }
+        // FR-109 — relative mode's press, where the pointer is: the twin of
+        // the release above, and for the same reason it never moves first.
+        InputMsg::MousePress { btn } => {
+            enigo
+                .button(map_button(btn), Direction::Press)
+                .map_err(|e| anyhow!("button: {e}"))?;
+        }
         InputMsg::MouseWheel { dx, dy, mode } => {
             let (x_steps, y_steps) = wheel_to_steps(dx, dy, mode);
             if y_steps != 0 {
@@ -161,13 +269,18 @@ fn dispatch(enigo: &mut Enigo, msg: InputMsg) -> Result<()> {
         InputMsg::Key {
             code,
             down,
-            mods: _,
+            mods: _, // #3046: the arbiter has already pressed what it names.
         } => {
             // rc.227 — exact layout sampling on key events (cheap: 2
             // syscalls + 1 atomic when unchanged). Catches the remote
             // user's own ALT+SHIFT within one event.
             #[cfg(target_os = "windows")]
             super::layout::sample_active_layout();
+            // #3047 — the next KeyText reads the target's CapsLock again.
+            #[cfg(target_os = "windows")]
+            if code == 0x39 {
+                super::win_text::caps_changed();
+            }
             let direction = if down {
                 Direction::Press
             } else {
@@ -212,6 +325,27 @@ fn dispatch(enigo: &mut Enigo, msg: InputMsg) -> Result<()> {
             // mouse in a follow-up; for now, drop silently.
         }
         InputMsg::Heartbeat { .. } => {}
+        // FR-97 P4a — the real Ctrl+Alt+Del, re-checked here: a viewer is
+        // sent `sas` only by an agent that advertised it, but the policy can
+        // change between the hello and the click. The worker only asks: the
+        // service process sends it (`win_service::sas_relay`). Nothing off
+        // Windows.
+        InputMsg::Sas =>
+        {
+            #[cfg(target_os = "windows")]
+            match super::sas::availability() {
+                Ok(()) => {
+                    super::sas::send()?;
+                    tracing::info!(
+                        "Ctrl+Alt+Del: asked the service to send the secure attention sequence"
+                    );
+                }
+                Err(refusal) => tracing::warn!(
+                    ?refusal,
+                    "Ctrl+Alt+Del: this host cannot send the real one; nothing sent"
+                ),
+            }
+        }
     }
     Ok(())
 }
@@ -290,7 +424,7 @@ pub(crate) fn map_normalised_to_virtual(
 ///
 /// Legacy path (default, gate off): returns `enigo.main_display()`
 /// (i.e. origin (0,0) + primary dims). Math is identical to pre-rc.54.
-fn resolve_target_monitor(enigo: &Enigo, mon: u8) -> (i32, i32, i32, i32) {
+fn resolve_target_monitor<E: Mouse>(enigo: &E, mon: u8) -> (i32, i32, i32, i32) {
     if virtual_screen_enabled() {
         #[cfg(target_os = "windows")]
         {
@@ -328,7 +462,7 @@ fn resolve_target_monitor(enigo: &Enigo, mon: u8) -> (i32, i32, i32, i32) {
 /// multi-monitor hosts where the primary monitor isn't at (0,0).
 /// Default off; flip the default in a later rc once the field-test
 /// host smoke confirms the path on rc.54.
-fn to_pixels(enigo: &Enigo, x: f32, y: f32, mon: u8) -> (i32, i32) {
+fn to_pixels<E: Mouse>(enigo: &E, x: f32, y: f32, mon: u8) -> (i32, i32) {
     use std::sync::atomic::Ordering;
     const DIAG_INFO_LIMIT: u32 = 50;
 
@@ -595,13 +729,171 @@ fn hid_to_key(code: u32) -> Option<Key> {
 impl InputInjector for EnigoInjector {
     fn inject(&mut self, event: InputMsg) -> Result<()> {
         self.tx
-            .send(event)
+            .send(Job::Input(event))
             .map_err(|_| anyhow!("input worker exited"))
     }
 
     fn has_permission(&self) -> bool {
         self.has_perm
     }
+
+    fn cursor_px(&mut self) -> Result<(i32, i32)> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Locate(reply)))
+    }
+
+    fn move_px(&mut self, x: i32, y: i32) -> Result<()> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Move { x, y, reply }))
+    }
+
+    fn buttons_held(&mut self) -> Result<bool> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Buttons(reply)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x_generation(&self) -> Option<u64> {
+        self.x_generation
+    }
+
+    #[cfg(target_os = "linux")]
+    fn server_gone(&mut self) {
+        // After every event queued before it; the arbiter drops this value
+        // next, and the thread ends on this job.
+        let _ = self.tx.send(Job::Gone);
+    }
+}
+
+/// What the input thread runs: a controller's event, or (FR-92) a
+/// pixel-space job for keep-busy. One channel, so a read is ordered after
+/// every event queued before it.
+pub(super) enum Job {
+    Input(InputMsg),
+    Px(PxJob),
+    /// #3918 — the X server is gone: end the thread, asking it nothing.
+    #[cfg(target_os = "linux")]
+    Gone,
+}
+
+/// FR-92 — run one pixel-space job on the input thread. Shared with the
+/// SystemContext backend, which calls it after its desktop rebind.
+pub(super) fn run_px_job(enigo: &mut Enigo, job: PxJob) {
+    match job {
+        PxJob::Locate(reply) => {
+            let _ = reply.try_send(locate_px(enigo));
+        }
+        PxJob::Move { x, y, reply } => {
+            let _ = reply.try_send(move_px_now(enigo, x, y));
+        }
+        PxJob::Buttons(reply) => {
+            let _ = reply.try_send(buttons_held_now());
+        }
+    }
+}
+
+/// The cursor in desktop pixels. Windows: `GetCursorPos` — the process is
+/// per-monitor-v2 DPI aware (`dpi.rs`), so these are physical virtual-screen
+/// pixels, the same space [`move_px_now`] writes.
+#[cfg(target_os = "windows")]
+fn locate_px(_enigo: &mut Enigo) -> Result<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: a stack POINT the call writes; 0 = failure (e.g. a desktop
+    // this thread cannot read), surfaced as an error.
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return Err(anyhow!(
+            "GetCursorPos failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((pt.x, pt.y))
+}
+
+/// The cursor in desktop pixels, through enigo — the same coordinate space
+/// its `move_mouse(Abs)` writes (global display space on macOS, the root
+/// window on X11).
+#[cfg(not(target_os = "windows"))]
+fn locate_px(enigo: &mut Enigo) -> Result<(i32, i32)> {
+    enigo.location().map_err(|e| anyhow!("enigo location: {e}"))
+}
+
+/// An absolute move to desktop pixel `(x, y)` as a REAL input event, so the
+/// OS idle clock resets. Windows: `SendInput(MOVE | ABSOLUTE | VIRTUALDESK)`
+/// normalised over the virtual screen — enigo 0.6.1's own absolute move has
+/// no `VIRTUALDESK` and reaches the primary display only.
+#[cfg(target_os = "windows")]
+fn move_px_now(_enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: GetSystemMetrics has no preconditions.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (dx, dy) = crate::keep_busy::normalise_virtual(x, y, vx, vy, vw, vh)
+        .ok_or_else(|| anyhow!("no virtual screen ({vw}x{vh})"))?;
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    // SAFETY: one valid INPUT record; cbSize is its size.
+    let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        // 0 = blocked by another thread (UIPI) or a desktop we cannot reach.
+        return Err(anyhow!(
+            "SendInput sent {sent} of 1: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn move_px_now(enigo: &mut Enigo, x: i32, y: i32) -> Result<()> {
+    enigo
+        .move_mouse(x, y, Coordinate::Abs)
+        .map_err(|e| anyhow!("move_mouse: {e}"))
+}
+
+/// Is a physical mouse button held? Windows: `GetAsyncKeyState` for the
+/// five MOUSE buttons only — never a keyboard key: polling key state is what
+/// a keylogger looks like to EDR. Read once per keep-busy resume.
+#[cfg(target_os = "windows")]
+fn buttons_held_now() -> Result<bool> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        // SAFETY: GetAsyncKeyState has no preconditions; the high bit is
+        // "down now".
+        .any(|vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0);
+    Ok(held)
+}
+
+/// Not wired off Windows yet (FR-92 P3: `CGEventSourceButtonState`, the X11
+/// pointer mask). The engine treats "cannot tell" as "not held".
+#[cfg(not(target_os = "windows"))]
+fn buttons_held_now() -> Result<bool> {
+    Err(anyhow::Error::new(super::PxUnsupported))
 }
 
 #[cfg(test)]
@@ -832,5 +1124,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Stands in for `Enigo`: records every call `dispatch` makes.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<String>,
+    }
+
+    impl Mouse for Recorder {
+        fn button(&mut self, button: EnigoButton, direction: Direction) -> enigo::InputResult<()> {
+            self.calls.push(format!("button {button:?} {direction:?}"));
+            Ok(())
+        }
+        fn move_mouse(&mut self, x: i32, y: i32, c: Coordinate) -> enigo::InputResult<()> {
+            self.calls.push(format!("move {x},{y} {c:?}"));
+            Ok(())
+        }
+        fn scroll(&mut self, length: i32, axis: Axis) -> enigo::InputResult<()> {
+            self.calls.push(format!("scroll {length} {axis:?}"));
+            Ok(())
+        }
+        fn main_display(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok((1920, 1080))
+        }
+        fn location(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok((0, 0))
+        }
+    }
+
+    impl Keyboard for Recorder {
+        fn fast_text(&mut self, _text: &str) -> enigo::InputResult<Option<()>> {
+            Ok(None)
+        }
+        fn key(&mut self, key: Key, direction: Direction) -> enigo::InputResult<()> {
+            self.calls.push(format!("key {key:?} {direction:?}"));
+            Ok(())
+        }
+        fn raw(&mut self, keycode: u16, direction: Direction) -> enigo::InputResult<()> {
+            self.calls.push(format!("raw {keycode} {direction:?}"));
+            Ok(())
+        }
+    }
+
+    /// #3046 — a chord the arbiter tapped reaches the OS as plain keys in the
+    /// order it planned them, with nothing added for the letter's `mods`.
+    #[test]
+    fn a_tapped_chord_reaches_the_os_in_its_order() {
+        let mut r = Recorder::default();
+        for (code, down, mods) in [
+            (0xe0, true, 0),
+            (0x06, true, 1),
+            (0x06, false, 0),
+            (0xe0, false, 0),
+        ] {
+            dispatch(&mut r, InputMsg::Key { code, down, mods }).unwrap();
+        }
+        let (ctrl, c) = (hid_to_key(0xe0).unwrap(), hid_to_key(0x06).unwrap());
+        assert_eq!(
+            r.calls,
+            [
+                format!("key {ctrl:?} Press"),
+                format!("key {c:?} Press"),
+                format!("key {c:?} Release"),
+                format!("key {ctrl:?} Release"),
+            ]
+        );
+    }
+
+    /// #1945 — the arbiter's release-all lets go where the pointer IS. A
+    /// click moves first so it lands on its target; a release that did the
+    /// same threw the cursor to (0,0), GNOME's Activities hot corner, every
+    /// time a viewer vanished mid-drag.
+    #[test]
+    fn a_release_never_moves_the_pointer() {
+        let mut r = Recorder::default();
+        dispatch(&mut r, InputMsg::MouseRelease { btn: Button::Left }).unwrap();
+        assert_eq!(r.calls, ["button Left Release"]);
+    }
+
+    /// The control: a viewer's own button-up still moves first. The recorder
+    /// is shown to see a move, so the test above cannot pass by seeing none.
+    #[test]
+    fn a_button_up_from_a_viewer_still_lands_where_it_points() {
+        let mut r = Recorder::default();
+        dispatch(
+            &mut r,
+            InputMsg::MouseButton {
+                btn: Button::Left,
+                down: false,
+                x: 0.5,
+                y: 0.5,
+                mon: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.calls, ["move 960,540 Abs", "button Left Release"]);
+    }
+
+    /// FR-109 — every enigo this agent builds sends `Coordinate::Rel` as a real
+    /// relative move. With enigo 0.6's default the flag is off, and `Rel` on
+    /// Windows went out as an absolute move to cursor + delta. Raw input saw
+    /// one absolute event and no motion (field, 0.4.140: 10 frames reached the
+    /// host as 0 relative counts and 10 absolute events). The dispatch test
+    /// below checks that `Rel` is asked for; this checks what enigo does with it.
+    #[test]
+    fn enigo_settings_send_relative_moves_as_relative() {
+        let s = enigo_settings();
+        assert!(
+            s.windows_subject_to_mouse_speed_and_acceleration_level,
+            "enigo must send Coordinate::Rel as MOUSEEVENTF_MOVE, not as an absolute move"
+        );
+        // Everything else stays enigo's default.
+        let d = Settings::default();
+        assert_eq!(s.release_keys_when_dropped, d.release_keys_when_dropped);
+        assert_eq!(
+            s.independent_of_keyboard_state,
+            d.independent_of_keyboard_state
+        );
+    }
+
+    /// #3787 — `EnigoInjector::new` skips the open when `DISPLAY` is unset,
+    /// which is right only while enigo reads `DISPLAY`, that is, while the
+    /// settings name no display of their own.
+    #[test]
+    fn enigo_settings_name_no_display_so_enigo_reads_display() {
+        let s = enigo_settings();
+        assert_eq!(s.x11_display, None);
+        assert_eq!(s.wayland_display, None);
+    }
+
+    /// FR-109 — relative motion is one relative move, by exactly the counts
+    /// sent, and never an absolute one: the host app owns the cursor.
+    #[test]
+    fn relative_motion_moves_by_its_counts() {
+        let mut r = Recorder::default();
+        dispatch(&mut r, InputMsg::MouseRel { dx: 37, dy: -12 }).unwrap();
+        assert_eq!(r.calls, ["move 37,-12 Rel"]);
+    }
+
+    /// FR-109 — relative mode's press lands where the pointer is. A press
+    /// that moved first, as a click does, would throw the pointer to a
+    /// position the viewer never had.
+    #[test]
+    fn a_relative_press_never_moves_the_pointer() {
+        let mut r = Recorder::default();
+        dispatch(&mut r, InputMsg::MousePress { btn: Button::Right }).unwrap();
+        assert_eq!(r.calls, ["button Right Press"]);
     }
 }

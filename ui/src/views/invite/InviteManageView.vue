@@ -5,7 +5,9 @@
     <div class="d-flex align-center flex-wrap ga-2 mb-2 mb-md-4">
       <h2 class="text-h5">Invite Links</h2>
       <v-spacer />
-      <!-- FR-11: server-side search over code / target email + status filter. -->
+      <!-- FR-11: server-side search over code / target email + status filter.
+           FR-116: on a phone the two share a row of their own, under the
+           title, and the buttons take the next one. -->
       <v-text-field
         v-model="gridSearch"
         density="compact"
@@ -13,8 +15,8 @@
         clearable
         prepend-inner-icon="mdi-magnify"
         placeholder="Search code or email"
-        style="max-width: 220px"
-        class="flex-grow-0"
+        :style="xs ? 'flex: 1 1 60%' : 'max-width: 220px'"
+        :class="xs ? 'order-1' : 'flex-grow-0'"
       />
       <v-select
         v-model="gridStatus"
@@ -23,8 +25,8 @@
         hide-details
         clearable
         placeholder="Status"
-        style="max-width: 150px"
-        class="flex-grow-0"
+        :style="xs ? 'flex: 0 0 128px' : 'max-width: 150px'"
+        :class="xs ? 'order-1' : 'flex-grow-0'"
       />
       <v-btn
         icon="mdi-table-cog"
@@ -38,12 +40,13 @@
       <v-btn
         variant="outlined"
         color="primary"
+        :class="{ 'order-2 flex-grow-1': xs }"
         @click="showBatchDialog = true"
       >
         <v-icon start>mdi-email-multiple</v-icon>
         Batch Invite
       </v-btn>
-      <v-btn color="primary" @click="showCreateDialog = true">
+      <v-btn color="primary" :class="{ 'order-2 flex-grow-1': xs }" @click="showCreateDialog = true">
         <v-icon start>mdi-plus</v-icon>
         Create Invite
       </v-btn>
@@ -64,9 +67,64 @@
         :items-per-page-options="[10, 25, 50, 100]"
         density="compact"
         class="invites-table"
+        :class="{ 'invites-table--stacked': xs }"
         item-value="id"
+        :mobile="xs"
         @update:options="onGridOptions"
       >
+            <!-- FR-120 P4 — on a phone an invite is one line: who it is for,
+                 its state and Copy link, its one action. A tap opens the code,
+                 its uses, when it was made and Revoke. Every column stacked
+                 made an invite about 290 px. -->
+            <template v-if="xs" #item="{ item }">
+              <tr class="v-data-table__tr" :class="{ 'stack-open': isOpen(item.id) }">
+                <td class="v-data-table__td stack-row">
+                  <div class="d-flex align-center ga-2">
+                    <button
+                      type="button"
+                      class="stack-toggle"
+                      :aria-expanded="isOpen(item.id)"
+                      data-testid="invite-row-toggle"
+                      @click="toggle(item.id)"
+                    >
+                      <span class="stack-toggle__text">{{ item.target_email || 'Anyone' }}</span>
+                      <v-chip :color="statusColor(item.status)" size="x-small" variant="tonal" class="flex-shrink-0">
+                        {{ item.status }}
+                      </v-chip>
+                      <v-icon size="small" class="flex-shrink-0" aria-hidden="true">
+                        {{ isOpen(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+                      </v-icon>
+                    </button>
+                    <v-btn
+                      icon="mdi-content-copy"
+                      size="small"
+                      variant="text"
+                      class="flex-shrink-0"
+                      :aria-label="`Copy the invite link for ${item.target_email || 'anyone'}`"
+                      @click="copyLink(item.code)"
+                    />
+                  </div>
+                  <div v-if="isOpen(item.id)" class="pb-2" data-testid="invite-row-details">
+                    <code class="text-body-2">{{ item.code }}</code>
+                    <div class="text-caption text-medium-emphasis">
+                      Used {{ item.use_count }} / {{ item.max_uses ?? 'unlimited' }} · made
+                      {{ new Date(item.created_at).toLocaleDateString() }}
+                    </div>
+                    <v-btn
+                      v-if="item.status === 'active'"
+                      size="small"
+                      variant="text"
+                      color="error"
+                      prepend-icon="mdi-close-circle"
+                      class="mt-1"
+                      @click="handleRevoke(item.id)"
+                    >
+                      Revoke
+                    </v-btn>
+                  </div>
+                </td>
+              </tr>
+            </template>
             <template #item.code="{ item }">
               <div class="d-flex align-center">
                 <code class="text-body-2">{{ item.code }}</code>
@@ -74,6 +132,7 @@
                   icon
                   size="x-small"
                   variant="text"
+                  :aria-label="`Copy the invite link ${item.code}`"
                   @click="copyLink(item.code)"
                 >
                   <v-icon size="16">mdi-content-copy</v-icon>
@@ -105,6 +164,7 @@
                 size="small"
                 variant="text"
                 color="error"
+                :aria-label="`Revoke the invite ${item.code}`"
                 @click="handleRevoke(item.id)"
               >
                 <v-icon>mdi-close-circle</v-icon>
@@ -175,14 +235,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import { useInviteStore } from '@/stores/invite'
 import { useRoleStore } from '@/stores/role'
 import { useAuthStore } from '@/stores/auth'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useValidation } from '@/composables/useValidation'
 import { useGridColumns } from '@/composables/useGridColumns'
+import { useOpenRows } from '@/composables/useOpenRows'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
 import BatchInviteDialog from '@/components/invite/BatchInviteDialog.vue'
 
@@ -190,10 +252,18 @@ const route = useRoute()
 const inviteStore = useInviteStore()
 const roleStore = useRoleStore()
 const auth = useAuthStore()
+// FR-116 — below 600 px each invite is a stacked row (Vuetify's mobile rows,
+// from the same headers): Uses, Created and Revoke were behind a sideways
+// scroll inside the table.
+const { xs } = useDisplay()
+// FR-120 P4 — on a phone an invite is one line until tapped.
+const { isOpen, toggle } = useOpenRows<string>()
 const { showSuccess, showError } = useSnackbar()
 const { rules } = useValidation()
 
-const tenantId = ref(route.params.tenantId as string)
+// #4257 — the route's org, read live: a link to another org's invites reuses
+// this page, so a ref read once at setup would keep naming the previous org.
+const tenantId = computed(() => route.params.tenantId as string)
 const showCreateDialog = ref(false)
 const showBatchDialog = ref(false)
 const creating = ref(false)
@@ -307,13 +377,17 @@ function copyLink(code: string) {
 }
 
 async function handleCreate() {
+  // #4257 — the org the create was asked for. Its answer, landing after the
+  // page moved on to another org, neither closes, resets or toasts there.
+  const tid = tenantId.value
   creating.value = true
   try {
-    await inviteStore.createInvite(tenantId.value, {
+    await inviteStore.createInvite(tid, {
       target_email: inviteType.value === 'email' ? targetEmail.value : undefined,
       max_uses: inviteType.value === 'link' ? maxUses.value : undefined,
       expires_in_hours: expiresInHours.value,
     })
+    if (tid !== tenantId.value) return
     showCreateDialog.value = false
     targetEmail.value = ''
     maxUses.value = undefined
@@ -321,6 +395,7 @@ async function handleCreate() {
     showSuccess('Invite created')
     fetchGrid()
   } catch (e) {
+    if (tid !== tenantId.value) return
     showError(e instanceof Error ? e.message : 'Failed to create invite')
   } finally {
     creating.value = false
@@ -336,26 +411,51 @@ async function handleRevoke(inviteId: string) {
   }
 }
 
-onMounted(() => {
-  // The grid's own fetch fires from @update:options on mount — only the
-  // roles (for the batch dialog) load here.
-  roleStore.fetchRoles(tenantId.value)
-})
+// #4257 — the page follows its org: a watch that runs at once, not a one-shot
+// mount. The grid's own first fetch fires from @update:options on mount, so the
+// first run loads only the roles (for the batch dialog). A change also closes
+// the create and batch dialogs opened under the previous org (their save would
+// go to this one) and reloads the grid from a clean first page, as
+// AgentsSection's org watch does: nothing fires the table's options again.
+watch(
+  tenantId,
+  (tid, previous) => {
+    if (!tid) return
+    void roleStore.fetchRoles(tid)
+    if (previous === undefined) return
+    showCreateDialog.value = false
+    targetEmail.value = ''
+    maxUses.value = undefined
+    expiresInHours.value = undefined
+    showBatchDialog.value = false
+    gridSearch.value = ''
+    if (gridPage.value !== 1) gridPage.value = 1 // options handler fetches
+    else fetchGrid()
+  },
+  { immediate: true },
+)
 </script>
 
 <style scoped>
 /* Never squeeze the columns into the viewport — cells keep their natural
    width and the WRAPPER scrolls horizontally (house rule: wide tables
-   scroll in their own container). */
+   scroll in their own container). FR-116: the desktop layout only — in the
+   stacked rows of a phone these rules pushed every value off the edge. */
 .invites-table :deep(.v-table__wrapper) {
   overflow-x: auto;
 }
-.invites-table :deep(table) {
+.invites-table:not(.invites-table--stacked) :deep(table) {
   width: max-content;
   min-width: 100%;
 }
-.invites-table :deep(th),
-.invites-table :deep(td) {
+.invites-table:not(.invites-table--stacked) :deep(th),
+.invites-table:not(.invites-table--stacked) :deep(td) {
   white-space: nowrap;
+}
+/* FR-116 — a stacked row's value can be one long unbroken token (an email,
+   a file name): it wraps rather than widening the row past the screen. */
+.invites-table--stacked :deep(.v-data-table__td-value) {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 </style>

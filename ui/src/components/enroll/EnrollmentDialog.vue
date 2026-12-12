@@ -1,7 +1,13 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog :model-value="modelValue" max-width="720" @update:model-value="$emit('update:modelValue', $event)">
+  <v-dialog
+    :model-value="modelValue"
+    max-width="720"
+    scrollable
+    :fullscreen="fullscreen"
+    @update:model-value="$emit('update:modelValue', $event)"
+  >
     <v-card>
       <v-card-title>
         {{ kind === 'agent' ? 'Enroll a new device' : 'Enroll a tunnel client' }}
@@ -46,12 +52,16 @@
                clients are a per-user CLI with no scope choice. -->
           <template v-if="kind === 'agent'">
             <p class="text-body-2 font-weight-medium mb-1">Install scope</p>
+            <!-- Stacked below 600 px: side by side, the three need ~480 px, and
+                 the group scrolled inside itself — "This user only", the
+                 install that needs no admin rights, sat out of sight. -->
             <v-btn-toggle
               v-model="scope"
               mandatory
               density="comfortable"
               variant="outlined"
               divided
+              :direction="fullscreen ? 'vertical' : 'horizontal'"
               class="mb-1"
             >
               <v-btn value="system" size="small">Background service</v-btn>
@@ -75,6 +85,24 @@
               >
                 {{ os.note }}
               </v-alert>
+              <!-- FR-104 — the box shows what the token CARRIES (the server's
+                   answer), never a wish: ticking it mints a new token. -->
+              <template v-if="os.os === 'windows' && anchorOffered">
+                <v-checkbox
+                  :model-value="anchor === true"
+                  density="compact"
+                  hide-details
+                  label="Also let administrators run commands as SYSTEM on this device"
+                  data-test="enroll-anchor"
+                  @update:model-value="$emit('update:anchor', $event === true)"
+                />
+                <p class="text-caption text-medium-emphasis mb-3">
+                  The token can then also anchor the device it enrolls, once. Roomler Setup
+                  does that itself after a second administrator prompt; after the script or a
+                  manual install, run the anchor command below. Give this token only to the
+                  person installing it as an administrator.
+                </p>
+              </template>
               <div v-for="block in os.blocks" :key="block.id" class="mb-3">
                 <p class="text-body-2 font-weight-medium mb-1">{{ block.label }}</p>
                 <template v-if="block.isDownload">
@@ -90,6 +118,14 @@
                   <span class="text-caption text-medium-emphasis ml-2">
                     then paste the token into the wizard
                   </span>
+                  <!-- #3202: what the download needs before it can run. -->
+                  <p v-if="block.hint" class="text-caption text-medium-emphasis mt-1 mb-0">
+                    {{ block.hint }}
+                  </p>
+                  <!-- #3247 item 13: the same download for another CPU. -->
+                  <p v-if="block.alt" class="text-caption mt-1 mb-0">
+                    <a :href="block.alt.url" target="_blank">{{ block.alt.label }}</a>
+                  </p>
                 </template>
                 <template v-else>
                   <pre class="enroll-cmd text-caption pa-2 rounded" @click="copy(block.id, block.command)">{{ block.command }}</pre>
@@ -119,7 +155,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { useSetupFeaturesStore } from '@/stores/setupFeatures'
 import {
   enrollCommands,
   type DaemonScope,
@@ -128,6 +166,7 @@ import {
 } from '@/utils/enrollCommands'
 import { trackGoal } from '@/utils/goals'
 
+const { fullscreen } = useResponsiveDialog()
 const props = defineProps<{
   modelValue: boolean
   kind: EnrollKind
@@ -135,9 +174,15 @@ const props = defineProps<{
   expiresIn: number | null
   loading: boolean
   error: string | null
+  /** FR-104 — the shown token may also anchor the device it enrolls. */
+  anchor?: boolean
 }>()
 
-defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  /** FR-104 — mint a new token with (or without) the anchor claim. */
+  (e: 'update:anchor', v: boolean): void
+}>()
 
 // Default the OS tab to the visitor's own platform — they're usually
 // enrolling the machine in front of them or one like it.
@@ -160,8 +205,32 @@ const SCOPE_HINTS: Record<DaemonScope, string> = {
 }
 const scopeHint = computed(() => SCOPE_HINTS[scope.value])
 
+// FR-104 — only a machine-wide Windows install has a SYSTEM service to anchor.
+const anchorOffered = computed(() => props.kind === 'agent' && scope.value !== 'user')
+
+// FR-129 B1-s — the wizard block off Windows follows the server's switch for
+// that tab's OS (`wizard_linux_daemon`, `wizard_macos_daemon` since B1-s2;
+// `GET /api/setup/features`), fetched once, when the dialog first opens, and
+// read as false until the server has said true: a Linux or macOS tab then
+// shows the script and the manual path only, as before FR-129.
+const setupFeatures = useSetupFeaturesStore()
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) void setupFeatures.load()
+  },
+  { immediate: true },
+)
+
 const commands = computed(() =>
-  enrollCommands(props.kind, window.location.origin, props.token, scope.value),
+  enrollCommands(
+    props.kind,
+    window.location.origin,
+    props.token,
+    scope.value,
+    props.anchor === true,
+    { wizardLinuxDaemon: setupFeatures.wizardLinuxDaemon, wizardMacosDaemon: setupFeatures.wizardMacosDaemon },
+  ),
 )
 
 const copiedId = ref<string | null>(null)

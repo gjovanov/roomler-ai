@@ -24,7 +24,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
 };
 use bson::{doc, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
@@ -416,15 +416,21 @@ async fn require_block_operator(
 
 /// POST /api/tenant/{tenant_id}/overlay-block/renumber — plan (default) or
 /// perform the tenant's migration onto its own block.
+///
+/// `require_block_operator` is decided before the body is read (#4218): a
+/// caller it refuses gets its answer whatever the body is, and an operator or
+/// a holder is answered a body that does not parse as the `Json` extractor
+/// answered it (`ApiError::JsonBody`).
 pub async fn renumber(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<RenumberRequest>,
+    body: Result<Json<RenumberRequest>, JsonRejection>,
 ) -> Result<Json<RenumberResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
     require_block_operator(&state, tid, auth.user_id, "renumber").await?;
+    let Json(body) = body?;
 
     let prefix = body.prefix.unwrap_or(state.settings.overlay.block_prefix);
     if !(OVERLAY_BLOCK_MIN_PREFIX..=OVERLAY_BLOCK_MAX_PREFIX).contains(&prefix) {
@@ -438,6 +444,42 @@ pub async fn renumber(
     let network_id = network
         .id
         .ok_or_else(|| ApiError::Internal("overlay network missing _id".into()))?;
+
+    // --- Gate 0: a GROWN network is refused outright (FR-68 AC4) ----------
+    // A network whose address space grew (FR-47 P5c) holds two or more
+    // assigned blocks, and this route is single-block-shaped end to end: it
+    // reads ONE assigned block, quarantines it, allocates a replacement at
+    // position 0 and plans every node out of `network.cidr` — block 0 alone.
+    // Against a grown network that leaves a block it never looked at still
+    // assigned beside the new one, at position 0 if that one was quarantined
+    // (two blocks at one position; `seq` exists precisely so the ordinal
+    // space never has a tie), and nodes addressed in block 1 planned as if
+    // they had no ordinal at all. Refuse before anything is touched — the
+    // dry run included, since a plan rendered from block 0 would be wrong in
+    // the same way. A multi-block renumber must retire every block and
+    // re-plan across the list; that belongs to FR-47's reconciler.
+    let assigned = state
+        .overlay_networks
+        .blocks()
+        .find_assigned_for_network_ordered(network_id)
+        .await?;
+    if assigned.len() > 1 {
+        return Err(ApiError::BadRequest(format!(
+            "this network's address space has grown to {} blocks ({}); renumber handles a \
+             single-block network only — against a grown one it would retire one block, \
+             allocate a replacement at position 0 and leave two blocks at that position, \
+             silently re-pointing every ordinal above it. A multi-block renumber must \
+             retire every block and re-plan across them, which this endpoint does not do \
+             (FR-68 AC4; the structural fix is FR-47's reconciler)",
+            assigned.len(),
+            assigned
+                .iter()
+                .map(|b| b.cidr.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+
     let nodes = state
         .overlay_nodes
         .list_active_in_network(tid, network_id)
@@ -679,9 +721,10 @@ async fn resolve_versions(
             .await
     {
         out.extend(rows.into_iter().map(|a| DeviceVersion {
+            // #3565 — "" while the daemon has not reported a version.
+            version: a.reported_version().unwrap_or_default().to_string(),
             name: a.name,
             kind: "agent",
-            version: a.agent_version,
             online: matches!(
                 a.status,
                 roomler_ai_remote_control::models::AgentStatus::Online
@@ -917,14 +960,20 @@ pub struct ReclaimResponse {
 /// Two conditions, both required:
 /// * the block has been quarantined for at least `min_age_days`;
 /// * no live overlay node anywhere holds an address inside it.
+///
+/// The operator check comes before the body is read (#4218), so the route
+/// stays unseen (one 404) to everyone else whatever the body is. An operator
+/// is answered a body that does not parse as the `Json` extractor answered
+/// it (`ApiError::JsonBody`).
 pub async fn reclaim(
     State(state): State<NetworkState>,
     auth: AuthUser,
-    Json(body): Json<ReclaimRequest>,
+    body: Result<Json<ReclaimRequest>, JsonRejection>,
 ) -> Result<Json<ReclaimResponse>, ApiError> {
     if !state.platform_admins.contains(&auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
+    let Json(body) = body?;
     let min_age_days = body.min_age_days.unwrap_or(DEFAULT_RECLAIM_MIN_AGE_DAYS);
 
     // Every live address in the fleet, once. The registry is global, so the
@@ -1100,15 +1149,22 @@ fn orphaned_ordinals(
 /// ⚠️ Running this twice, a month apart, answers a question nothing else can:
 /// whether the leak is purely historical (pre-2026-07-29 releases) or whether
 /// a live path is still dropping ordinals.
+///
+/// The operator check comes before the body is read (#4218), and the body
+/// before the tenant id, so the route stays unseen (one 404) to everyone else
+/// whatever the body and the id are, and an operator is answered a body that
+/// does not parse as the `Json` extractor answered it (`ApiError::JsonBody`),
+/// whatever the id.
 pub async fn reconcile_hosts(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<ReconcileHostsRequest>,
+    body: Result<Json<ReconcileHostsRequest>, JsonRejection>,
 ) -> Result<Json<ReconcileHostsResponse>, ApiError> {
     if !state.platform_admins.contains(&auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
+    let Json(body) = body?;
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("bad tenant id".to_string()))?;
     let network = state.overlay_networks.get_or_create(tid).await?;
@@ -1297,14 +1353,20 @@ pub struct OrphanResponse {
 /// because that path tombstones under a CAS, pools the host ordinal, and fans
 /// `netmap_delta{removes}` to peers. Bypassing it to tidy up would be the same
 /// class of act that created the mess.
+///
+/// The operator check comes before the body is read (#4218), so the route
+/// stays unseen (one 404) to everyone else whatever the body is. An operator
+/// is answered a body that does not parse as the `Json` extractor answered
+/// it (`ApiError::JsonBody`).
 pub async fn orphans(
     State(state): State<NetworkState>,
     auth: AuthUser,
-    Json(body): Json<OrphanRequest>,
+    body: Result<Json<OrphanRequest>, JsonRejection>,
 ) -> Result<Json<OrphanResponse>, ApiError> {
     if !state.platform_admins.contains(&auth.user_id) {
         return Err(ApiError::NotFound("Not found".to_string()));
     }
+    let Json(body) = body?;
 
     let networks = state.overlay_networks.base.find_many(doc! {}, None).await?;
     let scanned = networks.len() as u32;
@@ -1335,7 +1397,7 @@ pub async fn orphans(
                     .find_by_id(*agent_id)
                     .await
                     .ok()
-                    .map(|a| a.agent_version),
+                    .and_then(|a| a.reported_version().map(str::to_string)),
                 _ => None,
             };
             rows.push(OrphanNode {

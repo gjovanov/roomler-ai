@@ -74,6 +74,8 @@ use zbus::zvariant::{OwnedValue, Value};
 use super::{PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE, SCREENCAST_IFACE};
 
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+/// FR-93 P6c — the session object, whose `Closed` says the portal ended it.
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 /// `SelectSources.types` — monitors only.
 ///
@@ -237,7 +239,17 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OpenError::Cancelled => write!(f, "the person at the screen declined the request"),
-            OpenError::Ended => write!(f, "the portal ended the request"),
+            // FR-93 P2d-4 — these words now reach the viewer, inside FR-80's
+            // 200-character cap. Measured on the FR-93 lab's KDE guest with its
+            // portal backend stopped: the frontend still offered ScreenCast,
+            // and ended every request at once, with no dialog. Both are user
+            // services (`systemctl --user restart …`).
+            OpenError::Ended => write!(
+                f,
+                "the portal ended the request on its own: its backend \
+                 (xdg-desktop-portal-kde, -gnome) may be stopped; restart it, then \
+                 xdg-desktop-portal"
+            ),
             OpenError::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -469,7 +481,8 @@ fn open_blocking(kind: SessionKind, source: SourceKind) -> Result<Session, OpenE
             pipewire: super::pipewire::PipeWireStatus::NotAttempted,
         },
         pipewire_fd,
-        input_session: input_granted.then(|| sess_path.into()),
+        input_session: input_granted.then(|| sess_path.clone().into()),
+        path: sess_path.into(),
         conn,
     })
 }
@@ -490,6 +503,9 @@ pub struct Session {
     /// were granted. What [`super::input::InputContext`] addresses `Notify*`
     /// calls at.
     pub input_session: Option<zbus::zvariant::OwnedObjectPath>,
+    /// FR-93 P6c — the session's object path, always: [`Self::on_closed`]
+    /// watches it.
+    path: zbus::zvariant::OwnedObjectPath,
     /// ⚠️⚠️ **Holding this open is what keeps the PipeWire node alive.**
     ///
     /// A portal session is owned by the D-Bus connection that created it. Drop
@@ -510,6 +526,50 @@ impl Session {
     /// RemoteDesktop proxy over this — same connection, same session.
     pub fn connection(&self) -> &zbus::blocking::Connection {
         &self.conn
+    }
+
+    /// FR-93 P6c — `on_closed` runs, once, when the portal closes this
+    /// session: the person at the screen ended it with the desktop's own
+    /// control (KDE's End in its screen-sharing indicator), or the compositor
+    /// closed it (GNOME, at a screen lock). On its own thread, on this
+    /// session's own connection: the portal sends `Closed` to the session's
+    /// owner only, so a second connection would never hear it. A watcher that
+    /// cannot subscribe says so and watches nothing, which leaves the capture
+    /// to end with its stream, as before.
+    pub fn on_closed(&self, on_closed: impl FnOnce() + Send + 'static) {
+        let path = self.path.clone();
+        let conn = self.conn.clone();
+        let spawned = std::thread::Builder::new()
+            .name("portal-closed".into())
+            .spawn(move || {
+                let proxy =
+                    match zbus::blocking::Proxy::new(&conn, PORTAL_BUS, &path, SESSION_IFACE) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!(
+                                "portal-helper: could not watch the portal session for Closed \
+                                 ({e}); a share ended at the screen ends with its stream"
+                            );
+                            return;
+                        }
+                    };
+                let mut closed = match proxy.receive_signal("Closed") {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "portal-helper: could not subscribe to the portal session's Closed \
+                             ({e}); a share ended at the screen ends with its stream"
+                        );
+                        return;
+                    }
+                };
+                if closed.next().is_some() {
+                    on_closed();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("portal-helper: no thread to watch the portal session for Closed ({e})");
+        }
     }
 }
 
@@ -534,16 +594,14 @@ pub struct TokenStore {
 }
 
 impl TokenStore {
-    /// `$XDG_STATE_HOME/roomler/portal-restore-token[-rd]`, falling back to
-    /// the spec's default of `$HOME/.local/state`.
+    /// `roomler/portal-restore-token[-rd]` in this account's own state folder
+    /// (#3866, `appdirs::own_folders`): `$XDG_STATE_HOME` where it names an
+    /// absolute folder, else the spec's default of `~/.local/state`, beneath
+    /// `HOME` or, without one, the home the account database names. `/tmp`
+    /// only where there is no home at all.
     pub fn for_current_user(kind: SessionKind, source: SourceKind) -> Self {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
-            })
+        let base = roomler_node_core::appdirs::own_folders()
+            .map(|own| own.state)
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
         // ⚠️ A window grant and a monitor grant are DIFFERENT grants: the
         // portal will not restore one from the other's token, and reusing the
@@ -974,6 +1032,19 @@ mod tests {
     fn cancelled_reads_as_a_person_not_a_fault() {
         assert!(OpenError::Cancelled.to_string().contains("declined"));
         assert_ne!(OpenError::Cancelled, OpenError::Ended);
+    }
+
+    /// FR-93 P2d-4 — a request the portal ended itself reaches the viewer, so
+    /// it says what to check rather than only that it ended.
+    #[test]
+    fn an_ended_request_says_what_to_check() {
+        let why = OpenError::Ended.to_string();
+        assert!(why.contains("restart it, then xdg-desktop-portal"), "{why}");
+        assert!(!why.contains("declined"), "{why}");
+        // Whole inside FR-80's cap, with the prefix the cascade puts on it.
+        let shown = format!("the desktop portal did not share the screen: {why}");
+        let max = crate::capture::CaptureUnavailable::DETAIL_MAX;
+        assert!(shown.chars().count() <= max, "{shown}");
     }
 
     /// A report serialised WITHOUT `input_granted` (an older helper) must

@@ -24,6 +24,8 @@ tracing-subscriber.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# FR-115 P4b-2 — coturn's totals, from the PoP's own Redis (`TURN_STATS_REDIS`).
+redis.workspace = true
 # default-features = false drops the `server` half (Mongo audit DAO + Hub) —
 # this crate only needs the wire/model/permission surface (P3e Phase 3).
 roomler-ai-remote-control = { path = "../remote_control", default-features = false }
@@ -31,3 +33,5 @@ roomler-ai-remote-control = { path = "../remote_control", default-features = fal
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 ring = "0.17"
+# #3403 — the one way a test reads its own log lines.
+roomler-log-capture = { path = "../log-capture" }

@@ -94,8 +94,9 @@
 
   async function loadEntries() {
     try {
-      const list = await invoke('cmd_config_entries');
-      entries = new Map(list.map((e) => [e.key, e]));
+      // #2871 — `{ entries, machine_merged }`; the Welcome flow reads values.
+      const listing = await invoke('cmd_config_entries');
+      entries = new Map(listing.entries.map((e) => [e.key, e]));
     } catch (e) {
       console.warn('welcome: config entries unavailable', e);
     }
@@ -162,8 +163,12 @@
     const s = get('status');
     const dv = get('deviceView');
     const enrolled = !!(s && s.enrolled);
+    // #4020 — an enrollment the device service holds and this app cannot
+    // read: neither line, and no offer to enroll.
+    const unknown = !enrolled && !!(s && s.enrollment_unknown);
     el('wl-dev-enrolled').hidden = !enrolled;
-    el('wl-dev-unenrolled').hidden = enrolled || !s;
+    el('wl-dev-unenrolled').hidden = enrolled || unknown || !s;
+    el('wl-dev-unknown').hidden = !unknown;
     if (enrolled) {
       const liveName = dv && dv.available && dv.status && dv.status.name;
       setText('wl-dev-name', liveName || s.device_name || '—');
@@ -206,8 +211,9 @@
               'enrollment (it appears among your devices with "-daemon" after its name). ' +
               'There is nothing to turn on here.'
           : "On a Mac the private network runs in Roomler's system service, which the " +
-              'installer adds when given a second enrollment token (install.sh --daemon-token). ' +
-              'Screen sharing works without it.',
+              'setup wizard adds when "Join the overlay network" is ticked, and install.sh ' +
+              'when given a second enrollment token (--daemon-token). Screen sharing works ' +
+              'without it.',
       );
       userBox.hidden = false;
       btn.hidden = true;
@@ -245,10 +251,10 @@
   }
 
   function paintConsent() {
-    const box = el('wl-consent-ask');
+    const box = el('wl-consent-trust');
     if (box && !box.matches(':focus')) {
-      // auto_grant_session = false ⇔ "ask me".
-      box.checked = entryValue('auto_grant_session') === 'false';
+      // auto_grant_session = true ⇔ ticked, as the setup wizard's box (#3782).
+      box.checked = entryValue('auto_grant_session') !== 'false';
     }
   }
 
@@ -344,8 +350,8 @@
     setText(
       'wl-sum-consent',
       entryValue('auto_grant_session') === 'false'
-        ? 'You are asked before someone connects'
-        : 'People in your organisation can connect without asking',
+        ? 'Every session is asked at this screen'
+        : "The organization's consent policy decides, with no extra prompt on this machine",
     );
     const loginBox = el('wl-login-toggle');
     setText(
@@ -368,7 +374,14 @@
     paintProgress();
     const name = STEPS[step];
     if (name === 'device') paintDevice();
-    else if (name === 'network') paintNetwork();
+    else if (name === 'network') {
+      // #3164 — asked again here, not only at load: the .pkg postinstall
+      // starts this app BEFORE it places the root half's LaunchDaemon, so the
+      // answer read at load said "Not installed on this Mac" on a Mac whose
+      // private network was running.
+      await refreshPlatform();
+      paintNetwork();
+    }
     else if (name === 'consent') paintConsent();
     else if (name === 'files') await refreshFiles();
     else if (name === 'login') await paintLogin();
@@ -493,10 +506,10 @@
 
   /* ── consent ─────────────────────────────────────────────────────── */
 
-  async function setConsent(ask) {
+  async function setConsent(trust) {
     try {
-      const entry = await setKey('auto_grant_session', ask ? 'false' : 'true');
-      outcome.consent = ask ? 'ask' : 'auto';
+      const entry = await setKey('auto_grant_session', trust ? 'true' : 'false');
+      outcome.consent = trust ? 'auto' : 'ask';
       say(
         'wl-consent-result',
         entry.restart_required
@@ -597,15 +610,22 @@
     await paintStep();
   }
 
-  async function refreshWelcomePending() {
+  /* The platform facts, read afresh (cheap: a file test). `null` when the
+   * command failed, and then the last answer stands. */
+  async function refreshPlatform() {
     try {
       const st = await invoke('cmd_desktop_state');
-      window.Roomler.welcomePending = !st.first_run_done;
       platform.name = st.platform || null;
       platform.macosPrivilegedHalf = !!st.macos_privileged_half;
+      return st;
     } catch (e) {
-      window.Roomler.welcomePending = false;
+      return null;
     }
+  }
+
+  async function refreshWelcomePending() {
+    const st = await refreshPlatform();
+    window.Roomler.welcomePending = !!st && !st.first_run_done;
   }
 
   document.addEventListener('roomler:view', (ev) => {
@@ -650,7 +670,7 @@
     el('wl-btn-skip').addEventListener('click', () => void finish());
     el('wl-btn-enroll').addEventListener('click', () => navigate('onboarding'));
     el('wl-btn-net-enable').addEventListener('click', () => void enableNetwork());
-    el('wl-consent-ask').addEventListener('change', (ev) => void setConsent(ev.target.checked));
+    el('wl-consent-trust').addEventListener('change', (ev) => void setConsent(ev.target.checked));
     el('wl-btn-apply').addEventListener('click', () => void applyPending());
     el('wl-login-toggle').addEventListener('change', (ev) =>
       void setAutostart(ev.target.checked, 'wl-login-result', 'wl-login-toggle', 'wl-login-note', 'wl-login-label'),

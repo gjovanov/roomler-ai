@@ -2,6 +2,8 @@
 
 Status: **CLOSED — all three causes fixed and field-verified (agent-v0.4.31 / 0.4.32 / 0.4.33, 2026-08-30).** Tracking issue: `FR-44` (#1024). Retroactive: written after the arc shipped, per the FR standing rule ("retroactive FRs for already-shipped arcs are welcome").
 
+**Anchors:** master `3b094b749` (closed 2026-08-30): this spec is the record of the work, and its line anchors read at that commit.
+
 ## Goal
 
 Two people viewing the **same** remote screen at once must both see it, and neither may disrupt the other. Roomler already shares ONE encoder across same-profile viewers (`crates`… `agents/roomlerd/src/media_share.rs` — the P5 shared pipeline: a LEADER runs the capture/encode pump, later same-profile sessions register as FOLLOWERS and receive every encoded packet via their own DataChannel). The sharing existed; its correctness under a real second viewer did not.
@@ -28,7 +30,7 @@ The leader's send task wraps each 16 KiB chunk in the FR-17 header (`frame_seq`/
 
 ### P3 — shared egress not viewer-count-aware → 2nd viewer oversubscribed the relay and dropped the 1st — #1020, 0.4.33
 A shared encoder sends every viewer its OWN ciphertext copy over its OWN DataChannel, but the bitrate ceiling did not account for the viewer count. On a CONSTRAINED (relay) transport all copies leave the host over the SAME uplink, so N viewers = N× egress while the encoder still targeted the full relay bandwidth. A 2nd viewer's motion put ~2× the relay's capacity on the wire → the leader's ICE went `Disconnected` under the congestion → the pipeline collapsed and re-dispatched (the leader is a single point of failure). `followers_congested` only trims AFTER the queue fills.
-- Fix: `encode::shared_split_ceiling_bps` (`agents/roomlerd/src/encode/mod.rs:493`, gated by `shared_rate_split_enabled` `:478`) — on a constrained transport divide the ceiling by the live viewer count (`1 + pipeline.follower_count()`), floored at `area_min_bitrate_bps` so no copy drops below usable quality; the reactive AIMD path trims residual. Applied in both DC pumps (`peer.rs:3842` vp9, `:5621` ffmpeg), recomputed each iteration so it tracks joins/leaves. Single viewer and direct transports untouched. Kill switch `ROOMLERD_SHARED_RATE_SPLIT=0`.
+- Fix: `encode::shared_split_ceiling_bps` (`agents/roomlerd/src/encode/mod.rs:569`, gated by `shared_rate_split_enabled` `:553`) — on a constrained transport divide the ceiling by the live viewer count (`1 + pipeline.follower_count()`), floored at `area_min_bitrate_bps` so no copy drops below usable quality; the reactive AIMD path trims residual. Applied in both DC pumps (`peer.rs:5037` vp9, `:8962` ffmpeg), recomputed each iteration so it tracks joins/leaves. Single viewer and direct transports untouched. Kill switch `ROOMLERD_SHARED_RATE_SPLIT=0`. (2026-11-24)
 - Verified: leader `target_bps` **2,550,000 (1 viewer) → 1,500,000 (2 viewers, floored)** on CORPLAP-3 — total relay egress ~5.1 M → ~3 M.
 
 ## Acceptance criteria

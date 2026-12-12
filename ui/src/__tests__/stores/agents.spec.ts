@@ -128,14 +128,54 @@ describe('useAgentStore', () => {
     expect(s.agents[0]!.name).toBe('New')
   })
 
-  it('triggerUpdate POSTs the per-agent update path and returns delivered', async () => {
+  it('triggerUpdate POSTs the per-agent update path and returns the whole result', async () => {
     const store = useAgentStore()
-    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true })
+    const result = { agent_id: 'a1', delivered: true, waits: true, push_id: 'p1', deadline_secs: 900 }
+    mockApi.post.mockResolvedValueOnce(result)
 
-    const delivered = await store.triggerUpdate(TENANT_ID, 'a1')
+    const res = await store.triggerUpdate(TENANT_ID, 'a1')
 
+    // No deadline named: the body names none, and the server's 15 min apply.
     expect(mockApi.post).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1/update`, {})
-    expect(delivered).toBe(true)
+    expect(res).toEqual(result)
+  })
+
+  // FR-156 P2a — the deadline rides the body, 0 ("now") included.
+  it('triggerUpdate and triggerUpdateAll send the deadline asked, 0 included', async () => {
+    const store = useAgentStore()
+    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true, waits: false })
+    await store.triggerUpdate(TENANT_ID, 'a1', 0)
+    expect(mockApi.post).toHaveBeenLastCalledWith(`/tenant/${TENANT_ID}/agent/a1/update`, { deadline_secs: 0 })
+
+    mockApi.post.mockResolvedValueOnce({ requested: 0, delivered: 0, refused: 0, results: [] })
+    await store.triggerUpdateAll(TENANT_ID, 3600)
+    expect(mockApi.post).toHaveBeenLastCalledWith(`/tenant/${TENANT_ID}/agent/update`, { deadline_secs: 3600 })
+  })
+
+  // FR-156 P2a (W14) — what the rows read "sent, no answer yet" from: each
+  // delivered target's push, until a word names it; nothing for one that got
+  // none, and a newer push replaces the one before.
+  it('keeps each delivered target\'s push, and nothing of a target that got none', async () => {
+    const store = useAgentStore()
+    mockApi.post.mockResolvedValueOnce({
+      requested: 3,
+      delivered: 2,
+      refused: 1,
+      results: [
+        { agent_id: 'a1', delivered: true, waits: true, push_id: 'p1', deadline_secs: 900 },
+        { agent_id: 'a2', delivered: true, waits: false, push_id: 'p1', deadline_secs: 900 },
+        { agent_id: 'a3', delivered: false, waits: false, refused: 'x', refused_code: 'primary_org' },
+      ],
+    })
+    await store.triggerUpdateAll(TENANT_ID)
+    expect(Object.keys(store.sentPushes).sort()).toEqual(['a1', 'a2'])
+    expect(store.sentPushes.a1).toMatchObject({ push_id: 'p1', waits: true, deadline_secs: 900 })
+    expect(store.sentPushes.a2).toMatchObject({ push_id: 'p1', waits: false })
+
+    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true, waits: true, push_id: 'p2', deadline_secs: 0 })
+    await store.triggerUpdate(TENANT_ID, 'a1', 0)
+    expect(store.sentPushes.a1).toMatchObject({ push_id: 'p2', deadline_secs: 0 })
+    expect(store.sentPushes.a2?.push_id).toBe('p1')
   })
 
   it('rotateOverlayKey POSTs the overlay-key rotate path and returns the dispatch', async () => {
@@ -160,7 +200,7 @@ describe('useAgentStore', () => {
 
   it('triggerUpdateAll POSTs the bulk update path and returns counts', async () => {
     const store = useAgentStore()
-    mockApi.post.mockResolvedValueOnce({ requested: 3, delivered: 2, results: [] })
+    mockApi.post.mockResolvedValueOnce({ requested: 3, delivered: 2, refused: 0, results: [] })
 
     const res = await store.triggerUpdateAll(TENANT_ID)
 
@@ -189,6 +229,8 @@ describe('useAgentStore', () => {
       allowed_role_ids: ['r1'],
       allowed_user_ids: [],
       auto_terminate_idle_minutes: 30,
+      // FR-99 P3b — the device row's lock ask rides the same PUT.
+      lock_on_end: 'always' as const,
     }
     await s.updateAccessPolicy(TENANT_ID, 'a1', policy)
     expect(mockApi.put).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1`, {
@@ -226,23 +268,64 @@ describe('useAgentStore', () => {
         },
       ],
     })
+    asOwner()
     const s = useAgentStore()
     const out = await s.fetchCrashes(TENANT_ID, 'a1')
     expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1/crash`)
     expect(out).toHaveLength(1)
-    expect(out[0]!.reason).toBe('panic')
-    expect(out[0]!.summary).toBe('index out of bounds')
+    expect(out![0]!.reason).toBe('panic')
+    expect(out![0]!.summary).toBe('index out of bounds')
   })
 
   it('fetchCrashes propagates errors (callers handle locally, not in store)', async () => {
-    mockApi.get.mockRejectedValueOnce(new Error('403 forbidden'))
+    asOwner()
+    mockApi.get.mockRejectedValueOnce(new Error('500 internal'))
     const s = useAgentStore()
-    await expect(s.fetchCrashes(TENANT_ID, 'a1')).rejects.toThrow('403 forbidden')
+    await expect(s.fetchCrashes(TENANT_ID, 'a1')).rejects.toThrow('500 internal')
     // Store-level state (agents.error/loading) is NOT mutated by
     // fetchCrashes; the modal holds its own local loading + error
     // state.
     expect(s.error).toBeNull()
     expect(s.loading).toBe(false)
+  })
+
+  // ─── Device diagnostics are MANAGE_AGENTS ───────────────────────
+
+  /** A member whose mask is known and lacks MANAGE_AGENTS. */
+  function asPlainMember() {
+    const t = useTenantStore()
+    t.isOwner = false
+    t.myPermissions = 1 << 0 // VIEW_CHANNELS
+    t.myPermissionsTenantId = TENANT_ID
+  }
+
+  it('sends no diagnostics request for a caller the mask says may not read them', async () => {
+    asPlainMember()
+    const s = useAgentStore()
+    expect(await s.fetchCrashes(TENANT_ID, 'a1')).toBeNull()
+    expect(await s.fetchLogs(TENANT_ID, 'a1', 100)).toBeNull()
+    expect(mockApi.get).not.toHaveBeenCalled()
+  })
+
+  it("reads the server's 403 as an answer (null), never as a failure", async () => {
+    asMemberWithoutManageTenant() // holds MANAGE_AGENTS; the server says no anyway
+    const refusal = Object.assign(new Error('Missing MANAGE_AGENTS permission'), { status: 403 })
+    mockApi.get.mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal)
+    const s = useAgentStore()
+    expect(await s.fetchCrashes(TENANT_ID, 'a1')).toBeNull()
+    expect(await s.fetchLogs(TENANT_ID, 'a1', 100)).toBeNull()
+    expect(s.error).toBeNull()
+  })
+
+  it('fetchLogs GETs the batches for a holder, and a 404 still throws', async () => {
+    asMemberWithoutManageTenant()
+    mockApi.get.mockResolvedValueOnce({ batches: [] })
+    const s = useAgentStore()
+    expect(await s.fetchLogs(TENANT_ID, 'a1', 100)).toEqual([])
+    expect(mockApi.get).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1/logs?limit=100`)
+    // Another org's device, or one that names nothing: a 404, not a refusal.
+    mockApi.get.mockRejectedValueOnce(Object.assign(new Error('Resource not found'), { status: 404 }))
+    await expect(s.fetchLogs(TENANT_ID, 'b2', 100)).rejects.toThrow('Resource not found')
   })
 
   // ── Fleet RPC ──────────────────────────────────────────────────────
@@ -351,6 +434,49 @@ describe('useAgentStore', () => {
     const s = useAgentStore()
     await s.fetchOrgExecEnabled(TENANT_ID)
     expect(s.orgExecEnabled).toBe(true)
+    // A server from before FR-94 never names it: unknown, never "off".
+    expect(s.orgExecRequireSystem).toBeNull()
+  })
+
+  it('FR-94: require-SYSTEM carries the kill-switch it holds, and only then', async () => {
+    // The server reads `remote_exec_enabled` as required on every PUT, so this
+    // must send the value it already holds — and refuse to guess one.
+    const s = useAgentStore()
+    await expect(s.setOrgExecRequireSystem(TENANT_ID, true)).rejects.toThrow()
+    expect(mockApi.put).not.toHaveBeenCalled()
+
+    mockApi.get.mockResolvedValueOnce({ remote_exec_enabled: true, exec_require_system: false })
+    asOwner()
+    await s.fetchOrgExecEnabled(TENANT_ID)
+    expect(s.orgExecRequireSystem).toBe(false)
+    mockApi.put.mockResolvedValueOnce({ remote_exec_enabled: true, exec_require_system: true })
+    await s.setOrgExecRequireSystem(TENANT_ID, true)
+    expect(mockApi.put).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/exec-settings`, {
+      remote_exec_enabled: true,
+      exec_require_system: true,
+    })
+    expect(s.orgExecRequireSystem).toBe(true)
+  })
+
+  it('FR-94: flipping the kill-switch never names require-SYSTEM', async () => {
+    // Absent means "leave it alone" server-side; sending a value here would
+    // reset an org's choice every time someone toggled exec.
+    mockApi.put.mockResolvedValueOnce({ remote_exec_enabled: false, exec_require_system: true })
+    const s = useAgentStore()
+    await s.setOrgExecEnabled(TENANT_ID, false)
+    expect(mockApi.put).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/exec-settings`, {
+      remote_exec_enabled: false,
+    })
+    expect(s.orgExecRequireSystem).toBe(true)
+  })
+
+  it('FR-94: unanchorDevice deletes the anchor and clears it on the row', async () => {
+    mockApi.delete.mockResolvedValueOnce({ ok: true, was_anchored: true })
+    const s = useAgentStore()
+    s.agents = [mkAgent({ id: 'a1', exec_anchor: { anchored_at: 'x', anchored_by: 'u' } })]
+    await s.unanchorDevice(TENANT_ID, 'a1')
+    expect(mockApi.delete).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1/exec-anchor`)
+    expect(s.agents[0]!.exec_anchor).toBeNull()
   })
 
   it('fetchExecAudit passes the narrowing filters through', async () => {
@@ -427,6 +553,109 @@ describe('useAgentStore', () => {
     expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/ssh-settings`)
   })
 
+  it('FR-92: the keep-busy org switch is a DENY, read and set on its own route', async () => {
+    mockApi.get.mockResolvedValueOnce({ keep_busy_denied: false })
+    asOwner()
+    const s = useAgentStore()
+    await s.fetchOrgKeepBusyDenied(TENANT_ID)
+    expect(s.orgKeepBusyDenied).toBe(false)
+    expect(s.orgSshEnabled).toBeNull()
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/keep-busy-settings`)
+    mockApi.put.mockResolvedValueOnce({ keep_busy_denied: true })
+    await s.setOrgKeepBusyDenied(TENANT_ID, true)
+    expect(mockApi.put.mock.calls.at(-1)).toEqual([
+      `/tenant/${TENANT_ID}/keep-busy-settings`,
+      { keep_busy_denied: true },
+    ])
+    expect(s.orgKeepBusyDenied).toBe(true)
+  })
+
+  it('FR-92 P8: the admin read carries the default pattern, and a pattern-only PUT touches nothing else', async () => {
+    mockApi.get.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: 'heart' })
+    asOwner()
+    const s = useAgentStore()
+    await s.fetchOrgKeepBusyDenied(TENANT_ID)
+    expect(s.orgKeepBusyDenied).toBe(false)
+    expect(s.orgKeepBusyDefaultPattern).toBe('heart')
+
+    mockApi.put.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: 'wave' })
+    await s.setOrgKeepBusyDefaultPattern(TENANT_ID, 'wave')
+    expect(mockApi.put.mock.calls.at(-1)).toEqual([
+      `/tenant/${TENANT_ID}/keep-busy-settings`,
+      { keep_busy_default_pattern: 'wave' },
+    ])
+    expect(s.orgKeepBusyDefaultPattern).toBe('wave')
+    expect(s.orgKeepBusyDenied).toBe(false)
+
+    // `null` clears it to the product default, and that is what is sent.
+    mockApi.put.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: null })
+    await s.setOrgKeepBusyDefaultPattern(TENANT_ID, null)
+    expect(mockApi.put.mock.calls.at(-1)![1]).toEqual({ keep_busy_default_pattern: null })
+    expect(s.orgKeepBusyDefaultPattern).toBeNull()
+  })
+
+  it('FR-101 P2: the org session policy is read and set on its own route, one feature at a time', async () => {
+    mockApi.get.mockResolvedValueOnce({ clipboard: 'on', files: 'off', audio: 'on' })
+    asOwner()
+    const s = useAgentStore()
+    await s.fetchOrgRcSessionPolicy(TENANT_ID)
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/rc-session-policy`)
+    expect(s.orgRcSessionPolicy).toEqual({ clipboard: 'on', files: 'off', audio: 'on' })
+
+    // A change names only its feature: the route leaves the others alone.
+    mockApi.put.mockResolvedValueOnce({ clipboard: 'ask', files: 'off', audio: 'on' })
+    await s.setOrgRcSessionPolicy(TENANT_ID, { clipboard: 'ask' })
+    expect(mockApi.put.mock.calls.at(-1)).toEqual([
+      `/tenant/${TENANT_ID}/rc-session-policy`,
+      { clipboard: 'ask' },
+    ])
+    expect(s.orgRcSessionPolicy).toEqual({ clipboard: 'ask', files: 'off', audio: 'on' })
+  })
+
+  it('FR-101 P2: a member who cannot manage org settings reads no policy and sends nothing', async () => {
+    asMemberWithoutManageTenant()
+    const s = useAgentStore()
+    const before = mockApi.get.mock.calls.length
+    await s.fetchOrgRcSessionPolicy(TENANT_ID)
+    expect(s.orgRcSessionPolicy).toBeNull()
+    expect(mockApi.get.mock.calls.length).toBe(before)
+    // A refused read leaves it unknown too.
+    asOwner()
+    mockApi.get.mockRejectedValueOnce(new Error('403 forbidden'))
+    await s.fetchOrgRcSessionPolicy(TENANT_ID)
+    expect(s.orgRcSessionPolicy).toBeNull()
+  })
+
+  it("FR-92 P8: a viewer's read of the default is ungated and never throws — circle for anything but a known word", async () => {
+    // A plain member: the route is readable by any member, so no gate.
+    asMemberWithoutManageTenant()
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: 'subtle' })
+    expect(await s.fetchKeepBusyDefaultPattern(TENANT_ID)).toBe('subtle')
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/keep-busy-settings`)
+    // Unset = the product default.
+    mockApi.get.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: null })
+    expect(await s.fetchKeepBusyDefaultPattern(TENANT_ID)).toBe('circle')
+    // A word this viewer cannot draw (a newer server) = circle, never a crash.
+    mockApi.get.mockResolvedValueOnce({ keep_busy_denied: false, keep_busy_default_pattern: 'hexagon' })
+    expect(await s.fetchKeepBusyDefaultPattern(TENANT_ID)).toBe('circle')
+    // A refusal or a network failure = circle; nothing thrown, nothing logged out.
+    mockApi.get.mockRejectedValueOnce(new Error('403 forbidden'))
+    expect(await s.fetchKeepBusyDefaultPattern(TENANT_ID)).toBe('circle')
+  })
+
+  it('FR-92 P7: the history is asked for newest first — by device, and by the cursor', async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce([])
+    await s.fetchKeepBusyHistory(TENANT_ID)
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/keep-busy-history?limit=50`)
+    mockApi.get.mockResolvedValueOnce([])
+    await s.fetchKeepBusyHistory(TENANT_ID, { agentId: 'a1', before: '2026-10-11T12:00:00Z', limit: 20 })
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(
+      `/tenant/${TENANT_ID}/keep-busy-history?agent_id=a1&before=2026-10-11T12%3A00%3A00Z&limit=20`,
+    )
+  })
+
   it('a 403 on the ssh org switch leaves it UNKNOWN, not "off"', async () => {
     mockApi.get.mockRejectedValueOnce(new Error('403 forbidden'))
     asOwner()
@@ -447,6 +676,7 @@ describe('useAgentStore', () => {
   it.each([
     ['exec', 'fetchOrgExecEnabled', 'orgExecEnabled'],
     ['ssh', 'fetchOrgSshEnabled', 'orgSshEnabled'],
+    ['keep-busy', 'fetchOrgKeepBusyDenied', 'orgKeepBusyDenied'],
     ['ephemeral-keys', 'fetchOrgEphemeralKeysEnabled', 'orgEphemeralKeysEnabled'],
   ] as const)(
     'the %s org switch is NOT fetched without MANAGE_TENANT',
@@ -478,6 +708,104 @@ describe('useAgentStore', () => {
 
   // ── FR-51 — ephemeral enrollment keys ──────────────────────────────
 
+  // FR-52 — cross-org remote access. A THIRD org switch: exec and SSH decide
+  // what a MEMBER may do, this decides whether a non-member may do anything.
+
+  it('the external-access switch is a third independent flag on its own route', async () => {
+    mockApi.get.mockResolvedValueOnce({ enabled: true, devices: [] })
+    const s = useAgentStore()
+    await s.fetchExternalAccess(TENANT_ID)
+    expect(s.orgExternalAccessEnabled).toBe(true)
+    // A fetch of one switch must never populate another's flag.
+    expect(s.orgExecEnabled).toBeNull()
+    expect(s.orgSshEnabled).toBeNull()
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/external-access`)
+  })
+
+  it('a 403 on external access leaves it UNKNOWN, not off', async () => {
+    // "Not an admin" is not "disabled". Claiming the org is off would send
+    // someone hunting through per-device settings for a switch that is fine.
+    mockApi.get.mockRejectedValueOnce(new Error('403 forbidden'))
+    const s = useAgentStore()
+    await s.fetchExternalAccess(TENANT_ID)
+    expect(s.orgExternalAccessEnabled).toBeNull()
+    expect(s.externalDevices).toEqual([])
+  })
+
+  it('rotating a connect code REPLACES the stored one', async () => {
+    // Rotation is the revocation story for a leaked code, so a store that kept
+    // the old value would show an admin an address that no longer works.
+    mockApi.get.mockResolvedValueOnce({
+      enabled: true,
+      devices: [
+        {
+          id: 'a1',
+          name: 'Laptop',
+          status: 'online',
+          connect_code: 'AAAA-BBBB-CCCC',
+          connect_code_rotated_at: '2026-09-01T09:00:00Z',
+          max_permissions: 'VIEW | INPUT',
+          expires_at: null,
+          supported: true,
+        },
+      ],
+    })
+    const s = useAgentStore()
+    await s.fetchExternalAccess(TENANT_ID)
+    expect(s.externalDevices[0]!.connect_code).toBe('AAAA-BBBB-CCCC')
+
+    mockApi.post.mockResolvedValueOnce({
+      connect_code: 'K7Q2-9XM4-TB3F',
+      rotated_at: '2026-09-01T10:00:00Z',
+    })
+    const next = await s.rotateConnectCode(TENANT_ID, 'a1')
+    expect(next).toBe('K7Q2-9XM4-TB3F')
+    expect(s.externalDevices[0]!.connect_code).toBe('K7Q2-9XM4-TB3F')
+    expect(mockApi.post.mock.calls.at(-1)![0]).toBe(
+      `/tenant/${TENANT_ID}/agent/a1/connect-code`,
+    )
+  })
+
+  it("reads one device's connect code, and lets a failed read throw", async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce({ connect_code: 'K7Q2-9XM4-TB3F' })
+    await expect(s.fetchConnectCode(TENANT_ID, 'a1')).resolves.toBe('K7Q2-9XM4-TB3F')
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/agent/a1/connect-code`)
+
+    mockApi.get.mockResolvedValueOnce({ connect_code: null })
+    await expect(s.fetchConnectCode(TENANT_ID, 'a1')).resolves.toBeNull()
+
+    // "Could not read it" must not look like "there is none": that one offers
+    // Create, and Create replaces a code.
+    mockApi.get.mockRejectedValueOnce(new Error('503'))
+    await expect(s.fetchConnectCode(TENANT_ID, 'a1')).rejects.toThrow('503')
+  })
+
+  it('saving an external-access policy writes it back onto the agent row', async () => {
+    // The dialog PUTs the WHOLE shape, so the store must keep the saved policy
+    // — a stale row would reopen the dialog on the old ceiling and the next
+    // save would silently widen what an outsider may do.
+    mockApi.get.mockResolvedValueOnce({ items: [mkAgent({ id: 'a1' })], total: 1 })
+    const s = useAgentStore()
+    await s.fetchAgents(TENANT_ID)
+    expect(s.agents[0]!.external_access_policy).toBeUndefined()
+
+    mockApi.put.mockResolvedValueOnce({})
+    await s.updateExternalAccessPolicy(TENANT_ID, 'a1', {
+      approved: true,
+      max_permissions: 'VIEW',
+      expires_at: null,
+    })
+    expect(s.agents[0]!.external_access_policy).toEqual({
+      approved: true,
+      max_permissions: 'VIEW',
+      expires_at: null,
+    })
+    expect(mockApi.put.mock.calls.at(-1)![0]).toBe(
+      `/tenant/${TENANT_ID}/agent/a1/external-access-policy`,
+    )
+  })
+
   it('the ephemeral-keys org switch is its own flag and its own route', async () => {
     mockApi.get.mockResolvedValueOnce({ ephemeral_keys_enabled: true })
     asOwner()
@@ -496,6 +824,65 @@ describe('useAgentStore', () => {
     const s = useAgentStore()
     await s.fetchOrgEphemeralKeysEnabled(TENANT_ID)
     expect(s.orgEphemeralKeysEnabled).toBeNull()
+  })
+
+  it('FR-101 P4b: the maximum session length is read and set on its own route; null is no limit', async () => {
+    mockApi.get.mockResolvedValueOnce({ max_secs: null })
+    asOwner()
+    const s = useAgentStore()
+    expect(s.orgRcMaxSessionSecs).toBeUndefined()
+    await s.fetchOrgRcSessionLimits(TENANT_ID)
+    expect(mockApi.get.mock.calls.at(-1)![0]).toBe(`/tenant/${TENANT_ID}/rc-session-limits`)
+    expect(s.orgRcMaxSessionSecs).toBeNull()
+
+    mockApi.put.mockResolvedValueOnce({ max_secs: 7200 })
+    await s.setOrgRcMaxSessionSecs(TENANT_ID, 7200)
+    expect(mockApi.put.mock.calls.at(-1)).toEqual([
+      `/tenant/${TENANT_ID}/rc-session-limits`,
+      { max_secs: 7200 },
+    ])
+    expect(s.orgRcMaxSessionSecs).toBe(7200)
+
+    // Clearing sends null, never an absent field.
+    mockApi.put.mockResolvedValueOnce({ max_secs: null })
+    await s.setOrgRcMaxSessionSecs(TENANT_ID, null)
+    expect(mockApi.put.mock.calls.at(-1)![1]).toEqual({ max_secs: null })
+    expect(s.orgRcMaxSessionSecs).toBeNull()
+  })
+
+  it('FR-101 P4b-2: the idle limit rides the same route, naming only itself', async () => {
+    // A server from before P4b-2 sends no idle field: no idle limit.
+    mockApi.get.mockResolvedValueOnce({ max_secs: 3600 })
+    asOwner()
+    const s = useAgentStore()
+    expect(s.orgRcIdleSecs).toBeUndefined()
+    await s.fetchOrgRcSessionLimits(TENANT_ID)
+    expect(s.orgRcIdleSecs).toBeNull()
+    expect(s.orgRcMaxSessionSecs).toBe(3600)
+
+    mockApi.put.mockResolvedValueOnce({ max_secs: 3600, idle_secs: 900 })
+    await s.setOrgRcIdleSecs(TENANT_ID, 900)
+    // The body names the idle limit alone, so the maximum length stays.
+    expect(mockApi.put.mock.calls.at(-1)).toEqual([
+      `/tenant/${TENANT_ID}/rc-session-limits`,
+      { idle_secs: 900 },
+    ])
+    expect(s.orgRcIdleSecs).toBe(900)
+    expect(s.orgRcMaxSessionSecs).toBe(3600)
+
+    mockApi.put.mockResolvedValueOnce({ max_secs: 3600, idle_secs: null })
+    await s.setOrgRcIdleSecs(TENANT_ID, null)
+    expect(mockApi.put.mock.calls.at(-1)![1]).toEqual({ idle_secs: null })
+    expect(s.orgRcIdleSecs).toBeNull()
+  })
+
+  it('FR-101 P4b: a member who cannot manage org settings reads no limit and sends nothing', async () => {
+    asMemberWithoutManageTenant()
+    const s = useAgentStore()
+    const before = mockApi.get.mock.calls.length
+    await s.fetchOrgRcSessionLimits(TENANT_ID)
+    expect(s.orgRcMaxSessionSecs).toBeUndefined()
+    expect(mockApi.get.mock.calls.length).toBe(before)
   })
 
   it('mintEnrollKey POSTs the enroll-key path and hands back the one-time key', async () => {
@@ -609,6 +996,51 @@ describe('useAgentStore', () => {
     expect('ssh_enabled' in (body as object)).toBe(false)
   })
 
+  it('FR-119 — updateDesiredConfig carries the frame-rate denylist as given', async () => {
+    mockApi.put.mockResolvedValueOnce({
+      revision: 2,
+      desired: { revision: 2, fps_deny: 'hevc_qsv:120' },
+    })
+    const s = useAgentStore()
+    s.agents = [mkAgent()]
+    await s.updateDesiredConfig(TENANT_ID, 'a1', { fps_deny: 'hevc_qsv:120' })
+
+    const [, body] = mockApi.put.mock.calls.at(-1)!
+    expect(body).toEqual({ fps_deny: 'hevc_qsv:120' })
+  })
+
+  it('FR-130 — updateDesiredConfig sends a colour-description clear as an empty string', async () => {
+    // `''` asks the device to clear its key, back to the built-in default;
+    // dropped as falsy, it would become "not managed", and a device pushed
+    // `off` would stay off.
+    mockApi.put.mockResolvedValueOnce({
+      revision: 3,
+      desired: { revision: 3, color_description: '' },
+    })
+    const s = useAgentStore()
+    s.agents = [mkAgent()]
+    await s.updateDesiredConfig(TENANT_ID, 'a1', { color_description: '' })
+
+    const [, body] = mockApi.put.mock.calls.at(-1)!
+    expect(body).toEqual({ color_description: '' })
+    expect(s.agents[0]!.remote_config!.desired.color_description).toBe('')
+  })
+
+  it('FR-132 — updateDesiredConfig carries the GPU-input denylist as given, and keeps what the server stored', async () => {
+    mockApi.put.mockResolvedValueOnce({
+      revision: 4,
+      desired: { revision: 4, zero_copy_deny: 'hevc_qsv:gpu, av1_nvenc:gpu' },
+    })
+    const s = useAgentStore()
+    s.agents = [mkAgent()]
+    await s.updateDesiredConfig(TENANT_ID, 'a1', { zero_copy_deny: 'hevc_qsv:gpu, av1_nvenc:gpu' })
+
+    const [, body] = mockApi.put.mock.calls.at(-1)!
+    expect(body).toEqual({ zero_copy_deny: 'hevc_qsv:gpu, av1_nvenc:gpu' })
+    expect('zero_copy' in (body as object)).toBe(false)
+    expect(s.agents[0]!.remote_config!.desired.zero_copy_deny).toBe('hevc_qsv:gpu, av1_nvenc:gpu')
+  })
+
   it('a saved request is optimistically PENDING, never applied', async () => {
     // The device has not spoken yet. Writing anything but `pending` would put
     // an answer on screen that no device has given — the exact lie the
@@ -694,5 +1126,780 @@ describe('useAgentStore', () => {
     // because of the key list. The state is the thing to render.
     expect(rc.report!.outcome).toBe('applied')
     expect(rc.state).toBe('needs_restart')
+  })
+})
+
+// #4248 — the store holds one org's devices at a time, and knows which. A
+// page that only names or picks devices asks with `ensureAgents`, which
+// fetches only when the store does not hold that org's devices.
+describe('useAgentStore: one org at a time (#4248)', () => {
+  const ORG_A = 'org_a'
+  const ORG_B = 'org_b'
+  const listOf = (ids: string[]) => ({
+    items: ids.map((id) => mkAgent({ id })),
+    total: ids.length,
+    page: 1,
+    per_page: 100,
+    total_pages: 1,
+  })
+  const asked = () => mockApi.get.mock.calls.map((c) => c[0])
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+  })
+
+  it("asked for org B while holding org A's: one fetch, for org B", async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce(listOf(['a1']))
+    await s.fetchAgents(ORG_A)
+    mockApi.get.mockResolvedValueOnce(listOf(['b1']))
+    await s.ensureAgents(ORG_B)
+    expect(asked()).toEqual([
+      `/tenant/${ORG_A}/agent?per_page=100`,
+      `/tenant/${ORG_B}/agent?per_page=100`,
+    ])
+    expect(s.agents.map((a) => a.id)).toEqual(['b1'])
+    expect(s.agentsTenantId).toBe(ORG_B)
+  })
+
+  it("asked for org A while holding org A's, or loading them: no fetch", async () => {
+    const s = useAgentStore()
+    let answer!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (answer = r)))
+    const first = s.fetchAgents(ORG_A)
+    // Not awaited before the answer: the ensure may answer with the fetch in
+    // flight (#4257, slice 7), and then settles only once it has landed.
+    const whileLoading = s.ensureAgents(ORG_A)
+    answer(listOf(['a1']))
+    await first
+    await whileLoading
+    await s.ensureAgents(ORG_A)
+    expect(asked()).toEqual([`/tenant/${ORG_A}/agent?per_page=100`])
+    expect(s.agents.map((a) => a.id)).toEqual(['a1'])
+  })
+
+  it('an org with no devices is held too; the empty-list check it replaces asked every time', async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce(listOf([]))
+    await s.ensureAgents(ORG_A)
+    await s.ensureAgents(ORG_A)
+    expect(mockApi.get).toHaveBeenCalledTimes(1)
+  })
+
+  it('asked again after a failed fetch: fetches', async () => {
+    const s = useAgentStore()
+    mockApi.get.mockRejectedValueOnce(new Error('network'))
+    await s.fetchAgents(ORG_A)
+    mockApi.get.mockResolvedValueOnce(listOf(['a1']))
+    await s.ensureAgents(ORG_A)
+    expect(mockApi.get).toHaveBeenCalledTimes(2)
+    expect(s.agents.map((a) => a.id)).toEqual(['a1'])
+    expect(s.error).toBeNull()
+  })
+
+  it("a fetch for org B drops org A's devices at once, and org A's late answer", async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce(listOf(['a1']))
+    await s.fetchAgents(ORG_A)
+    let lateA!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (lateA = r)))
+    const refreshA = s.fetchAgents(ORG_A)
+    let answerB!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (answerB = r)))
+    const loadB = s.fetchAgents(ORG_B)
+    expect(s.agents).toEqual([])
+    expect(s.total).toBe(0)
+
+    answerB(listOf(['b1']))
+    await loadB
+    lateA(listOf(['a1', 'a2']))
+    await refreshA
+    expect(s.agents.map((a) => a.id)).toEqual(['b1'])
+    expect(s.total).toBe(1)
+    expect(s.loading).toBe(false)
+  })
+})
+
+// #4257 — the org's members (the device owner picker, the audit logs' names,
+// the policy dialogs' pickers) are one org's at a time too, and the store
+// knows which. A dialog or a log that only names or picks them asks with
+// `ensureTenantMembers`, which fetches only when the store does not hold them.
+describe("useAgentStore: the org's members, one org at a time (#4257)", () => {
+  const ORG_A = 'org_a'
+  const ORG_B = 'org_b'
+  const membersOf = (ids: string[]) => ({
+    items: ids.map((user_id) => ({ user_id, display_name: user_id, nickname: null })),
+  })
+  const userIds = () => useAgentStore().tenantMembers.map((m) => m.user_id)
+  const asked = () => mockApi.get.mock.calls.map((c) => c[0])
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    // A test that stops before its held GET is sent must not hand it to the next.
+    mockApi.get.mockReset()
+  })
+
+  it("a fetch for org B drops org A's members at once, and org A's late answer", async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce(membersOf(['ua']))
+    await s.fetchTenantMembers(ORG_A)
+    let lateA!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (lateA = r)))
+    const refreshA = s.fetchTenantMembers(ORG_A)
+    let answerB!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (answerB = r)))
+    const loadB = s.fetchTenantMembers(ORG_B)
+    expect(userIds()).toEqual([])
+
+    answerB(membersOf(['ub']))
+    await loadB
+    lateA(membersOf(['ua', 'ua2']))
+    await refreshA
+    expect(userIds()).toEqual(['ub'])
+  })
+
+  it("org A's late failure leaves org B's members", async () => {
+    const s = useAgentStore()
+    let failA!: (e: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((_, reject) => (failA = reject)))
+    const loadA = s.fetchTenantMembers(ORG_A)
+    mockApi.get.mockResolvedValueOnce(membersOf(['ub']))
+    await s.fetchTenantMembers(ORG_B)
+
+    failA(new Error('Missing permission'))
+    await loadA
+    expect(userIds()).toEqual(['ub'])
+  })
+
+  it("ensureTenantMembers for org B while holding org A's: one fetch, for org B", async () => {
+    const s = useAgentStore()
+    mockApi.get.mockResolvedValueOnce(membersOf(['ua']))
+    await s.fetchTenantMembers(ORG_A)
+    mockApi.get.mockResolvedValueOnce(membersOf(['ub']))
+    await s.ensureTenantMembers(ORG_B)
+    expect(asked()).toEqual([`/tenant/${ORG_A}/member`, `/tenant/${ORG_B}/member`])
+    expect(userIds()).toEqual(['ub'])
+    expect(s.tenantMembersTenantId).toBe(ORG_B)
+  })
+
+  it("ensureTenantMembers for org A while holding org A's, or loading them: no fetch, for an org with none too", async () => {
+    const s = useAgentStore()
+    let answer!: (v: unknown) => void
+    mockApi.get.mockReturnValueOnce(new Promise((r) => (answer = r)))
+    const first = s.fetchTenantMembers(ORG_A)
+    await s.ensureTenantMembers(ORG_A)
+    answer(membersOf([]))
+    await first
+    await s.ensureTenantMembers(ORG_A)
+    expect(asked()).toEqual([`/tenant/${ORG_A}/member`])
+  })
+
+  it('ensureTenantMembers after a failed fetch: fetches', async () => {
+    const s = useAgentStore()
+    mockApi.get.mockRejectedValueOnce(new Error('network'))
+    await s.fetchTenantMembers(ORG_A)
+    mockApi.get.mockResolvedValueOnce(membersOf(['ua']))
+    await s.ensureTenantMembers(ORG_A)
+    expect(asked()).toHaveLength(2)
+    expect(userIds()).toEqual(['ua'])
+  })
+})
+
+// #4257 — the org settings the Settings page reads (exec, SSH, keep busy, the
+// session policy, external access, ephemeral keys, the session limits) are one
+// org's at a time too. A fetch for another org drops the value at once (back
+// to unknown), only the latest fetch writes, and a save answered for an org
+// the value no longer describes leaves the value alone.
+describe("useAgentStore: the org's settings, one org at a time (#4257)", () => {
+  const ORG_A = 'org_a'
+  const ORG_B = 'org_b'
+
+  type Store = ReturnType<typeof useAgentStore>
+  interface Setting {
+    name: string
+    route: string
+    fetch: (s: Store, tenantId: string) => Promise<void>
+    /** The server's answer: org A's switches are on, org B's off. */
+    answer: (on: boolean) => unknown
+    held: (s: Store) => unknown
+    /** What the store holds after the org's answer, and while unknown. */
+    of: (on: boolean) => unknown
+    unknown: unknown
+    /** A save for the org; the server answers it with org A's values. */
+    save: (s: Store, tenantId: string) => Promise<void>
+  }
+  const SETTINGS: Setting[] = [
+    {
+      name: 'exec',
+      route: 'exec-settings',
+      fetch: (s, t) => s.fetchOrgExecEnabled(t),
+      answer: (on) => ({ remote_exec_enabled: on, exec_require_system: on }),
+      held: (s) => [s.orgExecEnabled, s.orgExecRequireSystem],
+      of: (on) => [on, on],
+      unknown: [null, null],
+      save: (s, t) => s.setOrgExecEnabled(t, true),
+    },
+    {
+      name: 'SSH',
+      route: 'ssh-settings',
+      fetch: (s, t) => s.fetchOrgSshEnabled(t),
+      answer: (on) => ({ remote_ssh_enabled: on }),
+      held: (s) => s.orgSshEnabled,
+      of: (on) => on,
+      unknown: null,
+      save: (s, t) => s.setOrgSshEnabled(t, true),
+    },
+    {
+      name: 'keep busy',
+      route: 'keep-busy-settings',
+      fetch: (s, t) => s.fetchOrgKeepBusyDenied(t),
+      answer: (on) => ({ keep_busy_denied: on, keep_busy_default_pattern: on ? 'heart' : null }),
+      held: (s) => [s.orgKeepBusyDenied, s.orgKeepBusyDefaultPattern],
+      of: (on) => [on, on ? 'heart' : null],
+      unknown: [null, null],
+      save: (s, t) => s.setOrgKeepBusyDenied(t, true),
+    },
+    {
+      name: 'the session policy',
+      route: 'rc-session-policy',
+      fetch: (s, t) => s.fetchOrgRcSessionPolicy(t),
+      answer: (on) =>
+        on
+          ? { clipboard: 'off', files: 'off', audio: 'off' }
+          : { clipboard: 'on', files: 'ask', audio: 'on' },
+      held: (s) => s.orgRcSessionPolicy,
+      of: (on) =>
+        on
+          ? { clipboard: 'off', files: 'off', audio: 'off' }
+          : { clipboard: 'on', files: 'ask', audio: 'on' },
+      unknown: null,
+      save: (s, t) => s.setOrgRcSessionPolicy(t, { clipboard: 'off' }),
+    },
+    {
+      name: 'external access',
+      route: 'external-access',
+      fetch: (s, t) => s.fetchExternalAccess(t),
+      answer: (on) => ({ enabled: on, devices: on ? [{ id: 'dev_a' }] : [] }),
+      held: (s) => [s.orgExternalAccessEnabled, s.externalDevices.map((d) => d.id)],
+      of: (on) => [on, on ? ['dev_a'] : []],
+      unknown: [null, []],
+      save: (s, t) => s.setOrgExternalAccessEnabled(t, true),
+    },
+    {
+      name: 'ephemeral keys',
+      route: 'ephemeral-key-settings',
+      fetch: (s, t) => s.fetchOrgEphemeralKeysEnabled(t),
+      answer: (on) => ({ ephemeral_keys_enabled: on }),
+      held: (s) => s.orgEphemeralKeysEnabled,
+      of: (on) => on,
+      unknown: null,
+      save: (s, t) => s.setOrgEphemeralKeysEnabled(t, true),
+    },
+    {
+      name: 'the session limits',
+      route: 'rc-session-limits',
+      fetch: (s, t) => s.fetchOrgRcSessionLimits(t),
+      answer: (on) => ({ max_secs: on ? 3600 : null, idle_secs: on ? 600 : null }),
+      held: (s) => [s.orgRcMaxSessionSecs, s.orgRcIdleSecs],
+      of: (on) => (on ? [3600, 600] : [null, null]),
+      unknown: [undefined, undefined],
+      save: (s, t) => s.setOrgRcMaxSessionSecs(t, 3600),
+    },
+  ]
+
+  /** The server's answer to a GET: the caller owns both orgs. */
+  function answerFor(path: string): unknown {
+    const m = /^\/tenant\/([^/]+)\/(.+)$/.exec(path)
+    if (m?.[2] === 'member/me') return { permissions: 0, is_owner: true }
+    const x = SETTINGS.find((y) => y.route === m?.[2])
+    if (!m || !x) throw new Error(`unexpected GET ${path}`)
+    return x.answer(m[1] === ORG_A)
+  }
+
+  /** A GET whose answer (or failure) the test hands over later. */
+  interface Held {
+    path: string
+    taken: boolean
+    release: () => void
+    fail: (e: unknown) => void
+  }
+  let held: Held[] = []
+  function hold(tenant: string, route: string): Held {
+    const never = () => {
+      throw new Error(`the held GET of ${route} was never sent`)
+    }
+    const h: Held = { path: `/tenant/${tenant}/${route}`, taken: false, release: never, fail: never }
+    held.push(h)
+    return h
+  }
+  /** Every pending promise has settled. */
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    // A test that stops before its held GET is sent must not hand it to the next.
+    mockApi.get.mockReset()
+    mockApi.put.mockReset()
+    held = []
+    mockApi.get.mockImplementation(async (path: string) => {
+      const h = held.find((x) => !x.taken && x.path === path)
+      if (!h) return answerFor(path) as never
+      h.taken = true
+      return new Promise((resolve, reject) => {
+        h.release = () => resolve(answerFor(path) as never)
+        h.fail = reject
+      }) as never
+    })
+    const t = useTenantStore()
+    t.isOwner = true
+    t.myPermissions = 0
+    t.myPermissionsTenantId = ORG_A
+  })
+
+  for (const x of SETTINGS) {
+    it(`${x.name}: a fetch for org B drops org A's value at once, and org A's late answer`, async () => {
+      const s = useAgentStore()
+      await x.fetch(s, ORG_A)
+      expect(x.held(s)).toEqual(x.of(true))
+      const lateA = hold(ORG_A, x.route)
+      const refreshA = x.fetch(s, ORG_A)
+      await settle()
+
+      const loadB = x.fetch(s, ORG_B)
+      expect(x.held(s)).toEqual(x.unknown)
+      await loadB
+      expect(x.held(s)).toEqual(x.of(false))
+      lateA.release()
+      await refreshA
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}: org A's late failure leaves org B's value`, async () => {
+      const s = useAgentStore()
+      const lateA = hold(ORG_A, x.route)
+      const loadA = x.fetch(s, ORG_A)
+      await settle()
+      await x.fetch(s, ORG_B)
+
+      lateA.fail(new Error('network'))
+      await loadA
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}: a save answered for org A after a fetch for org B leaves org B's value`, async () => {
+      const s = useAgentStore()
+      await x.fetch(s, ORG_A)
+      let saved!: (v: unknown) => void
+      mockApi.put.mockReturnValueOnce(new Promise((r) => (saved = r)) as never)
+      const save = x.save(s, ORG_A)
+      await x.fetch(s, ORG_B)
+
+      saved(x.answer(true))
+      await save
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+  }
+
+  it("setOrgExecRequireSystem for org B while holding org A's settings refuses, and sends nothing: it would send org A's kill switch to org B", async () => {
+    const s = useAgentStore()
+    await s.fetchOrgExecEnabled(ORG_A)
+    await expect(s.setOrgExecRequireSystem(ORG_B, true)).rejects.toThrow('not loaded yet')
+    expect(mockApi.put).not.toHaveBeenCalled()
+  })
+})
+
+// #4257 (the review's F1) — the remote viewer's load. On a fresh load the
+// shell's list fetch is in flight when the page asks (`RemoteControl.vue`
+// `loadAgent`: `await ensureAgents(tid)`, then the row from the list, else the
+// single-device GET). An ensure that answers at once lets the page take the
+// single-device row, which the list's answer then replaces in the store: the
+// page holds a row that presence updates no longer reach. An ensure answers
+// with the fetch in flight, as `ensureRooms` does, and a superseded fetch
+// settles with the newest one.
+describe('useAgentStore: an ensure answers with the fetch in flight (#4257)', () => {
+  const ORG_A = 'org_a'
+  const DEVICE = 'dev_1'
+  const LIST_A = `/tenant/${ORG_A}/agent?per_page=100`
+  const ONE_A = `/tenant/${ORG_A}/agent/${DEVICE}`
+  const listOf = (ids: string[]) => ({
+    items: ids.map((id) => mkAgent({ id })),
+    total: ids.length,
+    page: 1,
+    per_page: 100,
+    total_pages: 1,
+  })
+  const asked = () => mockApi.get.mock.calls.map((c) => c[0])
+  /** Every pending microtask, and the ones they queue, run. */
+  const flush = () => new Promise((r) => setTimeout(r, 0))
+
+  /** Each list GET of org A, held until the test answers it, in order. */
+  let lists: Array<(ids: string[]) => void>
+  /** The single-device GET's answer. */
+  let one: () => Promise<unknown>
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    lists = []
+    one = async () => mkAgent({ id: DEVICE })
+    mockApi.get.mockImplementation((async (path: string) => {
+      if (path === LIST_A) return new Promise((r) => lists.push((ids) => r(listOf(ids))))
+      if (path === ONE_A) return one()
+      throw new Error(`unexpected GET ${path}`)
+    }) as never)
+  })
+
+  /** What `loadAgent` does once the org is known: the row from the list, else
+   *  the single-device GET; nothing on a failed one. */
+  async function loadAgent(s: ReturnType<typeof useAgentStore>): Promise<Agent | null> {
+    await s.ensureAgents(ORG_A)
+    try {
+      return s.agents.find((a) => a.id === DEVICE) ?? (await s.fetchAgent(ORG_A, DEVICE))
+    } catch {
+      return null
+    }
+  }
+
+  it('settles only once the devices have landed, and asks nothing more', async () => {
+    const s = useAgentStore()
+    void s.fetchAgents(ORG_A)
+    let settled = false
+    const ensured = s.ensureAgents(ORG_A).then(() => (settled = true))
+    await flush()
+    expect(settled).toBe(false)
+
+    lists[0]!([DEVICE])
+    await ensured
+    expect(s.agents.map((a) => a.id)).toEqual([DEVICE])
+    expect(asked()).toEqual([LIST_A])
+  })
+
+  it("the remote viewer's load, with the shell's list in flight, holds the store's own row: a presence update reaches it", async () => {
+    const s = useAgentStore()
+    void s.fetchAgents(ORG_A)
+    const load = loadAgent(s)
+    // A single-device answer, if one was asked, lands before the list's, and
+    // the list's answer lands before the presence update.
+    await flush()
+    lists[0]!([DEVICE])
+    await flush()
+    const agent = await load
+    expect(agent?.id).toBe(DEVICE)
+
+    s.applyPresence([{ agent_id: DEVICE, presence: 'online' }])
+    expect(agent!.presence).toBe('online')
+    expect(agent!.is_online).toBe(true)
+    expect(asked().filter((p) => p === LIST_A)).toHaveLength(1)
+  })
+
+  it('a device the list holds is resolved from the list, whatever the single-device request does', async () => {
+    const s = useAgentStore()
+    one = async () => {
+      throw Object.assign(new Error('Service Unavailable'), { status: 503 })
+    }
+    void s.fetchAgents(ORG_A)
+    const load = loadAgent(s)
+    await flush()
+    lists[0]!([DEVICE])
+    const agent = await load
+    expect(agent?.id).toBe(DEVICE)
+    expect(asked()).not.toContain(ONE_A)
+  })
+
+  it('a superseded fetch settles with the newest one: a caller that reads the devices after its await reads the newest (the welcome tour counts them so)', async () => {
+    const s = useAgentStore()
+    const tourCount = s.fetchAgents(ORG_A).then(() => s.total)
+    // A page's fetch for the same org supersedes the tour's.
+    void s.fetchAgents(ORG_A)
+    await flush()
+    lists[0]!(['dropped'])
+    await flush()
+    lists[1]!([DEVICE, 'dev_2'])
+    expect(await tourCount).toBe(2)
+    expect(s.agents.map((a) => a.id)).toEqual([DEVICE, 'dev_2'])
+  })
+})
+
+// #4332 — a device dialog asks whether the store holds THIS org's switch,
+// never whether the switch is unset: a switch that holds another org's value
+// is not unset. Each switch has an ensure beside its fetcher, in the shape of
+// `ensureAgents`: it answers with this org's fetch, in flight or landed, and
+// starts one otherwise. One test per state of the ensure, for each switch:
+//   1. no fetch yet, or a value no fetch recorded (a test's seed): it fetches;
+//   2. the value is another org's: it fetches, and that value is gone at once;
+//   3. this org's fetch is in flight: no second GET, and it settles only once
+//      the answer has landed;
+//   4. this org's latest fetch landed with an answer: no GET;
+//   5. this org's latest fetch ended unknown (refused, failed, or a caller who
+//      may not read org settings): it asks again, and for exec and SSH
+//      `mayReadOrgSettings` still decides whether a GET goes out.
+describe("useAgentStore: an org switch's ensure asks for THIS org's value (#4332)", () => {
+  const ORG_A = 'org_a'
+  const ORG_B = 'org_b'
+
+  type Store = ReturnType<typeof useAgentStore>
+  interface Switch {
+    name: string
+    route: string
+    fetch: (s: Store, tenantId: string) => Promise<void>
+    ensure: (s: Store, tenantId: string) => Promise<void>
+    /** The server's answer: org A's switch is on, org B's off. */
+    answer: (on: boolean) => unknown
+    held: (s: Store) => unknown
+    /** What the store holds after the org's answer, and while unknown. */
+    of: (on: boolean) => unknown
+    unknown: unknown
+    /** A value set with no fetch, as a test seeds one. */
+    seed: (s: Store) => void
+    /** Its fetch asks `mayReadOrgSettings` first. */
+    gated: boolean
+  }
+  const SWITCHES: Switch[] = [
+    {
+      name: 'exec',
+      route: 'exec-settings',
+      fetch: (s, t) => s.fetchOrgExecEnabled(t),
+      ensure: (s, t) => s.ensureOrgExecEnabled(t),
+      answer: (on) => ({ remote_exec_enabled: on, exec_require_system: on }),
+      held: (s) => [s.orgExecEnabled, s.orgExecRequireSystem],
+      of: (on) => [on, on],
+      unknown: [null, null],
+      seed: (s) => {
+        s.orgExecEnabled = true
+      },
+      gated: true,
+    },
+    {
+      name: 'SSH',
+      route: 'ssh-settings',
+      fetch: (s, t) => s.fetchOrgSshEnabled(t),
+      ensure: (s, t) => s.ensureOrgSshEnabled(t),
+      answer: (on) => ({ remote_ssh_enabled: on }),
+      held: (s) => s.orgSshEnabled,
+      of: (on) => on,
+      unknown: null,
+      seed: (s) => {
+        s.orgSshEnabled = true
+      },
+      gated: true,
+    },
+    {
+      name: 'external access',
+      route: 'external-access',
+      fetch: (s, t) => s.fetchExternalAccess(t),
+      ensure: (s, t) => s.ensureExternalAccess(t),
+      answer: (on) => ({ enabled: on, devices: on ? [{ id: 'dev_a' }] : [] }),
+      held: (s) => [s.orgExternalAccessEnabled, s.externalDevices.map((d) => d.id)],
+      of: (on) => [on, on ? ['dev_a'] : []],
+      unknown: [null, []],
+      seed: (s) => {
+        s.orgExternalAccessEnabled = true
+      },
+      gated: false,
+    },
+  ]
+
+  /** The server's answer to a GET: the caller owns both orgs. */
+  function answerFor(path: string): unknown {
+    const m = /^\/tenant\/([^/]+)\/(.+)$/.exec(path)
+    if (m?.[2] === 'member/me') return { permissions: 0, is_owner: true }
+    const x = SWITCHES.find((y) => y.route === m?.[2])
+    if (!m || !x) throw new Error(`unexpected GET ${path}`)
+    return x.answer(m[1] === ORG_A)
+  }
+
+  /** A GET whose answer (or failure) the test hands over later. */
+  interface Held {
+    path: string
+    taken: boolean
+    release: () => void
+    fail: (e: unknown) => void
+  }
+  let held: Held[] = []
+  function hold(tenant: string, route: string): Held {
+    const never = () => {
+      throw new Error(`the held GET of ${route} was never sent`)
+    }
+    const h: Held = { path: `/tenant/${tenant}/${route}`, taken: false, release: never, fail: never }
+    held.push(h)
+    return h
+  }
+  /** Every pending promise has settled. */
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  /** How many GETs of the switch were sent for `tenant`. */
+  const gets = (x: Switch, tenant: string) =>
+    mockApi.get.mock.calls.filter((c) => c[0] === `/tenant/${tenant}/${x.route}`).length
+  const refusal = () => Object.assign(new Error('Forbidden'), { status: 403 })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    // A test that stops before its held GET is sent must not hand it to the next.
+    mockApi.get.mockReset()
+    mockApi.put.mockReset()
+    held = []
+    mockApi.get.mockImplementation(async (path: string) => {
+      const h = held.find((x) => !x.taken && x.path === path)
+      if (!h) return answerFor(path) as never
+      h.taken = true
+      return new Promise((resolve, reject) => {
+        h.release = () => resolve(answerFor(path) as never)
+        h.fail = reject
+      }) as never
+    })
+    const t = useTenantStore()
+    t.isOwner = true
+    t.myPermissions = 0
+    t.myPermissionsTenantId = ORG_A
+  })
+
+  for (const x of SWITCHES) {
+    it(`${x.name}, state 1: with no fetch yet, it fetches`, async () => {
+      const s = useAgentStore()
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 1: a value no fetch recorded (a test's seed) is no org's, so it fetches`, async () => {
+      const s = useAgentStore()
+      x.seed(s)
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 2: holding org A's value, it fetches org B's, and org A's is gone at once, before any answer`, async () => {
+      const s = useAgentStore()
+      await x.fetch(s, ORG_A)
+      expect(x.held(s)).toEqual(x.of(true))
+      const answerB = hold(ORG_B, x.route)
+      const ensured = x.ensure(s, ORG_B)
+      expect(x.held(s)).toEqual(x.unknown)
+      await settle()
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(x.held(s)).toEqual(x.unknown)
+
+      answerB.release()
+      await ensured
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 3: with this org's fetch in flight, it sends no second GET, and settles only once the answer has landed`, async () => {
+      const s = useAgentStore()
+      const answerB = hold(ORG_B, x.route)
+      void x.fetch(s, ORG_B)
+      // Asked at once, before the fetch's GET is sent, and again after it is.
+      let settled = 0
+      const first = x.ensure(s, ORG_B).then(() => settled++)
+      await settle()
+      const second = x.ensure(s, ORG_B).then(() => settled++)
+      await settle()
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(settled).toBe(0)
+      expect(x.held(s)).toEqual(x.unknown)
+
+      answerB.release()
+      await Promise.all([first, second])
+      expect(settled).toBe(2)
+      expect(x.held(s)).toEqual(x.of(false))
+      expect(gets(x, ORG_B)).toBe(1)
+    })
+
+    it(`${x.name}, state 3: a fetch that a newer one superseded settles with the newest, so the ensure settles once the newest answer has landed`, async () => {
+      const s = useAgentStore()
+      const firstB = hold(ORG_B, x.route)
+      const newestB = hold(ORG_B, x.route)
+      void x.fetch(s, ORG_B)
+      await settle()
+      let settled = false
+      const ensured = x.ensure(s, ORG_B).then(() => (settled = true))
+      // A page's refresh for the same org (Settings' org watch) supersedes it.
+      void x.fetch(s, ORG_B)
+      await settle()
+      expect(gets(x, ORG_B)).toBe(2)
+
+      firstB.release()
+      await settle()
+      expect(settled).toBe(false)
+      expect(x.held(s)).toEqual(x.unknown)
+      newestB.release()
+      await ensured
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 4: with this org's answer landed, it sends no GET`, async () => {
+      const s = useAgentStore()
+      await x.fetch(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(1)
+      await x.ensure(s, ORG_B)
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 5: after this org's fetch was refused, it asks again`, async () => {
+      const s = useAgentStore()
+      const refused = hold(ORG_B, x.route)
+      const first = x.ensure(s, ORG_B)
+      await settle()
+      refused.fail(refusal())
+      await first
+      expect(x.held(s)).toEqual(x.unknown)
+
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(2)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+
+    it(`${x.name}, state 5: after this org's fetch failed, it asks again`, async () => {
+      const s = useAgentStore()
+      const failed = hold(ORG_B, x.route)
+      const first = x.ensure(s, ORG_B)
+      await settle()
+      failed.fail(new Error('network'))
+      await first
+      expect(x.held(s)).toEqual(x.unknown)
+
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(2)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+  }
+
+  for (const x of SWITCHES.filter((y) => y.gated)) {
+    it(`${x.name}, state 5: for a caller who may not read org settings no GET goes out at all, and once they may, it asks`, async () => {
+      // MANAGE_AGENTS | REMOTE_CONTROL: the Devices page, but not MANAGE_TENANT.
+      const t = useTenantStore()
+      t.isOwner = false
+      t.myPermissions = (1 << 24) | (1 << 25)
+      t.myPermissionsTenantId = ORG_B
+      const s = useAgentStore()
+      await x.ensure(s, ORG_B)
+      await x.ensure(s, ORG_B)
+      expect(mockApi.get).not.toHaveBeenCalled()
+      expect(x.held(s)).toEqual(x.unknown)
+
+      t.isOwner = true
+      await x.ensure(s, ORG_B)
+      expect(gets(x, ORG_B)).toBe(1)
+      expect(x.held(s)).toEqual(x.of(false))
+    })
+  }
+
+  it("exec, state 4: an older server's answer, which names no exec_require_system, is an answer: no GET again", async () => {
+    // Never read "known" off a ref: `orgExecRequireSystem` stays null in it.
+    mockApi.get.mockImplementation(async (path: string) => {
+      if (path === `/tenant/${ORG_B}/exec-settings`) return { remote_exec_enabled: false } as never
+      return answerFor(path) as never
+    })
+    const s = useAgentStore()
+    await s.ensureOrgExecEnabled(ORG_B)
+    expect([s.orgExecEnabled, s.orgExecRequireSystem]).toEqual([false, null])
+    await s.ensureOrgExecEnabled(ORG_B)
+    expect(gets(SWITCHES[0]!, ORG_B)).toBe(1)
   })
 })

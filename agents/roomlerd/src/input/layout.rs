@@ -36,8 +36,8 @@
 //! Sampling runs on the INJECTOR worker thread (piggybacked on input
 //! dispatch) — the only thread guaranteed desktop-bound under the
 //! SYSTEM-context worker. `request_set_layout` spawns a fresh thread
-//! per command (rare, user-clicked) with the same desktop-rebind
-//! preamble.
+//! per command (rare, user-clicked) that starts as that worker's
+//! desktop threads do (`DesktopThread::start`, #4858).
 //!
 //! Kill switch: `ROOMLERD_AUTO_LAYOUT=0` (the older `ROOMLER_NODE_` and
 //! prefix is still honoured) disables the per-char
@@ -248,6 +248,17 @@ pub fn subscribe() -> tokio::sync::watch::Receiver<Option<LayoutSnapshot>> {
     LAYOUT_WATCH.1.clone()
 }
 
+/// FR-97 P3e — every Windows session has layouts to report; the X11 module
+/// answers this per host, and the peer asks both the same way.
+pub fn offered() -> bool {
+    true
+}
+
+/// FR-97 P3e — the last snapshot, for a control channel that just opened.
+pub fn current() -> Option<LayoutSnapshot> {
+    LAYOUT_WATCH.1.borrow().clone()
+}
+
 /// Opaque wire form of an HKL: the low 32 bits as 8 hex digits (HKLs
 /// are sign-extended 32-bit handles on 64-bit Windows). The browser
 /// echoes these back verbatim in `rc:layout.set`.
@@ -332,27 +343,29 @@ fn publish_snapshot(active: HKL) {
 /// the resulting `rc:layout` push is the implicit ack (or the
 /// unchanged state snaps the viewer's select back on failure).
 pub fn request_set_layout(hkl_hex: String) {
-    let spawned = std::thread::Builder::new()
+    if let Err(e) = spawn_set_layout(hkl_hex, on_system_context_worker) {
+        tracing::warn!(%e, "layout: could not spawn set-layout thread");
+    }
+}
+
+/// The `roomlerd-layout-set` thread. `follows`: whether it follows the input
+/// desktop, asked on the thread ([`on_system_context_worker`]; a cell's
+/// `|| true`).
+fn spawn_set_layout(
+    hkl_hex: String,
+    follows: fn() -> bool,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("roomlerd-layout-set".into())
         .spawn(move || {
-            // SYSTEM-context worker: bind this fresh thread to the
-            // interactive desktop first (same preamble as the
-            // injector's construction).
+            // #4858 — on a SYSTEM-context worker, the desktop thread's start
+            // and then the rebind to the interactive desktop. DECLARED FIRST,
+            // so it drops last: the thread then goes home and closes the
+            // input desktop's handle, which stayed open one a layout change.
             #[cfg(feature = "system-context")]
-            {
-                use crate::system_context::{desktop_rebind, worker_role};
-                if matches!(
-                    worker_role::probe_self(),
-                    Ok(worker_role::WorkerRole::SystemContext)
-                ) {
-                    if let Err(e) = desktop_rebind::attach_to_winsta0() {
-                        tracing::warn!(%e, "layout: attach_to_winsta0 failed — proceeding on current desktop");
-                    }
-                    if let Err(e) = desktop_rebind::try_change_desktop() {
-                        tracing::warn!(%e, "layout: try_change_desktop failed — proceeding on current desktop");
-                    }
-                }
-            }
+            let _desktop = follow_input_desktop(follows);
+            #[cfg(not(feature = "system-context"))]
+            let _ = follows;
             let Some(target) = parse_hkl(&hkl_hex) else {
                 tracing::warn!(hkl = %hkl_hex, "layout: malformed rc:layout.set value — refusing");
                 return;
@@ -379,10 +392,41 @@ pub fn request_set_layout(hkl_hex: String) {
                 tracing::warn!(hkl = %hkl_hex, "layout: foreground app ignored the switch request");
             }
             sample_active_layout();
-        });
-    if let Err(e) = spawned {
-        tracing::warn!(%e, "layout: could not spawn set-layout thread");
+        })
+}
+
+/// Whether this worker's threads follow the input desktop: a SYSTEM-context
+/// worker's, as `probe_self` reads the process's token.
+fn on_system_context_worker() -> bool {
+    #[cfg(feature = "system-context")]
+    {
+        use crate::system_context::worker_role::{WorkerRole, probe_self};
+        matches!(probe_self(), Ok(WorkerRole::SystemContext))
     }
+    #[cfg(not(feature = "system-context"))]
+    {
+        false
+    }
+}
+
+/// The set-layout thread's start where it follows the input desktop: the
+/// guard ([`DesktopThread::start`], #4858), then the rebind, as every desktop
+/// thread of a SYSTEM-context worker starts. `None` elsewhere: nothing rebinds.
+///
+/// [`DesktopThread::start`]: crate::system_context::desktop_rebind::DesktopThread::start
+#[cfg(feature = "system-context")]
+fn follow_input_desktop(
+    follows: fn() -> bool,
+) -> Option<crate::system_context::desktop_rebind::DesktopThread> {
+    use crate::system_context::desktop_rebind;
+    if !follows() {
+        return None;
+    }
+    let desktop = desktop_rebind::DesktopThread::start();
+    if let Err(e) = desktop_rebind::try_change_desktop() {
+        tracing::warn!(%e, "layout: try_change_desktop failed — proceeding on current desktop");
+    }
+    Some(desktop)
 }
 
 #[cfg(test)]
@@ -421,6 +465,49 @@ mod tests {
             !is_ime_layout_value(0xF001_0402),
             "0xF device nibble is not an IME"
         );
+    }
+
+    /// #4858 — the layout thread, one per `rc:layout.set`, closes its desktop
+    /// handle as it ends on a SYSTEM-context worker. Each run is the real
+    /// thread (`spawn_set_layout`, as `request_set_layout` starts it), told
+    /// that it follows the input desktop and asked for a layout this host does
+    /// not have: it starts, rebinds, refuses and ends, and switches nothing.
+    /// The handle count does not grow with them. Red with the thread's old
+    /// start back (`attach_to_winsta0` and a rebind, with no guard): one
+    /// handle a layout change. It counts alone (`handle_cell::alone`).
+    #[cfg(feature = "system-context")]
+    #[test]
+    fn a_layout_thread_closes_its_desktop_handle_as_it_ends() {
+        crate::system_context::desktop_rebind::handle_cell::alone(
+            module_path!(),
+            "a_layout_thread_closes_its_desktop_handle_as_it_ends_alone",
+        );
+    }
+
+    #[cfg(feature = "system-context")]
+    #[test]
+    #[ignore = "a_layout_thread_closes_its_desktop_handle_as_it_ends runs it in a process of its own"]
+    fn a_layout_thread_closes_its_desktop_handle_as_it_ends_alone() {
+        use crate::system_context::desktop_rebind::handle_cell;
+        if let Err(e) = handle_cell::input_desktop_opens() {
+            eprintln!("skipped: the input desktop does not open for this test's user: {e:#}");
+            return;
+        }
+        let installed: Vec<usize> = installed_layouts()
+            .into_iter()
+            .map(|h| (h as usize) & 0xffff_ffff)
+            .collect();
+        // Language 0xffff is none, so no layout has it: the first is absent.
+        let absent = (0..=0xffff_usize)
+            .map(|device| (device << 16) | 0xffff)
+            .find(|hkl| !installed.contains(hkl))
+            .expect("a layout this host does not have");
+        let absent = format!("{absent:08x}");
+        handle_cell::does_not_grow("layout threads", || {
+            spawn_set_layout(absent.clone(), || true)?
+                .join()
+                .map_err(|_| anyhow::anyhow!("the layout thread panicked"))
+        });
     }
 
     #[test]

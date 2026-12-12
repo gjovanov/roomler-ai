@@ -485,6 +485,8 @@ struct SpaHook([usize; 6]);
 const PW_DIRECTION_INPUT: c_int = 0;
 const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
 const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
+/// `enum pw_stream_state` — frames flow only while `STREAMING`.
+pub const PW_STREAM_STATE_STREAMING: i32 = 3;
 /// `enum spa_param_type` — the *negotiated* format (not `EnumFormat`).
 const SPA_PARAM_FORMAT: u32 = 4;
 
@@ -670,6 +672,10 @@ struct Shared {
     /// a timeout can say whether nothing came at all or several came and none
     /// fixated — different problems with different fixes.
     rejected: u32,
+    /// FR-93 P5c — the stream's state as the loop last reported it, for a
+    /// streaming caller: a stream whose source vanished goes to paused and
+    /// reports no error.
+    state: Option<Arc<std::sync::atomic::AtomicI32>>,
 }
 
 impl Shared {
@@ -699,13 +705,35 @@ fn guard(data: *mut c_void, f: impl FnOnce(&mut Shared)) {
     }));
 }
 
+/// `pw_stream_state` in words, for the helper's log and its errors.
+fn state_name(s: i32) -> &'static str {
+    match s {
+        -1 => "in error",
+        0 => "unconnected",
+        1 => "connecting",
+        2 => "paused",
+        3 => "streaming",
+        _ => "in an unknown state",
+    }
+}
+
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
     _old: c_int,
     state: c_int,
     error: *const c_char,
 ) {
+    // FR-93 P5i — said as it happens: a stream that stays `paused` is one the
+    // compositor never drove, which a missing frame alone cannot tell apart
+    // from a format that produces nothing.
+    eprintln!(
+        "portal-helper: the PipeWire stream is {}",
+        state_name(state)
+    );
     guard(data, |shared| {
+        if let Some(cell) = &shared.state {
+            cell.store(state, std::sync::atomic::Ordering::Relaxed);
+        }
         // -1 is PW_STREAM_STATE_ERROR. Anything else is progress, and the
         // format arrives via param_changed rather than here.
         if state == -1 {
@@ -796,15 +824,19 @@ unsafe fn copy_out(
     let offset = (chunk.offset as usize).min(d.maxsize as usize);
     let len = (chunk.size as usize).min(d.maxsize as usize - offset);
     let bytes = unsafe { std::slice::from_raw_parts((d.data as *const u8).add(offset), len) };
+    // #3695 — exactly the rows the header announces, which is all the
+    // daemon's decode accepts.
+    let stride = chunk.stride as u32;
+    let payload = super::wire::payload(bytes, fmt.width, fmt.height, stride);
     Some((
         super::wire::FrameHeader {
             width: fmt.width,
             height: fmt.height,
-            stride: chunk.stride as u32,
+            stride,
             video_format: fmt.video_format,
-            len: len as u32,
+            len: payload.len() as u32,
         },
-        bytes.to_vec(),
+        payload,
     ))
 }
 
@@ -1020,7 +1052,7 @@ pub fn negotiate(
 ) -> Result<(NegotiatedFormat, Option<FrameReport>), PwError> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let r = negotiate_blocking(source, node_id, max_fps, want_frames, None);
+        let r = negotiate_blocking(source, node_id, max_fps, want_frames, None, None);
         // The receiver may already have timed out; nothing to do about that.
         let _ = tx.send(r);
     });
@@ -1037,6 +1069,7 @@ fn negotiate_blocking(
     max_fps: u32,
     want_frames: u32,
     frame_tx: Option<std::sync::mpsc::SyncSender<(super::wire::FrameHeader, Vec<u8>)>>,
+    state: Option<Arc<std::sync::atomic::AtomicI32>>,
 ) -> Result<(NegotiatedFormat, Option<FrameReport>), PwError> {
     let lib = Lib::load()?;
     let conn = Connection::open(lib.clone(), source)?;
@@ -1066,6 +1099,7 @@ fn negotiate_blocking(
         dropped: 0,
         outcome: None,
         rejected: 0,
+        state,
     });
     shared.stream = Some(stream);
     let events = Box::new(PwStreamEvents {
@@ -1145,6 +1179,13 @@ pub struct StreamHandle {
     /// ⚠️ Bounded and lossy by design — see the `try_send` in `on_process`.
     /// A closed channel means the PipeWire loop stopped.
     pub frames: std::sync::mpsc::Receiver<(super::wire::FrameHeader, Vec<u8>)>,
+    /// FR-93 P5c — the stream's `pw_stream_state` as its loop last reported
+    /// it ([`PW_STREAM_STATE_STREAMING`] while frames can flow).
+    pub state: Arc<std::sync::atomic::AtomicI32>,
+    /// FR-93 P5e — the frame that settled the format, for the caller to send
+    /// first. On a still desktop it can be the only one for a long while: the
+    /// compositors send frames on damage.
+    pub first: Option<(super::wire::FrameHeader, Vec<u8>)>,
 }
 
 /// Open a stream and keep it running, delivering frames until dropped.
@@ -1158,11 +1199,22 @@ pub fn stream(source: PwSource, node_id: u32, max_fps: u32) -> Result<StreamHand
     // enough that what arrives is always nearly current.
     let (frame_tx, frames) = std::sync::mpsc::sync_channel(2);
     let (err_tx, err_rx) = std::sync::mpsc::channel();
+    // FR-93 P5c — the stream's state, for a caller that must tell a stream
+    // whose source vanished (paused, no error) from an idle one.
+    let state = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let loop_state = Arc::clone(&state);
 
     std::thread::spawn(move || {
         // u32::MAX so the loop never satisfies its finish condition and runs
         // until the process ends.
-        let r = negotiate_blocking(source, node_id, max_fps, u32::MAX, Some(frame_tx));
+        let r = negotiate_blocking(
+            source,
+            node_id,
+            max_fps,
+            u32::MAX,
+            Some(frame_tx),
+            Some(loop_state),
+        );
         // Only reached once the loop has ended, which for a stream is a fault.
         let _ = err_tx.send(r.err());
     });
@@ -1173,15 +1225,20 @@ pub fn stream(source: PwSource, node_id: u32, max_fps: u32) -> Result<StreamHand
     let deadline = std::time::Instant::now() + NEGOTIATE_TIMEOUT;
     let first = loop {
         match frames.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok((h, _bytes)) => break h,
+            Ok(frame) => break frame,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(e)) = err_rx.try_recv() {
                     return Err(e);
                 }
                 if std::time::Instant::now() >= deadline {
-                    return Err(PwError::Other(
-                        "no frame arrived before the deadline".into(),
-                    ));
+                    // FR-93 P5i — which state the stream reached says whose
+                    // turn it was. Measured on KDE (real hardware): after one
+                    // spell every new stream stayed `paused` (KWin, the
+                    // driver, never triggered a frame) until KWin restarted.
+                    return Err(PwError::Other(format!(
+                        "no frame arrived before the deadline (the stream was {})",
+                        state_name(state.load(std::sync::atomic::Ordering::Relaxed))
+                    )));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1193,18 +1250,24 @@ pub fn stream(source: PwSource, node_id: u32, max_fps: u32) -> Result<StreamHand
         }
     };
 
-    // That first frame is consumed to learn the format. Dropping one frame
-    // once is cheaper than any machinery to put it back, and the caller gets
-    // every frame after it.
+    // FR-93 P5e — that first frame settles the format, and is then handed to
+    // the caller too. It used to be dropped, on the belief that frames would
+    // keep coming. They don't: mutter and KWin send a frame when something on
+    // screen changes, so on a still desktop the first one can be the only one
+    // for minutes. Measured on GNOME 50: a session started on a still desktop
+    // showed nothing until the viewer's mouse moved.
+    let (video_format, width, height) = (first.0.video_format, first.0.width, first.0.height);
     Ok(StreamHandle {
         format: NegotiatedFormat {
-            video_format: first.video_format,
-            width: first.width,
-            height: first.height,
+            video_format,
+            width,
+            height,
             fps_num: 0,
             fps_denom: 1,
         },
         frames,
+        state,
+        first: Some(first),
     })
 }
 
@@ -1261,5 +1324,22 @@ mod tests {
         for e in all {
             assert!(!e.to_string().is_empty(), "{e:?} has no message");
         }
+    }
+
+    /// FR-93 P5i — every `pw_stream_state` has its word, and a state a newer
+    /// PipeWire adds is said as unknown rather than as one it is not.
+    #[test]
+    fn every_stream_state_has_a_word() {
+        use super::state_name;
+        assert_eq!(
+            state_name(2),
+            "paused",
+            "the state a never-driven stream stays in"
+        );
+        assert_eq!(state_name(3), "streaming");
+        for s in -1..=3 {
+            assert_ne!(state_name(s), "in an unknown state", "{s}");
+        }
+        assert_eq!(state_name(9), "in an unknown state");
     }
 }

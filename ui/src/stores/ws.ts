@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { useAuthStore } from './auth'
 import { useRoomStore } from './rooms'
 import { useMessageStore } from './messages'
@@ -12,11 +12,35 @@ import { useTenantStore } from './tenant'
 import { useOrgBadgesStore } from './orgBadges'
 import { useAgentStore } from './agents'
 import { useDeviceStore } from './devices'
+import type { SleepView } from '@/utils/devicePresence'
+import { useSnackbar } from '@/composables/useSnackbar'
+import { callEndedByPlanMessage, callEndingSoonMessage } from '@/utils/meetingCap'
 
 type WsStatus = 'disconnected' | 'connecting' | 'connected'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type MediaMessageHandler = (data: any) => void
+
+// FR-162 P2 — the line a pod sends a page whose seat it ended, and the code of
+// the close that follows it. The line can be a socket's first frame.
+const SEAT_ENDED_LINE = 'socket:seat_ended'
+const SEAT_ENDED_CLOSE = 4030
+
+/**
+ * FR-162 P2 — this page's name, sent as `page=` on every dial, so the pod
+ * gives each page one seat and a page's newest socket takes the seat its older
+ * ones held. Made once per page load and kept in memory only: a duplicated tab
+ * copies the page's session storage, and two pages must never share an id.
+ * 16 random bytes, base64url with no padding: 22 characters.
+ */
+const PAGE_ID = newPageId()
+
+function newPageId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  let bin = ''
+  for (const b of bytes) bin += String.fromCharCode(b)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
 
 export const useWsStore = defineStore('ws', () => {
   const status = ref<WsStatus>('disconnected')
@@ -25,6 +49,12 @@ export const useWsStore = defineStore('ws', () => {
   // bodies) so the same user can be in a call from several browsers.
   // Re-minted on every redial — always read the current value at call time.
   const connectionId = ref<string | null>(null)
+  // FR-162 P2 — the pod ended this page's seat (the line, or a close with its
+  // code): this person has more pages open than it keeps connected. A parked
+  // page dials by no path of its own until it comes into view again or its
+  // person presses the notice's button (`resume`). Dialing by itself, it would
+  // end another page's seat, and that page's dial would end this one's.
+  const parked = ref(false)
   let socket: WebSocket | null = null
   let pingInterval: ReturnType<typeof setInterval> | null = null
   let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
@@ -63,8 +93,9 @@ export const useWsStore = defineStore('ws', () => {
   // `lastToken`: the credential is a cookie now, so there is no token to hold
   // — but `forceRedial` still needs to know there is something to redial.
   let dialedOnce = false
-  // True once a socket has opened — a later open is a RE-connect and the
-  // shell must resync state that WS pushes would have delivered meanwhile.
+  // True once a socket has had its `connected` frame — a later one is a
+  // RE-connect and the shell must resync state that WS pushes would have
+  // delivered meanwhile. FR-162 P2: a park sets it too (see `park`).
   let hadConnection = false
 
   /**
@@ -107,7 +138,8 @@ export const useWsStore = defineStore('ws', () => {
   function wsUrl(tid: string | null): string {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const wsHost = import.meta.env.DEV ? 'localhost:5001' : location.host
-    const query = tid ? `?tid=${tid}` : ''
+    // FR-162 P2 — every dial names this page (`PAGE_ID`).
+    const query = tid ? `?tid=${tid}&page=${PAGE_ID}` : `?page=${PAGE_ID}`
     return `${protocol}//${wsHost}/ws${query}`
   }
 
@@ -137,6 +169,8 @@ export const useWsStore = defineStore('ws', () => {
    * dial re-hashes it. No-op when no socket is live.
    */
   function forceRedial() {
+    // FR-162 P2 — a parked page dials only when its person comes back to it.
+    if (parked.value) return
     if (socket && socket.readyState <= WebSocket.OPEN && dialedOnce) {
       const old = socket
       // This close is intentional — detach the handlers so the normal
@@ -160,27 +194,20 @@ export const useWsStore = defineStore('ws', () => {
    * credential, and the browser attaches it to a same-site handshake.
    */
   function connect() {
+    // FR-162 P2 — no caller dials a parked page: it waits for its person.
+    if (parked.value) return
     if (socket && socket.readyState <= WebSocket.OPEN) return
 
     status.value = 'connecting'
     dialedOnce = true
     dialedTid = effectiveTid()
     socket = new WebSocket(wsUrl(dialedTid))
+    const dialed = socket
 
-    socket.onopen = () => {
-      status.value = 'connected'
-      // Anything that arrived while the socket was down is lost — let the
-      // shell (AppLayout) refetch rooms/unread/current messages on re-open.
-      if (hadConnection) {
-        window.dispatchEvent(new CustomEvent('ws:reconnected'))
-      }
-      hadConnection = true
-      pingInterval = setInterval(() => {
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping' }))
-        }
-      }, 30_000)
-    }
+    // FR-162 P2 — the socket's open is not the page's connection: the pod
+    // can answer an open socket with the seat-ended line instead of
+    // `connected`. The page is connected at the `connected` frame
+    // (`markConnected`), so a dial that is told sets nothing off on the page.
 
     socket.onmessage = (event) => {
       try {
@@ -188,8 +215,16 @@ export const useWsStore = defineStore('ws', () => {
         if (msg.type?.startsWith('media:') || msg.type === 'connected') {
           console.log('[WS] received:', msg.type)
         }
-        if (msg.type === 'connected' && typeof msg.connection_id === 'string') {
-          connectionId.value = msg.connection_id
+        if (msg.type === SEAT_ENDED_LINE) {
+          seatEnded(dialed)
+          return
+        }
+        if (msg.type === 'connected') {
+          // The id first: whoever reacts to 'connected' reads this socket's.
+          if (typeof msg.connection_id === 'string') {
+            connectionId.value = msg.connection_id
+          }
+          markConnected()
         }
         // rc:* messages use the flat `{t, ...}` shape from the signalling
         // protocol and don't go through the main dispatch.
@@ -207,16 +242,104 @@ export const useWsStore = defineStore('ws', () => {
       }
     }
 
-    socket.onclose = () => {
+    socket.onclose = (ev?: CloseEvent) => {
       cleanup()
       status.value = 'disconnected'
       connectionId.value = null
+      // FR-162 P2 — the close code parks the page as the line does, with the
+      // line ahead of it or none. Only for the socket the store holds: one a
+      // sign-out closed speaks for no seat of this page.
+      if (ev?.code === SEAT_ENDED_CLOSE && socket === dialed) park()
+      // A parked page arms no redial.
+      if (parked.value) return
       reconnectTimeout = setTimeout(() => connect(), 3000)
     }
 
     socket.onerror = () => {
       socket?.close()
     }
+  }
+
+  /**
+   * The server's `connected` frame, every accepted socket's first: the page is
+   * connected from here. Once per socket, so the ping runs once.
+   */
+  function markConnected() {
+    if (status.value === 'connected') return
+    status.value = 'connected'
+    // Anything that arrived while the socket was down is lost — let the
+    // shell (AppLayout) refetch rooms/unread/current messages on re-open.
+    if (hadConnection) {
+      window.dispatchEvent(new CustomEvent('ws:reconnected'))
+    }
+    hadConnection = true
+    if (pingInterval === null) {
+      pingInterval = setInterval(() => {
+        if (socket?.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'ping' }))
+        }
+      }, 30_000)
+    }
+  }
+
+  /**
+   * FR-162 P2 — the seat-ended line on `told`. The pod closes the socket
+   * with 4030 next, and the page closes it as well, its handlers off first:
+   * nothing more of it is read, its close arms nothing, and it ends even if
+   * the pod's close does not reach the page.
+   */
+  function seatEnded(told: WebSocket) {
+    if (socket !== told) return
+    told.onclose = null
+    told.onmessage = null
+    told.onerror = null
+    socket = null
+    park()
+    try {
+      told.close()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * FR-162 P2 — wait for the person: no redial timer, and `connect` and
+   * `forceRedial` do nothing until `resume`. The next `connected` frame is a
+   * re-connect for the shell even on a page told at its first dial: what the
+   * page shows was fetched before the park, and no push reached it since.
+   */
+  function park() {
+    console.info('[WS] seat ended (FR-162): this page waits until it is shown again or Reconnect is pressed')
+    parked.value = true
+    cleanup()
+    status.value = 'disconnected'
+    connectionId.value = null
+    hadConnection = true
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onPageShown)
+    }
+  }
+
+  function unpark() {
+    parked.value = false
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onPageShown)
+    }
+  }
+
+  /** FR-162 P2 — a parked page that comes into view again dials once. */
+  function onPageShown() {
+    if (document.visibilityState === 'visible') resume()
+  }
+
+  /**
+   * FR-162 P2 — leave the parked state and dial once: the notice's button, or
+   * the page coming into view again. Nothing on a page that is not parked.
+   */
+  function resume() {
+    if (!parked.value) return
+    unpark()
+    connect()
   }
 
   function handleMessage(msg: { type: string; data?: unknown }) {
@@ -255,11 +378,13 @@ export const useWsStore = defineStore('ws', () => {
           break
         }
         messageStore.addMessageFromWs(msg.data as never)
-        // Increment unread count if user is not viewing this room — but
+        // Increment unread count if no page shows this room now — but
         // NEVER for the user's own messages: since 2026-08-04 the server
         // broadcasts to ALL members including the sender (so their other
         // browsers get realtime), and a self-echo must not inflate badges.
-        if (msgData.room_id && !isOwn && roomStore.current?.id !== msgData.room_id) {
+        // #4395 — asks the room a page shows (`shownRoomId`), not `current`:
+        // that keeps naming the last opened room after its page is left.
+        if (msgData.room_id && !isOwn && roomStore.shownRoomId !== msgData.room_id) {
           roomStore.incrementUnread(msgData.room_id)
         }
         break
@@ -272,6 +397,10 @@ export const useWsStore = defineStore('ws', () => {
         break
       case 'message:reaction':
         messageStore.handleReactionFromWs(msg.data as never)
+        break
+      case 'message:pin':
+      case 'message:unpin':
+        messageStore.pinFromWs(msg.data as never)
         break
       case 'task:update':
         taskStore.updateFromWs(msg.data as never)
@@ -299,7 +428,14 @@ export const useWsStore = defineStore('ws', () => {
         // as belt).
         const dp = msg.data as {
           tenant_id?: string
-          agents?: Array<{ agent_id: string; name: string; presence: 'online' | 'stale' | 'offline' }>
+          // FR-55 P4 — `sleep` rides an offline row whose device announced
+          // a sleep (`crates/modules/fleet/src/presence.rs`).
+          agents?: Array<{
+            agent_id: string
+            name: string
+            presence: 'online' | 'stale' | 'offline'
+            sleep?: SleepView
+          }>
         }
         if (!dp.tenant_id || !dp.agents?.length) break
         if (dp.tenant_id === useTenantStore().current?.id) {
@@ -318,12 +454,30 @@ export const useWsStore = defineStore('ws', () => {
         window.dispatchEvent(new CustomEvent('room:call_started', { detail: csData }))
         break
       }
+      case 'room:call_ending_soon': {
+        // FR-115 P5 — the plan's meeting-length cap warns before it ends the
+        // meeting; only that meeting's participants are told.
+        const soon = msg.data as { room_id: string; ends_at: number; max_minutes: number; plan?: string }
+        const confStore = useConferenceStore()
+        if (confStore.isInCall && confStore.roomId === soon.room_id) {
+          useSnackbar().showSnackbar(
+            callEndingSoonMessage(soon.ends_at, soon.max_minutes, soon.plan),
+            'warning',
+            20000,
+          )
+        }
+        break
+      }
       case 'room:call_ended': {
-        const ceData = msg.data as { room_id: string }
+        const ceData = msg.data as { room_id: string; reason?: string; max_minutes?: number; plan?: string }
         roomStore.updateRoomCallStatus(ceData.room_id, null, 0)
         // Auto-teardown conference if the ended call matches the active one
         const confStore = useConferenceStore()
         if (confStore.isInCall && confStore.roomId === ceData.room_id) {
+          // FR-115 P5 — ended by the plan's cap, not by a person: say so.
+          if (ceData.reason === 'plan_limit' && ceData.max_minutes) {
+            useSnackbar().showSnackbar(callEndedByPlanMessage(ceData.max_minutes, ceData.plan), 'info', 10000)
+          }
           confStore.leaveRoom()
         }
         break
@@ -371,6 +525,28 @@ export const useWsStore = defineStore('ws', () => {
           reject(err)
         },
       })
+    })
+  }
+
+  /**
+   * This socket's connection id, waiting up to `timeoutMs` for the `connected`
+   * frame that brings it. Null when none came in time. A redial clears the id
+   * and the next socket's frame brings a new one, which is the one returned.
+   */
+  function waitForConnectionId(timeoutMs: number): Promise<string | null> {
+    if (connectionId.value) return Promise.resolve(connectionId.value)
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const stop = watch(connectionId, (cid) => {
+        if (!cid) return
+        clearTimeout(timer)
+        stop()
+        resolve(cid)
+      })
+      timer = setTimeout(() => {
+        stop()
+        resolve(null)
+      }, timeoutMs)
     })
   }
 
@@ -439,6 +615,9 @@ export const useWsStore = defineStore('ws', () => {
 
   function disconnect() {
     cleanup()
+    // FR-162 P2 — a sign-out ends the parked state: the next sign-in dials
+    // as a page's first dial does.
+    unpark()
     socket?.close()
     socket = null
     status.value = 'disconnected'
@@ -451,7 +630,9 @@ export const useWsStore = defineStore('ws', () => {
   return {
     status,
     connectionId,
+    parked,
     connect,
+    resume,
     disconnect,
     setTenantAffinity,
     getDialedTid,
@@ -460,6 +641,7 @@ export const useWsStore = defineStore('ws', () => {
     sendRaw,
     sendTyping,
     waitForMessage,
+    waitForConnectionId,
     onMediaMessage,
     offMediaMessage,
     onRcMessage,

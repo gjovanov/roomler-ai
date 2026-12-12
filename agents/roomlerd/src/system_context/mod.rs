@@ -71,6 +71,22 @@ pub mod dxgi_dup;
 // MSI. See the module header for the WINHOST-B motivation.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 pub mod dxgi_direct;
+// FR-135 R17 — the D3D12 copies (D3D12 resolved from System32 at run time) and
+// the `gpu-cross` child that proves them on one duplicated frame, beside the
+// DXGI-direct arm they serve, under the same gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod d3d12;
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod gpu_cross;
+// FR-135 R17 PR 2 — `copy_readback`: the DXGI-direct arm's CPU readback through
+// the COPY queue, where the `gpu-cross` child proved it, under the arm's gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod copy_readback;
+// FR-135 R17 PR 3 — `cross_adapter`: the route that lands the DXGI-direct arm's
+// frames on NVENC's adapter, where the `gpu-cross` child proved it, under the
+// arm's gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod cross_adapter;
 // rc.105 Phase 0 — DXGI adapter/output enumeration for the hybrid-GPU
 // capture diagnostics. Uses the `windows` crate, gated on `mf-encoder`
 // (present in the production `full-hw` build).
@@ -81,3 +97,6 @@ pub mod peer_presence;
 pub mod user_profile;
 pub mod winlogon_token;
 pub mod worker_role;
+// #4849 — the cursor channel's pointer, read on a thread that follows the
+// input desktop, as `capture_pump`'s frames and the input thread's events are.
+pub mod cursor_follow;

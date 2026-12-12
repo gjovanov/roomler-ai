@@ -3,6 +3,7 @@
 use roomler_ai_api::{build_router, state, state::AppState};
 use roomler_ai_config::{DEFAULT_FRONTEND_URL, Settings};
 use roomler_ai_db::{connect, indexes::ensure_indexes};
+use std::io::IsTerminal;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -21,6 +22,12 @@ async fn main() -> anyhow::Result<()> {
     // counted and reported below. The guard lives as long as `main`.
     let (log_writer, _log_guard) = roomler_ai_api::logging::nonblocking(std::io::stdout());
     let dropped_log_lines = log_writer.error_counter();
+    // #4402 — colour codes only on a terminal: in a pod, stdout is a pipe and
+    // the node stored the codes with every line (`logging::colour`).
+    let log_colour = roomler_ai_api::logging::colour(
+        std::io::stdout().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
     tracing_subscriber::registry()
         // ⚠️ The bare `warn` at the front is load-bearing, and it is the whole
         // point of this list's shape. Without it an `EnvFilter` built only from
@@ -64,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
                 .into()
             }),
         )
-        .with(tracing_subscriber::fmt::layer().with_writer(log_writer))
+        .with(roomler_ai_api::logging::layer(log_writer, log_colour))
         .init();
     roomler_ai_api::logging::report_dropped_lines(dropped_log_lines);
 
@@ -254,6 +261,9 @@ async fn main() -> anyhow::Result<()> {
     // conference's leader-gated job now. A failing job is logged, not fatal —
     // exactly what the inline block did with its `.ok()`.
     app_state.modules.run_startup_jobs(startup_leader).await;
+    // #4448 — and their periodic jobs, on this pod's runtime until the
+    // shutdown below stops them (dropping `periodic` would stop them too).
+    let periodic = app_state.modules.spawn_periodic_jobs();
 
     // FR-82 — bring every system-managed role up to its definition.
     //
@@ -311,52 +321,15 @@ async fn main() -> anyhow::Result<()> {
     // Fix thread metadata for existing thread roots with null metadata
     // (bug: MongoDB $inc fails on null subdocuments, so reply_count was never set)
     if startup_leader {
-        let msgs_coll = db.collection::<bson::Document>("messages");
-        // Count replies per thread parent and rebuild metadata
-        use futures::TryStreamExt;
-        let pipeline = vec![
-            bson::doc! { "$match": { "thread_id": { "$ne": null } } },
-            bson::doc! { "$group": {
-                "_id": "$thread_id",
-                "reply_count": { "$sum": 1 },
-                "last_reply_at": { "$max": "$created_at" },
-                "last_reply_user_id": { "$last": "$author_id" },
-                "participant_ids": { "$addToSet": "$author_id" },
-            }},
-        ];
-        if let Ok(mut cursor) = msgs_coll.aggregate(pipeline).await {
-            let mut fixed = 0u64;
-            while let Ok(Some(doc)) = cursor.try_next().await {
-                if let (Some(parent_id), Some(count)) = (
-                    doc.get_object_id("_id").ok(),
-                    doc.get_i32("reply_count").ok(),
-                ) {
-                    let update = bson::doc! {
-                        "$set": {
-                            "is_thread_root": true,
-                            "thread_metadata": {
-                                "reply_count": count,
-                                "last_reply_at": doc.get("last_reply_at"),
-                                "last_reply_user_id": doc.get("last_reply_user_id"),
-                                "participant_ids": doc.get("participant_ids"),
-                            },
-                        },
-                    };
-                    if msgs_coll
-                        .update_one(bson::doc! { "_id": parent_id }, update)
-                        .await
-                        .is_ok()
-                    {
-                        fixed += 1;
-                    }
-                }
-            }
-            if fixed > 0 {
-                info!(
-                    "Rebuilt thread metadata for {} thread parent messages",
-                    fixed
-                );
-            }
+        let messages = roomler_ai_services::dao::message::MessageDao::new(&db);
+        match messages.rebuild_thread_metadata().await {
+            Ok(fixed) if fixed > 0 => info!(
+                "Rebuilt thread metadata for {} thread parent messages",
+                fixed
+            ),
+            Ok(_) => {}
+            // Not fatal, like the maintenance around it.
+            Err(e) => warn!(error = %e, "thread metadata rebuild failed"),
         }
     }
 
@@ -396,6 +369,10 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        // #4448 — no periodic job starts a run once the pod is stopping, and
+        // one under way is dropped (each of its writes is a compare on what it
+        // read, so a dropped run loses nothing).
+        periodic.stop().await;
         info!("shutdown signal received — running presence cleanup");
         state::shutdown_cleanup(&shutdown_state).await;
         let _ = cleanup_done_tx.send(());

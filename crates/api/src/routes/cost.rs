@@ -11,10 +11,12 @@
 //! 1. **A cost with no price.** Every unit cost is `Option`; unset yields
 //!    `null`, which the UI renders as *not priced*. A defaulted 0.00 would
 //!    read as "this org is free to serve" and imply 100 % margin.
-//! 2. **A zero for an uncollected meter.** `turn_bytes` has no writer at all
-//!    (FR-20 P3 is blocked on coturn emitting no `user` label), so it reports
-//!    `monitored: false`. *No traffic* and *not measured* are different facts
-//!    and must never share a cell.
+//! 2. **A zero for an uncollected meter.** `turn_bytes` is written only by
+//!    FR-115 P4b's collectors, the cluster's coturn (P4b-1) and every
+//!    regional PoP's (P4b-2), which run only behind
+//!    `relay_allowance.turn_attribution` (off by default). With it off the
+//!    meter reports `monitored: false` ([`monitored`]). *No traffic* and *not
+//!    measured* are different facts and must never share a cell.
 //! 3. **A relayed fraction with no reporters.** An empty denominator yields
 //!    `null`, not `0`, which would otherwise read as a flawless mesh.
 //!
@@ -39,15 +41,33 @@ use super::stats::{
     require_tenant_stats, tier_coll,
 };
 use crate::{core_state::Core, error::ApiError, extractors::auth::AuthUser};
+use bson::oid::ObjectId;
 use roomler_ai_config::RelayCosts;
 use roomler_ai_db::models::tenant::Plan;
+use roomler_ai_services::relay_allowance;
 
-/// Meters this deployment actually collects. A meter absent from this list is
+/// Meters every deployment with stats on collects.
+const ALWAYS_MONITORED: &[&str] = &["derp_bytes", "sfu_participant_seconds"];
+
+/// The meters this deployment actually collects. A meter outside it is
 /// reported `monitored: false` rather than `0` — see the module docs.
 ///
-/// `turn_bytes` is deliberately NOT here: the meter exists in the `Meter` enum
-/// so the ledger shape is complete, but nothing writes it.
-const MONITORED: &[&str] = &["derp_bytes", "sfu_participant_seconds"];
+/// `turn_bytes` joins only behind FR-115 P4b's switch
+/// (`relay_allowance.turn_attribution`): it turns on the collectors for
+/// every coturn, the cluster's and each regional PoP's. Off, nobody counts
+/// it, and a total would claim a measurement.
+fn monitored(s: &roomler_ai_config::Settings) -> Vec<&'static str> {
+    let mut m = ALWAYS_MONITORED.to_vec();
+    if s.relay_allowance.turn_attribution {
+        m.push("turn_bytes");
+    }
+    m
+}
+
+/// Whether any monitored meter carries a price.
+fn any_priced(monitored: &[&str], c: &RelayCosts) -> bool {
+    monitored.iter().any(|m| cost_of(m, 0.0, c).is_some())
+}
 
 /// Cost of `total` units of `meter`, or `None` when that meter has no price
 /// configured. The conversion to a billable unit lives here so the ledger can
@@ -61,6 +81,20 @@ fn cost_of(meter: &str, total: f64, c: &RelayCosts) -> Option<f64> {
     }
 }
 
+/// The list-price MRR ESTIMATE for one org: `Plan::price_monthly_cents` ×
+/// seats. The one formula — the cost view and FR-102's digest both read
+/// it, so neither can drift into "billed" by accident. It ignores
+/// discounts, annual terms, trials and proration (see the module docs).
+///
+/// FR-115 — until then checkout billed ONE unit per org whatever its size,
+/// so this × seats figure overstated every multi-member org; checkout now
+/// bills one unit per seat and the two agree. An annual subscription costs
+/// ten months for twelve, so for it this is an upper bound — the billed
+/// figure (`growth::revenue`, from invoices) is the one that knows.
+pub(crate) fn mrr_estimate_cents(plan: &Plan, seats: f64) -> f64 {
+    f64::from(plan.price_monthly_cents()) * seats
+}
+
 fn f64_of(v: &serde_json::Value, k: &str) -> f64 {
     v.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
 }
@@ -70,6 +104,101 @@ fn str_of(v: &serde_json::Value, k: &str) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// Per-tenant (hex id) meter totals over a window.
+type UsagePerOrg = HashMap<String, HashMap<String, f64>>;
+
+/// The ledger, summed per (tenant, meter) over `window` seconds: per org,
+/// and per meter across the fleet.
+async fn usage_per_org(
+    state: &Core,
+    window: i64,
+    tier: super::stats::Tier,
+) -> Result<(UsagePerOrg, HashMap<String, f64>), ApiError> {
+    let usage = agg(
+        state,
+        &tier_coll("stats_usage", tier),
+        vec![
+            doc! { "$match": { "ts": { "$gte": floor_dt(window) } } },
+            doc! { "$group": {
+                "_id": { "t": "$tenant_id", "m": "$meter" },
+                "total": { "$sum": "$value" },
+            }},
+            doc! { "$set": { "tenant_id": { "$toString": "$_id.t" }, "meter": "$_id.m" } },
+            doc! { "$unset": "_id" },
+        ],
+    )
+    .await?;
+    let mut per_org: UsagePerOrg = HashMap::new();
+    let mut fleet: HashMap<String, f64> = HashMap::new();
+    for u in &usage {
+        let meter = str_of(u, "meter");
+        let total = f64_of(u, "total");
+        *per_org
+            .entry(str_of(u, "tenant_id"))
+            .or_default()
+            .entry(meter.clone())
+            .or_insert(0.0) += total;
+        *fleet.entry(meter).or_insert(0.0) += total;
+    }
+    Ok((per_org, fleet))
+}
+
+/// One org's priced cost over the window: the sum over the `monitored`
+/// meters that carry a price, `None` when none of them does (never a 0.00
+/// that would read as "free to serve").
+fn org_cost(
+    mine: Option<&HashMap<String, f64>>,
+    costs: &RelayCosts,
+    monitored: &[&str],
+) -> Option<f64> {
+    let mut total = 0.0;
+    let mut any_priced = false;
+    for m in monitored {
+        let used = mine.and_then(|h| h.get(*m)).copied().unwrap_or(0.0);
+        if let Some(c) = cost_of(m, used, costs) {
+            total += c;
+            any_priced = true;
+        }
+    }
+    any_priced.then_some(total)
+}
+
+/// FR-102 P4 — each org's priced cost over `range` (`24h|7d|30d|1y`), for
+/// the revenue view's margin: the same ledger and the same prices as
+/// [`admin_cost`], so the two cannot disagree on what an org cost.
+pub(crate) struct OrgCosts {
+    /// `relay_costs.currency` — the unit the costs are in (major units).
+    pub currency: Option<String>,
+    /// Whether any monitored meter carries a price.
+    pub priced: bool,
+    /// Tenant (hex) → its priced cost; an org with no ledger rows is absent
+    /// (`0.0` when priced — a monitored meter's zero is a measurement).
+    pub per_org: HashMap<String, f64>,
+}
+
+impl OrgCosts {
+    /// One org's cost: `None` when nothing is priced.
+    pub fn of(&self, tenant_hex: &str) -> Option<f64> {
+        self.priced
+            .then(|| self.per_org.get(tenant_hex).copied().unwrap_or(0.0))
+    }
+}
+
+pub(crate) async fn org_costs(state: &Core, range: &str) -> Result<OrgCosts, ApiError> {
+    let (window, tier) = range_spec(Some(range))?;
+    let costs = &state.settings.relay_costs;
+    let monitored = monitored(&state.settings);
+    let (per_org, _) = usage_per_org(state, window, tier).await?;
+    Ok(OrgCosts {
+        currency: costs.currency.clone(),
+        priced: any_priced(&monitored, costs),
+        per_org: per_org
+            .iter()
+            .filter_map(|(t, mine)| Some((t.clone(), org_cost(Some(mine), costs, &monitored)?)))
+            .collect(),
+    })
 }
 
 /// `GET /api/admin/stats/cost?range=24h|7d|30d|1y` — per-org metered cost,
@@ -85,22 +214,10 @@ pub async fn admin_cost(
     }
     let (window, tier) = range_spec(q.range.as_deref())?;
     let costs = &state.settings.relay_costs;
+    let monitored = monitored(&state.settings);
 
     // ── the ledger, summed per (tenant, meter) over the range ──────────────
-    let usage = agg(
-        &state,
-        &tier_coll("stats_usage", tier),
-        vec![
-            doc! { "$match": { "ts": { "$gte": floor_dt(window) } } },
-            doc! { "$group": {
-                "_id": { "t": "$tenant_id", "m": "$meter" },
-                "total": { "$sum": "$value" },
-            }},
-            doc! { "$set": { "tenant_id": { "$toString": "$_id.t" }, "meter": "$_id.m" } },
-            doc! { "$unset": "_id" },
-        ],
-    )
-    .await?;
+    let (per_org, fleet) = usage_per_org(&state, window, tier).await?;
 
     let tenants = agg(
         &state,
@@ -132,46 +249,27 @@ pub async fn admin_cost(
     for m in &members {
         seats.insert(str_of(m, "tenant_id"), f64_of(m, "seats"));
     }
-    let mut per_org: HashMap<String, HashMap<String, f64>> = HashMap::new();
-    let mut fleet: HashMap<String, f64> = HashMap::new();
-    for u in &usage {
-        let meter = str_of(u, "meter");
-        let total = f64_of(u, "total");
-        *per_org
-            .entry(str_of(u, "tenant_id"))
-            .or_default()
-            .entry(meter.clone())
-            .or_insert(0.0) += total;
-        *fleet.entry(meter).or_insert(0.0) += total;
-    }
 
     let mut orgs: Vec<serde_json::Value> = Vec::new();
     for t in &tenants {
         let id = str_of(t, "id");
         let mine = per_org.get(&id);
         // An org with no ledger rows is included with explicit zeros: for a
-        // MONITORED meter, zero is a measurement ("relayed nothing"), which is
+        // monitored meter, zero is a measurement ("relayed nothing"), which is
         // exactly the fact an operator wants to see.
         let mut meters = serde_json::Map::new();
-        let mut cost_total = 0.0;
-        let mut any_priced = false;
-        for m in MONITORED {
+        for m in &monitored {
             let total = mine.and_then(|h| h.get(*m)).copied().unwrap_or(0.0);
-            let cost = cost_of(m, total, costs);
-            if let Some(c) = cost {
-                cost_total += c;
-                any_priced = true;
-            }
             meters.insert(
                 (*m).to_string(),
-                serde_json::json!({ "total": total, "cost": cost }),
+                serde_json::json!({ "total": total, "cost": cost_of(m, total, costs) }),
             );
         }
         let plan: Plan =
             serde_json::from_value(t.get("plan").cloned().unwrap_or(serde_json::Value::Null))
                 .unwrap_or(Plan::Free);
         let seats_n = seats.get(&id).copied().unwrap_or(0.0);
-        let mrr_cents = plan.price_monthly_cents() as f64 * seats_n;
+        let mrr_cents = mrr_estimate_cents(&plan, seats_n);
         // Cost is measured over `range` while MRR is monthly, so subtracting
         // them here would be wrong for every range but 30d. The margin is left
         // to the caller, which knows what it asked for — and `window_secs`
@@ -187,7 +285,7 @@ pub async fn admin_cost(
             "mrr_cents": mrr_cents,
             "meters": meters,
             // `null`, not 0, when nothing this org used carries a price.
-            "cost": if any_priced { Some(cost_total) } else { None },
+            "cost": org_cost(mine, costs, &monitored),
         }));
     }
 
@@ -236,7 +334,7 @@ pub async fn admin_cost(
         })
     });
 
-    let fleet_meters: serde_json::Map<String, serde_json::Value> = MONITORED
+    let fleet_meters: serde_json::Map<String, serde_json::Value> = monitored
         .iter()
         .map(|m| {
             let total = fleet.get(*m).copied().unwrap_or(0.0);
@@ -251,16 +349,18 @@ pub async fn admin_cost(
         })
         // Everything the ledger CAN carry but this deployment does not
         // collect, reported honestly rather than omitted or zeroed.
-        .chain(std::iter::once((
-            "turn_bytes".to_string(),
-            serde_json::json!({
-                "total": serde_json::Value::Null,
-                "cost": serde_json::Value::Null,
-                "monitored": false,
-                "why": "coturn 4.17.2 emits no user label, so relayed bytes \
-                        cannot be attributed to a tenant (FR-20 P3)",
-            }),
-        )))
+        .chain((!monitored.contains(&"turn_bytes")).then(|| {
+            (
+                "turn_bytes".to_string(),
+                serde_json::json!({
+                    "total": serde_json::Value::Null,
+                    "cost": serde_json::Value::Null,
+                    "monitored": false,
+                    "why": "TURN attribution is off (relay_allowance.turn_attribution), \
+                            so no coturn's totals are collected (FR-115 P4b)",
+                }),
+            )
+        }))
         .collect();
 
     Ok(Json(serde_json::json!({
@@ -268,7 +368,7 @@ pub async fn admin_cost(
         "range": q.range.unwrap_or_else(|| "24h".into()),
         "window_secs": window,
         "currency": costs.currency,
-        "priced": costs.derp_gb.is_some() || costs.sfu_participant_hour.is_some(),
+        "priced": any_priced(&monitored, costs),
         "unit_costs": {
             "derp_gb": costs.derp_gb,
             "turn_gb": costs.turn_gb,
@@ -334,24 +434,28 @@ pub async fn tenant_resources(
     for u in &usage {
         totals.insert(str_of(u, "meter"), f64_of(u, "total"));
     }
-    let meters: serde_json::Map<String, serde_json::Value> = MONITORED
+    let monitored = monitored(&state.settings);
+    let meters: serde_json::Map<String, serde_json::Value> = monitored
         .iter()
         .map(|m| {
             (
                 (*m).to_string(),
                 // A monitored meter with no rows is a real measurement — this
                 // org relayed nothing — so zero is the honest value here, in
-                // contrast to `turn_bytes` below which nobody counted.
+                // contrast to an unmonitored `turn_bytes` below, which nobody
+                // counted.
                 serde_json::json!({
                     "total": totals.get(*m).copied().unwrap_or(0.0),
                     "monitored": true,
                 }),
             )
         })
-        .chain(std::iter::once((
-            "turn_bytes".to_string(),
-            serde_json::json!({ "total": serde_json::Value::Null, "monitored": false }),
-        )))
+        .chain((!monitored.contains(&"turn_bytes")).then(|| {
+            (
+                "turn_bytes".to_string(),
+                serde_json::json!({ "total": serde_json::Value::Null, "monitored": false }),
+            )
+        }))
         .collect();
 
     // Storage is a live sum of what the org is holding right now, not a
@@ -409,11 +513,73 @@ pub async fn tenant_resources(
         "meters": meters,
         "storage": storage.first().cloned(),
         "carrier_mix": carrier_mix,
-        // No quotas exist yet. The field is present and null so the UI can
-        // render the slot dark instead of pretending an unlimited plan is a
-        // satisfied one — and so adding quotas is a server-side change only.
-        "quota": serde_json::Value::Null,
+        // FR-115 P4a — the relay allowance, the first quota this slot holds.
+        // `null` where plans are not sold, so the UI renders the slot dark
+        // instead of pretending an unlimited plan is a satisfied one.
+        "quota": relay_quota(&state, tid).await,
     })))
+}
+
+/// FR-115 P4a — the org's relay allowance this month, as the throttle reads
+/// it (`roomler_ai_services::relay_allowance`, the same functions): the bytes
+/// relayed through DERP (and TURN, with P4c-0's `count_turn`) since the first
+/// of the month (UTC) against the plan's allowance for its seats. In units,
+/// never money (FR-20).
+///
+/// `null` where plans are not sold (self-hosting has no allowance) and on
+/// any error: the panel that polls this degrades, it never fails over it.
+async fn relay_quota(state: &Core, tid: ObjectId) -> serde_json::Value {
+    if !state.plans_sold {
+        return serde_json::Value::Null;
+    }
+    let now = bson::DateTime::now();
+    let s = &state.settings.relay_allowance;
+    let (tenant, used) = match (
+        state.tenants.base.find_by_id(tid).await,
+        state
+            .stats
+            .relay_month_to_date(Some(tid), now, s.count_turn)
+            .await,
+    ) {
+        (Ok(t), Ok(used)) => (t, used.get(&tid).copied().unwrap_or(0)),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(%tid, %e, "relay quota: not computed");
+            return serde_json::Value::Null;
+        }
+    };
+    let seats = tenant.billed_seats();
+    // An exempt org (the operator's own) has no allowance on its page, as it
+    // has none in the throttle.
+    let exempt = relay_allowance::is_exempt(s, &tid);
+    let allowance = if exempt {
+        None
+    } else {
+        relay_allowance::allowance_bytes(&tenant.plan, seats)
+    };
+    let over = !exempt && relay_allowance::rate_for(&tenant.plan, seats, used, s).is_some();
+    let iso = |d: bson::DateTime| d.try_to_rfc3339_string().unwrap_or_default();
+    serde_json::json!({
+        "relay": {
+            "month_start": iso(relay_allowance::month_start(now)),
+            "resets_at": iso(relay_allowance::next_month_start(now)),
+            "used_bytes": used,
+            // `null` = the plan has no allowance (unlimited).
+            "allowance_bytes": allowance,
+            // The rate past the allowance; it is slowed, never cut off.
+            "rate_kbps": allowance.map(|_| relay_allowance::rate_kbps(&tenant.plan, s)),
+            // `relay_allowance.enabled`: the throttle is on for this
+            // deployment. Off, the allowance is shown and not applied.
+            "enforced": s.enabled,
+            // Recomputed here; the throttle's own job runs every five
+            // minutes, so the two agree within one job period.
+            "throttled": s.enabled && over,
+            // FR-115 P4c-0 — whether TURN bytes count toward `used_bytes`
+            // (remote desktop and meetings included), or DERP alone.
+            "counts_turn": s.count_turn,
+            // FR-115 — the operator's own org: no allowance applies.
+            "exempt": exempt,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -454,14 +620,32 @@ mod tests {
         assert!((c - 0.008).abs() < 1e-9, "{c}");
     }
 
-    /// `turn_bytes` must never appear as monitored: it has a price and an enum
-    /// variant but no writer, and reporting `0` would assert that coturn
-    /// relayed nothing when the truth is that nobody counted.
+    /// `turn_bytes` is monitored only behind its switch. Off, nothing writes
+    /// it, and reporting `0` would assert that coturn relayed nothing when the
+    /// truth is that nobody counted. On, every coturn is collected (the
+    /// cluster's and each PoP's), so a zero is a measurement.
     #[test]
-    fn turn_bytes_is_not_a_monitored_meter() {
-        assert!(!MONITORED.contains(&"turn_bytes"));
-        assert!(MONITORED.contains(&"derp_bytes"));
-        assert!(MONITORED.contains(&"sfu_participant_seconds"));
+    fn turn_bytes_is_monitored_only_behind_its_switch() {
+        let mut s = roomler_ai_config::Settings::default();
+        assert!(!s.relay_allowance.turn_attribution, "off by default");
+        let off = monitored(&s);
+        assert!(!off.contains(&"turn_bytes"));
+        assert!(off.contains(&"derp_bytes"));
+        assert!(off.contains(&"sfu_participant_seconds"));
+
+        s.relay_allowance.turn_attribution = true;
+        let on = monitored(&s);
+        assert!(on.contains(&"turn_bytes"));
+        assert!(on.contains(&"derp_bytes"));
+        assert!(on.contains(&"sfu_participant_seconds"));
+
+        // A TURN price alone prices nothing while the meter is unmonitored.
+        let turn_only = RelayCosts {
+            turn_gb: Some(0.010),
+            ..RelayCosts::default()
+        };
+        assert!(!any_priced(&off, &turn_only));
+        assert!(any_priced(&on, &turn_only));
     }
 
     /// An unknown meter is unpriced rather than silently free — if a meter is
@@ -469,5 +653,40 @@ mod tests {
     #[test]
     fn an_unknown_meter_is_never_priced() {
         assert_eq!(cost_of("something_new", 1e12, &priced()), None);
+    }
+
+    /// FR-102 P4 — an org's cost, as the margin reads it: `None` with no
+    /// price (never a 0.00 that reads as "free to serve"), a measured 0.0
+    /// for a priced org that used nothing, and the monitored meters summed.
+    #[test]
+    fn an_org_cost_is_none_unpriced_and_a_sum_when_priced() {
+        let used: HashMap<String, f64> = HashMap::from([
+            ("derp_bytes".to_string(), 5e9),
+            ("sfu_participant_seconds".to_string(), 7200.0),
+            ("turn_bytes".to_string(), 9e12),
+        ]);
+        let off = ALWAYS_MONITORED;
+        assert_eq!(org_cost(Some(&used), &RelayCosts::default(), off), None);
+        // Unmonitored, the 9 TB of TURN is never priced into the org's cost.
+        let c = org_cost(Some(&used), &priced(), off).unwrap();
+        assert!((c - 0.058).abs() < 1e-9, "{c}");
+        assert_eq!(org_cost(None, &priced(), off), Some(0.0));
+        // Monitored, it is: 9,000 GB at 0.010/GB = 90.
+        let on = [ALWAYS_MONITORED, &["turn_bytes"]].concat();
+        let c = org_cost(Some(&used), &priced(), &on).unwrap();
+        assert!((c - 90.058).abs() < 1e-9, "{c}");
+
+        let costs = OrgCosts {
+            currency: Some("EUR".into()),
+            priced: true,
+            per_org: HashMap::from([("a".to_string(), 1.5)]),
+        };
+        assert_eq!(costs.of("a"), Some(1.5));
+        assert_eq!(costs.of("b"), Some(0.0), "priced, no ledger rows: a zero");
+        let unpriced = OrgCosts {
+            priced: false,
+            ..costs
+        };
+        assert_eq!(unpriced.of("a"), None);
     }
 }

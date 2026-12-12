@@ -70,6 +70,12 @@ pub struct FlipTracker {
 }
 
 impl FlipTracker {
+    /// FR-148 P3-3 (R7) — a flip seen and not yet confirmed or dropped: the
+    /// session probe task waits it out.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn new(initial_constrained: bool) -> Self {
         Self {
             stable: initial_constrained,
@@ -166,6 +172,29 @@ pub fn chroma_rate_factor_pct(codec_label: &str, chroma444: bool) -> usize {
     }
 }
 
+/// FR-119 P2a — the rate law's exponent above 60 fps. Bits per second grow as
+/// `(fps / 60)^α`, not linearly: frames closer together differ less.
+///
+/// Measured offline (2026-10-21; NVENC on scrolling text at a fixed px/s, at
+/// constant quality, 60 / 120 / 144 fps): α ran from ~0 to 0.8 by codec and
+/// content, with HEVC on whole-pixel text motion at the top (0.77–0.80). 0.8 is
+/// that upper envelope, so a ceiling above 60 never starves the motion it
+/// exists for. P3's field cells refine it (FR-119 open decision 2). FR-112's
+/// RTP bitrate base uses 0.5 (`bitrate_base_for_fps`); this law serves text
+/// scrolls, the top of the range.
+pub(crate) const HIGH_FPS_ALPHA: f64 = 0.8;
+
+/// FR-119 P2a — the frame rate a ceiling is computed at: `fps` itself up to 60
+/// (today's linear law, so every ceiling at or below 60 is byte-identical), and
+/// above it the 60 fps rate scaled by `(fps / 60)^α`.
+pub(crate) fn rate_law_fps(fps: u32) -> f64 {
+    if fps <= 60 {
+        fps as f64
+    } else {
+        60.0 * (fps as f64 / 60.0).powf(HIGH_FPS_ALPHA)
+    }
+}
+
 /// P3 — codec-factor-aware ceiling. `factor_pct` scales the bpp-derived rate
 /// AND the [3, 12] Mbps band proportionally (H.264 needs ~1.5× the bits of
 /// HEVC/AV1 for the same screen-content text sharpness — field 2026-07-26:
@@ -190,6 +219,9 @@ pub fn chroma_rate_factor_pct(codec_label: &str, chroma444: bool) -> usize {
 /// 0.07 / [3, 12] band (it is min'd with `relay_max_bps` anyway); relay paths
 /// are unchanged byte for byte. `FFMPEG_MAXRATE_KBPS` stays the operator's
 /// override in both directions.
+///
+/// FR-119 P2a — above 60 fps the rate follows [`rate_law_fps`], and the band's
+/// top grows with it; at or below 60 every value is byte-identical.
 pub(crate) fn ffmpeg_maxrate_bps_scaled(
     width: u32,
     height: u32,
@@ -212,7 +244,15 @@ pub(crate) fn ffmpeg_maxrate_bps_scaled(
     } else {
         (DIRECT_BPP_PER_SECOND, 48_000_000_usize)
     };
-    let raw = (width as f64 * height as f64 * fps as f64 * bpp) as usize;
+    // FR-119 P2a — above 60 fps the band's top grows with the rate law, so a
+    // 120 fps stream does not hit the 60 fps class's top and run softer per
+    // frame than 60 would.
+    let band_top = if fps > 60 {
+        (band_top as f64 * rate_law_fps(fps) / 60.0) as usize
+    } else {
+        band_top
+    };
+    let raw = (width as f64 * height as f64 * rate_law_fps(fps) * bpp) as usize;
     let raw = raw.saturating_mul(factor_pct) / 100;
     let clamped = raw.clamp(
         3_000_000_usize.saturating_mul(factor_pct) / 100,
@@ -360,11 +400,20 @@ pub fn constrained_queue_ms() -> u64 {
 /// FR-59 P2 — floored at [`CONSTRAINED_QUEUE_MIN_BYTES`] so a momentarily
 /// absurd reference rate cannot gate every single frame.
 pub fn constrained_queue_budget_bytes(ceiling_bps: u32) -> usize {
-    let ms = constrained_queue_ms();
-    if ms == 0 {
+    constrained_queue_budget_bytes_at(ceiling_bps, constrained_queue_ms())
+}
+
+/// [`constrained_queue_budget_bytes`] with the window explicit — the FR-70
+/// M3a plan producer's form (`encode::plan`), which resolves
+/// `constrained_queue_ms` ONCE per pump instead of per frame. The reader
+/// above keeps its per-frame read and is this function applied, so the two
+/// cannot drift (locked by `the_budget_readers_equal_their_explicit_window_forms`).
+pub fn constrained_queue_budget_bytes_at(ceiling_bps: u32, queue_ms: u64) -> usize {
+    if queue_ms == 0 {
         return usize::MAX;
     }
-    (((ceiling_bps as u64).saturating_mul(ms) / 8000) as usize).max(CONSTRAINED_QUEUE_MIN_BYTES)
+    (((ceiling_bps as u64).saturating_mul(queue_ms) / 8000) as usize)
+        .max(CONSTRAINED_QUEUE_MIN_BYTES)
 }
 
 /// FR-59 P5 — a link at or below this remembered rate opens in the
@@ -523,11 +572,16 @@ pub fn direct_queue_ms() -> u64 {
 /// input disables the gate (`usize::MAX`). Floored at 48 KiB so a post-IDR
 /// drain doesn't stall production longer than the IDR's own transit.
 pub fn direct_queue_budget_bytes(rate_bps: u32) -> usize {
-    let ms = direct_queue_ms();
-    if ms == 0 || rate_bps == 0 {
+    direct_queue_budget_bytes_at(rate_bps, direct_queue_ms())
+}
+
+/// [`direct_queue_budget_bytes`] with the window explicit — the plan
+/// producer's form (FR-70 M3a); the reader above is this applied.
+pub fn direct_queue_budget_bytes_at(rate_bps: u32, queue_ms: u64) -> usize {
+    if queue_ms == 0 || rate_bps == 0 {
         return usize::MAX;
     }
-    (((rate_bps as u64).saturating_mul(ms) / 8000) as usize).max(48 * 1024)
+    (((rate_bps as u64).saturating_mul(queue_ms) / 8000) as usize).max(48 * 1024)
 }
 
 /// FR-74 P1b — the HARD byte ceiling of the direct gate: the larger of the
@@ -542,12 +596,31 @@ pub fn direct_queue_budget_bytes(rate_bps: u32) -> usize {
 /// (`direct_gate_trips`); at or above it the gate trips on bytes regardless.
 /// `0` for the rate disables the gate, like the soft budget.
 pub fn direct_queue_hard_budget_bytes(rate_bps: u32, hrd_pct: usize) -> usize {
-    let soft = direct_queue_budget_bytes(rate_bps);
+    direct_queue_hard_budget_bytes_at(rate_bps, hrd_pct, direct_queue_ms())
+}
+
+/// [`direct_queue_hard_budget_bytes`] with the window explicit — the plan
+/// producer's form (FR-70 M3a); the reader above is this applied.
+pub fn direct_queue_hard_budget_bytes_at(rate_bps: u32, hrd_pct: usize, queue_ms: u64) -> usize {
+    let soft = direct_queue_budget_bytes_at(rate_bps, queue_ms);
     if soft == usize::MAX {
         return usize::MAX;
     }
     let reservoir = (rate_bps as u64).saturating_mul(hrd_pct as u64) / 100 / 8;
     soft.max(reservoir as usize)
+}
+
+/// FR-74 P1b / FR-70 M3a — the HRD window an encoder opens with, from the
+/// transport's base percent: `av1_*` is floored at 200 % (Intel's VDENC errors
+/// on a forced IDR over the reservoir, then hangs the driver — the rc.443
+/// incident). The pure half of `ffmpeg::encoder::open_hrd_pct`, which resolves
+/// the base from env; the plan producer takes the base once.
+pub fn hrd_pct_for(encoder_name: &str, base_pct: usize) -> usize {
+    if encoder_name.starts_with("av1_") {
+        base_pct.max(200)
+    } else {
+        base_pct
+    }
 }
 
 /// FR-74 P1b — the direct gate's decision. `inflight` trips the gate when it
@@ -957,6 +1030,21 @@ impl IdleRefine {
         self.refined
     }
 
+    /// FR-135 R4b — when either leg last noted a significant frame.
+    pub fn last_real(&self) -> Option<Instant> {
+        self.last_real
+    }
+
+    /// Test hook: whether the window holds its notes oldest first, which
+    /// [`Self::prune`] reads it as.
+    #[cfg(test)]
+    pub(crate) fn window_in_order(&self) -> bool {
+        self.window
+            .iter()
+            .zip(self.window.iter().skip(1))
+            .all(|(a, b)| a <= b)
+    }
+
     fn prune(&mut self, now: Instant) {
         while let Some(&t) = self.window.front() {
             if now.duration_since(t) > REFINE_WINDOW {
@@ -1141,6 +1229,61 @@ impl IdleRefine {
 mod tests {
     use super::*;
 
+    /// FR-70 M3a — the explicit-window forms the plan producer calls are the
+    /// per-frame readers' arithmetic exactly, whatever the window says, and
+    /// at the shipped defaults they are the shipped constants.
+    #[test]
+    fn the_budget_readers_equal_their_explicit_window_forms() {
+        let cms = constrained_queue_ms();
+        let dms = direct_queue_ms();
+        for rate in [0, 1, 200_000, 395_000, 3_000_000, 43_000_000, u32::MAX] {
+            assert_eq!(
+                constrained_queue_budget_bytes(rate),
+                constrained_queue_budget_bytes_at(rate, cms)
+            );
+            assert_eq!(
+                direct_queue_budget_bytes(rate),
+                direct_queue_budget_bytes_at(rate, dms)
+            );
+            for hrd in [25, 100, 200] {
+                assert_eq!(
+                    direct_queue_hard_budget_bytes(rate, hrd),
+                    direct_queue_hard_budget_bytes_at(rate, hrd, dms)
+                );
+            }
+        }
+        assert_eq!(constrained_queue_budget_bytes_at(3_000_000, 450), 168_750);
+        assert_eq!(
+            constrained_queue_budget_bytes_at(1, 450),
+            CONSTRAINED_QUEUE_MIN_BYTES
+        );
+        assert_eq!(constrained_queue_budget_bytes_at(3_000_000, 0), usize::MAX);
+        assert_eq!(direct_queue_budget_bytes_at(43_000_000, 150), 806_250);
+        assert_eq!(direct_queue_budget_bytes_at(1, 150), 48 * 1024);
+        assert_eq!(
+            direct_queue_hard_budget_bytes_at(43_000_000, 100, 150),
+            5_375_000
+        );
+        assert_eq!(
+            direct_queue_hard_budget_bytes_at(43_000_000, 200, 150),
+            10_750_000
+        );
+        assert_eq!(direct_queue_hard_budget_bytes_at(0, 100, 150), usize::MAX);
+        assert_eq!(
+            direct_queue_hard_budget_bytes_at(43_000_000, 100, 0),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn hrd_pct_for_floors_only_av1_at_200() {
+        assert_eq!(hrd_pct_for("av1_qsv", 100), 200);
+        assert_eq!(hrd_pct_for("av1_nvenc", 200), 200);
+        assert_eq!(hrd_pct_for("hevc_qsv", 100), 100);
+        assert_eq!(hrd_pct_for("hevc_nvenc", 75), 75);
+        assert_eq!(hrd_pct_for("", 100), 100);
+    }
+
     fn t0() -> Instant {
         Instant::now()
     }
@@ -1195,14 +1338,23 @@ mod tests {
     /// and cargo runs #[test] fns in parallel threads.
     #[test]
     fn codec_factor_defaults_and_env_override() {
+        // RELAY_ENV_LOCK, not "no other test touches these": `policy::tests`
+        // READS `RATE_FACTOR_HEVC` through `rate_plan` and pins the ceilings it
+        // produces, under this same lock. A write here between two of its reads
+        // flips them (factor 50 puts a relay ceiling under the 3 Mbps clamp).
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _saved = tunnel_core::env::test_env::Saved::cleared("RATE_FACTOR_HEVC");
         // Built-in matrix (2026-07-28: HEVC 100 → 125, field-measured).
         assert_eq!(codec_rate_factor_pct("H264"), 150);
         assert_eq!(codec_rate_factor_pct("HEVC"), 125);
         assert_eq!(codec_rate_factor_pct("VP9"), 125);
         assert_eq!(codec_rate_factor_pct("AV1"), 100);
 
-        // SAFETY: no other test in this crate touches these vars (set_var
-        // is unsafe in edition 2024 because of cross-thread env races).
+        // SAFETY: serialised by RELAY_ENV_LOCK against every test that reads
+        // `RATE_FACTOR_*` (set_var is unsafe in edition 2024 because of
+        // cross-thread env races).
         unsafe { tunnel_core::env::test_env::set_as("ROOMLERD_", "RATE_FACTOR_HEVC", "140") };
         assert_eq!(codec_rate_factor_pct("HEVC"), 140);
         // Clamped to 50–400.
@@ -1223,6 +1375,14 @@ mod tests {
     /// factor, clamped and garbage-tolerant like it. One fn on purpose: env.
     #[test]
     fn chroma_column_defaults_and_env_override() {
+        // Same lock as the codec column: `rate_plan` multiplies this factor in,
+        // so any `policy::tests` case at a VP9 4:4:4 cell would read what this
+        // writes. None exists today (they are all HEVC); the lock keeps that an
+        // accident nobody has to remember.
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _saved = tunnel_core::env::test_env::Saved::cleared("RATE_FACTOR_VP9_444");
         for codec in ["H264", "HEVC", "VP9"] {
             assert_eq!(chroma_rate_factor_pct(codec, false), 100);
             assert_eq!(chroma_rate_factor_pct(codec, true), 150);
@@ -1533,6 +1693,82 @@ mod tests {
             ffmpeg_maxrate_bps_scaled(1920, 1200, 30, true, 125),
             6_048_000.min(relay)
         );
+    }
+
+    /// FR-119 P2a — at or below 60 fps the law is today's, byte for byte: the
+    /// old formula, inlined here, against the new one across geometries,
+    /// rates, transports and codec factors.
+    #[test]
+    fn the_rate_law_is_byte_identical_at_and_below_60() {
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let relay = crate::encode::relay_max_bps() as usize;
+        let old = |w: u32, h: u32, fps: u32, constrained: bool, factor: usize| -> usize {
+            let (bpp, top) = if constrained {
+                (0.07, 12_000_000_usize)
+            } else {
+                (0.25, 48_000_000_usize)
+            };
+            let raw = (w as f64 * h as f64 * fps as f64 * bpp) as usize;
+            let raw = raw.saturating_mul(factor) / 100;
+            let clamped = raw.clamp(
+                3_000_000_usize.saturating_mul(factor) / 100,
+                top.saturating_mul(factor) / 100,
+            );
+            if constrained {
+                clamped.min(relay)
+            } else {
+                clamped
+            }
+        };
+        for (w, h) in [
+            (640, 400),
+            (1280, 800),
+            (1920, 1080),
+            (1920, 1200),
+            (2560, 1600),
+            (2880, 1800),
+            (3840, 2160),
+        ] {
+            for fps in [1, 15, 24, 30, 45, 59, 60] {
+                for constrained in [false, true] {
+                    for factor in [100, 125, 150] {
+                        assert_eq!(
+                            ffmpeg_maxrate_bps_scaled(w, h, fps, constrained, factor),
+                            old(w, h, fps, constrained, factor),
+                            "{w}x{h}@{fps} constrained={constrained} factor={factor}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-119 P2a — above 60 the rate and the band's top follow (fps/60)^0.8.
+    #[test]
+    fn above_60_the_rate_law_follows_alpha() {
+        let _guard = crate::encode::RELAY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(rate_law_fps(60), 60.0);
+        let r120 = rate_law_fps(120) / 60.0; // 2^0.8
+        assert!((r120 - 1.7411).abs() < 1e-3, "{r120}");
+        let r144 = rate_law_fps(144) / 60.0; // 2.4^0.8
+        assert!((r144 - 2.0145).abs() < 1e-3, "{r144}");
+        // 1920×1080 at 144: 31.1 M × 2.0145 = 62.7 M, under the class's top
+        // (48 M × 2.0145 = 96.7 M). Today's law clamped it to 48 M.
+        let hd144 = ffmpeg_maxrate_bps_scaled(1920, 1080, 144, false, 100);
+        assert!((62_000_000..63_500_000).contains(&hd144), "{hd144}");
+        // 4K at 144 reaches the class's top, ~96.7 M, where today's gave 48 M.
+        let uhd144 = ffmpeg_maxrate_bps_scaled(3840, 2160, 144, false, 100);
+        assert!((96_000_000..97_500_000).contains(&uhd144), "{uhd144}");
+        // Per frame, 120 fps gets less than 60 (frames closer together need
+        // less), 2^0.8 / 2 = 0.87 of it, not the 0.5 a fixed band gives.
+        let per_frame =
+            |fps: u32| ffmpeg_maxrate_bps_scaled(1920, 1080, fps, false, 100) as f64 / fps as f64;
+        let ratio = per_frame(120) / per_frame(60);
+        assert!((0.86..0.88).contains(&ratio), "{ratio}");
     }
 
     fn gate() -> SettleKeyframeGate {

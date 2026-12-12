@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 pub mod auth;
 pub mod background;
+pub mod billing;
 pub mod cloud_storage;
 pub mod dao;
 pub mod email;
@@ -9,8 +10,11 @@ pub mod export;
 pub mod giphy;
 pub mod newsletter;
 pub mod oauth;
+pub mod purestat;
 pub mod push;
 pub mod quota;
+pub mod relay_allowance;
+pub mod sendgrid;
 pub mod stripe;
 
 pub use auth::AuthService;

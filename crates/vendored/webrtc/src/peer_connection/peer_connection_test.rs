@@ -478,6 +478,44 @@ async fn test_set_get_configuration() {
     assert_eq!(updated_config.ice_servers, new_config.ice_servers);
 }
 
+/// Roomler patch (#4549): a STUN server on loopback, for the tests upstream
+/// points at one on the internet. It answers each binding request with the
+/// address the request came from. Returns its URL and the task serving it,
+/// which the test aborts when it is done.
+pub(crate) async fn loopback_stun() -> (String, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("a STUN socket on loopback");
+    let url = format!("stun:{}", socket.local_addr().expect("its address"));
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let mut request = stun::message::Message::new();
+            request.raw = buf[..n].to_vec();
+            if request.decode().is_err() {
+                continue;
+            }
+            let mut answer = stun::message::Message::new();
+            // The setters are not `Send`: built and dropped before the send.
+            let built = {
+                let setters: Vec<Box<dyn stun::message::Setter>> = vec![
+                    Box::new(request),
+                    Box::new(stun::message::BINDING_SUCCESS),
+                    Box::new(stun::xoraddr::XorMappedAddress {
+                        ip: from.ip(),
+                        port: from.port(),
+                    }),
+                ];
+                answer.build(&setters).is_ok()
+            };
+            if built {
+                let _ = socket.send_to(&answer.raw, from).await;
+            }
+        }
+    });
+    (url, server)
+}
+
 async fn peer() -> Result<()> {
     let mut m = MediaEngine::default();
     m.register_default_codecs()?;
@@ -488,9 +526,12 @@ async fn peer() -> Result<()> {
         .with_interceptor_registry(registry)
         .build();
 
+    // Roomler patch (#4549): a STUN server on loopback, where upstream asks
+    // stun.l.google.com.
+    let (stun_url, stun_server) = loopback_stun().await;
     let config = RTCConfiguration {
         ice_servers: vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
+            urls: vec![stun_url],
             ..Default::default()
         }],
         ..Default::default()
@@ -508,6 +549,7 @@ async fn peer() -> Result<()> {
     }
 
     peer_connection.close().await?;
+    stun_server.abort();
 
     Ok(())
 }

@@ -1,11 +1,11 @@
 ---
 title: Install on Windows
-description: Install the Roomler agent on Windows with the signed MSI, the setup wizard or one PowerShell line — and pick the right service mode for your machine.
+description: Install the Roomler daemon on Windows with the signed MSI, the setup wizard or one PowerShell line — and pick the right service mode for your machine.
 tags: [install, windows, getting-started, enrollment]
 order: 10
 ---
 
-Windows has **three ways to run the agent**, and the choice matters more here
+Windows has **three ways to run the daemon**, and the choice matters more here
 than on the other platforms: it decides whether the machine is reachable at the
 lock screen, before anyone logs in, and through a UAC prompt.
 
@@ -25,10 +25,27 @@ a machine sitting at the lock screen.
 
 ## Install
 
-Mint a token in the dashboard under **Devices → Enroll device**, then use either
-form. The graphical wizard asks the same questions the flags answer.
+**Roomler Setup needs no token.** It is a signed EXE with a role picker:
 
-**One line, in an Administrator PowerShell** (Terminal (Admin)):
+[Roomler Setup for Windows](https://roomler.ai/api/setup/windows)
+
+If your network's proxy refuses to download an EXE, take
+[the same signed EXE in a zip](https://roomler.ai/api/setup/windows?format=zip) instead.
+
+1. Run it. **Be accessed — background service** is already selected. Change it if
+   you want another mode, then continue to **Join your organization**.
+2. Click **Set up in the browser**. The wizard shows a code of eight letters.
+3. Open [roomler.ai/pair](https://roomler.ai/pair), sign in or create an account,
+   type the code, check the device the page shows, pick your organization and
+   click **Approve**.
+4. Go back to the wizard. It names who approved the device and into which
+   organization. Click **Install** and answer the administrator prompt.
+
+A code lasts 15 minutes. When it runs out the wizard says so, and **Start again**
+gives you a new one. A mistyped code only gets "No pending pairing with that code".
+
+**Or one line, in an Administrator PowerShell** (Terminal (Admin)), with a token
+you mint in the dashboard under **Devices → Enroll device**:
 
 ```powershell
 & ([scriptblock]::Create((irm https://roomler.ai/api/setup/install.ps1))) -Role daemon-system -Token <token> -Server https://roomler.ai
@@ -36,10 +53,6 @@ form. The graphical wizard asks the same questions the flags answer.
 
 Swap `-Role` for `daemon-machine` (attended) or `daemon-user` (per user) to
 change the service mode.
-
-**Or download the wizard** — a signed EXE with a role picker:
-
-[Roomler Setup for Windows](https://roomler.ai/api/setup/windows)
 
 **Already installed and just need to enroll?**
 
@@ -57,7 +70,7 @@ through rather than at the beginning.
 
 | Item | What it is |
 |---|---|
-| `roomlerd.exe` | The agent — remote-desktop target, mesh node, tunnel endpoint, SSH server |
+| `roomlerd.exe` | The daemon — remote-desktop target, mesh node, tunnel endpoint, SSH server |
 | `roomler.exe` | The command-line tool. A small shim that re-execs the daemon's own command surface, so the CLI and the daemon can never disagree about their version |
 | `roomler-desktop.exe` | The tray companion: status, tunnels, and consent prompts |
 | `wintun.dll` + the VC runtime | The virtual network adapter and its C runtime dependency |
@@ -76,7 +89,7 @@ Get-AuthenticodeSignature "C:\Program Files\Roomler\roomlerd.exe" |
   Select-Object Status, @{n='Signer';e={$_.SignerCertificate.Subject}}
 ```
 
-`Status` should be `Valid` and the signer should name **G ROX LTD**. The agent's
+`Status` should be `Valid` and the signer should name **G ROX LTD**. The daemon's
 own auto-updater applies the same two checks — a valid signature *and* the
 expected publisher — and refuses an update that fails either.
 
@@ -92,10 +105,10 @@ roomler status
 |---|---|
 | Program files | `C:\Program Files\Roomler\` (per-machine) or `%LOCALAPPDATA%\Programs\Roomler\` (per-user) |
 | Per-user config | `%APPDATA%\roomler\config.toml` |
-| Machine-global config | `%PROGRAMDATA%\roomler\config.toml` |
+| Machine-global config | `%PROGRAMDATA%\roomler\roomler\config.toml` |
 
 :::danger The config file holds a credential
-`config.toml` contains the agent token, and — if you enable SSH — the SSH host
+`config.toml` contains the device credential, and — if you enable SSH — the SSH host
 private key. The machine-global directory is explicitly hardened at install
 time, because ProgramData's default permissions are readable by all local users.
 Treat the file as a secret if you copy it anywhere.
@@ -103,7 +116,7 @@ Treat the file as a secret if you copy it anywhere.
 
 ## Keeping it updated
 
-The agent updates itself: it polls for a new release on a timer, verifies the
+The daemon updates itself: it polls for a new release on a timer, verifies the
 signature and the publisher, checks that the artifact's own embedded version
 matches what the release claimed, and only then hands off to the MSI. A build
 that crash-loops is rolled back to the last known-good version automatically.
@@ -126,6 +139,8 @@ revokes the machine's credential and releases its mesh address back to the pool.
 ## Troubleshooting
 
 - **The device never appears.** The enrollment token is single-use — if an earlier attempt consumed it, mint a fresh one.
+- **Your company's policy refuses the administrator prompt.** Roomler Setup says so on its first page and selects **Be accessed — this user only**, which needs no administrator rights. For the background service, ask your administrator to install it.
+- **An administrator typed their password for you.** The window then runs as that administrator, so it offers only the background service for the whole computer. To install for your own account, close the window and start Roomler Setup again.
 - **It appears, then goes stale.** See [device offline or stale](/docs/troubleshooting/device-offline/).
 - **Black screen when you connect.** Usually a capture problem rather than a network one — see [black screen](/docs/troubleshooting/black-screen/).
 - **Antivirus blocked the download.** Installers are served through `roomler.ai` rather than GitHub precisely so corporate allow-lists can trust one origin. If yours blocks it, allow-list `roomler.ai` and retry.

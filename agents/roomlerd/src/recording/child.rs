@@ -115,7 +115,19 @@ fn open_system_audio() -> Result<Box<dyn crate::audio::AudioCapture>> {
             440.0, 44_100, 1, 8_000.0,
         )));
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    // FR-97 P3c-2 — the live path's own route: the owner's named device, or
+    // the default output's monitor through Pulse's client library. The
+    // recorder already runs as the person at the screen, so it records in
+    // this process; never a microphone.
+    #[cfg(target_os = "linux")]
+    {
+        const _: () = assert!(
+            super::system_audio_supported(),
+            "a monitor opens here, so `system_audio_supported` must say so"
+        );
+        crate::audio::open_linux_system_audio().map_err(anyhow::Error::new)
+    }
+    #[cfg(target_os = "windows")]
     {
         const _: () = assert!(
             super::system_audio_supported(),
@@ -126,7 +138,17 @@ fn open_system_audio() -> Result<Box<dyn crate::audio::AudioCapture>> {
         )?;
         Ok(Box::new(cap))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    // FR-97 P2a — a Mac: ScreenCaptureKit's mix, in the person's session the
+    // recorder runs in; never a microphone.
+    #[cfg(target_os = "macos")]
+    {
+        const _: () = assert!(
+            super::system_audio_supported(),
+            "ScreenCaptureKit opens here, so `system_audio_supported` must say so"
+        );
+        crate::audio::open_mac_system_audio().map_err(anyhow::Error::new)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         const _: () = assert!(
             !super::system_audio_supported(),
@@ -136,23 +158,38 @@ fn open_system_audio() -> Result<Box<dyn crate::audio::AudioCapture>> {
     }
 }
 
-/// The microphone: the default input device.
+/// The microphone: the default input device. On a Mac, only where the
+/// person's privacy settings could let it hear anything (FR-97 P2f,
+/// [`super::mic_permission`]): a microphone they turned off records silence
+/// there instead of failing.
 #[cfg(feature = "audio")]
 fn open_microphone() -> Result<Box<dyn crate::audio::AudioCapture>> {
     #[cfg(feature = "synthetic-frame-source")]
     if std::env::var_os("ROOMLERD_SYNTHETIC_AUDIO").is_some() {
+        // FR-97 P2f-3's stand-in for macOS's microphone question, for the
+        // tests: say a person is being asked, then "answer" after this long.
+        if let Some(ms) = std::env::var("ROOMLERD_SYNTHETIC_MIC_QUESTION_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            super::mic_permission::announce_question();
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         return Ok(Box::new(crate::audio::NoopAudioCapture));
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    // A Mac asks the person here, when nobody has decided (P2f-3).
+    #[cfg(target_os = "macos")]
+    super::mic_permission::preflight()?;
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
         let cap = crate::audio::cpal_backend::CpalLoopbackCapture::open_source(
             crate::audio::cpal_backend::Source::Microphone,
         )?;
         Ok(Box::new(cap))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        bail!("recording the microphone on this platform arrives with FR-85 P1c (macOS)")
+        bail!("recording the microphone is not built for this platform")
     }
 }
 
@@ -206,13 +243,51 @@ fn stop_reason_from(word: Option<&str>) -> StopReason {
 }
 
 /// Register the encoder knobs the record child reads from config, exactly the
-/// keys `main.rs` registers for the daemon's own encoders (`ENCODER_CELLS_DENY`
-/// and the pinned hardware devices). An env var set by a parent still wins —
-/// that is `node_env`'s precedence.
+/// keys `app.rs` registers for the daemon's own encoders (`ENCODER_CELLS_DENY`,
+/// FR-130's `COLOR_DESCRIPTION` and the pinned hardware devices). An env var
+/// set by a parent still wins — that is `node_env`'s precedence.
 pub fn register_encoder_fallbacks(cfg: &roomler_node_core::config::AgentConfig) {
+    let m = encoder_fallbacks(cfg);
+    if !m.is_empty() {
+        tunnel_core::env::register_config_fallbacks(m);
+    }
+}
+
+/// [`register_encoder_fallbacks`] for `roomlerd media export`, which opens a
+/// recording encoder too and is run by the companion as the person. FR-130
+/// AC4: the export honours the device's switch, denylist and pinned devices
+/// like a hand-run recorder.
+pub fn register_encoder_fallbacks_at(config_path: &std::path::Path) {
+    let m = encoder_fallbacks_at(config_path);
+    if !m.is_empty() {
+        tunnel_core::env::register_config_fallbacks(m);
+    }
+}
+
+/// The map [`register_encoder_fallbacks_at`] registers. The config is read and
+/// never written (`read_if_present`; `load` self-heals). One this process
+/// cannot read, such as a machine config read by a person, gives an empty map,
+/// which leaves env and the built-in defaults.
+fn encoder_fallbacks_at(config_path: &std::path::Path) -> HashMap<String, String> {
+    roomler_node_core::config::read_if_present(&config_path.to_path_buf())
+        .map(|cfg| encoder_fallbacks(&cfg))
+        .unwrap_or_default()
+}
+
+/// The map [`register_encoder_fallbacks`] registers.
+fn encoder_fallbacks(cfg: &roomler_node_core::config::AgentConfig) -> HashMap<String, String> {
     let mut m: HashMap<String, String> = HashMap::new();
     if let Some(v) = &cfg.encoder_cells_deny {
         m.insert("ENCODER_CELLS_DENY".into(), v.clone());
+    }
+    // FR-130 — the colour description's kill switch: an FFmpeg-encoded
+    // recording writes the description too, so a hand-run recorder honours the
+    // switch the daemon's recorders inherit. Bools bridge as `1` / `0`.
+    if let Some(on) = cfg.color_description {
+        m.insert(
+            "COLOR_DESCRIPTION".into(),
+            if on { "1" } else { "0" }.into(),
+        );
     }
     if let Some(v) = &cfg.vaapi_device {
         m.insert("VAAPI_DEVICE".into(), v.clone());
@@ -223,9 +298,7 @@ pub fn register_encoder_fallbacks(cfg: &roomler_node_core::config::AgentConfig) 
     if let Some(v) = &cfg.vulkan_device {
         m.insert("VULKAN_DEVICE".into(), v.clone());
     }
-    if !m.is_empty() {
-        tunnel_core::env::register_config_fallbacks(m);
-    }
+    m
 }
 
 /// Every protocol line starts with this, like the probe children's
@@ -247,7 +320,8 @@ pub fn parse_event_line(line: &str) -> Option<serde_json::Value> {
 }
 
 /// openh264's recording profile — the software rung, and the whole ladder on a
-/// build without FFmpeg (Linux arm64).
+/// build without FFmpeg (Linux arm64 before 0.4.170). On a screen larger than
+/// openh264 encodes, at a size it does (#2877, [`super::fit`]).
 fn software_encoder(
     w: u32,
     h: u32,
@@ -256,9 +330,7 @@ fn software_encoder(
 ) -> Result<Box<dyn crate::encode::VideoEncoder>> {
     #[cfg(feature = "openh264-encoder")]
     {
-        let e =
-            crate::encode::openh264_backend::Openh264Encoder::new_recording(w, h, fps, gop_frames)?;
-        Ok(Box::new(e))
+        super::fit::software_recording_encoder(w, h, fps, gop_frames)
     }
     #[cfg(not(feature = "openh264-encoder"))]
     {
@@ -323,7 +395,8 @@ pub async fn run(args: RecordArgs, config_path: &std::path::Path) -> Result<()> 
         emit(&ev);
         return Ok(());
     }
-    if let Ok(cfg) = roomler_node_core::config::load(&config_path.to_path_buf()) {
+    // FR-155 P3b — a read writes nothing.
+    if let Ok(cfg) = roomler_node_core::config::load_without_writing(&config_path.to_path_buf()) {
         register_encoder_fallbacks(&cfg);
     }
 
@@ -484,6 +557,52 @@ pub async fn run(args: RecordArgs, config_path: &std::path::Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-130 — a hand-run recorder reads the colour description's switch
+    /// from the config, as the daemon's recorders inherit it: an explicit off
+    /// is published as `0`, and unset publishes nothing (the built-in on).
+    #[test]
+    fn a_hand_run_recorder_reads_the_colour_switch_from_the_config() {
+        let mut cfg = roomler_node_core::config::test_fixture();
+        assert!(!encoder_fallbacks(&cfg).contains_key("COLOR_DESCRIPTION"));
+        cfg.color_description = Some(false);
+        cfg.encoder_cells_deny = Some("h264_nvenc:yuv420".into());
+        let m = encoder_fallbacks(&cfg);
+        assert_eq!(m.get("COLOR_DESCRIPTION").map(String::as_str), Some("0"));
+        assert_eq!(
+            m.get("ENCODER_CELLS_DENY").map(String::as_str),
+            Some("h264_nvenc:yuv420")
+        );
+        cfg.color_description = Some(true);
+        assert_eq!(
+            encoder_fallbacks(&cfg)
+                .get("COLOR_DESCRIPTION")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    /// FR-130 AC4 — `media export` reads the same keys from the config file:
+    /// a config with the switch off gives `0`, and a config that is not there
+    /// gives nothing, leaving env and the built-in defaults.
+    #[test]
+    fn an_export_reads_the_colour_switch_from_the_config_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        assert!(encoder_fallbacks_at(&path).is_empty(), "no config: no keys");
+
+        let mut cfg = roomler_node_core::config::test_fixture();
+        cfg.color_description = Some(false);
+        cfg.encoder_cells_deny = Some("h264_nvenc:yuv420".into());
+        roomler_node_core::config::save(&path, &cfg).expect("save");
+        let m = encoder_fallbacks_at(&path);
+        assert_eq!(m.get("COLOR_DESCRIPTION").map(String::as_str), Some("0"));
+        assert_eq!(
+            m.get("ENCODER_CELLS_DENY").map(String::as_str),
+            Some("h264_nvenc:yuv420")
+        );
+        assert_eq!(m, encoder_fallbacks(&cfg), "the hand-run recorder's map");
+    }
 
     #[test]
     fn stdin_stop_reasons_map_to_the_closed_set() {

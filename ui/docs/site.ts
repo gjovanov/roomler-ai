@@ -10,6 +10,7 @@
  * docs site 404s its own navigation, and it cannot happen if the nav is
  * derived from the files that exist.
  */
+import { ANALYTICS_DOMAIN, ANALYTICS_HOSTS, ANALYTICS_SRC } from '../src/utils/analytics.ts'
 
 /** Absolute origin. Canonicals, OG URLs and the sitemap are absolute — a
  *  relative canonical is legal but silently useless when a crawler reaches
@@ -23,10 +24,11 @@ export const SITE_NAME = 'Roomler'
 export const SITE_TITLE_SUFFIX = 'Roomler Docs'
 
 /** Social card. Lives in the repo already (`docs/assets/social-preview.png`)
- *  and is copied into the output by the build.
+ *  and is copied into the output by the build. It is final artwork from the
+ *  brand kit, as is the repo root's copy GitHub shows, not a render.
  *  ⚠️ The ONE asset that keeps a stable, unhashed name (FR-87): the SPA's
  *  `ui/index.html` names it as its own og:image. */
-export const OG_IMAGE = `${BASE}/assets/social-preview.png`
+export const OG_IMAGE = `${BASE}/assets/social-preview.png?v=2`
 
 /**
  * FR-87 (#1776) P2: when true, also publish every hashed asset under its old,
@@ -82,7 +84,9 @@ export const REPO_URL = 'https://github.com/gjovanov/roomler-ai'
 export const CHANNELS = [
   { id: 'youtube', name: 'YouTube', handle: '@RoomlerAI', url: 'https://www.youtube.com/@RoomlerAI', short: '/yt' },
   { id: 'tiktok', name: 'TikTok', handle: '@roomler.ai', url: 'https://www.tiktok.com/@roomler.ai', short: '/tt' },
-  { id: 'instagram', name: 'Instagram', handle: '@roomler.ai', url: 'https://www.instagram.com/roomler.ai/', short: '/ig' },
+  // X took Instagram's place on 2026-10-11, after Instagram disabled the account.
+  // A channel leaves this list together with its short path, so `/ig` is gone.
+  { id: 'x', name: 'X', handle: '@roomler_ai', url: 'https://x.com/roomler_ai', short: '/x' },
   // The page has no @username yet, so this is its numeric address.
   { id: 'facebook', name: 'Facebook', handle: 'Roomler', url: 'https://www.facebook.com/profile.php?id=100044550434196', short: '/fb' },
 ] as const
@@ -111,16 +115,17 @@ export const ORG = {
   name: SITE_NAME,
   legalName: 'G ROX EOOD',
   url: `${SITE_ORIGIN}/`,
-  logo: `${SITE_ORIGIN}/logo.svg`,
+  logo: `${SITE_ORIGIN}/logo.svg?v=2`,
   sameAs: [REPO_URL, ...CHANNELS.map((c) => c.url)],
 } as const
 
 /** The social card's real size and alt text, for `og:image:*`. Measured from
- *  the file (1280×640); `images.spec.ts` locks it. */
+ *  the file (1280×640); `images.spec.ts` locks it. The alt says what the card
+ *  shows: the logo and its one line. */
 export const OG_IMAGE_META = {
   width: 1280,
   height: 640,
-  alt: 'Roomler: remote desktop, a private network and team chat on one agent',
+  alt: 'The Roomler logo, with the line: remote desktop, private mesh network, chat & video',
 } as const
 
 // ── the blog (FR-87 P4) ─────────────────────────────────────────────────
@@ -169,10 +174,13 @@ export const BLOG_FRONTMATTER_KEYS = [
  * the edge for `/blog/` and `/sitemap-blog.xml`) and published without this
  * image. While true, the sitemap index lists `sitemap-blog.xml` WITHOUT a
  * `lastmod` and whether or not this image has posts: the image cannot know the
- * blog's newest date, and a stale one is worse than none. Flip it in the same
- * change that routes the edge, never before.
+ * blog's newest date, and a stale one is worse than none. On since the edge
+ * routes the lane (P2, roomler-ai-deploy#19). While it was still off, the
+ * served index dated the blog 2026-10-17, the newest post this image carried,
+ * when the lane had served posts up to 2026-10-30. Off again only if the lane
+ * is retired.
  */
-export const BLOG_LANE = false
+export const BLOG_LANE = true
 
 export interface Author {
   name: string
@@ -193,14 +201,24 @@ export const AUTHORS: Record<string, Author> = {
 }
 
 /**
- * First-party analytics on the static pages, the same script the SPA loads
- * (`ui/index.html`), which the pod CSP already allows (`script-src
- * https://purestat.ai`). FR-60's pages loaded none, so organic search traffic
- * — the reason FR-87 exists — was unmeasured. `null` turns it off.
+ * First-party analytics on the static pages: the same tracker, the same site
+ * and the same host allowlist as the SPA (`ui/src/utils/analytics.ts`, which
+ * has no imports so the build can read it), which the pod CSP already allows
+ * (`script-src https://purestat.ai`). FR-60's pages loaded none, so organic
+ * search traffic — the reason FR-87 exists — was unmeasured.
+ *
+ * FR-102 (#2127): the shell no longer writes the tracker's tag. It writes a
+ * same-origin loader (`theme/analytics.js`, content-hashed like every other
+ * theme file) carrying these values as `data-*` attributes, and the loader
+ * injects the tracker only on an allowlisted hostname over https, never
+ * under a WebDriver — so a self-hosted copy of these pages, a fork and a
+ * `localhost` build make no request to purestat.ai. `null` turns it off: no
+ * loader, no tag.
  */
-export const ANALYTICS: { src: string; domain: string } | null = {
-  src: 'https://purestat.ai/js/purestat.js',
-  domain: 'roomler.ai',
+export const ANALYTICS: { src: string; domain: string; hosts: readonly string[] } | null = {
+  src: ANALYTICS_SRC,
+  domain: ANALYTICS_DOMAIN,
+  hosts: ANALYTICS_HOSTS,
 }
 
 /**

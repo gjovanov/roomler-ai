@@ -16,6 +16,31 @@
 # pointer in the frame. DXGI's first output need not be the primary monitor,
 # and an X11 monitor is a rectangle of the root window.
 #
+# The quartz `Capturer`'s `Drop` releases the stream only after CoreGraphics
+# reports `Stopped` (upstream left it as a TODO). `CGDisplayStreamStop` is
+# asynchronous, and releasing on the next line let an already-queued frame
+# delivery run against the freed stream: a SIGSEGV in SkyLight's
+# `_CGYDisplayStreamFrameAvailable` after every session. Field-hit on a
+# MacBook, 2026-10-15.
+#
+# FR-118 P5 adds the quartz `Frame::into_surface()`: the frame hands its
+# `IOSurfaceRef` on (CPU lock released, retain and use count kept for the
+# caller) instead of being copied, so VideoToolbox can take the surface as a
+# `CVPixelBuffer` with no copy into memory.
+#
+# #3671 binds `xcb_connection_has_error` on the X11 `Server` (`has_error`) and
+# exposes it as the X11 `Capturer::connection_lost()`. Upstream's `frame` hands
+# back whatever its shared memory last held once the server has gone, for ever,
+# so a capture of an X server that exited read as a screen that stopped
+# changing: a frozen picture at full rate. The capture worker asks after each
+# grab and stops there.
+#
+# The build script declares `rerun-if-changed=build.rs` (FR-6 wave 29). With
+# no `rerun-if` line at all, cargo fingerprints a path crate's build script by
+# the crate's NEWEST file mtime. A fresh checkout therefore re-ran it and
+# recompiled roomlerd behind it, even when the release lane reused a build of
+# the very same tree.
+#
 #   scripts/revendor-scrap.sh [version]           rebuild the vendored tree from
 #                                                 upstream + patch (use on a bump)
 #   scripts/revendor-scrap.sh --check [version]   verify tree == upstream+patch

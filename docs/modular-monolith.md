@@ -27,25 +27,21 @@ flowchart BT
     remote["modules/remote<br/>RC sessions · rc:* controller dispatch<br/>/turn/credentials · /relay/regions · cross-pod relay"]
     network["modules/network<br/>overlay IPAM + netmaps + ACL · tunnels · /derp<br/>peer relays · Roomler SSH · MagicDNS"]
     saas["modules/saas (add-on)<br/>Stripe · newsletter · plan compliance"]
-    hive["modules/hive (FR-90, default OFF)<br/>agent sessions: the record + lifecycle<br/>rc:hive.* · hive_audit · turn stubs · never content"]
     fleet --> core
     chat --> core
     saas --> core
     conference -->|"rooms are the container calls run in"| chat
     remote -->|"the Hub is ONE live object"| fleet
     network -->|"agents, presence, the socket"| fleet
-    hive -->|"a session's frames ride the agent socket"| fleet
-    hive -->|"a session IS a secret room"| chat
     style core fill:#e8f0fe
     style saas fill:#fff4e5
-    style hive fill:#f3e8fd
 ```
 
 Three rules keep it a monolith rather than a pile of crates:
 
 | Rule | What it means in code |
 |---|---|
-| **The DAG is data** | `crates/core/src/graph.rs` lists the modules and the five edges (`conference → chat`, `remote → fleet`, `network → fleet`, `hive → fleet`, `hive → chat`). Any module may call core; core **never** calls a module. |
+| **The DAG is data** | `crates/core/src/graph.rs` lists the modules and the three edges (`conference → chat`, `remote → fleet`, `network → fleet`). Any module may call core; core **never** calls a module. |
 | **Core membership is narrow** | Something is in `roomler-core` only if at least two modules need it **and** it is identity, tenancy or infrastructure. Everything else belongs to exactly one module. |
 | **Inverse flows are hooks** | When core must reach "up" (a tenant is archived, an agent is removed), it invokes a registry of hooks in a fixed order — see §6. |
 
@@ -68,7 +64,6 @@ inside one (FR-24, FR-69 AC10).
 | RC session routes, `rc:*` controller dispatch + authz + consent-mode gate, the cross-pod RC relay, `/turn/credentials`, `/relay/regions` | **remote** | the session state machine stays in fleet's Hub; the controller path is a host → module **call**, not a `ws` namespace |
 | overlay engine (IPAM, netmaps, leases, L3 ACL, relay grants), the org relay mint, the DERP ACL cache + `/derp` upgrade + cluster convergence, tunnel clients + policies, peer relays, Roomler SSH, the ephemeral reaper | **network** | `Module::indexes_for(multi_block)` is born here — `overlay_blocks` has two schemas |
 | Stripe, the public updates list + newsletter, plan compliance | **saas** | an add-on feature on the api crate; no self-host image carries it |
-| agent sessions: `agent_sessions` + `hive_audit`, the start/stop routes and their gates, the devices' `rc:hive.*` answers, reconcile-on-connect, each session's room notes and turn stubs | **hive** (FR-90) | built ON fleet (`Module::Deps = FleetState`: the Hub) **and** chat (the session room) — chat is stateless, so hive re-creates `chat::bound::BoundChat` from the core rather than taking chat's state (rule 5). Chat stores a room's or message's `binding {module, ref}` and never interprets it; the ONLY module whose switch defaults **off** (`ModulesSettings::DEFAULT_OFF`), so `switched_off` lists it until an operator turns it on (`[modules] hive`, or a `hive.tenants` list — FR-90 P1g-2); leads `HOOK_ORDER` as a session holder |
 | the device listing (`/tenant/{tid}/device`) | **the host** | a view over fleet (required) and network (optional) — see §4's lesson |
 
 ---
@@ -85,7 +80,7 @@ flowchart LR
         R["routes() → Router<()><br/>unlimited_routes() (outside the governor)"]
         W["ws() → WsRegistration<br/>handlers (typing:*, media:*) · upgrades (/derp)"]
         I["indexes_for(multi_block)<br/>the module's index sets"]
-        J["jobs() · shutdown()<br/>hooks() → FleetLifecycle · TenantLifecycle"]
+        J["jobs() · shutdown()<br/>hooks() → FleetLifecycle · TenantLifecycle · MembershipLifecycle"]
         D["type Deps<br/>() or another module's STATE"]
     end
     subgraph host["crates/api/src/compose.rs — Modules"]
@@ -106,14 +101,18 @@ What the host drives, and in which order — each of these is a rule paid for in
   is initialised before its dependant by construction, and a module that needs a *live object*
   of another (remote needs fleet's Hub — one registry, or it would dispatch into an empty one)
   receives that module's state as `Deps`. A stateless dependency (a DAO over `core.db`, a pure
-  guard) is **not** a `Deps`: re-create it, as conference does with chat's room guards and hive with
-  chat's `BoundChat`.
+  guard) is **not** a `Deps`: re-create it, as conference does with chat's room guards.
 - **`WsHandler::closed(ctx)`** is called by the host for every handler of the socket's role after
   its own cleanup and before it logs the disconnect; a module holding per-connection state
   (conference: transports + the call session) releases it there — never by watching the registry.
 - **`Module::jobs`** are declared; the host runs the `AtStartup` ones under the SAME Mongo lease
-  that gates its own maintenance, logs a failure instead of refusing to boot, and warns on an
-  `Every` cadence because nothing schedules those yet.
+  that gates its own maintenance, and logs a failure instead of refusing to boot. Since #4448 it
+  runs the `Every` ones that are not leader-gated on `PeriodicJobs` (`crates/core/src/job.rs:108`,
+  started at `crates/api/src/main.rs:266`): on every pod, a first run between half a period and
+  one and a half after boot, each next run one period after the last one ended (never
+  overlapping), a failed run logged, all stopped first thing at shutdown (`:375`). A
+  leader-gated `Every` job is logged and not run: the startup lease lapses 120 s after boot,
+  and the host holds no lease a periodic job could renew.
 - **`Module::shutdown`** runs in reverse composition order at the top of `shutdown_cleanup`.
 - **A module that is not mounted answers 503, never a boot refusal**: the agent socket and the
   tunnel-client socket go through `Modules::agent_upgrade` / `tunnel_client_upgrade`; the gauges
@@ -126,7 +125,7 @@ What the host drives, and in which order — each of these is a rule paid for in
 ```mermaid
 flowchart LR
     subgraph feats["Cargo features on crates/api"]
-        F1["profile-full = chat + conference + fleet + remote + network + hive"]
+        F1["profile-full = chat + conference + fleet + remote + network"]
         F2["profile-collab = chat + conference"]
         F3["profile-remote = fleet + remote"]
         F4["profile-mesh = fleet + network"]
@@ -249,7 +248,7 @@ sequenceDiagram
     Note over B: capabilities store: has(m) = bundle carries m (VITE_MODULES) AND server mounts m<br/>FAIL-OPEN until the answer arrives
     B->>B: router.beforeEach awaits caps.ready()
     alt route.meta.module is mounted
-        B->>B: navigate; AppLayout / TenantDashboard show the pillar's nav + tiles
+        B->>B: navigate, AppLayout / TenantDashboard show the pillar's nav + tiles
     else refused
         B->>B: land on the org dashboard
     end
@@ -282,7 +281,7 @@ sequenceDiagram
     participant M as remote / network (AgentMsgHandler)
     A->>H: /ws?role=agent (agent JWT, tid)
     H->>F: Modules::agent_upgrade → ws_upgrade_agent (row check, Goodbye) · 503 when fleet is unmounted
-    F->>F: hello · Hub registration · presence
+    F->>F: hello (the row Online, naming this conn_id) · Hub registration · presence
     loop read loop
         A->>F: ClientMsg
         F->>F: owner = ClientMsg::namespace()
@@ -293,7 +292,7 @@ sequenceDiagram
             M-->>F: hands back what it did not consume
         end
     end
-    F->>F: closing → unregister (answers ours) → closed(ours) → Offline + presence (ours)
+    F->>F: closing → unregister (answers ours) → closed(ours) → Offline (ours, while the row names this conn_id) + presence (ours)
 ```
 
 ⚠️ The prefix is **not** the owner: `rc:consent*` is fleet's, `rc:relay.*` and
@@ -301,6 +300,24 @@ sequenceDiagram
 the probe throttle) lives behind its `AgentSocketLifecycle`, keyed by `conn_id` — a displacing
 connection must not tear down its successor. The teardown order above is the rc.53 / rc.307 B /
 Phase A-1 invariants written once; do not reorder.
+
+⚠️ **"Ours" is not enough for the row's `Offline`** (#2552). The Hub hears of a displacing
+connection only after its hello wrote `Online`, so a fast reconnect's old connection can still
+answer "ours" between that write and the new registration. Its `Offline` would then land on top
+of the new `Online`, which only the next heartbeat repairs. So each hello names its connection on
+the row (`conn_id`), and a teardown writes `Offline` only while the row still names it
+(`AgentDao::mark_offline_if_conn`, `crates/services/src/dao/agent.rs`). A newer hello makes the
+late write a no-op, in whichever order the two land, on this pod or another.
+The losing order is pinned through the socket handler itself by
+`a_held_teardowns_late_offline_leaves_the_reconnect_online`
+(`crates/tests/src/agent_presence_tests.rs:610`). A test lifecycle holds the old connection's
+teardown in `closed`, after its Hub removal and before its write
+(`crates/modules/fleet/src/socket.rs:1330`), while the reconnect's hello lands and registers.
+Then it lets the write go. With the pre-#2621 `mark_status(Offline)` the row reads `offline`
+under the live connection; with the compare-and-set it stays `online`.
+⚠️ The pod's shutdown sweep (`mark_status_many`) still writes `Offline` for every agent it held,
+300 ms after cancelling their sockets. An agent that reconnects to another pod within that window
+reads `Offline` until its next heartbeat.
 
 ### Adding a variant
 
@@ -334,37 +351,54 @@ forces a catch-all in every consumer everywhere — too invasive for the existin
 
 Core never calls a module, so the cascades that cross modules are **hooks** core invokes in
 `hooks::HOOK_ORDER`: session holders → lease holders → the record owner. A failing holder stops
-the cascade.
+the cascade, with two exceptions: a deleted room (`room_removed`) and a removed agent's row
+(`agent_row_removed`, #4674) are gone whatever a holder answers, so every holder runs and the
+caller reports each failure.
 
 ```mermaid
 sequenceDiagram
     participant O as owner of the cascade (fleet::removal)
     participant C as core.hooks (HookRegistry)
-    participant H as hive (session holder)
     participant R as remote (session holder)
     participant N as network (lease holder)
     participant F as fleet (record owner)
     O->>C: agent_removed(agent)
-    C->>H: FleetLifecycle — end its agent sessions (an end note in each room), rc:hive.stop while the socket is still there
     C->>R: FleetLifecycle — end RC sessions
     C->>N: FleetLifecycle — release the overlay lease (tombstone, pool the host, netmap_delta removes)
-    C->>F: FleetLifecycle — delete the row, kick the socket
-    Note over C,F: the overlay lease releases BEFORE the row delete and BEFORE the kick — written once, in removal.rs
+    O->>F: delete the row
+    O->>C: agent_row_removed(agent), #35;4674
+    C->>N: FleetLifecycle — release the machine's node once more, normally none (a failure is logged)
+    O->>F: kick the socket
+    Note over C,F: the overlay lease releases BEFORE the row delete and once more after it, both BEFORE the kick — written once, in removal.rs
 ```
 
-Two more shapes the registry carries:
+Three more shapes the registry carries:
 
 - **A query hook with a reason.** fleet's `rc.agent_nudge` asks `core.hooks.agent_busy(id)`; network
   answers with `Option<&'static str>` (`origin_busy` / `tunnel_busy`) — a bool would lose the
   reason the outcome names.
 - **A tenant archive** is a `TenantLifecycle` run: `core.hooks.tenant_archived` sums the results
-  in `HOOK_ORDER` (hive ends every agent session; fleet revokes every device; network releases
-  every node and quarantines the block).
-- **A member removal** (FR-90) is one too: the remove-member route runs `core.hooks.member_removed`
-  BEFORE the membership row goes — hive ends the member's agent sessions — so a failing holder
-  refuses the removal instead of leaving sessions running for someone a retry would find gone.
-  A device that was away when its session ended is told on its next report of that session —
-  the replay it sends on every connection — because nothing is left pending for reconcile.
+  in `HOOK_ORDER` (fleet revokes every device; network releases every node and quarantines the
+  block).
+- **A lost membership** is a `MembershipLifecycle` run, AFTER the row is gone: the host's member
+  route calls `core.hooks.org_member_removed`, chat's room leave `room_member_removed`. Network,
+  first in `HOOK_ORDER`, removes the tunnel clients the person owns in the org
+  (`crates/modules/network/src/membership.rs`); it never stops the cascade, since nothing after
+  it reads what it holds, and its operator prune ends what it could not. Fleet, next, revokes the
+  live enrollment keys the person minted there (`crates/modules/fleet/src/membership.rs`); it
+  never stops the cascade either, and a key it could not revoke is refused, and revoked, at its
+  next use while the person is out of the org. Conference ends the call
+  seats that membership admitted, on whichever pod holds them
+  (`crates/modules/conference/src/revoke.rs`, the flow in `docs/real-time.md`). Then chat, the
+  record owner and so later in `HOOK_ORDER`, drops the person's room memberships of an org they
+  left (`crates/modules/chat/src/membership.rs`).
+- **A deleted room** ends every membership of it at once: chat's room delete calls
+  `core.hooks.room_removed`, AFTER the room and its memberships are gone. Conference, the only
+  holder that keeps anything by the room, ends the call running in it for everyone in it, on
+  whichever pod serves it; the room's member list is gone by then, so the people to tell come
+  from the call's media. The other modules keep the default no-op. It is the one cascade a
+  failing holder does not stop: each holder runs, and the delete, which has happened, answers
+  200 and logs what failed.
 
 ---
 

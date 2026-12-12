@@ -16,6 +16,8 @@ proves write access with a dry-run push) · **AC4 done 2026-09-06 12:14Z — the
 **Issue**: [#1389](https://github.com/gjovanov/roomler-ai/issues/1389) ·
 **Related**: FR-6 (build-speed SLO — this lane inherits its ≤10 min warm target as an aspiration, not a gate), FR-69 (the publish workflow this one copies its smoke from), FR-37 (the e2e lane, which pins by image tag and gains a second registry to pin from)
 
+**Anchors:** master `22974efce` (closed 2026-09-06): this spec is the record of the work, and its line anchors read at that commit.
+
 ## Goal
 
 Move the hosted (prod) image's build and storage off the build host and onto GitHub:
@@ -197,10 +199,14 @@ projects. Nothing on the host is torn down by this FR.
       `70a279d` built on the build host in 9 min 38 s (warm), pushed to the build host's registry in
       9 s (digest acknowledged in the push log), tag `bg-20260905-70a279d`, not deployed; the local
       tag removed. `CLAUDE.md` keeps the recipe under "Break-glass" with the `newName` rule.
-- [ ] **AC9** Docs updated or created with diagrams, linked from `docs/README.md` (the rule of
+- [x] **AC9** Docs updated or created with diagrams, linked from `docs/README.md` (the rule of
       `CLAUDE.md` § FR workflow step 5). — the pipeline section of `docs/deployment.md` (flowchart:
       merge → build/smoke/push → GHCR → promote → deploy repo → ArgoCD → cluster → fleet
-      verification), the image section's three-layer build, `docs/README.md`'s row.
+      verification), the image section's three-layer build, `docs/README.md`'s row. — Met since
+      2026-09-05: `docs/deployment.md` § "The hosted image pipeline (FR-73)" carries that flowchart
+      node for node, § "The server image" the `chef` / `planner` / `builder` layers, and
+      `docs/README.md` its row — all landed in #1401. *Ticked 2026-11-02: the docs existed, the box
+      was simply never ticked.*
 
 ## Open decisions
 

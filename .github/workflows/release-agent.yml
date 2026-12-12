@@ -107,8 +107,15 @@ concurrency:
 # re-measuring. First run after this change rebuilds the caches (the env
 # is part of cargo's fingerprint); that one-time cost is the same class as
 # any dependency bump.
+#
+# FR-6 wave 29: a tag run reuses its rehearsal's compile when both built the
+# same tree. Every build job ends its cargo steps with seed-tree-stamp;
+# seed-cache-restore does the reuse. Kill switch: set the repository variable
+# SEED_REUSE_SAME_TREE=off and every build job recompiles our crates as
+# before.
 env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  SEED_REUSE_SAME_TREE: ${{ vars.SEED_REUSE_SAME_TREE || 'on' }}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -297,22 +304,31 @@ jobs:
       # ci.yml's lanes cache a near-identical list on ubuntu-latest (24.04);
       # sharing their key here would unpack 24.04 libraries onto this 22.04
       # builder, and from there into the .deb it ships.
-      - name: Configure apt retries and refresh the index
+      - name: Configure apt retries, reach the mirror, refresh the index
         # Before the cached step: on a stale index the action resolves versions
-        # the mirror has dropped, installs NOTHING and still reports success
-        # (ci.yml's composite records both incidents).
+        # the mirror has dropped, installs NOTHING and still reports success.
+        # ci-apt.sh (#3710): bounded refresh, its stand-in bounds the cold path.
         run: |
           echo 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/80-ci-retries
-          sudo apt-get update -qq
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh prepare --refresh-bound 300 --download-bound 120 --install-bound 180 || echo "::warning::ci-apt.sh prepare failed (rc=$?): the cached-apt step below runs unbounded, as before #3710"
 
       - name: Install system build deps (cached apt)
         # libvpx-dev for the `vp9-444` feature (bindgen + link). Ubuntu ships
         # its own libvpx; libvpx 1.16.x changes the header-include order in a
         # way that triggers a known bindgen forward-declaration bug, so do not
         # bump beyond apt's version here. xcb + alsa for capture and audio; the
-        # GTK/WebKit + ayatana set for the desktop companion further down;
+        # GTK/WebKit + ayatana set for the desktop companion, which builds in
+        # build-linux-companion from this same cached set (FR-6 wave 20);
         # patchelf for the FFmpeg bundling step. Bump `version:` whenever this
-        # list changes.
+        # list changes, in BOTH jobs: they must stay byte-identical to share one
+        # cache entry.
+        #
+        # Bounded (FR-6 wave 30). In 0.4.175's tag run (40312190685, attempt 1)
+        # this step hung 23+ min where it takes ~37 s, and only the job's 60 min
+        # would have ended it. A timeout or an error now falls through to the
+        # verify step below, which installs whatever did not land.
+        timeout-minutes: 8
+        continue-on-error: true
         uses: awalsh128/cache-apt-pkgs-action@v1
         with:
           packages: libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev pkg-config libvpx-dev libasound2-dev libglib2.0-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev patchelf
@@ -341,9 +357,11 @@ jobs:
           }
           if ! check; then
             echo "::warning::the cached apt set did not deliver the release build deps; installing directly"
-            sudo apt-get update -qq
+            # ci-apt.sh install: `dpkg --configure -a` (a cached step killed by its
+            # timeout can leave dpkg mid-install), the mirror probe and failover,
+            # then a bounded refresh and install with this step's own options.
             # shellcheck disable=SC2086
-            sudo apt-get install -y $pkgs
+            bash .github/actions/ci-linux-system-deps/ci-apt.sh install --refresh-bound 300 --download-bound 600 -y -- $pkgs
           fi
           check || { echo "::error::release build deps still missing after the fallback install"; exit 1; }
 
@@ -367,6 +385,12 @@ jobs:
         # of it — the old actions/cache restore needed no token).
         env:
           GH_TOKEN: ${{ github.token }}
+          # FR-6 wave 32: a daemon seed restarts at ~2.2-2.7 GB after a cold
+          # build and grows ~340-390 MB per warm one, so the 3,000 MB default
+          # dropped the Windows seed on four reseeds in a row (0.4.180-0.4.183).
+          # 4,500 allows four to six warm builds; compressed, a seed is
+          # 535-790 MiB, far under the 2 GiB release-asset limit.
+          SEED_TARGET_MAX_MB: "4500"
         with:
           shared-key: agent-linux
 
@@ -525,7 +549,7 @@ jobs:
           # cmake_minimum_required(VERSION < 3.5); CMake 3.31+ errors without
           # this policy shim.
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build -p roomlerd --release --features "full,hive,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ffmpeg-encoder,ssh-server,viewer-indicator-x11"
+        run: cargo build -p roomlerd --release --features "full,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ffmpeg-encoder,ssh-server,viewer-indicator-x11"
 
       # P3e Phase 2: the .deb's `roomler` is now the CLI SHIM (re-execs
       # `roomlerd cli`) — the Linux twin of the rc.365 MSI change. It must
@@ -540,6 +564,15 @@ jobs:
         run: |
           cargo build -p roomler-cli-shim --release
           test -f target/release/roomler-shim || { echo "::error::roomler-shim not produced — the cargo-deb assets entry would fail"; exit 1; }
+
+      # FR-6 wave 29: after the job's LAST cargo build, so the next run of this
+      # job on this tree (the tag after its rehearsal) reuses the build.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          binary: target/release/roomlerd
+          expect-version: ${{ needs.validate-version.outputs.version }}
+          library-path: ${{ env.FFMPEG_DIR }}/lib
 
       - name: Bundle FFmpeg into the .deb (self-contained, RPATH)
         run: |
@@ -621,11 +654,16 @@ jobs:
         # The binary is a 22.04 build (glibc 2.34) that links libvpx.so.7; 24.04
         # ships only libvpx.so.9, so this proves the bundled libvpx.so.7 + FFmpeg
         # make the .deb self-contained on 24.04 (22.04 works trivially — native
-        # libvpx7 + lower glibc). Only the declared `depends` are installed; the
-        # bundle is reached via LD_LIBRARY_PATH (the .deb wires it via RPATH).
+        # libvpx7 + lower glibc). The bundle is reached via LD_LIBRARY_PATH (the
+        # .deb wires it via RPATH).
+        # ⚠️ This proves the BUNDLE, not the package. The list below is written by
+        # hand, so it says nothing about what the .deb's `depends` resolve to: it
+        # named the real ALSA library and passed while apt gave a bare 24.04 a stub
+        # the daemon cannot start on (#3204). verify-linux-debs installs the
+        # finished packages.
         run: |
-          set -euo pipefail
-          docker run --rm -v "$PWD:/w" ubuntu:24.04 bash -euc '
+          set -euo pipefail; bash .github/actions/ci-linux-system-deps/ci-apt.sh reach archive.ubuntu.com security.ubuntu.com; DNS=(); [ ! -s /tmp/ci-apt.docker-dns ] || mapfile -t DNS </tmp/ci-apt.docker-dns
+          docker run --rm "${DNS[@]}" -v "$PWD:/w" ubuntu:24.04 bash -euc '
             apt-get update -qq
             apt-get install -y -qq libxcb1 libxcb-shm0 libxcb-randr0 libasound2t64 >/dev/null
             LD_LIBRARY_PATH=/w/agents/roomlerd/vendor-ffmpeg /w/target/release/roomlerd --version
@@ -684,39 +722,8 @@ jobs:
           sha256sum "$dst" | awk '{print $1"  "$2}' > "${dst}.sha256"
           echo "artifact=${dst}" >> "$GITHUB_OUTPUT"
 
-      # FR-27 — the Linux desktop companion, as a SEPARATE package.
-      #
-      # Until now `roomler-desktop` shipped for Windows and macOS only
-      # (`install.sh` said so out loud), which meant a Linux desktop had no
-      # consent prompt and no "being viewed" indicator at all — the daemon's
-      # native overlay is Windows-only. It already COMPILED on Linux (workspace
-      # clippy in ci.yml walks it with webkit2gtk installed); only packaging
-      # was missing. Its GTK/WebKit + ayatana build deps come from the cached
-      # apt set at the top of this job (FR-6 wave 19): they used to be a raw
-      # `apt-get` here, which spent 512 s in the mirror stall of 2026-10-01.
-      - name: Build the desktop companion
-        run: cargo build -p roomler-desktop --release
-
-      - name: Build the companion .deb
-        working-directory: agents/roomler-desktop
-        run: cargo deb --no-build --no-strip
-
-      - name: Rename + checksum (companion .deb)
-        id: pack_desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${{ needs.validate-version.outputs.version }}"
-          # cargo-deb writes to the WORKSPACE target dir, but pin that with a
-          # find rather than a guess: a wrong path here fails the whole release
-          # job at its last step.
-          src=$(find . -path ./node_modules -prune -o \
-                       -name 'roomler-desktop_*_amd64.deb' -print | head -n1)
-          [ -n "$src" ] || { echo "::error::cargo deb produced no companion .deb"; exit 1; }
-          dst="roomler-desktop-${version}-x86_64-unknown-linux-gnu.deb"
-          mv "$src" "$dst"
-          sha256sum "$dst" | awk '{print $1"  "$2}' > "${dst}.sha256"
-          echo "artifact=${dst}" >> "$GITHUB_OUTPUT"
+      # The desktop companion's .deb (FR-27) is built by build-linux-companion,
+      # in parallel with this job (FR-6 wave 20).
 
       # Distro-agnostic path for hosts with no dpkg/apt — see
       # docs/linux-self-update.md. Free here: the payload is already staged
@@ -736,8 +743,6 @@ jobs:
           path: |
             ${{ steps.pack.outputs.artifact }}
             ${{ steps.pack.outputs.artifact }}.sha256
-            ${{ steps.pack_desktop.outputs.artifact }}
-            ${{ steps.pack_desktop.outputs.artifact }}.sha256
             ${{ steps.tar.outputs.artifact }}
             ${{ steps.tar.outputs.artifact }}.sha256
           retention-days: 30
@@ -761,6 +766,311 @@ jobs:
           shared-key: agent-linux
 
   # ---------------------------------------------------------------------------
+  # 1a. Linux x86_64 desktop companion (FR-27) — its own .deb, in parallel.
+  #
+  # FR-6 wave 20 (#773): this built at the END of build-linux, after the
+  # agent, and added 131-142 s to the critical path of every release
+  # (agent-v0.4.115/0.4.116), the Linux twin of what wave 18 moved off the
+  # macOS job. The companion shares nothing with the agent's build: it links
+  # GTK/WebKit, not FFmpeg or libvpx, and packages separately. The release job
+  # flattens every artifact by extension, so this .deb reaches the Release by
+  # the same path it always took.
+  # ---------------------------------------------------------------------------
+  build-linux-companion:
+    name: Build desktop companion .deb (Linux x86_64)
+    needs: validate-version
+    # 22.04 for the same glibc reason as build-linux (see there).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure apt retries, reach the mirror, refresh the index
+        # See build-linux: a stale index makes the cached step below install
+        # nothing and still report success. The same bounds as there (#3710).
+        run: |
+          echo 'Acquire::Retries "3";' | sudo tee /etc/apt/apt.conf.d/80-ci-retries
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh prepare --refresh-bound 300 --download-bound 120 --install-bound 180 || echo "::warning::ci-apt.sh prepare failed (rc=$?): the cached-apt step below runs unbounded, as before #3710"
+
+      - name: Install system build deps (cached apt)
+        # ⚠️ Byte-identical `packages` and `version` to build-linux, so both
+        # jobs restore ONE cache entry and this job never meets the mirror on
+        # its own (FR-6 wave 19). The companion uses only the GTK/WebKit +
+        # ayatana part; the rest costs nothing on a cache hit. Bounded as in
+        # build-linux (FR-6 wave 30).
+        timeout-minutes: 8
+        continue-on-error: true
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev cmake libclang-dev pkg-config libvpx-dev libasound2-dev libglib2.0-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev patchelf
+          version: release-linux-u2204-v1
+
+      - name: Verify the companion's build deps landed (fallback to apt-get)
+        # Same shape as build-linux's guard, narrowed to what this build
+        # consults: pkg-config modules, never the action's status or dpkg.
+        run: |
+          set -euo pipefail
+          pkgs="pkg-config libglib2.0-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev"
+          check() {
+            sudo ldconfig
+            for m in glib-2.0 gtk+-3.0 libsoup-3.0 javascriptcoregtk-4.1 webkit2gtk-4.1 ayatana-appindicator3-0.1; do
+              pkg-config --exists "$m" || { echo "missing: pkg-config module $m"; return 1; }
+            done
+          }
+          if ! check; then
+            echo "::warning::the cached apt set did not deliver the companion's build deps; installing directly"
+            # ci-apt.sh install, as in build-linux: `dpkg --configure -a`, the
+            # mirror probe and failover, then a bounded refresh and install with
+            # this step's own options.
+            # shellcheck disable=SC2086
+            bash .github/actions/ci-linux-system-deps/ci-apt.sh install --refresh-bound 300 --download-bound 600 -y -- $pkgs
+          fi
+          check || { echo "::error::companion build deps still missing after the fallback install"; exit 1; }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Restore cargo seed (lockfile-generation keys)
+        # Its OWN family: the agent-linux seed stops carrying the companion's
+        # artifacts now that build-linux no longer builds it. Same scheme as
+        # every other lane (see build-linux and .github/actions/seed-cache-restore).
+        continue-on-error: true
+        uses: ./.github/actions/seed-cache-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          shared-key: agent-linux-companion
+
+      - name: Install cargo-deb
+        # Idempotent, as in build-linux: the seed restores ~/.cargo/bin with
+        # the tool already present, and a plain `cargo install` errors on it.
+        run: command -v cargo-deb >/dev/null || cargo install cargo-deb --locked
+
+      - name: Install cargo-generate-rpm
+        # FR-93 P6d — the companion's RPM. Idempotent like cargo-deb's.
+        run: command -v cargo-generate-rpm >/dev/null || cargo install cargo-generate-rpm --locked
+
+      # FR-27: until the companion shipped here, a Linux desktop had no consent
+      # prompt and no "being viewed" indicator at all (the daemon's native
+      # overlay is Windows-only).
+      - name: Build the desktop companion
+        run: cargo build -p roomler-desktop --release
+
+      # FR-6 wave 29: after the job's last cargo build (cargo deb and
+      # generate-rpm below compile nothing).
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+
+      - name: Build the companion .deb
+        working-directory: agents/roomler-desktop
+        run: cargo deb --no-build --no-strip
+
+      # FR-93 P6d — the same binary as an RPM, for the hosts with no dpkg
+      # (Fedora, the RHEL family, openSUSE). From the workspace root, where
+      # `target/release/…` resolves; the packaging files resolve in the
+      # package's own directory.
+      - name: Build the companion .rpm
+        run: cargo generate-rpm -p agents/roomler-desktop
+
+      - name: Guard — the companion .rpm requires what the binary links
+        # The requires are written out in Cargo.toml (`auto-req = "no"`), because
+        # `ldd`'s discovery would name Ubuntu 22.04's transitive sonames, ICU
+        # 70's among them, which no Fedora satisfies. A hand-kept list drifts,
+        # so read both back: every library the binary links must be required
+        # (an RPM missing one installs, then fails to start), and neither the
+        # daemon package nor ICU may be.
+        run: |
+          set -euo pipefail
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh install --refresh-bound 300 --download-bound 600 -y -qq -- rpm
+          rpmf=$(find target/generate-rpm -name 'roomler-desktop-*.rpm' -print | head -n1)
+          [ -n "$rpmf" ] || { echo "::error::cargo generate-rpm produced no companion .rpm"; exit 1; }
+          rpm -qp --info "$rpmf" | grep -E '^(Name|Version|Release|Architecture)'
+          rpm -qp --info "$rpmf" | grep -qE '^Architecture: *x86_64' || { echo "::error::the companion .rpm is not x86_64"; exit 1; }
+          rpm -qp --requires "$rpmf" > rpm-requires.txt
+          cat rpm-requires.txt
+          missing=0
+          for so in $(readelf -d target/release/roomler-desktop | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+            case "$so" in ld-linux*) continue ;; esac
+            if ! grep -qF "${so}()(64bit)" rpm-requires.txt; then
+              echo "::error::the companion links $so, which its .rpm does not require: add it to [package.metadata.generate-rpm.requires]"
+              missing=$((missing + 1))
+            fi
+          done
+          if grep -qiE 'libicu|roomlerd' rpm-requires.txt; then
+            echo "::error::the companion .rpm requires the daemon package or ICU by a name no RPM distro shares"
+            missing=$((missing + 1))
+          fi
+          [ "$missing" -eq 0 ]
+
+      - name: Rename + checksum (companion .deb and .rpm)
+        id: pack_desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.validate-version.outputs.version }}"
+          # cargo-deb writes to the WORKSPACE target dir, but pin that with a
+          # find rather than a guess: a wrong path here fails the whole release
+          # job at its last step.
+          src=$(find . -path ./node_modules -prune -o \
+                       -name 'roomler-desktop_*_amd64.deb' -print | head -n1)
+          [ -n "$src" ] || { echo "::error::cargo deb produced no companion .deb"; exit 1; }
+          dst="roomler-desktop-${version}-x86_64-unknown-linux-gnu.deb"
+          mv "$src" "$dst"
+          sha256sum "$dst" | awk '{print $1"  "$2}' > "${dst}.sha256"
+          echo "artifact=${dst}" >> "$GITHUB_OUTPUT"
+          # FR-93 P6d — the RPM under the same naming, so `install.sh` finds
+          # either by the one pattern with its extension swapped.
+          rsrc=$(find target/generate-rpm -name 'roomler-desktop-*.rpm' -print | head -n1)
+          [ -n "$rsrc" ] || { echo "::error::cargo generate-rpm produced no companion .rpm"; exit 1; }
+          rdst="roomler-desktop-${version}-x86_64-unknown-linux-gnu.rpm"
+          mv "$rsrc" "$rdst"
+          sha256sum "$rdst" | awk '{print $1"  "$2}' > "${rdst}.sha256"
+          echo "rpm=${rdst}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-companion-deb
+          path: |
+            ${{ steps.pack_desktop.outputs.artifact }}
+            ${{ steps.pack_desktop.outputs.artifact }}.sha256
+            ${{ steps.pack_desktop.outputs.rpm }}
+            ${{ steps.pack_desktop.outputs.rpm }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save cargo seed (new lockfile generation)
+        # always() and non-tag only, for the reasons on build-linux's save.
+        if: always() && github.ref_type != 'tag'
+        continue-on-error: true
+        uses: ./.github/actions/seed-cache-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          shared-key: agent-linux-companion
+
+  # ---------------------------------------------------------------------------
+  # 1a'. Linux aarch64 desktop companion (FR-93 P6e, decision D5) — the same
+  # .deb and .rpm for arm64 hosts. Until this, an Apple-silicon (Asahi) or
+  # Ampere desktop had no consent prompt and no "being viewed" banner at all:
+  # build-linux-arm64 builds the daemon only. The steps are build-linux-
+  # companion's, with the arm64 job's plain apt (that job's cache key is the
+  # x86_64 set) and its own seed family.
+  # ---------------------------------------------------------------------------
+  build-linux-companion-arm64:
+    name: Build desktop companion .deb + .rpm (Linux aarch64)
+    needs: validate-version
+    # 22.04 for the same glibc reason as build-linux-arm64.
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build deps
+        run: |
+          # Probe, failover, bounded refresh and install, this step's options (#3710).
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh install --refresh-bound 300 --download-bound 600 -y -- \
+            pkg-config libglib2.0-dev libgtk-3-dev libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev rpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Restore cargo seed (lockfile-generation keys)
+        continue-on-error: true
+        uses: ./.github/actions/seed-cache-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          shared-key: agent-linux-companion-arm64
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        # Idempotent, as in build-linux-companion.
+        run: |
+          command -v cargo-deb >/dev/null || cargo install cargo-deb --locked
+          command -v cargo-generate-rpm >/dev/null || cargo install cargo-generate-rpm --locked
+
+      - name: Build the desktop companion
+        run: cargo build -p roomler-desktop --release
+
+      # FR-6 wave 29, as in build-linux-companion.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+
+      - name: Build the companion .deb
+        working-directory: agents/roomler-desktop
+        run: cargo deb --no-build --no-strip
+
+      - name: Build the companion .rpm
+        run: cargo generate-rpm -p agents/roomler-desktop
+
+      - name: Guard — the companion .rpm requires what the binary links
+        # As in build-linux-companion; `ld-linux-aarch64.so.1` is glibc's.
+        run: |
+          set -euo pipefail
+          rpmf=$(find target/generate-rpm -name 'roomler-desktop-*.rpm' -print | head -n1)
+          [ -n "$rpmf" ] || { echo "::error::cargo generate-rpm produced no companion .rpm"; exit 1; }
+          rpm -qp --info "$rpmf" | grep -E '^(Name|Version|Release|Architecture)'
+          rpm -qp --info "$rpmf" | grep -qE '^Architecture: *aarch64' || { echo "::error::the arm64 companion .rpm is not aarch64"; exit 1; }
+          rpm -qp --requires "$rpmf" > rpm-requires.txt
+          cat rpm-requires.txt
+          missing=0
+          for so in $(readelf -d target/release/roomler-desktop | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+            case "$so" in ld-linux*) continue ;; esac
+            if ! grep -qF "${so}()(64bit)" rpm-requires.txt; then
+              echo "::error::the companion links $so, which its .rpm does not require: add it to [package.metadata.generate-rpm.requires]"
+              missing=$((missing + 1))
+            fi
+          done
+          if grep -qiE 'libicu|roomlerd' rpm-requires.txt; then
+            echo "::error::the companion .rpm requires the daemon package or ICU by a name no RPM distro shares"
+            missing=$((missing + 1))
+          fi
+          [ "$missing" -eq 0 ]
+
+      - name: Rename + checksum (companion .deb and .rpm)
+        id: pack_desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.validate-version.outputs.version }}"
+          src=$(find . -path ./node_modules -prune -o \
+                       -name 'roomler-desktop_*_arm64.deb' -print | head -n1)
+          [ -n "$src" ] || { echo "::error::cargo deb produced no arm64 companion .deb"; exit 1; }
+          dst="roomler-desktop-${version}-aarch64-unknown-linux-gnu.deb"
+          mv "$src" "$dst"
+          sha256sum "$dst" | awk '{print $1"  "$2}' > "${dst}.sha256"
+          echo "artifact=${dst}" >> "$GITHUB_OUTPUT"
+          rsrc=$(find target/generate-rpm -name 'roomler-desktop-*.rpm' -print | head -n1)
+          [ -n "$rsrc" ] || { echo "::error::cargo generate-rpm produced no arm64 companion .rpm"; exit 1; }
+          rdst="roomler-desktop-${version}-aarch64-unknown-linux-gnu.rpm"
+          mv "$rsrc" "$rdst"
+          sha256sum "$rdst" | awk '{print $1"  "$2}' > "${rdst}.sha256"
+          echo "rpm=${rdst}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-companion-arm64
+          path: |
+            ${{ steps.pack_desktop.outputs.artifact }}
+            ${{ steps.pack_desktop.outputs.artifact }}.sha256
+            ${{ steps.pack_desktop.outputs.rpm }}
+            ${{ steps.pack_desktop.outputs.rpm }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save cargo seed (new lockfile generation)
+        if: always() && github.ref_type != 'tag'
+        continue-on-error: true
+        uses: ./.github/actions/seed-cache-save
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          shared-key: agent-linux-companion-arm64
+
+  # ---------------------------------------------------------------------------
   # 1b. Linux aarch64 — the same .deb for arm64 hosts.
   #
   # Why this exists: without an arm64 asset the updater's asset picker finds
@@ -769,13 +1079,17 @@ jobs:
   # case 2026-08-15 on a Fedora Asahi Remix host (Apple M2) that meshes and
   # screen-shares fine but could never self-update.
   #
-  # Deliberately WITHOUT `ffmpeg-encoder`: the vendored FFmpeg 9.0.1 tree is
-  # published for linux64/macos-arm64 only, there is no linux-arm64 build to
-  # fetch, and the backend it feeds dispatches to nvenc/qsv/amf — none of
-  # which exist on the Apple-silicon and Ampere hosts this targets. Dropping
-  # it also keeps this lane on the P3e size trajectory (no 20 MB of FFmpeg in
-  # a package whose encoders would all fail to init). Video on arm64 is
-  # openh264 (SW H.264) + libvpx VP9-444, both field-verified.
+  # FR-97 P7a: WITH `ffmpeg-encoder`, from the vendored FFmpeg 9.0.1's
+  # linuxarm64 tree (vendor-ffmpeg-windows.yml, build-linux-arm64-minimal):
+  # nvenc, vaapi and vulkan, the h264 decoder and the aac encoder. It has no
+  # qsv and no amf, which ship no arm64 Linux runtime. Until P7a this lane
+  # carried no FFmpeg at all, because no linux-arm64 tree existed. The
+  # result: no hardware cell on any arm64 Linux host, an NVIDIA GPU in an
+  # arm64 server included, and recordings in Opus rather than AAC. The tree
+  # is the trimmed one (a few MB of libs), not the old 20 MB full build.
+  # Where no encoder initialises (an Asahi Mac, a GPU-less Ampere box), the
+  # child-process probe finds no hardware, and video stays on openh264 +
+  # libvpx VP9-444 as before.
   # ---------------------------------------------------------------------------
   build-linux-arm64:
     name: Build .deb (Linux aarch64)
@@ -789,8 +1103,8 @@ jobs:
 
       - name: Install system build deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          # Probe, failover, bounded refresh and install, this step's options (#3710).
+          bash .github/actions/ci-linux-system-deps/ci-apt.sh install --refresh-bound 300 --download-bound 600 -y -- \
             libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
             cmake libclang-dev pkg-config \
             libvpx-dev \
@@ -817,6 +1131,7 @@ jobs:
         # of it — the old actions/cache restore needed no token).
         env:
           GH_TOKEN: ${{ github.token }}
+          SEED_TARGET_MAX_MB: "4500" # FR-6 wave 32: see build-linux
         with:
           shared-key: agent-linux-arm64
 
@@ -827,10 +1142,47 @@ jobs:
         # release run died on exactly this in all three build jobs).
         run: command -v cargo-deb >/dev/null || cargo install cargo-deb --locked
 
-      - name: Build agent (release, full + vp9-444, no ffmpeg-encoder)
+      - name: Fetch vendored FFmpeg 9.0.1 (linuxarm64, FR-97 P7a)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The aarch64 twin of the x86_64 lane's fetch: the same trimmed,
+          # patched FFmpeg built on an arm64 runner (vendor-ffmpeg-windows.yml,
+          # build-linux-arm64-minimal), with libva/libdrm in the tree. When
+          # FFmpeg moves, bump this name with the x86_64 lane's.
+          asset=ffmpeg-9.0.1-linuxarm64-lgpl-shared-minimal-vaapi-vulkan-h264dec-aac.tar.xz
+          gh release download vendored-ffmpeg-9.0.1 --repo "${{ github.repository }}" \
+            --pattern "$asset" --dir /tmp/ffdl
+          sudo mkdir -p /opt/roomler-ffmpeg
+          sudo tar xf "/tmp/ffdl/$asset" -C /opt/roomler-ffmpeg --strip-components=1
+          sudo sed -i "s|^prefix=.*|prefix=/opt/roomler-ffmpeg|" /opt/roomler-ffmpeg/lib/pkgconfig/*.pc
+          {
+            echo "FFMPEG_DIR=/opt/roomler-ffmpeg"
+            echo "PKG_CONFIG_PATH=/opt/roomler-ffmpeg/lib/pkgconfig"
+            echo "LD_LIBRARY_PATH=/opt/roomler-ffmpeg/lib"
+          } >> "$GITHUB_ENV"
+          # FR-62 A2 drift gate, per asset: this tree must have been built from
+          # the patches committed in this checkout (the x86_64 lane checks its
+          # own tree; the FR-24 offer gate is release-wide and runs there).
+          shopt -s nullglob
+          committed=( "$GITHUB_WORKSPACE"/.github/ffmpeg-patches/*.patch )
+          if [ ${#committed[@]} -gt 0 ]; then
+            want=$(for f in "${committed[@]}"; do printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")"; done | sort)
+            got_file=/opt/roomler-ffmpeg/ROOMLER-PATCHES.txt
+            [ -f "$got_file" ] || { echo "::error::the linuxarm64 FFmpeg carries no ROOMLER-PATCHES.txt but ${#committed[@]} patch(es) are committed — re-run vendor-ffmpeg-windows.yml (linux-arm64)"; exit 1; }
+            got=$(awk 'NF{print tolower($1), $NF}' "$got_file" | sort)
+            if [ "$want" != "$got" ]; then
+              echo "::error::the linuxarm64 FFmpeg's patch manifest != committed .github/ffmpeg-patches/ — re-run vendor-ffmpeg-windows.yml (linux-arm64)"
+              echo "--- committed ---"; echo "$want"; echo "--- in asset ---"; echo "$got"; exit 1
+            fi
+            echo "FR-62 A2 gate OK (aarch64): vendored FFmpeg built from ${#committed[@]} committed patch(es)"
+          fi
+
+      - name: Build agent (release, full + vp9-444 + ffmpeg-encoder)
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build -p roomlerd --release --features "full,hive,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ssh-server,viewer-indicator-x11"
+        run: cargo build -p roomlerd --release --features "full,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ffmpeg-encoder,ssh-server,viewer-indicator-x11"
 
       - name: Build the roomler CLI shim (shipped in the .deb alongside roomlerd)
         run: |
@@ -838,17 +1190,43 @@ jobs:
           cargo build -p roomler-cli-shim --release
           test -f target/release/roomler-shim || { echo "::error::roomler-shim not produced — the cargo-deb assets entry would fail"; exit 1; }
 
-      - name: Bundle libvpx into the .deb (self-contained, RPATH)
+      # FR-6 wave 29, as in build-linux.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          binary: target/release/roomlerd
+          expect-version: ${{ needs.validate-version.outputs.version }}
+          library-path: ${{ env.FFMPEG_DIR }}/lib
+
+      - name: Bundle FFmpeg + libvpx into the .deb (self-contained, RPATH)
         run: |
           set -euo pipefail
+          # The x86_64 lane's bundler (see its comments): ship each vendored lib
+          # the binary actually references, under its SONAME as a real file,
+          # found by an ldd fixpoint over the binary's DT_NEEDED and then each
+          # copied lib's own. Stock 24.04 ships FFmpeg 6.1, never our 9.0.1.
+          dst=agents/roomlerd/vendor-ffmpeg
+          rm -rf "$dst" && mkdir -p "$dst"
+          needed=$(ldd target/release/roomlerd | awk '{print $1}')
+          for _pass in 1 2 3 4 5; do
+            grew=0
+            for real in $(find /opt/roomler-ffmpeg/lib -maxdepth 1 -type f -name 'lib*.so.*'); do
+              soname=$(patchelf --print-soname "$real")
+              [ -f "$dst/$soname" ] && continue
+              if echo "$needed" | grep -qx "$soname"; then
+                cp "$real" "$dst/$soname"
+                grew=1
+              fi
+            done
+            [ "$grew" = "1" ] || break
+            needed=$(printf '%s\n' "$needed"; for l in "$dst"/lib*.so.*; do patchelf --print-needed "$l"; done)
+          done
+          copied=$(ls "$dst" | wc -l)
+          [ "$copied" -ge 2 ] || { echo "::error::only $copied vendored FFmpeg libs matched — expected at least avcodec+avutil; the keep-set derivation is broken"; exit 1; }
           # Same ABI trap as the x86_64 lane: the agent links this runner's
           # libvpx-dev (1.12 / libvpx.so.7 on 22.04) and stock 24.04 ships only
           # libvpx.so.9, so without carrying it the .deb installs cleanly and
-          # then aborts at load. The cargo-deb assets glob is
-          # `vendor-ffmpeg/*.so.*` — CI-populated and shared with the x86_64
-          # lane's FFmpeg bundle; here it carries libvpx alone.
-          dst=agents/roomlerd/vendor-ffmpeg
-          rm -rf "$dst" && mkdir -p "$dst"
+          # then aborts at load.
           vpx7=$(readlink -f /usr/lib/aarch64-linux-gnu/libvpx.so.7)
           cp "$vpx7" "$dst/libvpx.so.7"
           [ -f "$dst/libvpx.so.7" ] || { echo "::error::libvpx.so.7 not bundled — agent aborts at load on 24.04"; exit 1; }
@@ -859,11 +1237,15 @@ jobs:
 
       - name: Verify the bundled agent loads on stock Ubuntu 24.04 (arm64)
         run: |
-          set -euo pipefail
-          docker run --rm -v "$PWD:/w" ubuntu:24.04 bash -euc '
+          set -euo pipefail; bash .github/actions/ci-linux-system-deps/ci-apt.sh reach ports.ubuntu.com; DNS=(); [ ! -s /tmp/ci-apt.docker-dns ] || mapfile -t DNS </tmp/ci-apt.docker-dns
+          docker run --rm "${DNS[@]}" -v "$PWD:/w" ubuntu:24.04 bash -euc '
             apt-get update -qq
             apt-get install -y -qq libxcb1 libxcb-shm0 libxcb-randr0 libasound2t64 >/dev/null
-            LD_LIBRARY_PATH=/w/agents/roomlerd/vendor-ffmpeg /w/target/release/roomlerd --version'
+            LD_LIBRARY_PATH=/w/agents/roomlerd/vendor-ffmpeg /w/target/release/roomlerd --version
+            # FR-97 P7a — the VA loader chain comes from the bundle here too.
+            for l in libva.so.2 libva-drm.so.2 libdrm.so.2; do
+              test -f /w/agents/roomlerd/vendor-ffmpeg/$l || { echo "::error::$l missing from the bundle — the daemon would need the system libva"; exit 1; }
+            done'
 
       - name: Build .deb
         working-directory: agents/roomlerd
@@ -931,6 +1313,51 @@ jobs:
           shared-key: agent-linux-arm64
 
   # ---------------------------------------------------------------------------
+  # 1c. Every Linux package on bare images, before anything is published (#3204)
+  # ---------------------------------------------------------------------------
+  # The real packages, through apt and through install.sh, with no package list
+  # of ours in the way, then started: what a host with nothing on it gets. Every
+  # other check here runs on a desktop image or a hand-written list, and a package
+  # can install cleanly and not start. A job of its own so a red re-runs in
+  # minutes, not after another build, and `release` needs it, so a package that
+  # fails here is never published. deb-bare-image.yml runs the same script on a
+  # PR that changes what the packages declare.
+  verify-linux-debs:
+    name: Bare-image install (${{ matrix.triple }})
+    needs: [validate-version, build-linux, build-linux-companion, build-linux-companion-arm64, build-linux-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            daemon: linux-deb
+            companion: linux-companion-deb
+          - runner: ubuntu-22.04-arm
+            triple: aarch64-unknown-linux-gnu
+            daemon: linux-deb-arm64
+            companion: linux-companion-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the daemon package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.daemon }}
+          path: debs
+
+      - name: Download the companion package
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.companion }}
+          path: debs
+
+      - name: Install them on bare images and start them
+        run: bash .github/actions/ci-linux-system-deps/ci-apt.sh reach --containers && bash scripts/deb-bare-check.sh --dns-file /tmp/ci-apt.docker-dns --install-sh scripts/install.sh debs/*.deb
+
+  # ---------------------------------------------------------------------------
   # 2. Windows — MSI via cargo-wix. The MSI PAYLOAD (roomlerd.exe + the
   #    roomler.exe shim) is signed before the harvest and the MSIs themselves
   #    afterwards; see ./.github/actions/sign-windows. On a release tag,
@@ -977,12 +1404,12 @@ jobs:
           # downgrade via chocolatey (choco refuses without --allow-downgrade).
           $llvm = "C:\Program Files\LLVM"
           if (-not (Test-Path $llvm)) {
-            choco install -y llvm
+            choco install -y llvm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $llvm = "C:\Program Files\LLVM"
           }
           "LIBCLANG_PATH=$llvm\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$llvm\bin"              | Out-File -FilePath $env:GITHUB_PATH -Append
-          & "$llvm\bin\clang.exe" --version
+          & "$llvm\bin\clang.exe" --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # pkgconf is ~1 MB of prebuilt tool, but `vcpkg install` spends ~96 s per
       # run (measured on the rc.363 release: the 3rd-costliest step in this
@@ -1090,7 +1517,7 @@ jobs:
           # per tag — same pattern as the vendored FFmpeg below.
           $dl = "$env:RUNNER_TEMP\vpxdl"
           gh release download vendored-libvpx-1.12.0 --repo "${{ github.repository }}" `
-            --pattern 'libvpx-1.12.0-win64-msvc.zip*' --dir $dl
+            --pattern 'libvpx-1.12.0-win64-msvc.zip*' --dir $dl; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = "$dl\libvpx-1.12.0-win64-msvc.zip"
           $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
           $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
@@ -1099,7 +1526,7 @@ jobs:
           # the baked .pc paths + the env exports below stay valid.
           $root = 'C:\vpx-pin\installed\x64-windows'
           New-Item -ItemType Directory -Path $root -Force | Out-Null
-          tar -xf $zip -C $root
+          tar -xf $zip -C $root; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "$root\lib\pkgconfig\vpx.pc")) { Write-Host "::error::vpx.pc missing after extract"; exit 1 }
           # Expose the install dir to subsequent steps.
           "PKG_CONFIG_PATH=C:/vpx-pin/installed/x64-windows/lib/pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -1138,7 +1565,7 @@ jobs:
           # software h264 decoder the recorder's editor needs and the aac
           # encoder for its sound; no new import); rollback = drop that one.
           gh release download vendored-ffmpeg-9.0.1 --repo "${{ github.repository }}" `
-            --pattern 'ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip*' --dir $dl
+            --pattern 'ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip*' --dir $dl; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = "$dl\ffmpeg-9.0.1-win64-msvc-static-md-lgpl-minimal-d3d12-vulkan-h264dec-aac.zip"
           $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
           $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
@@ -1151,7 +1578,7 @@ jobs:
           # Expand-Archive — the .pc assert below catches it loudly.)
           $root = 'C:\ffmpeg-pin\installed\x64-windows-static-md'
           New-Item -ItemType Directory -Path $root -Force | Out-Null
-          tar -xf $zip -C $root
+          tar -xf $zip -C $root; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($pc in 'libavcodec.pc', 'libavutil.pc') {
             if (-not (Test-Path "$root\lib\pkgconfig\$pc")) { Write-Host "::error::$pc missing after extract"; exit 1 }
           }
@@ -1224,6 +1651,7 @@ jobs:
         # of it — the old actions/cache restore needed no token).
         env:
           GH_TOKEN: ${{ github.token }}
+          SEED_TARGET_MAX_MB: "4500" # FR-6 wave 32: see build-linux
         with:
           shared-key: agent-windows-vp9-444
 
@@ -1281,12 +1709,9 @@ jobs:
         # (config `overlay_enabled`).
         # `full-hw` includes `audio` (via `full`) → cpal WASAPI loopback (no
         # extra lib on Windows) + audiopus (bundled libopus via CMake).
-        # `hive` (FR-90 P1i-3): agent sessions, run as the user signed in at
-        # the console, at Medium. Inert until a device's owner sets
-        # `hive_enabled`; a device that never does keeps nothing for them.
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build -p roomlerd --release --features "full-hw,hive,vp9-444,system-context,ffmpeg-encoder,overlay-l3,overlay-netstack,ssh-server"
+        run: cargo build -p roomlerd --release --features "full-hw,vp9-444,system-context,ffmpeg-encoder,overlay-l3,overlay-netstack,ssh-server"
 
       - name: Build the roomler CLI shim for the MSI bundle (P3e lever D)
         shell: pwsh
@@ -1308,13 +1733,52 @@ jobs:
           # time, so this MUST still run before the two cargo-wix builds below.
           # Tunnel-ONLY hosts are unaffected: release-tunnel.yml keeps building
           # and shipping the real standalone `roomler` binary.
-          cargo build -p roomler-cli-shim --release
+          cargo build -p roomler-cli-shim --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\release\roomler-shim.exe)) {
             Write-Host "::error::roomler-shim.exe not produced — the TunnelExe wxs component would fail the MSI harvest (LGHT0103)"
             exit 1
           }
           $kb = [math]::Round((Get-Item target\release\roomler-shim.exe).Length/1KB, 0)
           Write-Host "Staged roomler-shim.exe ($kb KB, installs as roomler.exe) for the TunnelExe component"
+          # #3292: the windowless launcher the per-user Scheduled Task runs. The
+          # per-user wxs references it at harvest time.
+          cargo build -p roomlerdw --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target\release\roomlerdw.exe)) {
+            Write-Host "::error::roomlerdw.exe not produced — the LauncherExe wxs component would fail the MSI harvest (LGHT0103)"
+            exit 1
+          }
+
+      # #3375: the per-Machine MSI's custom-action DLL (agents/roomler-msi-ca),
+      # which carries the Roomler service's Environment across a major upgrade.
+      # msiexec takes it out of the MSI's Binary table and loads it alone, in a
+      # temp folder, on every Windows device an update reaches, many with no
+      # VC++ redistributable. So the CRT is linked in, or the carry fails there:
+      # a DLL that cannot load carries nothing (the upgrade still completes). A
+      # target dir of its own keeps +crt-static off every other crate. The
+      # per-Machine wxs names target\release\roomler_msi_ca.dll at harvest
+      # time, and the payload signing below signs that copy: the one in
+      # target\msi-ca stays unsigned, so a reused seed never ships an old
+      # signature. Before that signing, because nothing after it may build.
+      - name: "Build the per-Machine MSI's custom-action DLL (#3375)"
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build -p roomler-msi-ca --release --target-dir target\msi-ca
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item target\msi-ca\release\roomler_msi_ca.dll target\release\roomler_msi_ca.dll -Force
+          $kb = [math]::Round((Get-Item target\release\roomler_msi_ca.dll).Length/1KB, 0)
+          Write-Host "Staged roomler_msi_ca.dll ($kb KB) for the per-Machine MSI's Binary table"
+
+      # FR-6 wave 29, as in build-linux. A reused roomlerd.exe/roomler-shim.exe/
+      # roomlerdw.exe may still carry the rehearsal's signature (signing below is in place).
+      # Authenticode `sign` REPLACES it, and the signing action's verify step
+      # checks the signer subject, so the tag ships only its own signature.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          binary: target/release/roomlerd.exe
+          expect-version: ${{ needs.validate-version.outputs.version }}
 
       # The rc.65 "Verify FFmpeg link via unit test" step is GONE: even in
       # --release with the exact build feature set, `cargo test` cost 5m33s
@@ -1366,24 +1830,24 @@ jobs:
             Write-Host "  $($dll.Name) ($([math]::Round($dll.Length / 1KB, 0)) KB)"
           }
 
-      - name: Encoder smoke test (FFmpeg link check + MF cascade → openh264 fallback)
+      - name: Encoder smoke test (FFmpeg link check + Media Foundation H.264, either MFT)
         shell: pwsh
         env:
           RUST_LOG: roomlerd=debug,info
         run: |
-          # Probe the hardware encoder path. On windows-latest the runner
-          # exposes a WARP software D3D11 device; the MS H264 Encoder MFT
-          # falls back to its SW path there, which is enough for "it loads,
-          # negotiates types, produces an IDR, no SEH crash". Debug logging
-          # surfaces STREAM_CHANGE notifications and per-frame byte counts
-          # so regressions in the MF drain path are visible in CI output.
-          # P3d Slice B: daemon EXE is now roomlerd.exe.
+          # Assert Media Foundation's H.264 by name (#3652): `--name h264_mf`
+          # opens that cascade alone, with no openh264 behind it, and passes
+          # on either MFT. windows-latest has no GPU, only a WARP software
+          # D3D11 device, so the MS H264 Encoder MFT answers on its SW path:
+          # "it loads, negotiates types, produces an IDR, no SEH crash". An MF
+          # that fails to open fails the job. `--encoder hardware` would fail
+          # here: it passes only on a hardware encoder. Debug logging surfaces
+          # STREAM_CHANGE notifications and per-frame byte counts.
           # Under ffmpeg-encoder, encoder-smoke FIRST asserts the linked
-          # libavcodec is >= 61 (FFmpeg 7+) — the load-bearing replacement
-          # for the deleted 5m33s cargo-test link-verify step. On failure:
-          # re-pin ffmpeg-next in agents/roomlerd/Cargo.toml or
-          # re-vendor via vendor-ffmpeg-windows.yml.
-          & "target\release\roomlerd.exe" encoder-smoke --encoder hardware
+          # libavcodec is >= 61 (FFmpeg 7+), the load-bearing replacement for
+          # the deleted 5m33s cargo-test link-verify step. On failure: re-pin
+          # ffmpeg-next in agents/roomlerd/Cargo.toml or re-vendor (vendor-ffmpeg-windows.yml).
+          & "target\release\roomlerd.exe" encoder-smoke --name h264_mf
 
       # Sign the MSI PAYLOAD, before cargo-wix harvests it.
       #
@@ -1394,7 +1858,7 @@ jobs:
       #
       # Both wxs files reference target\release\{roomlerd,roomler-shim}.exe by
       # literal path and BOTH cargo-wix runs are --no-build, so signing once
-      # here covers the perUser AND perMachine MSIs.
+      # here covers the perUser AND perMachine MSIs. roomlerdw.exe is perUser's.
       #
       # Placement is load-bearing on both sides:
       #   * AFTER encoder-smoke, so a broken FFmpeg link fails the job before
@@ -1416,6 +1880,8 @@ jobs:
           files: |
             target\release\roomlerd.exe
             target\release\roomler-shim.exe
+            target\release\roomlerdw.exe
+            target\release\roomler_msi_ca.dll
           description:              'Roomler Daemon'
           mode:                     ${{ github.event.inputs.signing_mode || 'auto' }}
           require:                  ${{ needs.validate-version.outputs.is_release == 'true' || github.event.inputs.require_signing == 'true' }}
@@ -1557,7 +2023,7 @@ jobs:
           files: |
             ${{ steps.locate.outputs.artifact }}
             ${{ steps.locate_pm.outputs.artifact }}
-          description:              'Roomler Agent installer'
+          description:              'Roomler installer'
           mode:                     ${{ github.event.inputs.signing_mode || 'auto' }}
           require:                  ${{ needs.validate-version.outputs.is_release == 'true' || github.event.inputs.require_signing == 'true' }}
           expect-subject-contains:  ${{ vars.AZURE_SIGNING_EXPECT_SUBJECT }}
@@ -1621,7 +2087,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsRoot  = & $vswhere -latest -products * -property installationPath
+          $vsRoot  = & $vswhere -latest -products * -property installationPath; if ($LASTEXITCODE -ne 0) { throw "vswhere exited $LASTEXITCODE" }
           $dumpbin = Get-ChildItem -Path "$vsRoot\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
                      Sort-Object FullName | Select-Object -Last 1
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vsRoot" }
@@ -1635,12 +2101,14 @@ jobs:
             param([string]$Dir, [switch]$Quiet)
             $found    = @()
             $appLocal = @()
-            foreach ($exe in @('roomlerd.exe', 'roomler.exe')) {
+            foreach ($exe in @('roomlerd.exe', 'roomler.exe', 'roomlerdw.exe')) {
               $path = Join-Path $Dir $exe
+              # #3292: the launcher is per-User's alone, and the loop below requires it there.
+              if ($exe -eq 'roomlerdw.exe' -and -not (Test-Path $path)) { continue }
               if (-not (Test-Path $path)) { $found += "$exe missing from the MSI payload"; continue }
               $imports = & $dumpbin /dependents $path |
                 Select-String -Pattern '^\s{4}(\S+\.dll)$' |
-                ForEach-Object { $_.Matches[0].Groups[1].Value }
+                ForEach-Object { $_.Matches[0].Groups[1].Value }; if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents $path exited $LASTEXITCODE" }
               if (-not $imports) { $found += "$exe : dumpbin listed no imports (parse broke?)"; continue }
               if (-not $Quiet) { Write-Host "  $exe imports $($imports.Count) DLLs" }
               foreach ($dll in $imports) {
@@ -1683,6 +2151,9 @@ jobs:
             if (-not $hit) { throw "roomlerd.exe not found in the extracted $($f.Name) payload" }
             $installDir = $hit.DirectoryName
             Write-Host "  payload dir: $($installDir.Substring($out.Length))"
+            if ($f.Name -eq 'per-User' -and -not (Test-Path (Join-Path $installDir 'roomlerdw.exe'))) {
+              throw "roomlerdw.exe not found in the per-User payload: the Scheduled Task would open a terminal (#3292)"
+            }
 
             $r = Audit-Dir -Dir $installDir
             if ($r.Problems.Count -gt 0) {
@@ -1717,6 +2188,80 @@ jobs:
             Write-Host "  OK: audit reported $($neg.Problems.Count) problem(s): $($neg.Problems[0])"
           } finally {
             Move-Item $stash $victim
+          }
+
+      # #3375: the per-Machine MSI's custom-action DLL is not in the payload the
+      # step above lays out with `msiexec /a`. It rides in the Binary table, and
+      # msiexec loads it from a temp folder on every device a major upgrade
+      # reaches. So read it out of the MSI that ships and hold it to what a
+      # fresh Windows has: API sets and System32 DLLs, and no redistributable,
+      # refused by name because this runner HAS the VC++ redistributable. A
+      # DLL that cannot load carries nothing, though the upgrade still completes
+      # (Return="ignore"). When the payload was signed, the DLL in the MSI must
+      # carry the payload's signer: AV scans it where msiexec extracts it.
+      - name: "Assert the per-Machine MSI's custom-action DLL loads on a fresh Windows (#3375)"
+        shell: pwsh
+        env:
+          PAYLOAD_SIGNED: ${{ steps.sign_payload.outputs.signed }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path '${{ steps.locate_pm.outputs.artifact }}').Path
+          $out = Join-Path $env:RUNNER_TEMP 'msi-ca-audit'
+          Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          # `dark -x` writes each Binary row's stream to Binary\<Id>.
+          dark.exe -nologo -x $out $msi (Join-Path $out 'per-machine.wxs') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dark.exe failed on the per-Machine MSI: $LASTEXITCODE" }
+          $dll = Join-Path $out 'Binary\RoomlerMsiCa'
+          if (-not (Test-Path $dll)) { throw "the per-Machine MSI's Binary table has no RoomlerMsiCa" }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot  = & $vswhere -latest -products * -property installationPath; if ($LASTEXITCODE -ne 0) { throw "vswhere exited $LASTEXITCODE" }
+          $dumpbin = Get-ChildItem -Path "$vsRoot\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
+                     Sort-Object FullName | Select-Object -Last 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vsRoot" }
+          function Get-Problems([string]$path) {
+            $imports = & $dumpbin /dependents $path |
+              Select-String -Pattern '^\s{4}(\S+\.dll)$' |
+              ForEach-Object { $_.Matches[0].Groups[1].Value }; if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents $path exited $LASTEXITCODE" }
+            if (-not $imports) { return @('dumpbin listed no imports (parse broke?)') }
+            Write-Host "  $(Split-Path -Leaf $path) imports: $($imports -join ', ')"
+            @($imports | ForEach-Object {
+              if ($_ -match '^(msvcp|vcruntime|concrt|mfc|vcomp|msvcr)') { "$_ is a redistributable" }
+              elseif ($_ -match '^(api-ms-win-|ext-ms-win-)') { }
+              elseif (-not (Test-Path (Join-Path $env:SystemRoot 'System32' $_))) { "$_ does not ship with Windows" }
+            })
+          }
+          $problems = @(Get-Problems $dll)
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "::error::roomler_msi_ca.dll in the per-Machine MSI: $_" }
+            throw 'the custom-action DLL needs a DLL that a fresh Windows does not have'
+          }
+          $exports = (& $dumpbin /exports $dll) -join "`n"; if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports exited $LASTEXITCODE" }
+          foreach ($e in 'CaptureServiceEnvironment', 'RestoreServiceEnvironment') {
+            if ($exports -notmatch "\b$e\b") { throw "the custom-action DLL does not export $e" }
+          }
+          Write-Host 'OK: the DLL imports only what Windows ships, and exports both entry points'
+
+          # Negative control, as in the step above: roomlerd.exe imports the VC++
+          # runtime (the MSI ships it app-local), so this audit must refuse it.
+          $neg = @(Get-Problems 'target\release\roomlerd.exe' | Where-Object { $_ -match 'redistributable' })
+          if ($neg.Count -eq 0) {
+            throw 'NEGATIVE CONTROL IMPOSSIBLE: roomlerd.exe imports no VC++ runtime DLL, so this audit was never shown to refuse one. Either the daemon now links the CRT statically or the dumpbin parse is wrong; both need a human.'
+          }
+          Write-Host "OK: the same audit refuses roomlerd.exe: $($neg[0])"
+
+          $sig = Get-AuthenticodeSignature $dll
+          $cn  = if ($sig.SignerCertificate.Subject -match 'CN=([^,]+)') { $Matches[1].Trim() } else { '<none>' }
+          Write-Host "signature: $($sig.Status), signer: $cn"
+          if ($env:PAYLOAD_SIGNED -eq 'true') {
+            # The subject, not the thumbprint: an Artifact Signing certificate
+            # can rotate between two requests.
+            $want = (Get-AuthenticodeSignature 'target\release\roomlerd.exe').SignerCertificate.Subject
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -ne $want) {
+              throw "the DLL in the per-Machine MSI is not signed as the payload is ($($sig.Status), $cn)"
+            }
+            Write-Host 'OK: the DLL in the MSI carries the payload signature'
           }
 
       - name: 'Verify MSI size budget (P4b: MSI carries the tunnel CLI)'
@@ -1766,8 +2311,33 @@ jobs:
           # tag with no warning a release earlier, the opposite of this guard's
           # design. 22 restores warn (19.67) before fail, with ~4.3 MB of
           # headroom (the guard has kept ~5 over its baseline since P4b).
-          $p4bBaseline = 17.67
-          $ceilingMB = 22
+          # 0.4.164 re-baseline (2026-10-24). The warning had fired on every
+          # release since 0.4.125 (19.79), and the 0.4.164 rehearsal (run
+          # 40099509727) hard-failed at 22.00 MB. Measured from the published
+          # releases before re-pinning: since the 17.67 baseline (0.4.110) the
+          # per-User MSI grew +4.32 MB over fifty releases, and the Linux amd64
+          # .deb, which carries no Windows DLL, +3.85 (15.00 -> 18.85). The one
+          # Windows-only step, 0.4.123 -> 0.4.124 (+1.46, the .deb +0.13), is
+          # FR-90's `hive` entering the Windows release build (#1915), which
+          # the .deb had taken between 0.4.120 and 0.4.123 (+1.35, the MSI
+          # +0.05). The rest moves with the .deb: the agent's own code (FR-90,
+          # FR-97, FR-99, FR-118/119), not a stray payload. So the baseline is
+          # the measured 22.00 and the ceiling 26: the same ~4 MB of headroom,
+          # the warning back at +2 (24).
+          # FR-137 D10 re-baseline (2026-11-05). P2 (#3475) took FR-90's Hive
+          # out of the agent. 0.4.201, the first release built without it
+          # (run 42042701635), measured the per-User MSI at 19.15 MB and the
+          # per-Machine at 19.28: -2.94 each against 0.4.200 (22.09, 22.22),
+          # and the Linux amd64 .deb -2.46 (18.80 -> 16.34), so it is the
+          # agent's code, not a Windows payload. Left at 22.00, the baseline
+          # sat 2.72 MB above the real size: the next ~4.7 MB of accidental
+          # growth would have passed with no warning, the high-baseline
+          # failure this guard exists to catch. So the baseline is the larger
+          # flavour's measured 19.28 (the guard compares the max) and the
+          # ceiling moves 26 -> 23: ~3.7 MB of headroom, the warning at +2
+          # (21.28) before the fail.
+          $p4bBaseline = 19.28
+          $ceilingMB = 23
           $deltaMB = $maxMsi - $p4bBaseline
           Write-Host "::notice::per-User MSI = $([math]::Round($msiPerUser, 2)) MB"
           Write-Host "::notice::per-Machine MSI = $([math]::Round($msiPerMachine, 2)) MB"
@@ -1899,6 +2469,10 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p roomler-desktop --release
 
+      # FR-6 wave 29, as in build-linux-companion.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+
       - name: Locate + rename tray EXE
         id: locate_tray
         shell: pwsh
@@ -2020,6 +2594,10 @@ jobs:
       # the runner (the same reason the Windows lane uses `cargo build`).
       - name: Build the desktop companion
         run: cargo build -p roomler-desktop --release --target aarch64-apple-darwin
+
+      # FR-6 wave 29, as in build-linux-companion.
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
 
       - name: Upload the companion binary (for build-macos)
         uses: actions/upload-artifact@v4
@@ -2163,6 +2741,7 @@ jobs:
         # of it — the old actions/cache restore needed no token).
         env:
           GH_TOKEN: ${{ github.token }}
+          SEED_TARGET_MAX_MB: "4500" # FR-6 wave 32: see build-linux
         with:
           shared-key: agent-macos
 
@@ -2192,12 +2771,27 @@ jobs:
         # artifacts. Dropping just this crate's build dir forces its script to
         # re-run against whatever brew actually installed; everything else in
         # the cache (the expensive part) is kept.
+        #
+        # FR-6 wave 29: drop them only when that Cellar path MOVED (or no run
+        # recorded it), not on every run. A drop recompiles env-libvpx-sys and
+        # therefore roomlerd behind it, which would cancel a same-tree reuse.
+        # The record is written on every run, after the decision: whenever
+        # env-libvpx-sys does get rebuilt, it is against the Cellar recorded.
         run: |
           set -euo pipefail
-          echo "brew libvpx: $(brew --prefix libvpx 2>/dev/null || echo '(none)')"
-          rm -rfv target/aarch64-apple-darwin/release/build/*libvpx* \
-                  target/aarch64-apple-darwin/release/build/*vpx_sys* 2>/dev/null || true
-          echo "stale libvpx build artefacts cleared"
+          cellar="$(cd "$(brew --prefix libvpx)" 2>/dev/null && pwd -P || echo '(none)')"
+          seen=target/aarch64-apple-darwin/release/.libvpx-cellar
+          echo "brew libvpx: ${cellar}"
+          if [ -f "$seen" ] && [ "$(cat "$seen")" = "$cellar" ]; then
+            echo "same Cellar as the seed's build: keeping its libvpx build artefacts"
+          else
+            echo "the seed recorded '$(cat "$seen" 2>/dev/null || echo nothing)': dropping its libvpx build artefacts"
+            rm -rfv target/aarch64-apple-darwin/release/build/*libvpx* \
+                    target/aarch64-apple-darwin/release/build/*vpx_sys* 2>/dev/null || true
+            echo "stale libvpx build artefacts cleared"
+          fi
+          mkdir -p "$(dirname "$seen")"
+          printf '%s\n' "$cellar" > "$seen"
 
       - name: Fetch vendored FFmpeg 9.0.1 (macOS arm64 — VideoToolbox)
         env:
@@ -2301,8 +2895,9 @@ jobs:
         # `otool -L` recursively and copies whatever the binary actually
         # links, which is why adding a library here required no change there.
         #
-        # ⚠️ FR-27 — `viewer-indicator-macos` is deliberately NOT in this set
-        # yet, and turning it on is a decision, not a cleanup.
+        # ⚠️ FR-27 / FR-97 P2b — `viewer-indicator-macos`, the native consent
+        # panel, is in this set, and turning it on was a decision, not a
+        # cleanup.
         #
         # The feature does not merely add a window: it moves tokio OFF the main
         # thread in `main.rs`, because AppKit will not deliver a click to an
@@ -2311,15 +2906,13 @@ jobs:
         # owned by the root helper — a daemon that fails to start cannot pull
         # its own fix, so recovery is a manual reinstall per Mac.
         #
-        # It compiles in CI (`macOS overlay compile check` builds
-        # `--lib --bins --features viewer-indicator-macos`), so the code is not
-        # rotting. To enable: build a `workflow_dispatch` artifact with the
-        # feature, run it on a real Mac, confirm the daemon starts AND a prompt
-        # both appears and answers — then add it here. Until then macOS prompts
-        # go to the desktop companion, which works.
+        # So it went through the real-Mac procedure first: a `workflow_dispatch`
+        # artifact with the feature, on a real Mac, where the daemon started AND
+        # a prompt both appeared and answered (FR-97 P2b, §8). Taking it out
+        # again sends macOS prompts back to the desktop companion, which works.
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build -p roomlerd --release --features "full,hive,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ssh-server,ffmpeg-encoder" --target aarch64-apple-darwin
+        run: cargo build -p roomlerd --release --features "full,vp9-444,vp9-444-bindgen,overlay-l3,overlay-netstack,ssh-server,ffmpeg-encoder,viewer-indicator-macos" --target aarch64-apple-darwin
 
       # The `roomler` CLI. macOS shipped WITHOUT one until rc.454 — the pkg
       # payload was the .app and nothing else — so `roomler peers` was
@@ -2328,6 +2921,16 @@ jobs:
       # MSI (P3e lever D); it lands at /usr/local/bin/roomler below.
       - name: Build the roomler CLI shim
         run: cargo build -p roomler-cli-shim --release --target aarch64-apple-darwin
+
+      # FR-6 wave 29, as in build-linux. The staging below signs copies, and
+      # until it bundles FFmpeg into the .app this binary finds FFmpeg only
+      # through library-path (it links @rpath/libavcodec…).
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          binary: target/aarch64-apple-darwin/release/roomlerd
+          expect-version: ${{ needs.validate-version.outputs.version }}
+          library-path: ${{ env.FFMPEG_DIR }}/lib
 
       # The desktop companion — the macOS counterpart of roomler-desktop.exe —
       # is built by the parallel `build-macos-companion` job (FR-6 wave 18).
@@ -2621,6 +3224,8 @@ jobs:
                   <string>Roomler Daemon captures the screen to stream it to an authorised remote controller.</string>
               <key>NSAppleEventsUsageDescription</key>
                   <string>Roomler Daemon injects input events on behalf of an authorised remote controller.</string>
+              <key>NSMicrophoneUsageDescription</key>
+                  <string>Roomler Daemon records the microphone into a screen recording when the person at this computer asks for it.</string>
           </dict>
           </plist>
           PLIST
@@ -2780,9 +3385,20 @@ jobs:
                    --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app/Contents/MacOS/roomlerd"
 
+          # Signing the BUNDLE re-signs its main executable, and with --force that
+          # signature replaces the one above, entitlements and all: without
+          # --entitlements here too, every release shipped NONE. Nobody noticed
+          # while every key was false; FR-97 P2f's candidate found it, a
+          # Developer-ID, hardened-runtime roomlerd with no audio-input, which is
+          # a microphone the system refuses.
           codesign --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
+                   --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app"
+          # Assert it on what ships, not on what was asked for.
+          codesign -d --entitlements - "stage/roomlerd.app/Contents/MacOS/roomlerd" 2>/dev/null \
+            | grep -q 'com.apple.security.device.audio-input' \
+            || { echo "::error::roomlerd's final signature carries no audio-input entitlement"; exit 1; }
 
           # The CLI shim ships in the same .pkg, outside the bundle. Sign it
           # HERE: nothing may `cargo build` after this point (a relink strips
@@ -3017,7 +3633,9 @@ jobs:
             exit 1
           fi
 
-          xcrun stapler staple "${{ steps.pkg.outputs.artifact }}"
+          # Retried: since 2026-10-12 the ticket fetch drops its connection on
+          # GitHub's macOS runners after `Accepted` (exit 68; the script says why).
+          bash "$GITHUB_WORKSPACE/scripts/signing/stapler-retry.sh" staple "${{ steps.pkg.outputs.artifact }}"
 
       # Verify rather than assume. `spctl -a -t install` exercises the exact
       # Gatekeeper path an end user hits and is the ONLY check that
@@ -3040,7 +3658,7 @@ jobs:
           pkgutil --check-signature "$PKG"
 
           echo "=== stapled notarisation ticket ==="
-          xcrun stapler validate "$PKG"
+          bash "$GITHUB_WORKSPACE/scripts/signing/stapler-retry.sh" validate "$PKG"
 
           echo "=== Gatekeeper (authoritative end-to-end check) ==="
           out="$(spctl -a -vvv -t install "$PKG" 2>&1 || true)"
@@ -3092,7 +3710,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: needs.validate-version.outputs.is_release == 'true'
-    needs: [validate-version, build-linux, build-linux-arm64, build-windows, build-windows-companions, build-macos-companion, build-macos]
+    needs: [validate-version, build-linux, build-linux-companion, build-linux-companion-arm64, build-linux-arm64, verify-linux-debs, build-windows, build-windows-companions, build-macos-companion, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write      # create the release
@@ -3117,7 +3735,9 @@ jobs:
           # `.tar.gz` is the universal Linux installer (docs/linux-self-update.md);
           # it must be listed here or the artifact is silently dropped from the
           # Release and every non-Debian host keeps skipping its updates.
-          find dist -type f \( -name '*.msi' -o -name '*.pkg' -o -name '*.deb' -o -name '*.exe' -o -name '*.tar.gz' -o -name '*.sha256' \) \
+          # `.rpm` is the companion's for those hosts (FR-93 P6d), and the same
+          # silent drop applies to it.
+          find dist -type f \( -name '*.msi' -o -name '*.pkg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.tar.gz' -o -name '*.sha256' \) \
             -exec mv {} release/ \;
           ls -la release/
 
@@ -3174,7 +3794,7 @@ jobs:
           # nothing, leaves the step green with zero signatures and the freeze
           # lands on the fleet instead. Count what the updater will look for.
           missing=0
-          for f in release/*.deb release/*.pkg release/*.msi; do
+          for f in release/*.deb release/*.rpm release/*.pkg release/*.msi; do
             [ -e "$f" ] || continue
             if [ ! -e "$f.asc" ]; then
               echo "::error::no signature produced for $f"
@@ -3203,11 +3823,11 @@ jobs:
           tag_name: ${{ needs.validate-version.outputs.tag }}
           name: roomlerd ${{ needs.validate-version.outputs.version }}
           # prerelease must stay false so GitHub's /releases/latest API
-          # returns this release — the agent's built-in auto-updater
-          # polls that endpoint every 6 h. Marking 0.x as prerelease
-          # (the previous policy) caused every release to be invisible
-          # to /releases/latest, which 404'd and broke self-update for
-          # every 0.1.36 agent in the field.
+          # returns this release — what 0.1.36's auto-updater polled. Today's check
+          # reads the roomler.ai feed (GitHub as the fallback), every 4 h by
+          # default (updater::CHECK_INTERVAL). Marking 0.x as prerelease (the
+          # previous policy) made every release invisible to /releases/latest,
+          # which 404'd and broke self-update for every 0.1.36 agent in the field.
           prerelease: false
           generate_release_notes: true
           files: release/*
@@ -3231,12 +3851,15 @@ jobs:
       always() &&
       needs.validate-version.outputs.is_release == 'false' &&
       (needs.build-linux.result == 'failure' ||
+       needs.build-linux-companion.result == 'failure' ||
+       needs.build-linux-companion-arm64.result == 'failure' ||
        needs.build-linux-arm64.result == 'failure' ||
+       needs.verify-linux-debs.result == 'failure' ||
        needs.build-windows.result == 'failure' ||
        needs.build-windows-companions.result == 'failure' ||
        needs.build-macos-companion.result == 'failure' ||
        needs.build-macos.result == 'failure')
-    needs: [validate-version, build-linux, build-linux-arm64, build-windows, build-windows-companions, build-macos-companion, build-macos]
+    needs: [validate-version, build-linux, build-linux-companion, build-linux-companion-arm64, build-linux-arm64, verify-linux-debs, build-windows, build-windows-companions, build-macos-companion, build-macos]
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -3292,12 +3915,15 @@ jobs:
       always() &&
       needs.validate-version.outputs.is_release == 'false' &&
       needs.build-linux.result == 'success' &&
+      needs.build-linux-companion.result == 'success' &&
+      needs.build-linux-companion-arm64.result == 'success' &&
       needs.build-linux-arm64.result == 'success' &&
+      needs.verify-linux-debs.result == 'success' &&
       needs.build-windows.result == 'success' &&
       needs.build-windows-companions.result == 'success' &&
       needs.build-macos-companion.result == 'success' &&
       needs.build-macos.result == 'success'
-    needs: [validate-version, build-linux, build-linux-arm64, build-windows, build-windows-companions, build-macos-companion, build-macos]
+    needs: [validate-version, build-linux, build-linux-companion, build-linux-companion-arm64, build-linux-arm64, verify-linux-debs, build-windows, build-windows-companions, build-macos-companion, build-macos]
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -3543,6 +4169,21 @@ jobs:
               exit 1
             fi
             echo "${setup_tag} already exists at ${commit} — reusing it"
+            # FR-6 wave 28 (#773): a tag pushed with a token that triggers
+            # workflows (a person's, or a session's) has already started
+            # release-setup.yml on it through its `push: tags` trigger.
+            # Dispatching again built the wizard twice for every release from
+            # 0.4.164 on (the push run, then this one 13-25 min later). Skip
+            # when a run on the tag is in flight or green; a failed or
+            # cancelled one is still retried below.
+            runs=$(gh run list --workflow release-setup.yml --branch "${setup_tag}" --limit 20 \
+                     --json status,conclusion \
+                     --jq '[.[] | select(.status != "completed" or .conclusion == "success")] | length') || runs=""
+            if [ -n "$runs" ] && [ "$runs" -gt 0 ]; then
+              echo "release-setup.yml already has ${runs} run(s) in flight or green on ${setup_tag} — not dispatching another"
+              echo "verify: gh run list --workflow release-setup.yml --branch ${setup_tag} ; gh release view ${setup_tag} --json assets"
+              exit 0
+            fi
           else
             git tag "${setup_tag}" "${commit}"
             git push origin "refs/tags/${setup_tag}"
@@ -3551,6 +4192,6 @@ jobs:
 
           gh workflow run release-setup.yml --ref "${setup_tag}" \
             -f version="${VERSION}" -f publish_release=true
-          echo "dispatched release-setup.yml on ${setup_tag}: it builds all three platforms, publishes the release pinned to ${commit}, refreshes the roomler.ai cache, and opens an issue if it fails"
-          echo "verify: gh release view ${setup_tag} --json assets,targetCommitish ; curl -sI https://roomler.ai/api/setup/windows | grep -i content-disposition"
+          echo "dispatched release-setup.yml on ${setup_tag}: it builds all three platforms, publishes the release on the tag (which pins ${commit}), refreshes the roomler.ai cache, and opens an issue if it fails"
+          echo "verify: git ls-remote origin 'refs/tags/${setup_tag}^{}' (must be ${commit}) ; gh release view ${setup_tag} --json assets ; curl -sI https://roomler.ai/api/setup/windows | grep -i content-disposition"
 # RETIRED-NAME-ANCHOR-END

@@ -12,8 +12,31 @@
             {{ roomStore.current?.name }}
           </v-toolbar-title>
           <v-spacer />
+          <!-- Below 600 px the call button is an icon (with the head count as a
+               badge) and Files / Members sit in one menu: the text button and
+               four icons left the room's name ~50 px — about five letters. -->
           <v-btn
-            v-if="roomStore.current?.has_media"
+            v-if="roomStore.current?.has_media && xs"
+            :color="isCallActive ? 'success' : undefined"
+            icon
+            size="small"
+            variant="tonal"
+            class="mr-1"
+            :aria-label="isCallActive ? 'Join call' : 'Start call'"
+            @click="goToCall"
+          >
+            <v-badge
+              v-if="isCallActive && (roomStore.current?.participant_count ?? 0) > 0"
+              :content="roomStore.current?.participant_count"
+              color="success"
+              floating
+            >
+              <v-icon>mdi-phone</v-icon>
+            </v-badge>
+            <v-icon v-else>{{ isCallActive ? 'mdi-phone' : 'mdi-video-plus' }}</v-icon>
+          </v-btn>
+          <v-btn
+            v-else-if="roomStore.current?.has_media"
             :color="isCallActive ? 'success' : undefined"
             :prepend-icon="isCallActive ? 'mdi-phone' : 'mdi-video-plus'"
             size="small"
@@ -29,18 +52,20 @@
               inline
             />
           </v-btn>
-          <v-btn
-            v-if="hiveSessionId"
-            icon="mdi-robot-outline"
-            size="small"
-            :color="showTranscript ? 'primary' : undefined"
-            :title="$t('hive.viewer.toggle')"
-            data-testid="hive-transcript-toggle"
-            @click="showTranscript = !showTranscript"
-          />
-          <v-btn icon="mdi-pin" size="small" @click="showPinned = !showPinned" />
-          <v-btn icon="mdi-folder" size="small" data-testid="files-btn" @click="showFiles = !showFiles" />
-          <v-btn icon="mdi-account-group" size="small" @click="showMembers = !showMembers" />
+          <!-- (The pin button that stood here toggled a flag nothing read.) -->
+          <template v-if="!xs">
+            <v-btn icon="mdi-folder" size="small" data-testid="files-btn" aria-label="Files" @click="showFiles = !showFiles" />
+            <v-btn icon="mdi-account-group" size="small" aria-label="Members" @click="showMembers = !showMembers" />
+          </template>
+          <v-menu v-else>
+            <template #activator="{ props: menuProps }">
+              <v-btn v-bind="menuProps" icon="mdi-dots-vertical" size="small" aria-label="Room panels" />
+            </template>
+            <v-list density="compact" min-width="180">
+              <v-list-item prepend-icon="mdi-folder" title="Files" data-testid="files-btn" @click="showFiles = !showFiles" />
+              <v-list-item prepend-icon="mdi-account-group" title="Members" @click="showMembers = !showMembers" />
+            </v-list>
+          </v-menu>
         </v-toolbar>
 
         <v-divider />
@@ -103,12 +128,6 @@
             @open-giphy-picker="showGiphyPicker = true"
           />
         </div>
-      </div>
-
-      <!-- FR-90 — an agent session's room: its transcript, streamed from the
-           device over a viewer peer (the server holds only the stubs above). -->
-      <div v-if="hiveSessionId && showTranscript" class="chat-side-panel hive-panel border-s d-flex flex-column">
-        <hive-transcript :tenant-id="tenantId" :session-id="hiveSessionId" :adopted="hiveAdopted" />
       </div>
 
       <!-- Thread panel -->
@@ -186,6 +205,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import { useAuthStore } from '@/stores/auth'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
@@ -195,8 +215,6 @@ import MessageEditor from '@/components/chat/MessageEditor.vue'
 import type { MentionData } from '@/components/chat/MessageEditor.vue'
 import type { MentionItem } from '@/components/chat/MentionList.vue'
 import MemberPanel from '@/components/chat/MemberPanel.vue'
-import HiveTranscript from '@/components/hive/HiveTranscript.vue'
-import { isAdopted, useHiveStore } from '@/stores/hive'
 import FilePanel from '@/components/chat/FilePanel.vue'
 import EmojiPicker from '@/components/chat/EmojiPicker.vue'
 import GiphyPicker from '@/components/chat/GiphyPicker.vue'
@@ -220,27 +238,9 @@ function goToCall() {
 }
 
 const activeThread = ref<{ id: string } | null>(null)
-const showPinned = ref(false)
 const showMembers = ref(false)
 const showFiles = ref(false)
-// FR-90 — the room is an agent session's: show its transcript by default.
-const hiveSessionId = computed(() => {
-  const b = roomStore.current?.binding
-  return b?.module === 'hive' ? b.ref : null
-})
-const showTranscript = ref(true)
-// FR-90 P1j — an adopted session (a terminal's) is read-only: the panel says
-// so, and its People dialog takes readers only. Read from the record; a
-// failed read leaves it a started session, which the server enforces anyway.
-const hive = useHiveStore()
-const hiveAdopted = computed(() => isAdopted(hive.sessions.find((s) => s.id === hiveSessionId.value)))
-watch(
-  hiveSessionId,
-  (sid) => {
-    if (sid && tenantId.value) hive.fetchSession(tenantId.value, sid).catch(() => {})
-  },
-  { immediate: true },
-)
+const { xs } = useDisplay()
 const showEmojiPicker = ref(false)
 const showGiphyPicker = ref(false)
 const emojiTarget = ref<'editor' | 'thread'>('editor')
@@ -365,7 +365,18 @@ watch(
   },
 )
 
+// #4395 — the room this page shows, for the unread check: claimed while the
+// page is mounted on a room (and again on a room switch), released when it
+// unmounts. `current` is not that fact: it outlives this page.
+let releaseShownRoom: (() => void) | null = null
+function showRoom(id: string | undefined) {
+  releaseShownRoom?.()
+  releaseShownRoom = id ? roomStore.showRoom(id) : null
+}
+showRoom(roomId.value)
+
 watch(roomId, async (id) => {
+  showRoom(id)
   if (id) {
     readMessageIds.value.clear()
     pendingReadIds.value.clear()
@@ -398,6 +409,8 @@ watch(() => messageStore.messages.length, () => {
 })
 
 onBeforeUnmount(() => {
+  releaseShownRoom?.()
+  releaseShownRoom = null
   if (observer) {
     observer.disconnect()
     observer = null
@@ -508,11 +521,6 @@ onMounted(async () => {
   min-width: 280px;
   min-height: 0;
   overflow: hidden;
-}
-/* FR-90 — a transcript (tool output, diffs) wants more room than a thread. */
-.hive-panel {
-  width: 50%;
-  min-width: 360px;
 }
 .message-highlight {
   animation: highlight-fade 3s ease-out;

@@ -2,6 +2,8 @@
 
 **Issue:** [#864](https://github.com/gjovanov/roomler-ai/issues/864) · **Status:** CLOSED — P1 shipped (0.4.17), P2 merged, P3 ruled out by measurement · **Owner:** agent / capture
 
+**Anchors:** master `0a2d9c539` (closed 2026-08-29): this spec is the record of the work, and its line anchors read at that commit.
+
 ## Goal
 
 Break the ~20 ms-per-frame X11 capture floor that pins every Linux
@@ -44,9 +46,9 @@ unchanged. Two consequences in
   **On Linux it is unreachable**: XShm always yields a full buffer.
 - `scrap_backend.rs:366` — every delivered frame is stamped
   `damage: Damage::Unknown`, so the encoder must treat all pixels as dirty and
-  `peer.rs:2376`'s `set_roi_hints` receives an empty rect list.
+  `peer.rs:3374`'s `set_roi_hints` receives an empty rect list. (2026-11-24)
 
-The pump already has the fast path this needs. `peer.rs:2052` logs
+The pump already has the fast path this needs. `peer.rs:2946` logs (2026-11-24)
 `"capture produced no frame (idle screen)"` on a `None` from `next_frame` and
 counts `frames_empty`. **That path exists, is named, and is simply
 unreachable on Linux.** P1 is about making it reachable, not about inventing it.

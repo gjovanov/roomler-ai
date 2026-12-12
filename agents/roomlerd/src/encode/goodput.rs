@@ -142,6 +142,12 @@ pub fn measured_floor_bps(goodput_bps: u32, nominal_floor_bps: u32, hard_min_bps
 pub struct BlockedSend {
     pub bytes: u64,
     pub elapsed: Duration,
+    /// FR-119 P2b-13 — the frame was a keyframe. SCTP grows its congestion
+    /// window only while data is queued, so on a fast path the deltas leave
+    /// it about one frame's size, and a keyframe many times larger spends its
+    /// send growing the window again: its drain rate is the ramp, not the
+    /// path. The governor reads this to tell the two apart.
+    pub keyframe: bool,
 }
 
 /// The hand-off between the send task (which times each frame's
@@ -169,6 +175,12 @@ impl GoodputSink {
     /// because losing a telemetry sample must never take down the video
     /// path.
     pub fn record(&self, bytes: u64, elapsed: Duration) {
+        self.record_frame(bytes, elapsed, false);
+    }
+
+    /// FR-119 P2b-13 — [`Self::record`], saying whether the frame was a
+    /// keyframe (the send tasks read it from the frame's own header).
+    pub fn record_frame(&self, bytes: u64, elapsed: Duration, keyframe: bool) {
         if elapsed < MIN_BLOCKED_SEND || bytes == 0 {
             return;
         }
@@ -178,7 +190,11 @@ impl GoodputSink {
         if pending.len() >= MAX_PENDING {
             pending.remove(0);
         }
-        pending.push(BlockedSend { bytes, elapsed });
+        pending.push(BlockedSend {
+            bytes,
+            elapsed,
+            keyframe,
+        });
     }
 
     /// Called by the pump to take everything observed since last time.
@@ -258,12 +274,30 @@ impl GoodputEstimator {
         Some(bps.clamp(0.0, u32::MAX as f64) as u32)
     }
 
+    /// FR-79 V5b — the path delivered at least twice this estimate after it was
+    /// taken, so it is wrong. Dropped outright, because the EWMA's slow way up
+    /// would carry the wrong number into the next reading: a 3 Mbps window
+    /// folded over 224 kbps reads 501 kbps, which nothing measured. The next
+    /// qualifying window is adopted as if it were the first. The counters stay;
+    /// they count windows.
+    pub fn forget(&mut self) {
+        self.ewma_bps = None;
+        self.last_sample_at = None;
+    }
+
     pub fn accepted(&self) -> u64 {
         self.accepted
     }
 
     pub fn rejected(&self) -> u64 {
         self.rejected
+    }
+
+    /// FR-148 P0 — when the last qualifying window was folded: the age of the
+    /// freshest evidence in [`Self::estimate_bps`]. Read by the `path model`
+    /// line only.
+    pub fn sampled_at(&self) -> Option<Instant> {
+        self.last_sample_at
     }
 }
 
@@ -275,7 +309,36 @@ mod tests {
         BlockedSend {
             bytes,
             elapsed: Duration::from_millis(ms),
+            keyframe: false,
         }
+    }
+
+    /// FR-79 V5b — a forgotten estimate is gone, and the next window starts over
+    /// instead of folding into it. The counters keep counting windows.
+    #[test]
+    fn a_forgotten_estimate_does_not_bias_the_next_one() {
+        let now = Instant::now();
+        let mut e = GoodputEstimator::new();
+        assert!(e.observe_window(&[sample(2_854, 102)], now));
+        assert_eq!(e.accepted(), 1);
+        e.forget();
+        assert_eq!(e.estimate_bps(now), None);
+        assert_eq!(e.accepted(), 1);
+        assert!(e.observe_window(&[sample(37_500, 100)], now));
+        assert_eq!(e.estimate_bps(now), Some(3_000_000), "adopted outright");
+        assert_eq!(e.accepted(), 2);
+    }
+
+    /// FR-119 P2b-13 — the flag reaches the window as recorded.
+    #[test]
+    fn a_keyframe_send_is_recorded_as_one() {
+        let sink = GoodputSink::new();
+        sink.record_frame(625_000, Duration::from_millis(72), true);
+        sink.record(30_000, Duration::from_millis(24));
+        let drained = sink.drain();
+        assert_eq!(drained.len(), 2);
+        assert!(drained[0].keyframe);
+        assert!(!drained[1].keyframe);
     }
 
     /// The whole design rests on this: a frame that serialised instantly

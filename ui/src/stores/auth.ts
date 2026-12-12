@@ -89,6 +89,7 @@ export const useAuthStore = defineStore('auth', () => {
     displayName: string,
     inviteCode?: string,
     attribution?: SignupAttribution,
+    org?: { name: string; slug: string },
   ) {
     loading.value = true
     error.value = null
@@ -103,11 +104,21 @@ export const useAuthStore = defineStore('auth', () => {
       // FR-88 §3a: where this account came from, sent once, with it. Absent
       // (not `{}`) when there is nothing to say.
       if (attribution && Object.keys(attribution).length > 0) body.attribution = attribution
+      // FR-129 A2: the organization created with the account, so a person
+      // pairing a device has one to approve it into. The server creates it
+      // only when BOTH are present (`routes/auth.rs`, `tenant_name` +
+      // `tenant_slug`), so they travel together or not at all.
+      if (org && org.name && org.slug) {
+        body.tenant_name = org.name
+        body.tenant_slug = org.slug
+      }
 
       const data = await api.post<{
         access_token?: string
         user?: User
         invite_tenant?: { tenant_id: string; tenant_name: string; tenant_slug: string }
+        /** The no-session path's "check your email" (production). */
+        message?: string
       }>('/auth/register', body)
       // Production registration returns no tokens and no user — the account
       // needs email activation first, so this is NOT a session yet. Only the
@@ -125,6 +136,34 @@ export const useAuthStore = defineStore('auth', () => {
     } finally {
       loading.value = false
     }
+  }
+
+  /**
+   * A session that arrived as a cookie outside `login()`: the OAuth callback,
+   * whose redirect carried the Set-Cookie. The flag flips HERE, before
+   * `fetchMe()`, which returns early while it is false. The callback used to
+   * write only the local hint, which left this flag at the value it was
+   * seeded with when the page loaded (`false` after a logout): `user` stayed
+   * null and the app bar's user menu (`v-if="isAuthenticated"`) stayed hidden
+   * until a reload re-seeded the flag from the hint.
+   */
+  async function adoptCookieSession() {
+    signedIn.value = true
+    markSignedIn()
+    await fetchMe()
+  }
+
+  /**
+   * Forget the session locally, without asking the server to expire it: for a
+   * callback whose session the server just refused, so there is nothing to
+   * expire, and whose error must stay on screen (`logout()` would navigate
+   * away from it). The flag and the hint move together, as everywhere else in
+   * this store.
+   */
+  function forgetLocalSession() {
+    user.value = null
+    signedIn.value = false
+    clearSignedIn()
   }
 
   async function fetchMe() {
@@ -170,5 +209,16 @@ export const useAuthStore = defineStore('auth', () => {
     router.push({ name: 'login' })
   }
 
-  return { user, loading, error, isAuthenticated, login, register, fetchMe, logout }
+  return {
+    user,
+    loading,
+    error,
+    isAuthenticated,
+    login,
+    register,
+    adoptCookieSession,
+    forgetLocalSession,
+    fetchMe,
+    logout,
+  }
 })

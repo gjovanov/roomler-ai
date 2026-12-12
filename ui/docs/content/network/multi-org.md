@@ -11,13 +11,13 @@ some rules worth knowing before you rely on it.
 
 ## One daemon, not several installs
 
-:::danger Do not install a second copy of the agent
-It is the intuitive answer and it does not work. The agent owns things that are
+:::danger Do not install a second copy of roomlerd
+It is the intuitive answer and it does not work. The daemon owns things that are
 **global to the machine**: one network adapter with a fixed name, one local
 control socket, one set of routing and firewall state, one updater. A second
 install fights the first over all of them.
 
-One agent, several enrollments, is the supported shape.
+One daemon, several enrollments, is the supported shape.
 :::
 
 ## Primary and secondary
@@ -53,13 +53,13 @@ public key.
 Mint an enrollment token in the second workspace and enroll the machine again.
 
 :::danger A restart is required, and nothing tells you
-Joining a second organization does **not** start its connection until the agent
+Joining a second organization does **not** start its connection until the daemon
 restarts. Until then the device looks enrolled in the dashboard and simply never
 comes online.
 
 The tell: in the new workspace the device's last-seen time never advances past
 its creation time, while the same machine is plainly online elsewhere. If you see
-that, restart the agent.
+that, restart the daemon.
 :::
 
 ## Checking which organizations are live
@@ -78,14 +78,20 @@ on one line for that reason, and an organization with the mesh off is named in
 If a second organization has no mesh, turn it on explicitly and restart:
 
 ```bash
-roomler org overlay <org> tun
+roomler org overlay <org> netstack   # no adapter: programs reach it through a SOCKS5 port
+roomler org overlay <org> tun        # a network adapter of its own (a system install)
 ```
+
+`netstack` needs no privileges and works with any organization's server. The
+command prints the SOCKS5 address programs should use (`127.0.0.1:10800`, or the
+next free port). It is also what `roomler enroll --overlay` picks for a second
+organization.
 :::
 
 ## Platform limits
 
-- **macOS** does not support a separate network adapter per organization.
-- **Exit node** and userspace-networking roles are primary-organization only.
+- **macOS**: each organization gets its own network adapter, as on Windows and Linux (verified on macOS 15). Like the mesh itself on a Mac, it runs in the daemon's system half, which runs as root.
+- **Exit node** roles are primary-organization only. A second organization can use userspace networking (`netstack`) through its own SOCKS5 port.
 
 ## Removing one
 

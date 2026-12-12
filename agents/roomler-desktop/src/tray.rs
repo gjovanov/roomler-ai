@@ -5,16 +5,24 @@
 //! layer).
 //!
 //! Menu items:
-//!   - Open Roomler       — show the main window (Overview view)
+//!   - Device status      — show the main window on the Overview, or on the
+//!                           Welcome tour a start for a prompt held back (#3887)
+//!   - Open Roomler…      — S7: the Roomler web app in a window of its own
 //!   - Start/Stop recording — FR-85: record this screen through the device
 //!                           service; the label and the tray tooltip follow
 //!                           the recorder (a light poll, every 3 s), and
 //!                           the ICON turns red while any recording runs,
 //!                           this device's own or a controller's
+//!   - Start/Stop keep busy — FR-92: "Stop keep busy (pattern · phase)" while
+//!                           it is on, whoever turned it on; "Start keep
+//!                           busy" while it is off (P10: the person at the
+//!                           computer may turn it on here); disabled where it
+//!                           cannot run. A light poll, every 3 s
 //!   - Onboarding…        — show the main window on the Onboarding view
 //!   - Welcome tour…      — FR-84 D6: the first-run tour, again
-//!   - Check for Updates  — invoke `cmd_check_update` and surface
-//!                           the result in the Overview's update panel
+//!   - Check for Updates  — one click (#2936): show the window, and the page
+//!                           brings the Overview's Updates card into view and
+//!                           runs the same check as its button
 //!   - Open Logs Folder   — invoke `cmd_open_log_dir`
 //!   - Quit                — exit the desktop app; the device service
 //!                           keeps running unaffected.
@@ -37,6 +45,14 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let open_web = MenuItem::with_id(app, "open_web", "Open Roomler…", true, None::<&str>)?;
     // FR-85 — disabled until the service says it has a recorder.
     let record = MenuItem::with_id(app, RECORD_ITEM_ID, "Start recording", false, None::<&str>)?;
+    // FR-92 — disabled until the service says what keep busy is doing.
+    let keep_busy = MenuItem::with_id(
+        app,
+        KEEP_BUSY_ITEM_ID,
+        "Keep busy: off",
+        false,
+        None::<&str>,
+    )?;
     let onboarding = MenuItem::with_id(app, "onboarding", "Onboarding…", true, None::<&str>)?;
     let welcome = MenuItem::with_id(app, "welcome", "Welcome tour…", true, None::<&str>)?;
     let check_updates_item = MenuItem::with_id(
@@ -54,6 +70,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &open_status,
             &open_web,
             &record,
+            &keep_busy,
             &onboarding,
             &welcome,
             &check_updates_item,
@@ -63,9 +80,10 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
 
     let on_menu = |app: &AppHandle<R>, event: tauri::menu::MenuEvent| match event.id.as_ref() {
-        "open_status" => show_window(app, "/overview"),
+        "open_status" => show_status(app, "Device status"),
         "open_web" => open_roomler_web(app),
         RECORD_ITEM_ID => toggle_recording(app),
+        KEEP_BUSY_ITEM_ID => toggle_keep_busy(app),
         "onboarding" => show_window(app, "/onboarding"),
         "welcome" => show_window(app, "/welcome"),
         "check_updates" => check_updates(app),
@@ -90,11 +108,12 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             ..
         } = event
         {
-            show_window(tray.app_handle(), "/overview");
+            show_status(tray.app_handle(), "icon");
         }
     };
 
     spawn_recording_watch(app.clone(), record);
+    spawn_keep_busy_watch(keep_busy);
 
     // FR-27 — ADOPT the tray Tauri already created from `app.trayIcon` in
     // tauri.conf.json instead of building a second one.
@@ -154,6 +173,131 @@ const FALLBACK_TRAY_ID: &str = "roomler-desktop-tray";
 
 /// FR-85 — the Start/Stop recording menu item.
 const RECORD_ITEM_ID: &str = "record_toggle";
+/// FR-92 — the keep-busy item: its state, Start and Stop.
+const KEEP_BUSY_ITEM_ID: &str = "keep_busy_toggle";
+
+/// FR-92 — the tray's keep-busy item: `(text, enabled)`.
+/// - On, whoever turned it on: a Stop. The person at the device must always
+///   be able to end what is moving their pointer.
+/// - Off where it can run: a Start (P10, the person's own "on").
+/// - Off where it cannot (the owner switched it off, the org denies it, no
+///   permission, an unsupported desktop): disabled. The agent's reason is in
+///   `roomler keep-busy status`.
+/// - `None` (no service answered yet, or one older than FR-92): disabled.
+fn keep_busy_labels(state: Option<&roomler_localapi::KeepBusyInfo>) -> (String, bool) {
+    match state {
+        Some(s) if s.on => {
+            let pattern = {
+                let mut c = s.pattern.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => "Pattern".into(),
+                }
+            };
+            (format!("Stop keep busy ({pattern} · {})", s.phase), true)
+        }
+        Some(s) if s.available => ("Start keep busy".into(), true),
+        Some(_) => ("Keep busy: unavailable".into(), false),
+        None => ("Keep busy: off".into(), false),
+    }
+}
+
+/// FR-92 — keep the item in step with the device, every 3 s (the same
+/// cadence and connection pool as the recording item).
+fn spawn_keep_busy_watch<R: Runtime>(item: MenuItem<R>) {
+    tauri::async_runtime::spawn(async move {
+        let mut shown: Option<(String, bool)> = None;
+        loop {
+            let answer = match roomler_localapi::connect().await {
+                Ok(mut c) => c.keep_busy_status().await.ok(),
+                Err(_) => None,
+            };
+            let labels = keep_busy_labels(answer.as_ref());
+            if shown.as_ref() != Some(&labels) {
+                let _ = item.set_text(&labels.0);
+                let _ = item.set_enabled(labels.1);
+                if let Some(s) = answer.as_ref()
+                    && s.on
+                {
+                    tracing::info!(
+                        pattern = %s.pattern,
+                        set_by = s.set_by.as_deref().unwrap_or("-"),
+                        "tray: keep busy is on"
+                    );
+                }
+                shown = Some(labels);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    });
+}
+
+/// FR-92 — the person at the device starts or stops keep busy: whatever it
+/// is NOW, read at the click (the label may be up to 3 s old). Off starts it
+/// with the product defaults (P10); anything on stops it.
+fn toggle_keep_busy<R: Runtime>(_app: &AppHandle<R>) {
+    tauri::async_runtime::spawn(async move {
+        let outcome: std::io::Result<(bool, roomler_localapi::KeepBusyInfo)> = async {
+            // #4020 — its error is logged: a stopped service says so.
+            let mut c = crate::commands::connect_service().await?;
+            let stopping = c.keep_busy_status().await?.on;
+            let s = if stopping {
+                c.keep_busy_off().await?
+            } else {
+                c.keep_busy_on(Default::default()).await?
+            };
+            Ok((stopping, s))
+        }
+        .await;
+        let (stopping, s) = match outcome {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(%e, "tray: could not toggle keep busy");
+                return;
+            }
+        };
+        let reason = s.reason.as_deref().unwrap_or("-");
+        match keep_busy_click(stopping, &s) {
+            KeepBusyClick::Stopped => tracing::info!(reason, "tray: keep busy stopped"),
+            KeepBusyClick::DidNotStop => tracing::warn!(
+                phase = %s.phase,
+                reason,
+                "tray: keep busy did not stop"
+            ),
+            KeepBusyClick::Started => tracing::info!(phase = %s.phase, "tray: keep busy started"),
+            KeepBusyClick::DidNotStart => tracing::warn!(
+                phase = %s.phase,
+                reason,
+                sentence = s.sentence.as_deref().unwrap_or("-"),
+                "tray: keep busy did not start"
+            ),
+        }
+    });
+}
+
+/// FR-92 — what a click on the keep-busy item did, named by the action
+/// taken. Reading it off the answer's shape alone logged every successful
+/// Stop as "did not start": a stop answers `on: false` WITH a reason
+/// (`stopped_locally`), exactly like a refused start (field, row 49).
+#[derive(Debug, PartialEq, Eq)]
+enum KeepBusyClick {
+    Stopped,
+    DidNotStop,
+    Started,
+    /// Refused (`on: false`), or accepted but unable to move the pointer
+    /// (`phase: unavailable`, e.g. `no_permission` on a Mac without the
+    /// Accessibility grant, which answers `on: true`).
+    DidNotStart,
+}
+
+fn keep_busy_click(stopping: bool, s: &roomler_localapi::KeepBusyInfo) -> KeepBusyClick {
+    match (stopping, s.on) {
+        (true, false) => KeepBusyClick::Stopped,
+        (true, true) => KeepBusyClick::DidNotStop,
+        (false, true) if s.phase != "unavailable" => KeepBusyClick::Started,
+        (false, _) => KeepBusyClick::DidNotStart,
+    }
+}
 
 /// FR-85 — the configured tray's icon while nothing records: the menu-bar
 /// template `app.trayIcon` names.
@@ -219,7 +363,7 @@ fn recorder_running(answer: Option<Option<&roomler_localapi::RecordingState>>, w
 
 /// FR-85 — whether any session carries a recording mark, or what the last
 /// answer said when the poll failed (`None`).
-fn remote_marked(answer: Option<&[roomler_localapi::RcSessionInfo]>, was: bool) -> bool {
+pub(crate) fn remote_marked(answer: Option<&[roomler_localapi::RcSessionInfo]>, was: bool) -> bool {
     answer.map_or(was, |sessions| sessions.iter().any(|s| s.recording))
 }
 
@@ -297,7 +441,7 @@ fn spawn_recording_watch<R: Runtime>(app: AppHandle<R>, item: MenuItem<R>) {
         loop {
             // `Some(Some(state))` answered; `Some(None)` there is no service
             // at all; `None` the poll failed.
-            let answer = match roomler_localapi::connect().await {
+            let answer = match crate::commands::connect_service().await {
                 Ok(mut c) => c.record_status().await.ok().map(Some),
                 Err(e) if no_service(&e) => Some(None),
                 Err(_) => None,
@@ -365,7 +509,8 @@ fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let outcome: Result<(), String> = async {
-            let mut client = roomler_localapi::connect()
+            // #4020 — its error is shown: a stopped service says so.
+            let mut client = crate::commands::connect_service()
                 .await
                 .map_err(|e| format!("connecting to the device service: {e}"))?;
             let state = client.record_status().await.map_err(|e| e.to_string())?;
@@ -381,7 +526,7 @@ fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
         }
         .await;
         if let Err(message) = outcome {
-            tracing::warn!(%message, "tray: recording toggle refused");
+            tracing::warn!(reason = %message, "tray: recording toggle refused");
             show_window(&app, "/recordings");
             if let Some(window) = app.get_webview_window("main") {
                 let text = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into());
@@ -393,11 +538,22 @@ fn toggle_recording<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// #3996 — the tray's icon and its Device status: the main window, on the
+/// view [`crate::first_run::tray_path`] names, with one line saying what it
+/// shows ([`crate::first_run::log_tray_open`]).
+fn show_status<R: Runtime>(app: &AppHandle<R>, item: &'static str) {
+    let tour_held = crate::first_run::tour_held();
+    let path = crate::first_run::tray_path();
+    crate::first_run::log_tray_open(item, tour_held, path.trim_start_matches('/'));
+    show_window(app, &path);
+}
+
 /// Show + focus the main window and route the SPA to `path` (a hash-router
 /// path like `/overview`). The router treats an unknown hash as `/overview`,
 /// so a stale path can't strand the window on a blank page.
 fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
     if let Some(window) = app.get_webview_window("main") {
+        crate::first_run::showing(path.trim_start_matches('/')); // #3887: a held tour, once
         // Navigate (no-op when already on the same path).
         let _ = window.eval(format!("window.location.hash = '#{path}'"));
         let _ = window.show();
@@ -423,29 +579,129 @@ fn open_roomler_web<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// #2936 — the event the tray's "Check for Updates" fires in the page.
+/// `overview.js` listens for it by this exact name.
+const TRAY_CHECK_UPDATE_EVENT: &str = "roomler-tray-check-update";
+
+/// The page side of a tray click. The flag goes up first, so a page that is
+/// not listening yet (the window still loading) runs the check when its
+/// script starts; a listening page clears it in its handler.
+fn tray_check_update_js() -> String {
+    format!(
+        "window.__roomler_tray_check_pending = true; \
+         window.dispatchEvent(new Event('{TRAY_CHECK_UPDATE_EVENT}'))"
+    )
+}
+
+/// #2936 — ONE click. Before, this ran the check here, on the menu thread,
+/// and showed the window only afterwards, at the top of Overview, with the
+/// result in the last card. Nothing visible happened for seconds, and people
+/// scrolled down and clicked "Check for updates" again. Now the window comes
+/// up at once and the page does the rest: the Updates card scrolled into
+/// view, "Checking for updates…", the result, and "Install update" when one
+/// is available. Installing stays a separate click.
 fn check_updates<R: Runtime>(app: &AppHandle<R>) {
-    match crate::commands::cmd_check_update() {
-        Ok(stdout) => {
-            // Forward to the main window so the SPA can render the
-            // update banner. Sets a global flag the SPA polls.
-            if let Some(window) = app.get_webview_window("main") {
-                let payload = serde_json::json!({ "check": stdout }).to_string();
-                let _ = window.eval(format!(
-                    "window.__roomler_check_update_result = {payload}; window.dispatchEvent(new Event('roomler-update-check'))"
-                ));
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }
-        Err(e) => {
-            tracing::warn!(%e, "check-update failed");
-        }
-    }
+    let Some(window) = app.get_webview_window("main") else {
+        tracing::warn!("check for updates: no main window to show the result in");
+        return;
+    };
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = window.eval(tray_check_update_js());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2936 — the tray and the page agree on the event and the flag. A
+    /// rename on one side would make the menu item show the window and do
+    /// nothing else, with no error anywhere.
+    #[test]
+    fn the_tray_update_check_fires_what_the_overview_listens_for() {
+        let js = tray_check_update_js();
+        assert!(
+            js.contains("window.__roomler_tray_check_pending = true"),
+            "{js}"
+        );
+        assert!(
+            js.contains(&format!("new Event('{TRAY_CHECK_UPDATE_EVENT}')")),
+            "{js}"
+        );
+        let page = include_str!("front/overview.js");
+        assert!(
+            page.contains(&format!("'{TRAY_CHECK_UPDATE_EVENT}'")),
+            "overview.js no longer listens for {TRAY_CHECK_UPDATE_EVENT}"
+        );
+        assert!(
+            page.contains("__roomler_tray_check_pending"),
+            "overview.js no longer reads the pending flag"
+        );
+    }
+
+    /// FR-92 — the item is a Stop exactly while keep busy is on; off, an
+    /// older service, or no answer at all leave it disabled (there is no
+    /// local "on" to offer).
+    #[test]
+    fn keep_busy_item_is_a_stop_while_on_and_a_start_where_it_can_run() {
+        assert_eq!(keep_busy_labels(None), ("Keep busy: off".into(), false));
+        let mut s = roomler_localapi::KeepBusyInfo {
+            available: true,
+            on: true,
+            phase: "paused".into(),
+            pattern: "heart".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            keep_busy_labels(Some(&s)),
+            ("Stop keep busy (Heart · paused)".into(), true)
+        );
+        // FR-92 P10 — off where it can run: the person's own Start.
+        s.on = false;
+        assert_eq!(keep_busy_labels(Some(&s)), ("Start keep busy".into(), true));
+        // Off where it cannot (owner, org, permission, desktop): no Start.
+        assert_eq!(
+            keep_busy_labels(Some(&roomler_localapi::KeepBusyInfo::unavailable())),
+            ("Keep busy: unavailable".into(), false)
+        );
+    }
+
+    /// FR-92 field row 49 — a click is named by what it did. A successful
+    /// Stop answers `on: false` with `reason: stopped_locally`, the same shape
+    /// as a refused Start, and used to be logged as "did not start".
+    #[test]
+    fn a_keep_busy_click_is_named_by_the_action_taken() {
+        let stopped = roomler_localapi::KeepBusyInfo {
+            available: true,
+            on: false,
+            phase: "off".into(),
+            reason: Some("stopped_locally".into()),
+            ..Default::default()
+        };
+        assert_eq!(keep_busy_click(true, &stopped), KeepBusyClick::Stopped);
+        // The same answer to a Start is a refusal.
+        assert_eq!(keep_busy_click(false, &stopped), KeepBusyClick::DidNotStart);
+        let running = roomler_localapi::KeepBusyInfo {
+            available: true,
+            on: true,
+            phase: "running".into(),
+            ..Default::default()
+        };
+        assert_eq!(keep_busy_click(false, &running), KeepBusyClick::Started);
+        assert_eq!(keep_busy_click(true, &running), KeepBusyClick::DidNotStop);
+        // Accepted but unable to move the pointer (a Mac without the
+        // Accessibility grant answers `on: true`, `phase: unavailable`).
+        let no_permission = roomler_localapi::KeepBusyInfo {
+            on: true,
+            phase: "unavailable".into(),
+            reason: Some("no_permission".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            keep_busy_click(false, &no_permission),
+            KeepBusyClick::DidNotStart
+        );
+    }
 
     /// FR-85 — the tray says what the recorder is doing, and a service
     /// without a recorder (or none at all) leaves the item disabled rather

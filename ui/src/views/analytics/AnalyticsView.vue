@@ -21,14 +21,19 @@
     </v-alert>
 
     <template v-else>
-      <v-tabs v-model="tab" class="mb-3">
+      <!-- FR-116: `show-arrows` — below 1280 px Vuetify hides the arrows
+           unless asked, and at 360 px the fourth tab (People) sat past the
+           edge with nothing saying so. -->
+      <v-tabs v-model="tab" class="mb-3" show-arrows>
         <v-tab value="machines">Machines</v-tab>
         <v-tab value="calls">Calls</v-tab>
         <v-tab value="tunnels">Tunnels</v-tab>
         <v-tab value="usage">People</v-tab>
       </v-tabs>
 
-      <v-window v-model="tab">
+      <!-- FR-116: no swipe — a sideways swipe across a chart or a wide table
+           switched the tab; the tabs above are the way to switch. -->
+      <v-window v-model="tab" :touch="false">
         <v-window-item value="machines">
           <v-row>
             <v-col cols="12" md="6">
@@ -48,7 +53,7 @@
                 <v-card-title class="text-subtitle-1">
                   CPU / RAM
                   <span class="text-caption text-medium-emphasis ml-2"
-                    >needs agents with telemetry v2</span
+                    >needs daemons with telemetry v2</span
                   >
                 </v-card-title>
                 <v-card-text>
@@ -58,7 +63,7 @@
                       { key: 'cpu_pct', label: 'CPU %' },
                       { key: 'rss_mb', label: 'RSS MB' },
                     ]"
-                    empty-text="No telemetry yet — agents report cpu/ram after the next agent release"
+                    empty-text="No telemetry yet — devices report cpu/ram after the next roomlerd release"
                   />
                 </v-card-text>
               </v-card>
@@ -75,7 +80,7 @@
                       { key: 'derp', label: 'DERP' },
                     ]"
                     stacked
-                    empty-text="No transport telemetry yet — arrives with agent telemetry v2"
+                    empty-text="No transport telemetry yet — arrives with roomlerd telemetry v2"
                   />
                 </v-card-text>
               </v-card>
@@ -150,6 +155,35 @@
                     right now. Traffic that connected directly is never
                     measured, so it is not counted here.
                   </p>
+                  <div v-if="relayAllowance" class="mt-4" data-testid="relay-allowance">
+                    <div class="d-flex justify-space-between text-body-2">
+                      <span>Mesh relay this month</span>
+                      <span>{{ relayAllowance.usage }}</span>
+                    </div>
+                    <v-progress-linear
+                      v-if="relayAllowance.percent !== null"
+                      :model-value="relayAllowance.percent"
+                      :color="relayAllowance.throttledNote ? 'warning' : 'primary'"
+                      height="6"
+                      rounded
+                      class="mt-1"
+                    />
+                    <v-alert
+                      v-if="relayAllowance.throttledNote"
+                      type="warning"
+                      density="compact"
+                      variant="tonal"
+                      class="mt-2"
+                    >
+                      {{ relayAllowance.throttledNote }}
+                    </v-alert>
+                    <p
+                      v-else-if="relayAllowance.policyNote"
+                      class="text-caption text-medium-emphasis mt-1 mb-0"
+                    >
+                      {{ relayAllowance.policyNote }}
+                    </p>
+                  </div>
                 </v-card-text>
               </v-card>
             </v-col>
@@ -160,7 +194,7 @@
                   <time-series-chart
                     :points="machines?.series ?? []"
                     :series="[{ key: 'peer_rtt_ms', label: 'RTT ms' }]"
-                    empty-text="No latency telemetry yet — arrives with agent telemetry v2"
+                    empty-text="No latency telemetry yet — arrives with roomlerd telemetry v2"
                   />
                 </v-card-text>
               </v-card>
@@ -184,7 +218,7 @@
                     ]"
                     :y-format="fmtBytes"
                     stacked
-                    empty-text="No traffic telemetry yet — arrives with agent telemetry v3"
+                    empty-text="No traffic telemetry yet — arrives with roomlerd telemetry v3"
                   />
                 </v-card-text>
               </v-card>
@@ -310,7 +344,7 @@
         <v-window-item value="usage">
           <v-card>
             <v-card-title class="text-subtitle-1">Usage by person</v-card-title>
-            <v-card-subtitle>
+            <v-card-subtitle class="text-wrap">
               Minutes and traffic per member. Select someone to see when they viewed which
               machine.
             </v-card-subtitle>
@@ -334,6 +368,7 @@ import {
   type SeriesPoint,
 } from '@/stores/stats'
 import { canQueryAnalytics } from '@/utils/permissions'
+import { relayAllowanceView } from '@/utils/relayAllowance'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import UptimeStrip from '@/components/stats/UptimeStrip.vue'
 import UsagePanel from '@/components/stats/UsagePanel.vue'
@@ -375,6 +410,12 @@ const sfuHours = computed(() => {
 const storedBytes = computed(() => {
   const b = resources.value?.storage?.bytes
   return typeof b === 'number' ? fmtBytes(b) : '—'
+})
+// FR-115 P4a — the month's relay against the plan's allowance; absent where
+// plans are not sold (self-hosting has none).
+const relayAllowance = computed(() => {
+  const q = resources.value?.quota?.relay
+  return q ? relayAllowanceView(q) : null
 })
 
 const callMinutesSeries = computed<SeriesPoint[]>(() =>

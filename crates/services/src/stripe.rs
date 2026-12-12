@@ -2,9 +2,14 @@
 // Copyright (C) 2026 G ROX EOOD
 use mongodb::bson::{DateTime, doc, oid::ObjectId};
 use roomler_ai_config::StripeSettings;
-use roomler_ai_db::models::tenant::{BillingInfo, Plan, PlanLimits, SubscriptionStatus, Tenant};
+use roomler_ai_db::models::tenant::{
+    BillingCurrency, BillingInfo, BillingInterval, Plan, PlanLimits, SubscriptionStatus, Tenant,
+};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use serde_json::Value;
+use tracing::{debug, info, warn};
+
+use crate::billing::PriceIds;
 
 // ---- Response / DTO types ------------------------------------------------
 
@@ -22,9 +27,87 @@ pub struct PortalResponse {
 pub struct PlanInfo {
     pub id: String,
     pub name: String,
+    /// One seat for one month, in US cents — kept for clients that read
+    /// only this. [`Self::prices`] has every interval and currency.
     pub price_cents: u32,
+    /// FR-115 — one seat's price for each interval and currency on sale
+    /// here. Annual appears only when its Prices are configured.
+    pub prices: Vec<PlanPrice>,
+    /// FR-115 — the price is per seat (every member of the org).
+    pub per_seat: bool,
+    /// FR-115 D3 — commercial use is allowed on this plan (every plan,
+    /// Free included); published so every surface can say it.
+    pub commercial_use: bool,
     pub features: Vec<String>,
     pub limits: PlanLimits,
+}
+
+/// FR-115 — one seat's price, in the currency's minor unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanPrice {
+    pub interval: BillingInterval,
+    pub currency: BillingCurrency,
+    pub unit_amount: u32,
+}
+
+/// FR-115 — what a checkout is for: plan, interval, currency and seats.
+#[derive(Debug, Clone)]
+pub struct CheckoutParams<'a> {
+    pub plan: &'a str,
+    pub interval: BillingInterval,
+    pub currency: BillingCurrency,
+    /// The members who accepted, at least one ([`StripeService::count_seats`]).
+    pub seats: u32,
+    pub email: &'a str,
+    pub success_url: &'a str,
+    pub cancel_url: &'a str,
+}
+
+/// FR-115 — an org's billing as the billing page shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct BillingSummary {
+    pub plan: String,
+    /// Seats Stripe bills for (the subscription quantity), when known.
+    pub seats_billed: Option<u32>,
+    /// Seats the org has now (members who accepted, at least one).
+    pub seats_now: u32,
+    pub interval: Option<BillingInterval>,
+    pub currency: Option<BillingCurrency>,
+    pub status: Option<SubscriptionStatus>,
+    pub current_period_end: Option<String>,
+    pub cancel_at_period_end: bool,
+    /// A subscription is live (active, trialing or past due): plan changes go
+    /// through `change-plan`, never a second checkout.
+    pub subscribed: bool,
+    /// The org has a Stripe customer, so the billing portal (cancel, card,
+    /// invoices) opens for it: the page's "Manage Subscription" reads this.
+    /// The fact only; the customer and subscription ids never leave the
+    /// server.
+    pub has_billing_account: bool,
+    /// #4433 — the plan was set by Roomler, not through billing: above Free
+    /// with no live subscription ([`plan_managed`]). The page offers no
+    /// checkout below it, and says how the plan is changed.
+    pub plan_managed: bool,
+}
+
+/// FR-115 — one org's seat sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeatSync {
+    pub tenant_id: String,
+    /// The quantity Stripe had.
+    pub from: u32,
+    /// The seats the org has now.
+    pub to: u32,
+    /// Stripe's quantity was moved (with a proration).
+    pub changed: bool,
+}
+
+/// FR-115 — one reconcile pass over every subscribed org.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SeatReconcile {
+    pub orgs: u32,
+    pub changed: u32,
+    pub failed: u32,
 }
 
 // ---- Stripe webhook event (minimal deserialization) ----------------------
@@ -39,6 +122,10 @@ pub struct StripeEvent {
     #[serde(rename = "type")]
     pub event_type: String,
     pub data: StripeEventData,
+    /// When Stripe created the event (Unix seconds) — FR-102 P4's fallback
+    /// time for a billing row whose object names none.
+    #[serde(default)]
+    pub created: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,12 +145,70 @@ pub enum StripeError {
     InvalidPlan(String),
     #[error("Stripe price id for plan '{0}' is not configured")]
     PriceNotConfigured(String),
+    /// FR-115 — a second checkout would start a second subscription and
+    /// bill the org twice; a plan change goes through `change_plan`.
+    #[error("This organization already has a subscription — change the plan instead")]
+    AlreadySubscribed,
+    /// FR-115 — a plan change or seat sync needs a live subscription.
+    #[error("This organization has no active subscription")]
+    NotSubscribed,
+    /// #4433 — the org holds a plan above the one asked for, and no
+    /// subscription bills it: the plan was set outside billing (granted by
+    /// hand, as Enterprise is). A paid checkout writes the plan it sold, so
+    /// it would lower the org's plan; refused before Stripe or the org's
+    /// billing is touched ([`checkout_lowers_plan`]). The route answers 409
+    /// with the code `plan_managed`.
+    #[error(
+        "This organization's plan was set by Roomler, not through billing, and this \
+         checkout would lower it. To change the plan, contact Roomler."
+    )]
+    PlanManaged,
+    #[error("Invalid billing interval: {0} (month or year)")]
+    InvalidInterval(String),
+    #[error("Invalid currency: {0} (usd or eur)")]
+    InvalidCurrency(String),
+    /// FR-115 — the configured Price has no amount in this currency (an EUR
+    /// `currency_options` entry was never added to it). Said plainly rather
+    /// than handed to Stripe, whose error names a currency, not a fix.
+    #[error("This plan is not sold in {0} yet. Choose another currency.")]
+    CurrencyNotOffered(String),
     #[error("Stripe API error: {0}")]
     ApiError(String),
     #[error("Invalid webhook signature")]
     InvalidSignature,
     #[error("MongoDB error: {0}")]
     Mongo(#[from] mongodb::error::Error),
+    /// FR-102 P4 — a write of this server's own failed (`billing_events`,
+    /// the backfill's marker): a 500, never Stripe's fault.
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+// ---- FR-102 P4: the operator's backfill ------------------------------------
+
+/// Stripe's API base — the backfill reads its invoice list; a test passes a
+/// fake server's.
+pub const STRIPE_API_BASE: &str = "https://api.stripe.com";
+/// The most pages (of 100 invoices) one backfill reads: a bound, not a page.
+pub const BACKFILL_MAX_PAGES: u32 = 100;
+
+/// What a backfill did — counts and months, never a customer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BackfillReport {
+    pub pages: u32,
+    /// Paid invoices read.
+    pub invoices: u32,
+    /// Recorded now.
+    pub recorded: u32,
+    /// Already on record (the webhook, or an earlier backfill).
+    pub already: u32,
+    /// Naming no org on this server — not recorded.
+    pub no_org: u32,
+    /// More invoices than [`BACKFILL_MAX_PAGES`] pages hold.
+    pub truncated: bool,
+    /// The months (`YYYY-MM`) whose billed figures the recorded invoices
+    /// touch — the months a refreeze must rewrite.
+    pub months: Vec<String>,
 }
 
 // ---- Service -------------------------------------------------------------
@@ -81,37 +226,104 @@ impl StripeService {
         }
     }
 
+    // ---- HTTP ------------------------------------------------------------
+
+    /// FR-115 — a Stripe API URL on the configured base (`api_base`, else
+    /// Stripe's own), so the integration tests can point every call at a
+    /// fake.
+    fn api_url(&self, path: &str) -> String {
+        let base = self.settings.api_base.trim().trim_end_matches('/');
+        let base = if base.is_empty() {
+            STRIPE_API_BASE
+        } else {
+            base
+        };
+        format!("{base}{path}")
+    }
+
+    /// Send one authenticated Stripe request and read its JSON, turning
+    /// Stripe's `error` object into [`StripeError::ApiError`]. Bounded: a
+    /// stalled Stripe must not hold a request handler or the seat sync.
+    async fn send_json(&self, req: reqwest::RequestBuilder) -> Result<Value, StripeError> {
+        let resp: Value = req
+            .basic_auth(&self.settings.secret_key, None::<&str>)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| StripeError::ApiError(e.without_url().to_string()))?
+            .json()
+            .await
+            .map_err(|e| StripeError::ApiError(e.without_url().to_string()))?;
+        if let Some(err) = resp.get("error") {
+            return Err(StripeError::ApiError(
+                err["message"]
+                    .as_str()
+                    .unwrap_or("Unknown Stripe error")
+                    .to_string(),
+            ));
+        }
+        Ok(resp)
+    }
+
+    async fn post_form(&self, path: &str, params: &[(&str, String)]) -> Result<Value, StripeError> {
+        self.send_json(self.client.post(self.api_url(path)).form(params))
+            .await
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, StripeError> {
+        self.send_json(self.client.get(self.api_url(path))).await
+    }
+
+    /// The Stripe price id for a plan id and interval, or the reason there
+    /// is none.
+    fn price_id(&self, plan: &str, interval: BillingInterval) -> Result<String, StripeError> {
+        if !matches!(plan, "pro" | "business") {
+            return Err(StripeError::InvalidPlan(plan.to_string()));
+        }
+        match PriceIds::of(&self.settings).price_for(plan, interval) {
+            Some(id) => Ok(id.to_string()),
+            None => {
+                warn!(
+                    plan,
+                    interval = interval.as_str(),
+                    "Stripe price id is not configured"
+                );
+                Err(StripeError::PriceNotConfigured(match interval {
+                    BillingInterval::Month => plan.to_string(),
+                    BillingInterval::Year => format!("{plan} (annual)"),
+                }))
+            }
+        }
+    }
+
     // ---- Checkout --------------------------------------------------------
 
+    /// FR-115 — one checkout for a plan, an interval and a currency, at
+    /// `quantity = seats`. Refused when the org already has a live
+    /// subscription: a second one would bill it twice (the "Switch to
+    /// Business" button did exactly that before FR-115) — a plan change goes
+    /// through [`Self::change_plan`]. Refused too when it would lower a plan
+    /// set outside billing (#4433, [`checkout_lowers_plan`]).
     pub async fn create_checkout_session(
         &self,
         db: &mongodb::Database,
         tenant_id: &ObjectId,
-        plan: &str,
-        email: &str,
-        success_url: &str,
-        cancel_url: &str,
+        p: &CheckoutParams<'_>,
     ) -> Result<CheckoutResponse, StripeError> {
-        // Validate the plan up front, BEFORE touching Stripe — otherwise
-        // an invalid plan return path runs after a Stripe API call that
-        // can fail with its own error and mask the real problem (e2e:
-        // empty STRIPE_SECRET_KEY → customer-create 401 → 500 Internal
-        // instead of 400 Bad Request on `plan: "nonexistent"`).
-        let price_id = match plan {
-            "pro" => self.settings.price_pro.clone(),
-            "business" => self.settings.price_business.clone(),
-            _ => return Err(StripeError::InvalidPlan(plan.to_string())),
-        };
-
-        // Refuse a blank price id BEFORE any Stripe call — otherwise the
-        // request forwards `line_items[0][price]=""` and surfaces as an
-        // opaque 500 "Stripe API error". Empty price ids in the prod
-        // configmap were exactly the live "payment not working" failure;
-        // this turns the misconfiguration into a clear, actionable error
-        // (and main.rs warns about it at startup).
-        if price_id.trim().is_empty() {
-            warn!(plan, "checkout refused: Stripe price id is not configured");
-            return Err(StripeError::PriceNotConfigured(plan.to_string()));
+        // Validate the plan and the price up front, BEFORE touching Stripe —
+        // otherwise an invalid plan's return path runs after a Stripe API
+        // call that can fail with its own error and mask the real problem
+        // (e2e: empty STRIPE_SECRET_KEY → customer-create 401 → 500 instead
+        // of 400 on `plan: "nonexistent"`). An empty price id was the live
+        // "payment not working" failure (2026-07-27): refused here with an
+        // actionable error rather than forwarded as `price=""`.
+        let price_id = self.price_id(p.plan, p.interval)?;
+        // A currency the operator has not put on sale is refused before
+        // anything else, with the same words as one the Price lacks.
+        if !currencies_on_sale(&self.settings).contains(&p.currency) {
+            return Err(StripeError::CurrencyNotOffered(
+                p.currency.as_str().to_ascii_uppercase(),
+            ));
         }
 
         let collection = db.collection::<Tenant>(Tenant::COLLECTION);
@@ -119,16 +331,43 @@ impl StripeService {
             .find_one(doc! { "_id": tenant_id })
             .await?
             .ok_or(StripeError::TenantNotFound)?;
+        if has_live_subscription(&tenant) {
+            return Err(StripeError::AlreadySubscribed);
+        }
+        // #4433 — never a checkout that lowers a plan set outside billing: an
+        // Enterprise org granted by hand that paid for Pro would end up on
+        // Pro. Decided with the subscription check, before the Price is read
+        // and before a customer is created or recorded, so a refused checkout
+        // leaves no Stripe call and no write. An equal or higher plan passes.
+        let requested =
+            Plan::from_id(p.plan).ok_or_else(|| StripeError::InvalidPlan(p.plan.to_string()))?;
+        if checkout_lowers_plan(&tenant, &requested) {
+            info!(
+                tenant_id = %tenant_id, plan = tenant.plan.id(), requested = p.plan,
+                "checkout refused: it would lower a plan set outside billing"
+            );
+            return Err(StripeError::PlanManaged);
+        }
+
+        // FR-115 — the Price must carry the currency asked for. The live
+        // Prices of 2026-07-27 were USD only, so an EUR checkout would
+        // otherwise surface as Stripe's own error until their EUR
+        // `currency_options` are added. One read per checkout.
+        let sold_in = self.price_currencies(&price_id).await?;
+        if !sold_in.iter().any(|c| c == p.currency.as_str()) {
+            warn!(
+                price = %price_id, currency = p.currency.as_str(), ?sold_in,
+                "checkout refused: the Price is not sold in this currency"
+            );
+            return Err(StripeError::CurrencyNotOffered(
+                p.currency.as_str().to_ascii_uppercase(),
+            ));
+        }
 
         // Reuse or create Stripe customer
-        let customer_id = if let Some(ref billing) = tenant.billing {
-            if let Some(ref cid) = billing.customer_id {
-                cid.clone()
-            } else {
-                self.create_customer(email, &tenant_id.to_hex()).await?
-            }
-        } else {
-            self.create_customer(email, &tenant_id.to_hex()).await?
+        let customer_id = match tenant.billing.as_ref().and_then(|b| b.customer_id.clone()) {
+            Some(cid) => cid,
+            None => self.create_customer(p.email, &tenant_id.to_hex()).await?,
         };
 
         // Persist customer_id if it was just created. Tenants that never
@@ -152,6 +391,9 @@ impl StripeService {
                     current_period_end: None,
                     status: SubscriptionStatus::Active,
                     cancel_at_period_end: false,
+                    seats: None,
+                    interval: None,
+                    currency: None,
                 }).unwrap_or_default() } }
             };
             collection
@@ -159,72 +401,263 @@ impl StripeService {
                 .await?;
         }
 
-        let params = [
-            ("customer", customer_id.as_str()),
-            ("mode", "subscription"),
-            ("line_items[0][price]", price_id.as_str()),
-            ("line_items[0][quantity]", "1"),
-            ("success_url", success_url),
-            ("cancel_url", cancel_url),
-            ("metadata[tenant_id]", &tenant_id.to_hex()),
-            ("metadata[plan]", plan),
+        let tenant_hex = tenant_id.to_hex();
+        let seats = p.seats.max(1).to_string();
+        let params: Vec<(&str, String)> = vec![
+            ("customer", customer_id.clone()),
+            ("mode", "subscription".into()),
+            ("line_items[0][price]", price_id),
+            // FR-115 — one unit per seat (it was always 1: a 20-person team
+            // was quoted $160 and billed $8). The seat sync keeps it true.
+            ("line_items[0][quantity]", seats.clone()),
+            // FR-115 — the Price carries both currencies; this picks one.
+            ("currency", p.currency.as_str().into()),
+            ("success_url", p.success_url.into()),
+            ("cancel_url", p.cancel_url.into()),
+            ("metadata[tenant_id]", tenant_hex.clone()),
+            ("metadata[plan]", p.plan.into()),
+            ("metadata[interval]", p.interval.as_str().into()),
+            ("metadata[currency]", p.currency.as_str().into()),
+            ("metadata[seats]", seats.clone()),
+            // FR-102 P4 — the SUBSCRIPTION carries the org too, so every
+            // later subscription and invoice event names it directly (the
+            // session's metadata stays on the session).
+            ("subscription_data[metadata][tenant_id]", tenant_hex),
+            ("subscription_data[metadata][plan]", p.plan.into()),
+            (
+                "subscription_data[metadata][interval]",
+                p.interval.as_str().into(),
+            ),
         ];
 
-        let resp: serde_json::Value = self
-            .client
-            .post("https://api.stripe.com/v1/checkout/sessions")
-            .basic_auth(&self.settings.secret_key, None::<&str>)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?;
-
-        if let Some(err) = resp.get("error") {
-            return Err(StripeError::ApiError(
-                err["message"]
-                    .as_str()
-                    .unwrap_or("Unknown Stripe error")
-                    .to_string(),
-            ));
-        }
-
+        let resp = self.post_form("/v1/checkout/sessions", &params).await?;
         let url = resp["url"]
             .as_str()
             .ok_or_else(|| StripeError::ApiError("No checkout URL in response".to_string()))?
             .to_string();
 
+        info!(
+            tenant_id = %tenant_id, plan = p.plan, interval = p.interval.as_str(),
+            currency = p.currency.as_str(), seats = p.seats,
+            "checkout session created"
+        );
         Ok(CheckoutResponse { url })
+    }
+
+    /// FR-115 — the currencies a Price is sold in: its own currency plus
+    /// every `currency_options` key, lower-case.
+    pub async fn price_currencies(&self, price_id: &str) -> Result<Vec<String>, StripeError> {
+        let price = self
+            .get_json(&format!(
+                "/v1/prices/{price_id}?expand%5B%5D=currency_options"
+            ))
+            .await?;
+        let mut out: Vec<String> = Vec::new();
+        if let Some(c) = price["currency"].as_str() {
+            out.push(c.to_ascii_lowercase());
+        }
+        if let Some(opts) = price["currency_options"].as_object() {
+            for k in opts.keys() {
+                let k = k.to_ascii_lowercase();
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- Plan change (FR-115) ---------------------------------------------
+
+    /// Move an org's live subscription to another plan and/or interval: the
+    /// subscription's one item gets the new price, at the same quantity, with
+    /// a proration. The currency cannot change (Stripe fixes it at creation).
+    /// The webhook confirms it; the org is updated here too so the page does
+    /// not wait for it.
+    pub async fn change_plan(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &ObjectId,
+        plan: &str,
+        interval: BillingInterval,
+    ) -> Result<BillingSummary, StripeError> {
+        let price_id = self.price_id(plan, interval)?;
+        let collection = db.collection::<Tenant>(Tenant::COLLECTION);
+        let tenant = collection
+            .find_one(doc! { "_id": tenant_id })
+            .await?
+            .ok_or(StripeError::TenantNotFound)?;
+        if !has_live_subscription(&tenant) {
+            return Err(StripeError::NotSubscribed);
+        }
+        let sub_id = tenant
+            .billing
+            .as_ref()
+            .and_then(|b| b.subscription_id.clone())
+            .ok_or(StripeError::NotSubscribed)?;
+        let sub = self
+            .get_json(&format!("/v1/subscriptions/{sub_id}"))
+            .await?;
+        let (item_id, quantity) = first_item(&sub)
+            .ok_or_else(|| StripeError::ApiError("subscription has no item".into()))?;
+
+        let current = crate::billing::subscription_price(&sub);
+        let updated = if current.as_deref() == Some(price_id.as_str()) {
+            sub
+        } else {
+            let params: Vec<(&str, String)> = vec![
+                ("items[0][id]", item_id),
+                ("items[0][price]", price_id),
+                ("items[0][quantity]", quantity.max(1).to_string()),
+                ("proration_behavior", "create_prorations".into()),
+                ("metadata[plan]", plan.into()),
+                ("metadata[interval]", interval.as_str().into()),
+            ];
+            self.post_form(&format!("/v1/subscriptions/{sub_id}"), &params)
+                .await?
+        };
+        self.apply_subscription(db, &updated).await?;
+        info!(tenant_id = %tenant_id, plan, interval = interval.as_str(), "plan changed");
+        self.summary(db, tenant_id).await
+    }
+
+    // ---- Seats (FR-115) ----------------------------------------------------
+
+    /// The seats an org has: its members who accepted (a pending invite is
+    /// not a seat — FR-115 O2), at least one.
+    pub async fn count_seats(
+        db: &mongodb::Database,
+        tenant_id: &ObjectId,
+    ) -> Result<u32, StripeError> {
+        let n = db
+            .collection::<bson::Document>("tenant_members")
+            .count_documents(doc! { "tenant_id": tenant_id, "is_pending": { "$ne": true } })
+            .await?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX).max(1))
+    }
+
+    /// Make Stripe bill an org for the seats it has now: the subscription
+    /// item's quantity moves to the seat count, with a proration. A no-op
+    /// when they already agree; refused without a live subscription.
+    pub async fn sync_seats(
+        &self,
+        db: &mongodb::Database,
+        tenant: &Tenant,
+    ) -> Result<SeatSync, StripeError> {
+        let tenant_id = tenant.id.ok_or(StripeError::TenantNotFound)?;
+        if !has_live_subscription(tenant) {
+            return Err(StripeError::NotSubscribed);
+        }
+        let sub_id = tenant
+            .billing
+            .as_ref()
+            .and_then(|b| b.subscription_id.clone())
+            .ok_or(StripeError::NotSubscribed)?;
+        let seats = Self::count_seats(db, &tenant_id).await?;
+        let sub = self
+            .get_json(&format!("/v1/subscriptions/{sub_id}"))
+            .await?;
+        let (item_id, quantity) = first_item(&sub)
+            .ok_or_else(|| StripeError::ApiError("subscription has no item".into()))?;
+        let changed = quantity != seats;
+        if changed {
+            let params: Vec<(&str, String)> = vec![
+                ("quantity", seats.to_string()),
+                ("proration_behavior", "create_prorations".into()),
+            ];
+            self.post_form(&format!("/v1/subscription_items/{item_id}"), &params)
+                .await?;
+            info!(tenant_id = %tenant_id, from = quantity, to = seats, "seats synced to Stripe");
+        }
+        db.collection::<Tenant>(Tenant::COLLECTION)
+            .update_one(
+                doc! { "_id": tenant_id, "billing": { "$type": "object" } },
+                doc! { "$set": { "billing.seats": i64::from(seats) } },
+            )
+            .await?;
+        Ok(SeatSync {
+            tenant_id: tenant_id.to_hex(),
+            from: quantity,
+            to: seats,
+            changed,
+        })
+    }
+
+    /// One pass of the seat reconcile: every org with a live subscription.
+    /// An org that fails is logged and counted, never stops the pass.
+    pub async fn reconcile_seats(
+        &self,
+        db: &mongodb::Database,
+    ) -> Result<SeatReconcile, StripeError> {
+        let mut report = SeatReconcile::default();
+        let mut cursor = db
+            .collection::<Tenant>(Tenant::COLLECTION)
+            .find(doc! {
+                "deleted_at": bson::Bson::Null,
+                "billing.subscription_id": { "$type": "string" },
+                "billing.status": { "$in": ["active", "trialing", "past_due"] },
+            })
+            .await?;
+        while cursor.advance().await? {
+            let tenant: Tenant = match cursor.deserialize_current() {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(%e, "seat reconcile: unreadable tenant row skipped");
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            report.orgs += 1;
+            match self.sync_seats(db, &tenant).await {
+                Ok(s) if s.changed => report.changed += 1,
+                Ok(_) => {}
+                Err(e) => {
+                    report.failed += 1;
+                    warn!(tenant_id = ?tenant.id, %e, "seat sync failed");
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// The billing page's view of an org.
+    pub async fn summary(
+        &self,
+        db: &mongodb::Database,
+        tenant_id: &ObjectId,
+    ) -> Result<BillingSummary, StripeError> {
+        let tenant = db
+            .collection::<Tenant>(Tenant::COLLECTION)
+            .find_one(doc! { "_id": tenant_id })
+            .await?
+            .ok_or(StripeError::TenantNotFound)?;
+        let seats_now = Self::count_seats(db, tenant_id).await?;
+        let b = tenant.billing.as_ref();
+        Ok(BillingSummary {
+            plan: tenant.plan.id().to_string(),
+            seats_billed: b.and_then(|b| b.seats),
+            seats_now,
+            interval: b.and_then(BillingInfo::interval),
+            currency: b.and_then(BillingInfo::currency),
+            status: b.map(|b| b.status.clone()),
+            current_period_end: b
+                .and_then(|b| b.current_period_end)
+                .and_then(|d| d.try_to_rfc3339_string().ok()),
+            cancel_at_period_end: b.is_some_and(|b| b.cancel_at_period_end),
+            subscribed: has_live_subscription(&tenant),
+            has_billing_account: has_billing_account(&tenant),
+            plan_managed: plan_managed(&tenant),
+        })
     }
 
     // ---- Customer --------------------------------------------------------
 
     async fn create_customer(&self, email: &str, tenant_id: &str) -> Result<String, StripeError> {
-        let params = [("email", email), ("metadata[tenant_id]", tenant_id)];
-
-        let resp: serde_json::Value = self
-            .client
-            .post("https://api.stripe.com/v1/customers")
-            .basic_auth(&self.settings.secret_key, None::<&str>)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?;
-
-        if let Some(err) = resp.get("error") {
-            return Err(StripeError::ApiError(
-                err["message"]
-                    .as_str()
-                    .unwrap_or("Unknown Stripe error")
-                    .to_string(),
-            ));
-        }
-
+        let params: Vec<(&str, String)> = vec![
+            ("email", email.into()),
+            ("metadata[tenant_id]", tenant_id.into()),
+        ];
+        let resp = self.post_form("/v1/customers", &params).await?;
         let id = resp["id"]
             .as_str()
             .ok_or_else(|| StripeError::ApiError("No customer ID in response".to_string()))?
@@ -254,32 +687,13 @@ impl StripeService {
             .and_then(|b| b.customer_id.as_ref())
             .ok_or(StripeError::NoBillingAccount)?;
 
-        let params = [
-            ("customer", customer_id.as_str()),
-            ("return_url", return_url),
+        let params: Vec<(&str, String)> = vec![
+            ("customer", customer_id.clone()),
+            ("return_url", return_url.into()),
         ];
-
-        let resp: serde_json::Value = self
-            .client
-            .post("https://api.stripe.com/v1/billing_portal/sessions")
-            .basic_auth(&self.settings.secret_key, None::<&str>)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| StripeError::ApiError(e.to_string()))?;
-
-        if let Some(err) = resp.get("error") {
-            return Err(StripeError::ApiError(
-                err["message"]
-                    .as_str()
-                    .unwrap_or("Unknown Stripe error")
-                    .to_string(),
-            ));
-        }
-
+        let resp = self
+            .post_form("/v1/billing_portal/sessions", &params)
+            .await?;
         let url = resp["url"]
             .as_str()
             .ok_or_else(|| StripeError::ApiError("No portal URL in response".to_string()))?
@@ -290,57 +704,247 @@ impl StripeService {
 
     // ---- Plans (static) --------------------------------------------------
 
-    /// S5 pivot — feature copy leads with the fleet (devices / private
-    /// network), collaboration rides along. Prices are per user per
-    /// month and match the LIVE Stripe Prices created 2026-07-27
-    /// ($8 Pro / $16 Business) — the ids stay `free`/`pro`/`business`
-    /// (stored in tenant docs + matched in the webhook; renaming needs a
-    /// migration, display copy is the thing to change).
-    pub fn get_plans() -> Vec<PlanInfo> {
+    /// FR-115 — per seat, monthly or annual (two months free), USD or EUR;
+    /// Free says commercial use is allowed, and the copy leads with what a
+    /// plan gives rather than what it withholds. The ids stay
+    /// `free`/`pro`/`business` (stored in tenant docs + matched in the
+    /// webhook; renaming needs a migration — display copy is the thing to
+    /// change). Annual prices appear only once their Prices are configured,
+    /// and a currency only once `stripe.currencies` names it
+    /// ([`currencies_on_sale`]).
+    pub fn get_plans(settings: &StripeSettings) -> Vec<PlanInfo> {
+        let ids = PriceIds::of(settings);
+        let on_sale = currencies_on_sale(settings);
+        // A `year` entry is how every page learns that annual is on sale, so
+        // Free, which costs nothing either way, lists one only where a paid
+        // plan is sold annually. Listing it unconditionally put an Annual
+        // toggle on the billing page and "or $0 per user per year" on the
+        // Free card while nothing was sold annually (prod, 2026-10-20).
+        let annual_on_sale = [Plan::Pro, Plan::Business]
+            .iter()
+            .any(|p| ids.price_for(p.id(), BillingInterval::Year).is_some());
+        let prices = |plan: Plan| -> Vec<PlanPrice> {
+            let mut out = Vec::new();
+            for interval in BillingInterval::ALL {
+                let sold = if plan == Plan::Free {
+                    interval != BillingInterval::Year || annual_on_sale
+                } else {
+                    ids.price_for(plan.id(), interval).is_some()
+                };
+                if !sold && interval == BillingInterval::Year {
+                    continue;
+                }
+                for &currency in &on_sale {
+                    out.push(PlanPrice {
+                        interval,
+                        currency,
+                        unit_amount: plan.price_cents(interval, currency),
+                    });
+                }
+            }
+            out
+        };
+        let info = |plan: Plan, name: &str, features: &[&str]| PlanInfo {
+            id: plan.id().into(),
+            name: name.into(),
+            price_cents: plan.price_monthly_cents(),
+            prices: prices(plan.clone()),
+            per_seat: plan.limits().per_seat,
+            commercial_use: true,
+            features: features.iter().map(|f| f.to_string()).collect(),
+            limits: plan.limits(),
+        };
         vec![
-            PlanInfo {
-                id: "free".into(),
-                name: "Free".into(),
-                price_cents: 0,
-                features: vec![
-                    "3 devices, remote desktop access".into(),
-                    "Private network (overlay mesh)".into(),
-                    "3 tunnel clients".into(),
-                    "1 concurrent remote session".into(),
-                    "Chat: 10 members, 5 channels".into(),
-                    "100 MB storage".into(),
+            info(
+                Plan::Free,
+                "Free",
+                &[
+                    "Free for commercial use",
+                    "10 users",
+                    "100 devices with remote desktop",
+                    "Private network with MagicDNS and exit nodes",
+                    "1 remote session at a time",
+                    "Meetings up to 60 minutes, 10 people",
+                    "Unlimited chat, 1 GB storage",
                 ],
-                limits: Plan::Free.limits(),
-            },
-            PlanInfo {
-                id: "pro".into(),
-                name: "Pro".into(),
-                price_cents: 800,
-                features: vec![
-                    "30 devices, remote desktop access".into(),
-                    "Exit nodes + MagicDNS".into(),
-                    "30 tunnel clients".into(),
-                    "5 concurrent remote sessions".into(),
-                    "Unlimited members + channels, full history".into(),
-                    "10 GB storage, video calls (10)".into(),
+            ),
+            info(
+                Plan::Pro,
+                "Pro",
+                &[
+                    "Everything in Free, priced per user",
+                    "1,000 devices",
+                    "1 remote session at a time per user",
+                    "Meetings with 50 people, no time limit",
+                    "25 GB of relay traffic per user each month",
+                    "10 GB storage per user",
                 ],
-                limits: Plan::Pro.limits(),
-            },
-            PlanInfo {
-                id: "business".into(),
-                name: "Business".into(),
-                price_cents: 1600,
-                features: vec![
-                    "300 devices, remote desktop access".into(),
-                    "Everything in Pro, unlimited sessions".into(),
-                    "300 tunnel clients".into(),
-                    "100 GB storage, video (100) + recordings".into(),
-                    "AI document recognition".into(),
-                    "Priority support".into(),
+            ),
+            info(
+                Plan::Business,
+                "Business",
+                &[
+                    "Everything in Pro",
+                    "5,000 devices",
+                    "Unlimited remote sessions",
+                    "Meetings with 100 people",
+                    "100 GB of relay traffic per user each month",
+                    "50 GB storage per user",
+                    "Priority support",
                 ],
-                limits: Plan::Business.limits(),
-            },
+            ),
         ]
+    }
+
+    // ---- FR-102 P4: the operator's one-off backfill -----------------------
+
+    /// Read Stripe's paid invoices (created since `since_unix`, newest
+    /// first, 100 a page, at most [`BACKFILL_MAX_PAGES`] pages) into
+    /// `billing_events` as `invoice_paid` rows with `source: backfill`. An
+    /// invoice the webhook already recorded is left as it was — the two meet
+    /// on `(kind, stripe_id)` — so running it twice records nothing new. An
+    /// invoice whose customer is no org on this server is counted, not
+    /// recorded. Reads only; it never writes to Stripe.
+    pub async fn backfill_paid_invoices(
+        &self,
+        db: &mongodb::Database,
+        api_base: &str,
+        since_unix: Option<i64>,
+        now: DateTime,
+    ) -> Result<BackfillReport, StripeError> {
+        use crate::dao::billing_event::{BillingEventDao, BillingKind, BillingSource, Recorded};
+        if self.settings.secret_key.trim().is_empty() {
+            return Err(StripeError::ApiError(
+                "no Stripe secret key configured (ROOMLER__STRIPE__SECRET_KEY)".into(),
+            ));
+        }
+        let dao = BillingEventDao::new(db);
+        let mut report = BackfillReport::default();
+        let mut months: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut starting_after: Option<String> = None;
+        loop {
+            if report.pages >= BACKFILL_MAX_PAGES {
+                report.truncated = true;
+                break;
+            }
+            let mut query: Vec<(&str, String)> =
+                vec![("status", "paid".into()), ("limit", "100".into())];
+            if let Some(since) = since_unix {
+                query.push(("created[gte]", since.to_string()));
+            }
+            if let Some(after) = &starting_after {
+                query.push(("starting_after", after.clone()));
+            }
+            let resp: serde_json::Value = self
+                .client
+                .get(format!("{}/v1/invoices", api_base.trim_end_matches('/')))
+                .basic_auth(&self.settings.secret_key, None::<&str>)
+                .query(&query)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| StripeError::ApiError(e.without_url().to_string()))?
+                .json()
+                .await
+                .map_err(|e| StripeError::ApiError(e.without_url().to_string()))?;
+            if let Some(err) = resp.get("error") {
+                return Err(StripeError::ApiError(
+                    err["message"]
+                        .as_str()
+                        .unwrap_or("Unknown Stripe error")
+                        .to_string(),
+                ));
+            }
+            report.pages += 1;
+            let invoices = resp["data"].as_array().cloned().unwrap_or_default();
+            for inv in &invoices {
+                report.invoices += 1;
+                let Some(mut parsed) = crate::billing::parse(
+                    BillingKind::InvoicePaid,
+                    inv,
+                    None,
+                    inv["created"].as_i64(),
+                    &PriceIds::of(&self.settings),
+                    now,
+                ) else {
+                    continue;
+                };
+                parsed.row.source = BillingSource::Backfill;
+                let Some(tenant) = self.tenant_for(db, &parsed).await? else {
+                    report.no_org += 1;
+                    continue;
+                };
+                let row = parsed.with_tenant(tenant);
+                match dao
+                    .record(&row)
+                    .await
+                    .map_err(|e| StripeError::Storage(format!("billing_events: {e}")))?
+                {
+                    Recorded::Created => {
+                        report.recorded += 1;
+                        months.insert(crate::billing::month_of(row.ts.timestamp_millis()));
+                        if let (Some(s), Some(e)) = (row.period_start, row.period_end) {
+                            let mut t = s.timestamp_millis();
+                            while t < e.timestamp_millis() {
+                                let label = crate::billing::month_of(t);
+                                let Some((_, end)) = crate::billing::month_bounds(&label) else {
+                                    break;
+                                };
+                                months.insert(label);
+                                t = end;
+                            }
+                        }
+                    }
+                    Recorded::Duplicate => report.already += 1,
+                }
+            }
+            if resp["has_more"].as_bool() == Some(true) {
+                starting_after = invoices
+                    .last()
+                    .and_then(|i| i["id"].as_str())
+                    .map(str::to_string);
+                if starting_after.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        report.months = months.into_iter().collect();
+        // The marker the views read (`billing::last_backfill`): billed
+        // figures now include Stripe's history, not only what the webhook
+        // delivered since it was wired.
+        {
+            use crate::dao::growth::{BILLING_BACKFILL_SOURCE, GrowthDao, PulledDay};
+            let day: String = now
+                .try_to_rfc3339_string()
+                .unwrap_or_default()
+                .chars()
+                .take(10)
+                .collect();
+            GrowthDao::new(db)
+                .record_pull_ok(
+                    BILLING_BACKFILL_SOURCE,
+                    &day,
+                    PulledDay {
+                        rows: report.recorded,
+                        missing_goal: None,
+                        truncated: report.truncated,
+                    },
+                    now,
+                )
+                .await
+                .map_err(|e| StripeError::Storage(format!("growth_pulls: {e}")))?;
+        }
+        info!(
+            pages = report.pages,
+            invoices = report.invoices,
+            recorded = report.recorded,
+            already = report.already,
+            no_org = report.no_org,
+            "stripe billing backfill"
+        );
+        Ok(report)
     }
 
     // ---- Webhook processing ----------------------------------------------
@@ -454,7 +1058,25 @@ impl StripeService {
         }
     }
 
-    /// Handle a verified webhook event, updating tenant billing state.
+    /// FR-102 P4 — a processing failure must not leave the event marked as
+    /// seen, or Stripe's retry would be skipped and the event lost: the
+    /// marker is removed so the retry processes it again (every write it
+    /// makes is idempotent). Best-effort — a failed removal is logged.
+    async fn forget_event(&self, db: &mongodb::Database, event_id: &str) {
+        if event_id.is_empty() {
+            return;
+        }
+        if let Err(e) = db
+            .collection::<bson::Document>("stripe_events")
+            .delete_one(doc! { "_id": event_id })
+            .await
+        {
+            warn!(event_id, error = %e, "could not un-mark a failed Stripe event");
+        }
+    }
+
+    /// Handle a verified webhook event, updating tenant billing state and
+    /// (FR-102 P4) recording the six billing kinds in `billing_events`.
     pub async fn handle_webhook_event(
         &self,
         db: &mongodb::Database,
@@ -463,7 +1085,240 @@ impl StripeService {
         if !self.first_time_seeing(db, &event.id).await {
             return Ok(());
         }
+        match self.process(db, event).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.forget_event(db, &event.id).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The org a billing object belongs to: the `tenant_id` the checkout
+    /// stamped on the subscription's metadata (when that org exists), else
+    /// the org whose `billing.customer_id` / `billing.subscription_id` it
+    /// names. `None` for a customer this server never checked out.
+    async fn tenant_for(
+        &self,
+        db: &mongodb::Database,
+        parsed: &crate::billing::Parsed,
+    ) -> Result<Option<ObjectId>, StripeError> {
+        let tenants = db.collection::<bson::Document>(Tenant::COLLECTION);
+        let id_of = |d: Option<bson::Document>| d.and_then(|d| d.get_object_id("_id").ok());
+        if let Some(t) = parsed.metadata_tenant
+            && let Some(id) = id_of(tenants.find_one(doc! { "_id": t }).await?)
+        {
+            return Ok(Some(id));
+        }
+        if let Some(c) = &parsed.customer
+            && let Some(id) = id_of(tenants.find_one(doc! { "billing.customer_id": c }).await?)
+        {
+            return Ok(Some(id));
+        }
+        if let Some(s) = &parsed.subscription
+            && let Some(id) = id_of(
+                tenants
+                    .find_one(doc! { "billing.subscription_id": s })
+                    .await?,
+            )
+        {
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    /// FR-102 P4 — record one of the six billing kinds. An object whose org
+    /// cannot be found is logged (ids only) and skipped: a row with no org
+    /// would count revenue nobody can be credited with.
+    async fn record_billing(
+        &self,
+        db: &mongodb::Database,
+        kind: crate::dao::billing_event::BillingKind,
+        event: &StripeEvent,
+    ) -> Result<(), StripeError> {
+        use crate::dao::billing_event::BillingEventDao;
+        let Some(parsed) = crate::billing::parse(
+            kind,
+            &event.data.object,
+            Some(&event.id),
+            event.created,
+            &PriceIds::of(&self.settings),
+            DateTime::now(),
+        ) else {
+            warn!(event_id = %event.id, kind = kind.as_str(), "billing event without an object id — not recorded");
+            return Ok(());
+        };
+        let Some(tenant) = self.tenant_for(db, &parsed).await? else {
+            warn!(
+                event_id = %event.id, kind = kind.as_str(), stripe_id = %parsed.row.stripe_id,
+                "billing event names no org on this server — not recorded"
+            );
+            return Ok(());
+        };
+        let row = parsed.with_tenant(tenant);
+        let recorded = BillingEventDao::new(db)
+            .record(&row)
+            .await
+            .map_err(|e| StripeError::Storage(format!("billing_events: {e}")))?;
+        info!(
+            tenant_id = %tenant, kind = kind.as_str(), stripe_id = %row.stripe_id,
+            amount_cents = ?row.amount_cents, recorded = ?recorded,
+            "billing event"
+        );
+        Ok(())
+    }
+
+    /// FR-115 — write what a subscription object says onto its org: status,
+    /// period end, cancel flag, and the seats, interval, currency and plan
+    /// its item's price names. The org is the one holding the subscription
+    /// id, else the one the checkout stamped on the subscription's metadata
+    /// (`subscription_data[metadata][tenant_id]`) — an update can land before
+    /// `checkout.session.completed`. The plan moves only while the
+    /// subscription bills (a deletion is its own event), and only to a plan a
+    /// configured price names; that is what makes a plan changed in Stripe's
+    /// portal reach the org, which the status-only handler never did.
+    ///
+    /// #4432 — found by the metadata, the org may hold ANOTHER subscription:
+    /// a checkout abandoned at 3-D Secure leaves one `incomplete`, and the
+    /// retry starts a second. [`may_take_over`] decides whether this one is
+    /// written over it; one that may not is logged (ids only) and skipped.
+    ///
+    /// Read-merge-write of the whole `billing` subdocument: a dotted `$set`
+    /// fails on `billing: null` (Mongo error 28, live 2026-07-27).
+    async fn apply_subscription(
+        &self,
+        db: &mongodb::Database,
+        sub: &Value,
+    ) -> Result<Option<ObjectId>, StripeError> {
+        let Some(sub_id) = sub["id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let tenants = db.collection::<Tenant>(Tenant::COLLECTION);
+        let mut tenant = tenants
+            .find_one(doc! { "billing.subscription_id": sub_id })
+            .await?;
+        let holds_it = tenant.is_some();
+        if !holds_it
+            && let Some(tid) = sub["metadata"]["tenant_id"]
+                .as_str()
+                .and_then(|h| ObjectId::parse_str(h).ok())
+        {
+            tenant = tenants.find_one(doc! { "_id": tid }).await?;
+        }
+        let Some(tenant) = tenant else {
+            warn!(subscription_id = %sub_id, "subscription names no org on this server");
+            return Ok(None);
+        };
+        let tid = tenant.id.ok_or(StripeError::TenantNotFound)?;
+        let stripe_status = sub["status"].as_str().unwrap_or_default();
+        if !holds_it && !may_take_over(&tenant, stripe_status) {
+            let holds = tenant
+                .billing
+                .as_ref()
+                .and_then(|b| b.subscription_id.as_deref())
+                .unwrap_or_default();
+            if matches!(stripe_status, "active" | "trialing" | "past_due" | "unpaid") {
+                // Two subscriptions bill this org (two checkouts both paid):
+                // the org stays with the one it holds; the other needs
+                // cancelling in Stripe.
+                warn!(
+                    tenant_id = %tid, subscription_id = %sub_id, holds = %holds,
+                    status = %stripe_status,
+                    "a second subscription bills this org: not applied"
+                );
+            } else {
+                info!(
+                    tenant_id = %tid, subscription_id = %sub_id, holds = %holds,
+                    status = %stripe_status,
+                    "a subscription the org does not hold: not applied"
+                );
+            }
+            return Ok(None);
+        }
+
+        let status = match stripe_status {
+            "active" => SubscriptionStatus::Active,
+            "past_due" | "unpaid" => SubscriptionStatus::PastDue,
+            "canceled" | "incomplete_expired" => SubscriptionStatus::Canceled,
+            "trialing" => SubscriptionStatus::Trialing,
+            "incomplete" => SubscriptionStatus::Incomplete,
+            _ => SubscriptionStatus::Active,
+        };
+        let bills = matches!(
+            status,
+            SubscriptionStatus::Active | SubscriptionStatus::Trialing | SubscriptionStatus::PastDue
+        );
+        let prices = PriceIds::of(&self.settings);
+        let sold = crate::billing::subscription_price(sub)
+            .as_deref()
+            .and_then(|p| prices.lookup(p));
+        let interval = sold.map(|(_, i)| i).or_else(|| {
+            sub["items"]["data"][0]["price"]["recurring"]["interval"]
+                .as_str()
+                .and_then(BillingInterval::parse)
+        });
+        let currency = sub["currency"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .and_then(|c| BillingCurrency::parse(&c));
+        let seats = crate::billing::subscription_seats(sub).and_then(|n| u32::try_from(n).ok());
+
+        let mut b = tenant.billing.clone().unwrap_or(BillingInfo {
+            customer_id: None,
+            subscription_id: None,
+            current_period_end: None,
+            status: SubscriptionStatus::Active,
+            cancel_at_period_end: false,
+            seats: None,
+            interval: None,
+            currency: None,
+        });
+        b.subscription_id = Some(sub_id.to_string());
+        if let Some(c) = sub["customer"].as_str().filter(|c| !c.is_empty()) {
+            b.customer_id = Some(c.to_string());
+        }
+        b.status = status;
+        b.cancel_at_period_end = sub["cancel_at_period_end"].as_bool().unwrap_or(false);
+        // FR-102 P4 — the 2025-03-31 API moved the period onto the items;
+        // `subscription_period` reads either.
+        if let Some(end) = crate::billing::subscription_period(sub).1 {
+            b.current_period_end = Some(DateTime::from_millis(end * 1000));
+        }
+        if seats.is_some() {
+            b.seats = seats;
+        }
+        if let Some(i) = interval {
+            b.interval = Some(i.as_str().to_string());
+        }
+        if let Some(c) = currency {
+            b.currency = Some(c.as_str().to_string());
+        }
+
+        let mut set = doc! {
+            "billing": bson::to_bson(&b).unwrap_or_default(),
+            "updated_at": DateTime::now(),
+        };
+        if bills && let Some((plan, _)) = sold {
+            set.insert("plan", plan);
+        }
+        tenants
+            .update_one(doc! { "_id": tid }, doc! { "$set": set })
+            .await?;
+        Ok(Some(tid))
+    }
+
+    async fn process(
+        &self,
+        db: &mongodb::Database,
+        event: &StripeEvent,
+    ) -> Result<(), StripeError> {
         let obj = &event.data.object;
+
+        // FR-102 P4 — the six billing kinds land in `billing_events` first;
+        // the tenant-state updates below are unchanged.
+        if let Some(kind) = crate::billing::kind_of(&event.event_type) {
+            self.record_billing(db, kind, event).await?;
+        }
 
         match event.event_type.as_str() {
             "checkout.session.completed" => {
@@ -499,6 +1354,31 @@ impl StripeService {
                     .find_one(doc! { "_id": tenant_id })
                     .await?
                     .and_then(|t| t.billing);
+                // #4432 — a checkout completing while the org holds ANOTHER
+                // subscription that bills: two checkouts were both paid, and
+                // both subscriptions bill. The org follows this one; the
+                // other needs cancelling in Stripe.
+                if let Some(b) = &existing_billing
+                    && let Some(held) = b
+                        .subscription_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != subscription_id)
+                    && matches!(
+                        b.status,
+                        SubscriptionStatus::Active
+                            | SubscriptionStatus::Trialing
+                            | SubscriptionStatus::PastDue
+                    )
+                {
+                    warn!(
+                        tenant_id = %tenant_hex, subscription_id = %subscription_id, holds = %held,
+                        "checkout completed while the org holds another billing subscription"
+                    );
+                }
+                // FR-115 — the seats, interval and currency the checkout
+                // asked for, unless a subscription event already recorded
+                // Stripe's own (it is the authority; this is the fallback).
+                let meta = &obj["metadata"];
                 let merged = BillingInfo {
                     customer_id: Some(customer_id.to_string()),
                     subscription_id: Some(subscription_id.to_string()),
@@ -510,6 +1390,29 @@ impl StripeService {
                         .as_ref()
                         .map(|b| b.cancel_at_period_end)
                         .unwrap_or(false),
+                    seats: existing_billing
+                        .as_ref()
+                        .and_then(|b| b.seats)
+                        .or_else(|| meta["seats"].as_str().and_then(|s| s.parse::<u32>().ok())),
+                    interval: existing_billing
+                        .as_ref()
+                        .and_then(|b| b.interval.clone())
+                        .or_else(|| {
+                            meta["interval"]
+                                .as_str()
+                                .and_then(BillingInterval::parse)
+                                .map(|i| i.as_str().to_string())
+                        }),
+                    currency: existing_billing
+                        .as_ref()
+                        .and_then(|b| b.currency.clone())
+                        .or_else(|| {
+                            obj["currency"]
+                                .as_str()
+                                .map(str::to_ascii_lowercase)
+                                .and_then(|c| BillingCurrency::parse(&c))
+                                .map(|c| c.as_str().to_string())
+                        }),
                 };
                 collection
                     .update_one(
@@ -531,43 +1434,15 @@ impl StripeService {
                 );
             }
 
-            "customer.subscription.updated" => {
-                let subscription_id = obj["id"].as_str().unwrap_or_default();
-                let status = obj["status"].as_str().unwrap_or_default();
-                let cancel_at_period_end = obj["cancel_at_period_end"].as_bool().unwrap_or(false);
-                let current_period_end = obj["current_period_end"].as_i64();
-
-                let sub_status = match status {
-                    "active" => SubscriptionStatus::Active,
-                    "past_due" => SubscriptionStatus::PastDue,
-                    "canceled" => SubscriptionStatus::Canceled,
-                    "trialing" => SubscriptionStatus::Trialing,
-                    "incomplete" => SubscriptionStatus::Incomplete,
-                    _ => SubscriptionStatus::Active,
-                };
-
-                let period_end = current_period_end.map(|ts| DateTime::from_millis(ts * 1000));
-
-                let collection = db.collection::<Tenant>(Tenant::COLLECTION);
-                let mut update = doc! {
-                    "billing.status": bson::to_bson(&sub_status).unwrap_or_default(),
-                    "billing.cancel_at_period_end": cancel_at_period_end,
-                    "updated_at": DateTime::now(),
-                };
-                if let Some(pe) = period_end {
-                    update.insert("billing.current_period_end", pe);
-                }
-
-                collection
-                    .update_one(
-                        doc! { "billing.subscription_id": subscription_id },
-                        doc! { "$set": update },
-                    )
-                    .await?;
-
+            // FR-115 — `created` too: it can arrive before
+            // `checkout.session.completed`, and it carries the seats.
+            "customer.subscription.created" | "customer.subscription.updated" => {
+                let tenant = self.apply_subscription(db, obj).await?;
                 info!(
-                    subscription_id = %subscription_id,
-                    status = %status,
+                    subscription_id = %obj["id"].as_str().unwrap_or_default(),
+                    status = %obj["status"].as_str().unwrap_or_default(),
+                    tenant_id = ?tenant,
+                    event = %event.event_type,
                     "Subscription updated"
                 );
             }
@@ -597,24 +1472,61 @@ impl StripeService {
             }
 
             "invoice.payment_failed" => {
-                let subscription_id = obj["subscription"].as_str().unwrap_or_default();
+                // Either API shape: the 2025-03-31 one moved the invoice's
+                // subscription under `parent`.
+                let subscription_id = crate::billing::invoice_subscription(obj).unwrap_or_default();
+                let invoice_id = obj["id"].as_str().unwrap_or_default();
+                let reason = obj["billing_reason"].as_str().unwrap_or_default();
+                if reason == FIRST_INVOICE {
+                    // #4432 — the subscription's FIRST invoice. A card that
+                    // needs 3-D Secure fails once per attempt until the buyer
+                    // approves, and an abandoned one never pays. The
+                    // subscription is `incomplete` meanwhile, and its own
+                    // events say so: past due counted as subscribed, and a
+                    // new checkout was refused until Stripe expired it a day
+                    // later. Recorded above; nothing changes on the org.
+                    info!(
+                        subscription_id = %subscription_id, invoice_id = %invoice_id,
+                        "a first invoice's payment failed: the org follows its subscription"
+                    );
+                } else if subscription_id.is_empty() {
+                    warn!(
+                        invoice_id = %invoice_id, billing_reason = %reason,
+                        "Invoice payment failed, on no subscription"
+                    );
+                } else {
+                    // A renewal: past due at once, whether or not the
+                    // subscription's own `past_due` update follows.
+                    let collection = db.collection::<Tenant>(Tenant::COLLECTION);
+                    collection
+                        .update_one(
+                            doc! { "billing.subscription_id": subscription_id.as_str() },
+                            doc! {
+                                "$set": {
+                                    "billing.status": bson::to_bson(&SubscriptionStatus::PastDue).unwrap_or_default(),
+                                    "updated_at": DateTime::now(),
+                                }
+                            },
+                        )
+                        .await?;
 
-                let collection = db.collection::<Tenant>(Tenant::COLLECTION);
-                collection
-                    .update_one(
-                        doc! { "billing.subscription_id": subscription_id },
-                        doc! {
-                            "$set": {
-                                "billing.status": bson::to_bson(&SubscriptionStatus::PastDue).unwrap_or_default(),
-                                "updated_at": DateTime::now(),
-                            }
-                        },
-                    )
-                    .await?;
+                    warn!(
+                        subscription_id = %subscription_id, invoice_id = %invoice_id,
+                        billing_reason = %reason,
+                        "Invoice payment failed"
+                    );
+                }
+            }
 
-                warn!(
-                    subscription_id = %subscription_id,
-                    "Invoice payment failed"
+            // #4432 — recorded above. The org's status is the subscription's
+            // to set: a paid first invoice makes it `active`, a paid renewal
+            // clears `past_due`, each in a `customer.subscription.updated`.
+            "invoice.paid" => {
+                let subscription_id = crate::billing::invoice_subscription(obj).unwrap_or_default();
+                let invoice_id = obj["id"].as_str().unwrap_or_default();
+                debug!(
+                    subscription_id = %subscription_id, invoice_id = %invoice_id,
+                    "Invoice paid"
                 );
             }
 
@@ -627,11 +1539,363 @@ impl StripeService {
     }
 }
 
+/// FR-115 — the currencies the paid plans are offered in, from
+/// `stripe.currencies` (`"usd,eur"`), in the order given; USD when nothing in
+/// it is readable. A currency joins the list once every configured Price
+/// carries an amount in it: the billing page starts a European browser on
+/// EUR, and an EUR checkout on a Price without an EUR `currency_options`
+/// entry is refused.
+pub fn currencies_on_sale(settings: &StripeSettings) -> Vec<BillingCurrency> {
+    let mut out = Vec::new();
+    for raw in settings.currencies.split(',') {
+        if let Some(c) = BillingCurrency::parse(&raw.trim().to_ascii_lowercase())
+            && !out.contains(&c)
+        {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        out.push(BillingCurrency::Usd);
+    }
+    out
+}
+
+/// FR-115 — an org whose subscription bills (or is about to): a checkout
+/// would bill it twice, so a plan change takes the change path instead.
+pub fn has_live_subscription(t: &Tenant) -> bool {
+    t.billing.as_ref().is_some_and(|b| {
+        b.subscription_id.as_deref().is_some_and(|s| !s.is_empty())
+            && matches!(
+                b.status,
+                SubscriptionStatus::Active
+                    | SubscriptionStatus::Trialing
+                    | SubscriptionStatus::PastDue
+            )
+    })
+}
+
+/// Stripe's `billing_reason` on a subscription's first invoice (#4432).
+const FIRST_INVOICE: &str = "subscription_create";
+
+/// #4432 — whether an event for a subscription the org does NOT hold (found
+/// by the `tenant_id` on the subscription's metadata) may be written onto it.
+/// Always while the org holds none: an update can land before
+/// `checkout.session.completed`. While it holds another, only a subscription
+/// that has not ended takes over, and only from one that does not bill (an
+/// old canceled or `incomplete` one). A checkout abandoned at 3-D Secure can
+/// be retried at once, and Stripe expires the abandoned subscription about a
+/// day later: written over the retry the org pays for, its end would make the
+/// page offer a checkout again, and the paying subscription's own events,
+/// its deletion included, would match no org.
+fn may_take_over(t: &Tenant, stripe_status: &str) -> bool {
+    let holds_another = t
+        .billing
+        .as_ref()
+        .and_then(|b| b.subscription_id.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    let ended = matches!(stripe_status, "canceled" | "incomplete_expired");
+    !holds_another || (!ended && !has_live_subscription(t))
+}
+
+/// An org with a Stripe customer (a non-empty `billing.customer_id`): the
+/// billing portal can open for it, whatever its subscription's state.
+pub fn has_billing_account(t: &Tenant) -> bool {
+    t.billing
+        .as_ref()
+        .and_then(|b| b.customer_id.as_deref())
+        .is_some_and(|c| !c.is_empty())
+}
+
+/// #4433 — the org's plan was set outside billing: above Free, with no live
+/// subscription to account for it (granted by hand, as Enterprise is). A
+/// customer left by an abandoned checkout is not a subscription.
+pub fn plan_managed(t: &Tenant) -> bool {
+    t.plan.rank() > Plan::Free.rank() && !has_live_subscription(t)
+}
+
+/// #4433 — a checkout for `requested` would lower a plan set outside
+/// billing: it ranks strictly below it ([`Plan::rank`]). A paid checkout
+/// writes the plan it sold (`checkout.session.completed`), so the org would
+/// drop to it. The org's own plan or a higher one would not lower it.
+pub fn checkout_lowers_plan(t: &Tenant, requested: &Plan) -> bool {
+    plan_managed(t) && requested.rank() < t.plan.rank()
+}
+
+/// A subscription's first (and, for us, only) item: its id and quantity.
+fn first_item(sub: &Value) -> Option<(String, u32)> {
+    let item = sub["items"]["data"].as_array()?.first()?;
+    let id = item["id"].as_str()?.to_string();
+    let quantity = item["quantity"].as_u64().unwrap_or(1);
+    Some((id, u32::try_from(quantity).unwrap_or(u32::MAX)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
+
+    /// FR-115 — the plans list publishes per-seat prices in both currencies,
+    /// annual only once its Prices exist, and commercial use on Free.
+    #[test]
+    fn plans_publish_per_seat_prices_and_annual_only_when_configured() {
+        let monthly_only = StripeSettings {
+            price_pro: "price_p".into(),
+            price_business: "price_b".into(),
+            currencies: "usd,eur".into(),
+            ..Default::default()
+        };
+        let plans = StripeService::get_plans(&monthly_only);
+        let pro = plans.iter().find(|p| p.id == "pro").unwrap();
+        assert!(pro.per_seat);
+        assert!(
+            pro.prices
+                .iter()
+                .all(|p| p.interval == BillingInterval::Month)
+        );
+        assert_eq!(pro.prices.len(), 2, "USD and EUR");
+        assert!(pro.prices.iter().all(|p| p.unit_amount == 800));
+        // No plan lists a year while nothing is sold annually, Free included:
+        // a `year` entry is what puts the Annual toggle on the billing page.
+        assert!(
+            plans.iter().all(|p| p
+                .prices
+                .iter()
+                .all(|x| x.interval == BillingInterval::Month)),
+            "a year is listed with no annual Price configured"
+        );
+
+        let with_annual = StripeSettings {
+            price_pro_annual: "price_py".into(),
+            price_business_annual: "price_by".into(),
+            ..monthly_only
+        };
+        let plans = StripeService::get_plans(&with_annual);
+        let biz = plans.iter().find(|p| p.id == "business").unwrap();
+        let year: Vec<_> = biz
+            .prices
+            .iter()
+            .filter(|p| p.interval == BillingInterval::Year)
+            .collect();
+        assert_eq!(year.len(), 2);
+        assert!(year.iter().all(|p| p.unit_amount == 16_000), "ten months");
+
+        let free = plans.iter().find(|p| p.id == "free").unwrap();
+        assert!(
+            free.prices
+                .iter()
+                .any(|p| p.interval == BillingInterval::Year && p.unit_amount == 0),
+            "once annual is sold, Free is listed at 0 in both intervals"
+        );
+        assert!(free.commercial_use);
+        assert!(!free.per_seat);
+        assert_eq!(free.features[0], "Free for commercial use");
+        assert!(
+            plans
+                .iter()
+                .all(|p| !p.features.iter().any(|f| f.contains("AI"))),
+            "AI recognition was deleted in FR-32 and must not be sold"
+        );
+    }
+
+    /// FR-115 — a currency is offered only once the operator names it. The
+    /// default is USD alone, so a Price without an EUR amount is never
+    /// offered, or sold, in EUR.
+    #[test]
+    fn a_currency_is_offered_only_once_named() {
+        let on_sale = |raw: &str| {
+            currencies_on_sale(&StripeSettings {
+                currencies: raw.into(),
+                ..Default::default()
+            })
+        };
+        use BillingCurrency::{Eur, Usd};
+        assert_eq!(on_sale(""), vec![Usd]);
+        assert_eq!(on_sale("usd"), vec![Usd]);
+        assert_eq!(on_sale("usd,eur"), vec![Usd, Eur]);
+        assert_eq!(on_sale(" EUR , usd ,eur"), vec![Eur, Usd]);
+        assert_eq!(on_sale("gbp"), vec![Usd], "nothing readable means USD");
+
+        let usd_only = StripeService::get_plans(&StripeSettings {
+            price_pro: "price_p".into(),
+            price_business: "price_b".into(),
+            ..Default::default()
+        });
+        assert!(
+            usd_only
+                .iter()
+                .all(|p| p.prices.iter().all(|x| x.currency == Usd)),
+            "EUR stays off the page until it is on sale"
+        );
+    }
+
+    fn tenant_with(status: SubscriptionStatus, sub: Option<&str>) -> Tenant {
+        Tenant {
+            id: Some(ObjectId::new()),
+            name: "t".into(),
+            slug: "t".into(),
+            description: None,
+            icon: None,
+            owner_id: ObjectId::new(),
+            plan: Plan::Pro,
+            features: vec![],
+            settings: Default::default(),
+            billing: Some(BillingInfo {
+                customer_id: Some("cus_1".into()),
+                subscription_id: sub.map(str::to_string),
+                current_period_end: None,
+                status,
+                cancel_at_period_end: false,
+                seats: None,
+                interval: None,
+                currency: None,
+            }),
+            integrations: None,
+            is_archived: false,
+            created_at: DateTime::now(),
+            updated_at: DateTime::now(),
+            deleted_at: None,
+        }
+    }
+
+    /// FR-115 — a live subscription blocks a second checkout; a canceled
+    /// one, an incomplete one or none at all does not.
+    #[test]
+    fn only_a_billing_subscription_blocks_a_new_checkout() {
+        assert!(has_live_subscription(&tenant_with(
+            SubscriptionStatus::Active,
+            Some("sub_1")
+        )));
+        assert!(has_live_subscription(&tenant_with(
+            SubscriptionStatus::PastDue,
+            Some("sub_1")
+        )));
+        assert!(has_live_subscription(&tenant_with(
+            SubscriptionStatus::Trialing,
+            Some("sub_1")
+        )));
+        assert!(!has_live_subscription(&tenant_with(
+            SubscriptionStatus::Canceled,
+            Some("sub_1")
+        )));
+        assert!(!has_live_subscription(&tenant_with(
+            SubscriptionStatus::Incomplete,
+            Some("sub_1")
+        )));
+        assert!(!has_live_subscription(&tenant_with(
+            SubscriptionStatus::Active,
+            None
+        )));
+        assert!(!has_live_subscription(&tenant_with(
+            SubscriptionStatus::Active,
+            Some("")
+        )));
+    }
+
+    /// #4432 — a subscription the org does not hold lands on an org holding
+    /// none whatever it says; on one holding another, only while it has not
+    /// ended and the one held does not bill.
+    #[test]
+    fn a_subscription_the_org_does_not_hold_never_replaces_one_that_bills() {
+        use SubscriptionStatus::{Active, Canceled, Incomplete, PastDue, Trialing};
+        let every = [
+            "incomplete",
+            "active",
+            "trialing",
+            "past_due",
+            "canceled",
+            "incomplete_expired",
+        ];
+        for held in [None, Some("")] {
+            let t = tenant_with(Active, held);
+            for s in every {
+                assert!(may_take_over(&t, s), "holding {held:?}, {s}");
+            }
+        }
+        for old in [Incomplete, Canceled] {
+            let t = tenant_with(old.clone(), Some("sub_old"));
+            for s in ["incomplete", "active", "trialing", "past_due"] {
+                assert!(may_take_over(&t, s), "holding {old:?}, {s}");
+            }
+            for s in ["canceled", "incomplete_expired"] {
+                assert!(!may_take_over(&t, s), "holding {old:?}, an ended {s}");
+            }
+        }
+        for live in [Active, Trialing, PastDue] {
+            let t = tenant_with(live.clone(), Some("sub_live"));
+            for s in every {
+                assert!(!may_take_over(&t, s), "holding {live:?}, {s}");
+            }
+        }
+    }
+
+    /// The billing page's "Manage Subscription" opens the portal, which needs
+    /// a Stripe customer: an org has a billing account once it has a
+    /// non-empty customer id, subscribed or not.
+    #[test]
+    fn a_billing_account_is_a_non_empty_customer_id() {
+        let mut t = tenant_with(SubscriptionStatus::Canceled, None);
+        assert!(has_billing_account(&t), "a customer with no subscription");
+        t.billing.as_mut().unwrap().customer_id = Some(String::new());
+        assert!(!has_billing_account(&t), "an empty customer id");
+        t.billing.as_mut().unwrap().customer_id = None;
+        assert!(!has_billing_account(&t), "billing without a customer");
+        t.billing = None;
+        assert!(!has_billing_account(&t), "no billing at all");
+    }
+
+    /// #4433 — a plan above Free with no live subscription was set outside
+    /// billing. A checkout below it would lower it; the org's own plan or a
+    /// higher one would not; a Free org and a subscribed org are never
+    /// "managed" (the subscribed one is refused as `AlreadySubscribed`).
+    #[test]
+    fn a_checkout_never_lowers_a_plan_set_outside_billing() {
+        let mut granted = tenant_with(SubscriptionStatus::Active, None);
+        granted.billing = None;
+        granted.plan = Plan::Enterprise;
+        assert!(plan_managed(&granted));
+        assert!(checkout_lowers_plan(&granted, &Plan::Pro));
+        assert!(checkout_lowers_plan(&granted, &Plan::Business));
+        assert!(!checkout_lowers_plan(&granted, &Plan::Enterprise));
+
+        granted.plan = Plan::Business;
+        assert!(checkout_lowers_plan(&granted, &Plan::Pro));
+        assert!(
+            !checkout_lowers_plan(&granted, &Plan::Business),
+            "its own plan"
+        );
+
+        granted.plan = Plan::Pro;
+        assert!(
+            !checkout_lowers_plan(&granted, &Plan::Business),
+            "a higher plan"
+        );
+
+        // A customer left by an abandoned checkout is not a subscription.
+        let mut abandoned = tenant_with(SubscriptionStatus::Active, None);
+        abandoned.plan = Plan::Business;
+        assert!(plan_managed(&abandoned));
+        assert!(checkout_lowers_plan(&abandoned, &Plan::Pro));
+
+        let mut free = tenant_with(SubscriptionStatus::Active, None);
+        free.billing = None;
+        free.plan = Plan::Free;
+        assert!(!plan_managed(&free));
+        assert!(!checkout_lowers_plan(&free, &Plan::Pro));
+
+        let mut subscribed = tenant_with(SubscriptionStatus::Active, Some("sub_1"));
+        subscribed.plan = Plan::Business;
+        assert!(!plan_managed(&subscribed));
+        assert!(!checkout_lowers_plan(&subscribed, &Plan::Pro));
+    }
+
+    #[test]
+    fn the_first_item_is_read_with_its_quantity() {
+        let sub = serde_json::json!({ "items": { "data": [ { "id": "si_1", "quantity": 7 } ] } });
+        assert_eq!(first_item(&sub), Some(("si_1".to_string(), 7)));
+        let none = serde_json::json!({ "items": { "data": [] } });
+        assert_eq!(first_item(&none), None);
+    }
 
     fn header_for(secret: &str, payload: &[u8], ts: i64) -> String {
         let signed = format!("{ts}.{}", String::from_utf8_lossy(payload));

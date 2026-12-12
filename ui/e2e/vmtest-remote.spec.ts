@@ -22,9 +22,24 @@
  *      cells produce real motion; input-less cells are still covered by the
  *      idle keepalive re-encode (FR-38), which keeps fps > 0 on a static
  *      desktop.
+ *   4. the picture has CONTENT — some of it is lit (#1719: steps 1–3 all
+ *      passed on a uniformly black stream). A lane whose desktop is dark by
+ *      design opts out with `E2E_RD_EXPECT_CONTENT=0`; every lane saves the
+ *      viewer screenshot `rd-surface.png` either way.
  *
  * Env (all required; spec skips otherwise): E2E_BASE_URL, E2E_API_URL,
  * E2E_VMTEST_TENANT_ID, E2E_VMTEST_EMAIL, E2E_VMTEST_PASSWORD, E2E_AGENT_NAME.
+ *
+ * Optional, for a session that must land on ONE encoder cell (FR-122: "a
+ * probe proves an open, only a session proves a cell"):
+ *   E2E_RC_CODEC            the codec picker's value for this agent (`h264`,
+ *                           `hevc`, `h264-444`, …), seeded as the per-agent
+ *                           override the picker itself stores, so the session
+ *                           requests that cell instead of the Auto pick.
+ *   E2E_RC_EXPECT_ENCODER   the encoder the agent must report in
+ *                           `rc:video-info`, read off the viewer's codec pill
+ *                           (`H.264 4:2:0 HW (h264_nvenc)` → `h264_nvenc`).
+ * Unset, the spec behaves as before; the pill is logged either way.
  */
 import { test, expect, type Page } from '@playwright/test'
 
@@ -34,16 +49,26 @@ const TENANT_ID = process.env.E2E_VMTEST_TENANT_ID || ''
 const EMAIL = process.env.E2E_VMTEST_EMAIL || ''
 const PASSWORD = process.env.E2E_VMTEST_PASSWORD || ''
 const AGENT_NAME = process.env.E2E_AGENT_NAME || ''
+const RC_CODEC = process.env.E2E_RC_CODEC || ''
+const EXPECT_ENCODER = process.env.E2E_RC_EXPECT_ENCODER || ''
+/** The picker's per-agent override key (`CODEC_STORAGE_PREFIX` in
+ *  useRemoteControl.ts). Spelled out, not imported: an e2e spec must not pull
+ *  the app's module graph into the Playwright runner. */
+const CODEC_STORAGE_PREFIX = 'roomler-rc-codec.v1:'
 
 /** The named agent's id once it reports online. Polls up to ~2 min — the VM
  *  enrolled moments before this spec started. Exact-name match only. */
 async function findNamedOnlineAgent(token: string): Promise<string | null> {
   for (let i = 0; i < 24; i++) {
-    const resp = await fetch(`${API_URL}/api/tenant/${TENANT_ID}/agent`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    if (resp.ok) {
+    // Every page: the listing returns 25 rows unless asked for more (100 at most), and a long-lived lab device
+    // drops off the first page as the org fills with cells.
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const resp = await fetch(`${API_URL}/api/tenant/${TENANT_ID}/agent?per_page=100&page=${page}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!resp.ok) break
       const body = (await resp.json()) as {
+        total_pages?: number
         items?: Array<{
           id: string
           machine_name?: string
@@ -52,6 +77,7 @@ async function findNamedOnlineAgent(token: string): Promise<string | null> {
           is_online: boolean
         }>
       }
+      pages = body.total_pages ?? 1
       const hit = body.items?.find(
         (a) =>
           a.is_online &&
@@ -188,6 +214,117 @@ async function wiggle(page: Page): Promise<void> {
   }
 }
 
+/** #1719 — CONTENT, not only motion. Every oracle above proves LIVENESS
+ *  (frames decode, time advances, the viewer reports fps), and all of them
+ *  passed on a stream that was uniformly BLACK: the Ubuntu cells are GNOME
+ *  Wayland sessions, and a capture that falls through to XShm reads
+ *  Xwayland's empty root. A remote desktop that shows nothing is the one
+ *  failure this check exists to catch.
+ *
+ *  Default ON. A lane whose captured desktop is legitimately dark sets
+ *  `E2E_RD_EXPECT_CONTENT=0` — the ARM cells, whose Xvfb virtual desktop has
+ *  a black root by design — and is checked for liveness only; the
+ *  measurement is still logged and the screenshot still saved, so the
+ *  difference stays visible. */
+const EXPECT_CONTENT = process.env.E2E_RD_EXPECT_CONTENT !== '0'
+/** Share of sampled pixels that must be brighter than luma 40 (of 255). A
+ *  black stream measures 0 %; a desktop with a wallpaper measures tens of
+ *  percent, so 1 % separates them with a wide margin either side. */
+const MIN_LIT = 0.01
+
+type Content = { lit: number; spread: number } | 'none' | 'tainted'
+
+/** Sample whatever surface is painting — the `<video>` on the RTP path, the
+ *  largest `<canvas>` on the DataChannel paths, the same choice
+ *  `surfaceSig` makes — at 64×40 and measure how much of it is lit. */
+async function surfaceContent(page: Page): Promise<Content> {
+  return await page.evaluate(() => {
+    let src: HTMLVideoElement | HTMLCanvasElement | null = null
+    const v = document.querySelector('video') as HTMLVideoElement | null
+    if (v && v.videoWidth > 0) src = v
+    else
+      src =
+        (Array.from(document.querySelectorAll('canvas')) as HTMLCanvasElement[])
+          .filter((x) => x.width > 100 && x.height > 100)
+          .sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? null
+    if (!src) return 'none'
+    try {
+      const s = document.createElement('canvas')
+      s.width = 64
+      s.height = 40
+      const ctx = s.getContext('2d', { willReadFrequently: true })!
+      ctx.drawImage(src, 0, 0, 64, 40)
+      const d = ctx.getImageData(0, 0, 64, 40).data
+      let lit = 0
+      let min = 255
+      let max = 0
+      for (let i = 0; i < d.length; i += 4) {
+        const y = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]
+        if (y > 40) lit++
+        if (y < min) min = y
+        if (y > max) max = y
+      }
+      return { lit: lit / (d.length / 4), spread: max - min }
+    } catch {
+      return 'tainted'
+    }
+  })
+}
+
+/** The picture must have SOMETHING in it. Polls for 20 s — the first frames
+ *  of a stream can legitimately be dark while the encoder settles — and always
+ *  saves a screenshot of the viewer to the test output (`rd-surface.png`),
+ *  which `run-rd-check.sh` keeps with the cell, so a pass is inspectable too. */
+async function proveContent(page: Page): Promise<void> {
+  let last: Content = 'none'
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    await wiggle(page)
+    last = await surfaceContent(page)
+    if (typeof last !== 'string' && last.lit >= MIN_LIT) break
+    await page.waitForTimeout(1_000)
+  }
+  const shot = test.info().outputPath('rd-surface.png')
+  await page.screenshot({ path: shot }).catch(() => undefined)
+  const desc =
+    typeof last === 'string'
+      ? last
+      : `lit=${(last.lit * 100).toFixed(1)}% spread=${last.spread.toFixed(0)}`
+  console.log(`[vmtest-remote] content: ${desc}${EXPECT_CONTENT ? '' : ' (not asserted on this lane)'}`)
+  if (!EXPECT_CONTENT) return
+  expect(last, 'remote surface pixels unreadable (tainted)').not.toBe('tainted')
+  expect(
+    typeof last !== 'string' && last.lit >= MIN_LIT,
+    `the remote picture is BLACK (${desc}): frames flow but show nothing — on a Wayland ` +
+      'guest that is the XShm fallback reading the empty Xwayland root (#1719); the ' +
+      "guest's own screen is in the cell's desktop-*.ppm",
+  ).toBe(true)
+}
+
+/** The codec pill names the encoder the agent reported in `rc:video-info`
+ *  (`H.264 4:2:0 HW (h264_nvenc) · relay · dec SW`). Logged on every run; with
+ *  E2E_RC_EXPECT_ENCODER set, the session must be on that encoder. Polls,
+ *  because video-info can land after the first frames. */
+async function reportCodec(page: Page): Promise<void> {
+  const isCodec = (t: string) => /\b(H\.264|H\.265|VP9|AV1)\b/.test(t)
+  let label = ''
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    const pills = await page.locator('.stats-pill').allInnerTexts().catch(() => [] as string[])
+    label = pills.find(isCodec) ?? ''
+    if (label && (!EXPECT_ENCODER || label.includes(`(${EXPECT_ENCODER})`))) break
+    await page.waitForTimeout(1_000)
+  }
+  console.log(
+    `[vmtest-remote] codec: ${label || '(no codec pill)'}${RC_CODEC ? ` (asked for ${RC_CODEC})` : ''}`,
+  )
+  if (EXPECT_ENCODER) {
+    expect(label, `the session is not on ${EXPECT_ENCODER} (pill: "${label}")`).toContain(
+      `(${EXPECT_ENCODER})`,
+    )
+  }
+}
+
 test.describe('vmtest remote-desktop check (named agent)', () => {
   test.skip(
     !API_URL || !BASE_URL || !TENANT_ID || !EMAIL || !PASSWORD || !AGENT_NAME,
@@ -196,6 +333,8 @@ test.describe('vmtest remote-desktop check (named agent)', () => {
   test.setTimeout(5 * 60 * 1000)
 
   test('named throwaway agent streams decoded, advancing frames', async ({ page, context }) => {
+    // Analytics must never count a test session (FR-102).
+    await context.route('https://purestat.ai/**', (r) => r.abort())
     // Sessions are COOKIE-ONLY since #680/#690 — seeding localStorage
     // access/refresh tokens does NOTHING and the SPA shows the login form.
     // Log in through the context's request API so the HttpOnly session cookie
@@ -217,6 +356,20 @@ test.describe('vmtest remote-desktop check (named agent)', () => {
 
     const agentId = await findNamedOnlineAgent(token)
     expect(agentId, `agent "${AGENT_NAME}" never reported online in tenant ${TENANT_ID}`).toBeTruthy()
+    if (RC_CODEC) {
+      // The same per-agent override an explicit pick in the codec picker stores,
+      // so connect() requests that cell (`codecConnectAction` → apply-stored).
+      await context.addInitScript(
+        ([key, value]) => {
+          try {
+            window.localStorage.setItem(key, value)
+          } catch {
+            /* storage blocked: the session falls back to Auto, and the pill says so */
+          }
+        },
+        [CODEC_STORAGE_PREFIX + agentId, RC_CODEC] as [string, string],
+      )
+    }
 
     const consoleErrors: string[] = []
     page.on('console', (msg) => {
@@ -246,6 +399,8 @@ test.describe('vmtest remote-desktop check (named agent)', () => {
       // transport. The hooks strengthen this automatically once they ship.
       console.warn('[vmtest-remote] FR-61 hooks absent -- using the surface pixel-change fallback')
       await proveStreamLive(page)
+      await proveContent(page)
+      await reportCodec(page)
       return
     }
 
@@ -278,6 +433,8 @@ test.describe('vmtest remote-desktop check (named agent)', () => {
         '[vmtest-remote] RTP counters flat (DataChannel transport?) — proving liveness on the SURFACE',
       )
       await proveStreamLive(page)
+      await proveContent(page)
+      await reportCodec(page)
       return
     }
 
@@ -292,6 +449,8 @@ test.describe('vmtest remote-desktop check (named agent)', () => {
       advanced,
       `stream froze (framesDecoded ${s0.frames} → ${s1.frames}, fps ${s0.fps} → ${s1.fps})`,
     ).toBe(true)
+    await proveContent(page)
+    await reportCodec(page)
 
     if (consoleErrors.length > 0) {
       console.warn(`[vmtest-remote] ${consoleErrors.length} console errors:`)

@@ -50,7 +50,13 @@ pub enum Socks5Request {
 /// type) before erroring; the caller sends the success reply once the
 /// agent has accepted the forward.
 pub async fn accept_request(tcp: &mut TcpStream) -> Result<Socks5Request> {
-    // ── method negotiation: VER, NMETHODS, METHODS ──
+    negotiate(tcp, METHOD_NO_AUTH).await?;
+    read_request(tcp).await
+}
+
+/// The method negotiation (VER, NMETHODS, METHODS), selecting `method` alone:
+/// a client that does not offer it is answered "no acceptable method".
+async fn negotiate(tcp: &mut TcpStream, method: u8) -> Result<()> {
     let ver = tcp.read_u8().await.context("read socks version")?;
     if ver != VER {
         bail!("unsupported SOCKS version {ver:#x} (only 5)");
@@ -60,15 +66,17 @@ pub async fn accept_request(tcp: &mut TcpStream) -> Result<Socks5Request> {
     tcp.read_exact(&mut methods)
         .await
         .context("read auth methods")?;
-    if !methods.contains(&METHOD_NO_AUTH) {
+    if !methods.contains(&method) {
         let _ = tcp.write_all(&[VER, METHOD_NONE]).await;
-        bail!("client offered no no-auth method");
+        bail!("client offered no {method:#04x} method");
     }
-    tcp.write_all(&[VER, METHOD_NO_AUTH])
+    tcp.write_all(&[VER, method])
         .await
-        .context("write method selection")?;
+        .context("write method selection")
+}
 
-    // ── request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT ──
+/// One request after the negotiation: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT.
+async fn read_request(tcp: &mut TcpStream) -> Result<Socks5Request> {
     let ver = tcp.read_u8().await.context("read request version")?;
     if ver != VER {
         bail!("bad request version {ver:#x}");

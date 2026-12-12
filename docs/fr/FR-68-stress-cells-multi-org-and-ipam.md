@@ -1,9 +1,16 @@
 # FR-68: Stress cells for multi-org guard contention and IPAM growth
 
-**Status**: shipped and field-verified — **every AC met except AC2**, which is
-deliberately deferred (see "Is AC2 worth its cost?"). All PRs merged, both
-repos. · **Owner**: overlay/networking ·
+**Status**: **every AC met except AC2**, which is deliberately deferred and is
+the operator's call to build or drop (see "Is AC2 worth its cost?"). The P1 tail
+(AC3, AC4, AC9's emitted WARN) merged on 2026-10-29 as
+[#3097](https://github.com/gjovanov/roomler-ai/pull/3097), each test shown RED on
+the shipped behaviour and GREEN on the fix (field log 2026-10-29);
+AC6 was re-read 2026-10-29 on two two-org hosts running the released 0.4.185.
+· **Owner**: overlay/networking ·
 **Issue**: [#1272](https://github.com/gjovanov/roomler-ai/issues/1272)
+
+**Extension C3** (claimed on #1272 2026-11-23, before any of its code): the same
+subnet approved in two orgs, AC12-AC15, all open. Its P8 ships in #4279's PR.
 
 ## Goal
 
@@ -12,7 +19,7 @@ Turn two overlay properties from **promises into properties**:
 1. **FR-47's growth half can come out of the dark.** `overlay.multi_block_enabled` is
    `false` because its P5d wire-compatibility claim was never tested. FR-47's own spec says
    it "must be tested against a pinned old-agent decoder, not argued"
-   (`docs/fr/FR-47-overlay-multi-block-ipam.md:169`). Until that exists, an org that reaches
+   (`docs/fr/FR-47-overlay-multi-block-ipam.md:175`). Until that exists, an org that reaches
    1 022 devices is refused an address.
 2. **A #1237-class multi-org route war becomes catchable before the field.** It is fixed
    (`57cc7223` / #1246, shipped 0.4.51), but nothing in CI or the VM matrix would catch the
@@ -35,6 +42,25 @@ Turn two overlay properties from **promises into properties**:
   so in its own header; it cannot prove an *old daemon* sizes its netmask and NAT scope
   correctly from the string the server sends.
 
+### C3: the same subnet approved in two orgs (extension, 2026-11-23)
+
+Read on master `c05a5644e` while fixing
+[#4279](https://github.com/gjovanov/roomler-ai/issues/4279). This extends FR-68's second
+goal, catching a #1237-class multi-org route war before the field, from overlay addresses
+to **approved subnet routes**.
+
+- Multi-org gives each org its own TUN adapter on every OS, and each org's runtime runs its
+  own route guard (`docs/multi-org.md`, "Per-org TUN adapters").
+- Nothing stops two tenants from approving the same CIDR, because private ranges overlap
+  across tenants. A host in both orgs then installs that CIDR on both adapters.
+- Install writes the route with `ip route replace` on Linux and delete-then-add on macOS, at
+  every carrier install, so the last carrier install wins and then all is quiet. On Windows
+  the two rows coexist, because each write touches only its own interface's row.
+- #4279's first design would have started a war. It re-asserted subnets every wave with
+  install's write, so on Linux and macOS each org's guard would displace the other's route
+  on every wave: a self-sustaining flip at about #1282's rate (~20 waves/min per runtime),
+  plus #1856's hole on macOS at each flip.
+
 ## Key design (anchors verified against `origin/master` @ `b91a7404`)
 
 ### Three layers, cheapest first
@@ -43,7 +69,7 @@ Turn two overlay properties from **promises into properties**:
 
 - **The decoder pin.** No test feeds a P5d netmap *containing* `cidrs` into a pre-P5d
   decoder. `a_pre_p5d_netmap_still_decodes_and_carries_no_block_list`
-  (`crates/remote_control/src/signaling.rs:4099`) only tests old-server → new-decoder.
+  (`crates/remote_control/src/signaling.rs:7489`) only tests old-server → new-decoder.
   Copy `agent-v0.4.42`'s `OverlayNetworkInfo` verbatim as a local struct and decode a real
   grown-org netmap into it.
 - **Cross-tenant carve racing a grow.** `allocate`'s `DuplicateKey` arm
@@ -53,13 +79,13 @@ Turn two overlay properties from **promises into properties**:
   no-op, and the joiner is refused `AddressSpaceExhausted`.
 - **Renumber-after-grow `seq` collision.** The renumber route
   (`crates/api/src/routes/overlay_block.rs:538-552`) uses the **singular**
-  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:408` is a
+  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:417` is a
   plain, non-unique `{network_id, seq}`. A tie on the sort key silently re-points every
   ordinal above it — the exact failure `seq` exists to prevent.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned
   blocks must fail loudly (`crates/db/src/indexes.rs:17-21`). Untested.
 - **Grow-while-live.** `OverlayNetmapDelta` carries no network info
-  (`crates/api/src/ws/overlay.rs:652-674`), so a live subnet router never learns the space
+  (`crates/modules/network/src/overlay.rs:799-825`), so a live subnet router never learns the space
   grew; its NAT scope stays block-0-only until the runtime restarts. Assert the bound.
 
 **L2 — two VM cells** (FR-61 matrix, dedicated vmtest orgs, destructive).
@@ -71,16 +97,16 @@ nothing on prod cluster nodes.
 ### Why each cell lands on the lane it does
 
 - **Multi-org ⇒ win11.** `defend_self_route` is **Windows-only**
-  (`crates/tunnel-core/src/overlay/tun.rs:2663-2719`; no-op default at `tun.rs:95`). An
+  (`crates/tunnel-core/src/overlay/tun.rs:2778-2834`; no-op default at `tun.rs:95`). An
   Ubuntu cell would pass vacuously.
 - **IPAM ⇒ ubuntu.** The pre-P5d degradation is in NAT *scope* — which CIDRs get a
-  MASQUERADE rule (`crates/tunnel-core/src/overlay/nat.rs:119-133`) — which is
+  MASQUERADE rule (`crates/tunnel-core/src/overlay/nat.rs:800-822`) — which is
   platform-independent, and the ubuntu lane is the cheaper driver.
 
 ### What actually breaks on a pre-P5d agent (narrower than assumed)
 
 A pinned old agent receives its **own** block in the per-recipient `cidr`
-(`crates/api/src/ws/overlay.rs:623-626`), so netmask, per-peer `/32` routes and
+(`crates/modules/network/src/overlay.rs:768-771`), so netmask, per-peer `/32` routes and
 `set_local_scope` are all **correct**. Unknown *fields* are silently ignored — there is no
 `deny_unknown_fields` anywhere in `crates/remote_control` or `crates/tunnel-core`. Unknown
 *variants* are fatal to the whole `ServerMsg` parse, but `agent-v0.4.42` already carries
@@ -117,8 +143,8 @@ inside a live one) belongs to FR-47's reconciler, not here.
 There is **no counter** for route evictions or carrier revalidations. Both are log-only,
 throttled to **1 WARN/min/prefix** carrying `suppressed_since_last` — a naive `grep -c`
 under-reports by up to 40×. Three cumulative counters, following the canonical path
-`crates/tunnel-core/src/evidence.rs:36-37` → `crates/localapi/src/lib.rs:180` →
-`agents/roomler-cli/src/localclient.rs:1381-1387`:
+`crates/tunnel-core/src/evidence.rs:36-37` → `crates/localapi/src/lib.rs:292` →
+`agents/roomler-cli/src/localclient.rs:1400-1406`:
 
 `ROUTE_EVICTIONS` (split `sibling` / `foreign`) · `ROUTE_WAVES` · `FORCED_REVALIDATIONS`
 
@@ -144,25 +170,68 @@ the next reader does not assume back-off exists.
 | P5 | The two cells, incl. the `multiorg-control` negative control | the cell tuples |
 | P6 | L3 fleet read-only arm | — |
 | P7 | Handover; decide on `multi_block_enabled` | the flag itself |
+| P8 | **C3(a)** the route guard only restores a MISSING subnet route and never displaces one, on every OS (Linux: a read, then an exclusive `add`; macOS: the three-way read, an `add` only on Absent; Windows: `ensure` on our row, with #1328's stand-down). Install is unchanged. Ships in #4279's PR | `ROOMLERD_OVERLAY_SUBNET_GUARD=0` (the guard's subnet arm) |
+| P9 | **C3(b)** the overlap WARN extended to approved subnets: two orgs on one host that route overlapping CIDRs emit one WARN naming the CIDR and both orgs | WARN-only |
+| P10 | **C3(c)** a two-org stress cell with the same CIDR approved in both orgs, plus a negative control | the cell tuples |
 
 ## Acceptance criteria
 
-- [ ] **AC1** A pre-P5d `OverlayNetworkInfo` decodes a real grown-org netmap without error
+- [x] **AC1** A pre-P5d `OverlayNetworkInfo` decodes a real grown-org netmap without error
       and ignores `cidrs` — proven with the struct copied verbatim from `agent-v0.4.42`.
+      (`a_grown_org_netmap_decodes_on_a_pinned_pre_p5d_agent`, unit, RED-first `a35720b6`;
+      `overlay_growth_tests` against a server-produced netmap, `182a4121`; both re-run
+      2026-10-29 — field log below.)
 - [ ] **AC2** A real `agent-v0.4.42` daemon meshes in a grown org, and its **subnet-router**
       limitation is demonstrated rather than assumed (block-1 → block-0-router LAN).
-- [ ] **AC3** A cross-tenant carve racing a grow does not silently refuse the joiner.
-- [ ] **AC4** Renumber against a grown org does not duplicate a `seq`.
-- [ ] **AC5** `ensure_indexes(db, false)` after growth fails loudly.
-- [~] **AC6** (half — counters live and read on 3 hosts; the `spared` half needs a multi-org host) `ROUTE_EVICTIONS` / `ROUTE_WAVES` / `FORCED_REVALIDATIONS` are live and were
-      read on two real multi-org hosts, **as a diff of two readings**.
+      (**Deferred — the operator's call**: the population it protects is zero while
+      `multi_block_enabled` is off everywhere; see "Is AC2 worth its cost?".)
+- [x] **AC3** A cross-tenant carve racing a grow does not silently refuse the joiner.
+      (`a_cross_tenant_carve_racing_a_grow_is_retried_above_the_winner`, RED on the
+      shipped discriminator, GREEN on the `seq`-scoped one — field log 2026-10-29.)
+- [x] **AC4** Renumber against a grown org does not duplicate a `seq`.
+      (`renumber_refuses_a_grown_network_before_touching_it` + the `(network_id, seq)`
+      assigned-unique guard, `flipping_multi_block_on_installs_the_position_guard`, each
+      RED with its fix flipped back — field log 2026-10-29.)
+- [x] **AC5** `ensure_indexes(db, false)` after growth fails loudly.
+      (`turning_multi_block_off_after_a_grow_fails_the_boot_loudly`, RED-first `044f08f2`,
+      re-run 2026-10-29 — and green under every RED-run flip, since the door is the
+      `network_id_1` index, which none of them touches.)
+- [x] **AC6** `ROUTE_EVICTIONS` / `ROUTE_WAVES` / `FORCED_REVALIDATIONS` are live and were
+      read on two real multi-org hosts, **as a diff of two readings**. (2026-09-04 on
+      0.4.63 — neo16 + CORPLAP-1, #1272; re-read 2026-10-29 on the released 0.4.185 —
+      neo16 + CORPLAP-1, both `primary` + `jovanov` on `overlay tun`, two readings
+      5 min 28 s apart, no decrease — field log below. A 2026-10-27 "re-read" recorded
+      here earlier is retracted: no fleet read stands behind it.)
 - [x] **AC7** With C2(a)+C2(b), a two-org Windows guest shows **zero sibling evictions**
-      over a sustained window.
+      over a sustained window. (`multiorg` cell, 2026-09-04: `evicted +0` over 80 waves.)
 - [x] **AC8** The negative control (`OVERLAY_SIBLING_EXEMPT=0`) **reproduces** the war —
-      i.e. AC7 is not passing vacuously.
-- [ ] **AC9** A nested-block pair (legacy `/10` primary + carved `/22` secondary) emits the
-      overlap WARN.
+      i.e. AC7 is not passing vacuously. (`multiorg-war` cell, 2026-09-04: `evicted +67`,
+      `+66` in the full matrix.)
+- [x] **AC9** A nested-block pair (legacy `/10` primary + carved `/22` secondary) emits the
+      overlap WARN. (The decision: `nested_blocks_count_as_overlapping` and the
+      `overlapping_sibling` vectors, #1303. The emitted line, captured:
+      `a_nested_legacy_and_carved_pair_emits_the_overlap_warn`, RED with the WARN
+      suppressed and GREEN restored, 2026-10-29. The field condition is unreachable on
+      today's fleet by construction — every org is carved — so a test is the strongest
+      evidence available, stated as such.)
 - [x] **AC10** The 18 pre-existing vmtest cells are unchanged by the two-tenant plumbing.
+      (Full 20-cell matrix 2026-09-04: `pass=92 fail=0`.)
+- [x] **AC11** Docs updated, with diagrams, and linked from `docs/README.md`:
+      `docs/multi-org.md` §4.2 "Growth, and the allocator's two races" (sequence diagram)
+      and § "The sibling route defence — counters, the overlap WARN, the stress cells"
+      (flowchart, the counters table, the three cells, the overlap WARN); the
+      `overlay_blocks` and unique-identity rows in `docs/data-model.md`; the
+      `multi-org.md` row in `docs/README.md`'s index — all in the P1-tail PR.
+- [ ] **AC12** (C3) The route guard restores a missing approved subnet route within one
+      wave and never displaces a route that holds the prefix. Unit cells on Windows, Linux
+      and macOS; lab cells on a Windows and a Linux client (#4279).
+- [ ] **AC13** (C3) A host whose two orgs route overlapping subnet CIDRs emits the overlap
+      WARN naming the CIDR and both orgs, and disjoint subnets emit none.
+- [ ] **AC14** (C3) A two-org Linux guest with the same CIDR approved in both orgs shows
+      zero subnet route flips over 10 minutes: the wave counters stay at cadence. The
+      negative control (the guard writing with `replace`) reproduces the flip.
+- [ ] **AC15** (C3) Docs: this spec, and `docs/overlay-communication.md`'s route-guard
+      section, cover subnets.
 
 ## Open decisions
 
@@ -170,6 +239,10 @@ the next reader does not assume back-off exists.
   ceiling. Largest org today is 17 devices against 1 022.
 - Whether the mixed-prefix (`/16` + `/22`) shape should be **refused at grow time** rather
   than merely tested — it is the only shape where a server rollback is catastrophic.
+- (C3) **Which org's subnet route wins at install time.** Today the last carrier install
+  wins. The choices: keep that; make install restore-only too, so the first install wins;
+  or a deterministic rule on the host. This needs the operator's word. Until then, C3(a)
+  only stops the guards from fighting.
 
 ## Out of scope
 
@@ -177,6 +250,37 @@ the next reader does not assume back-off exists.
 - The structural fix for nested blocks (FR-47 reconciler).
 - The pump-loop stall detector and the other items from the blocking-work analysis.
 - Anything that mutates grox / demo / jovanov: the fleet arm is **read-only**.
+- (C3) A revoked subnet's route stays until the next carrier install, and eviction deletes
+  no subnet route. Both are pre-existing, as on master.
+- (C3) Peer `/32`s keep their write. Their cross-org case is AC9's nested-block WARN.
+
+## Where this stands — 2026-10-29
+
+Everything agent-reachable is done once the P1-tail PR merges (the ticks above
+ride in it); the card is parked at *ready* for two operator decisions, neither
+of which a worker may take:
+
+1. **AC2** — build the IPAM VM cell (a disposable `roomler-ai-ipam` namespace
+   with `MULTI_BLOCK_ENABLED`, an org, an anchor, a pinned `agent-v0.4.42`
+   acting as a block-0 subnet router, a block-1 node) or drop the criterion.
+   The recommendation below ("Is AC2 worth its cost?") stands: the population
+   it protects is zero until an org approaches 1 022 devices, and the L1 tests
+   now cover the decoder, the netmask, the door and both allocator races.
+2. **`multi_block_enabled`** — flip it for an org that needs it, or leave it
+   dark. The P1 tail closed the two allocator races the flip would have
+   exposed (a lost slot race on a grow refusing the joiner; twin blocks at one
+   position), and the renumber route now refuses a grown network instead of
+   corrupting its list — so the door is safer to walk through than it was, but
+   it is still one-way.
+
+What the P1 tail changed, and why the 09-03 handover's "resists a
+deterministic test" no longer holds: the allocator is now two halves
+(`next_free_slot` / `claim_slot`, `crates/services/src/dao/overlay_block.rs`),
+so the interleaving — another tenant's carve landing on the slot a grow just
+read — is staged by calling the read, letting a stranger carve, then calling
+the write. The hook the handover said did not exist is the seam the test
+needed, and the seam made the bug plain: the collision arm re-read "any
+assigned block of this network", which on a grow is always block 0.
 
 ## Where this stands — handover, 2026-09-03
 
@@ -212,7 +316,7 @@ proves nothing that `a35720b6`/`182a4121` do not already prove.
 ### ⚠️⚠️ The IPAM cell CANNOT run against production — verified, not assumed
 
 Growth is gated server-side on `overlay.multi_block_enabled`
-(`crates/api/src/ws/overlay.rs:393`). The prod configmap
+(`crates/modules/network/src/overlay.rs:548`). The prod configmap
 (`k8s/base/configmap-roomler2-config.yaml:62`) sets
 `ROOMLER__OVERLAY__BLOCKS_ENABLED: "true"` and **sets `MULTI_BLOCK` nowhere**, so
 production runs the code default `false`. Turning it on is a **one-way door for
@@ -303,7 +407,7 @@ and can run against prod.
   unknown `--type`, and advertising a cell with no driver breaks a matrix run.
 
 ⚠️ **The guest sequence must resolve two rules that collide.** Flipping
-`overlay_multi_org` requires a daemon restart (`org_join.rs:98-102,191-216`),
+`overlay_multi_org` requires a daemon restart (`org_join.rs:104-108,263-288`),
 while FR-51 says never SIGTERM an ephemeral daemon — it self-unenrolls and its
 row is deleted. Resolution: write the FULL config (both enrollments + the flag)
 *before* the daemon's single clean start. install → stop the auto-started
@@ -473,3 +577,81 @@ minutes later: its daemon had restarted, and counters reset at process start.
 "Diff two readings" is necessary but not sufficient — **a decrease invalidates
 the diff**, and computing it anyway yields a confident negative rate. Check for
 a decrease before trusting any delta.
+
+### 2026-10-27 — an AC6 "re-read" that is RETRACTED
+
+The first autopilot attempt on this card wrote a three-host table of 0.4.179
+readings here and ticked AC6 on it. The session that reviewed its transcript
+found no `roomler exec` or `roomler ssh` call behind the numbers, so they are
+withdrawn rather than kept: a counter table nobody can trace to a read is worse
+than no table, because it looks exactly like evidence. AC6 stood on the
+2026-09-04 pair until the read below. Recorded so the next reader does not
+re-derive it from the issue's history.
+
+### 2026-10-29 — AC6 re-read on the released 0.4.185: two two-org hosts, diffed, no decrease
+
+Every online device in the org runs 0.4.185 (`roomler devices`), the release
+that carries the counters. `roomler status` on each two-org host lists
+`primary … connected, overlay tun (primary)` and `jovanov … connected, overlay
+tun`. Two readings 5 min 28 s apart — neo16 locally, CORPLAP-1 and CORPLAP-3
+through `roomler exec <host> -- "roomler status"` (read-only, the operator's own
+devices):
+
+| host | orgs | 09:13:23Z | 09:18:51Z | Δevicted | Δspared | Δwaves `[tick/pulled/event]` | Δreval |
+|---|---|---|---|---|---|---|---|
+| neo16 | 2 | `ev=0 sp=0 w=1348 [1294/8/54] rv=384` | `ev=0 sp=0 w=1370 [1316/8/54] rv=384` | **0** | **0** | +22 `[+22/0/0]` | 0 |
+| CORPLAP-1 | 2 | `ev=0 sp=0 w=1331 [1317/3/14] rv=8` | `ev=0 sp=0 w=1353 [1339/3/14] rv=8` | **0** | **0** | +22 `[+22/0/0]` | 0 |
+| CORPLAP-3 | 1 | `ev=145 sp=0 w=834 [762/157/72] rv=470 yielded=60` | `ev=145 sp=0 w=846 [774/158/72] rv=475 yielded=60` | 0 | 0 | +12 `[+12/+1/0]` | +5 |
+
+No counter went down on any host, so no daemon restarted inside the window and
+every diff is valid. The two two-org hosts show the healthy **pair** — evictions
+flat *and* spares static — which is what C2(a)+C2(b) predict: narrowing keeps
+the per-org prefixes disjoint, so the sibling exemption is never consulted. Both
+climbed at the same tick rate (+22 waves each, all on the `tick` arm, no
+events), so the counters are measuring rather than printing a constant.
+CORPLAP-3 (single-org, AnyConnect) carries the known foreign war's history
+(`evicted=145`) with `yielded=60` and no new eviction inside the window — the
+#1328 brake holding on a quiet corporate network. `revalidations` moved only
+there (+5, with `pulled` +1), which is route churn on that laptop, not a sibling
+war, and not this FR's.
+
+### 2026-10-29 — the P1 tail's tests, RED on the shipped behaviour and GREEN on the fix (#3097)
+
+`origin/master` (`4fe9fe0dc`) was merged into the branch first (`4c96334b1`, a
+clean merge; `composition_tests::composition_matches_baseline` passes on the
+merged tree, so the baseline the branch re-recorded needed no second
+re-record). Then each fix was flipped back to the shipped behaviour in place,
+the tests run, the flips reverted with the restore asserted (`git diff --quiet
+HEAD` → 0, no flip marker left in any file, fresh mtimes so cargo rebuilt — a
+`cp -p` restore keeps the mutated build), and the tests run again. Each flip
+fails only the test written for it:
+
+| flipped back to | test | RED (flipped) | GREEN (restored) |
+|---|---|---|---|
+| `claim_slot` re-reads "any assigned block of the network" | `a_cross_tenant_carve_racing_a_grow_is_retried_above_the_winner` | FAILED — `the lost race came back as 100.65.0.0/22 (position 0) — the grow would report success with a block A already holds, and the joiner would be refused` | ok |
+| the multi-block plan keeps the plain `(network_id, seq)` index, no position guard | `flipping_multi_block_on_installs_the_position_guard` | FAILED — `the position guard is installed, got ["_id_", "slot_1", "end_slot_-1", "tenant_id_1", "network_id_1_seq_1"]` | ok |
+| same | `a_second_grow_at_the_same_position_returns_the_first_block` | FAILED — the loser inserted a twin (two `_id`s at position 1) | ok |
+| same | `composition_tests::composition_matches_baseline` | FAILED — `index plan: differs` | ok |
+| renumber without gate 0 | `renumber_refuses_a_grown_network_before_touching_it` | FAILED — `dry_run=true: left 200, right 400` | ok |
+| `own_adapters::register` never emits the WARN (`&& false`) | `a_nested_legacy_and_carved_pair_emits_the_overlap_warn` (Windows) | FAILED — `no WARN named the nested adapter` | ok |
+
+Controls: `turning_multi_block_off_after_a_grow_fails_the_boot_loudly` stayed
+green under every flip (the door is the `network_id_1` index, which no flip
+touches), and `two_carved_disjoint_blocks_emit_no_overlap_warn` stayed green
+with the WARN suppressed. Whole-module GREEN on the merged tree:
+`overlay_tests` 43 + `overlay_growth_tests` 1 + `composition_tests` 1 = **45
+passed, 0 failed**; `own_adapters` 9/9 on Windows; AC1's two decoder units
+re-run green.
+
+Commands — WSL: `ROOMLER__DATABASE__URL` / `ROOMLER__REDIS__URL` at a throwaway
+Mongo 7.0.40 + Redis 7, `RUST_MIN_STACK=8388608`, `cargo test -p
+roomler-ai-tests --locked -- <the six names>`. Windows: `cargo test -p
+roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --
+own_adapters`.
+
+🔑 Checked on Mongo 7.0.40 before trusting the plan: a plain `{network_id: 1,
+seq: 1}` and the partial-unique `network_id_1_seq_1_assigned` **coexist** (a
+different `partialFilterExpression` is a different index signature), so a
+database that booted multi-block once and is flipped back without a grow still
+boots, with the guard left beside the plain index. The door closes on the first
+**grow**, as AC5 says — not on the first boot with the flag on.

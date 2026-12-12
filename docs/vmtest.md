@@ -73,8 +73,14 @@ Windows, macOS has no Intel asset, and a headless tart VM has no Aqua session.
 
 🔑 **Two product findings the matrix surfaced on day one**, both silent
 matrix-killers wearing an overlay bug's clothes: the test org was on the **Free
-plan's 3-device cap**, so every enroll past the anchor plus two orphans got
-`403 Device limit reached`; and **per-user overlay is not netstack-configured out
+plan's device cap**, then 3 devices, so every enroll past the anchor plus two
+orphans got `403 Device limit reached`. The Free plan's cap is 100 since
+[FR-115](fr/FR-115-pricing-reshape.md)
+([#2565](https://github.com/gjovanov/roomler-ai/pull/2565), 2026-10-20):
+`max_devices` in the plan table (`crates/db/src/models/tenant.rs:560`), held by
+its test (`:733-735`) and listed in
+[plans-and-limits.md](plans-and-limits.md#1-where-the-numbers-live), so a test
+org meets it only at 100 devices. And **per-user overlay is not netstack-configured out
 of the box on either OS** — an unprivileged daemon cannot create a WireGuard TUN,
 so `overlay_mode=tun` never gets an address until `ROOMLERD_OVERLAY_NETSTACK_SOCKS`
 is set (the per-user cells now exercise the "no OS privileges required"
@@ -112,8 +118,13 @@ commitment end to end).
   bug.
 - **jupiter carries the prod storage node** — the orchestrator refuses it without
   an explicit override, in an announced window only. zeus first, mars overflow.
-- **Sequential scheduling** (one guest per host, ≤ 8 GiB): `vmtest-audit` runs
-  before every cell and the k8s VMs never need shrinking in normal operation.
+- **Sequential scheduling** (one guest per host, ≤ 8 GiB). zeus also carries
+  production's k8s VMs, so `vmtest-audit` counts what running guests are allocated,
+  not what is free. It runs before every cell and refuses a guest that doesn't fit.
+  On 2026-10-31 a lab boot got `k8s-worker-2`'s qemu OOM-killed while `free` looked
+  fine, and one production pod was down for about 16 minutes. A kit that boots its
+  own guest runs the audit first, and a lane whose second guest boots late holds
+  its room in `/var/lib/libvirt/vmtest/reserved.d/<lane>`.
 
 ## Results, verdict and the regression-issue lifecycle
 
@@ -174,7 +185,10 @@ copied run directory in seconds.
 ## Traps (each cost a real debug cycle)
 
 - ⚠️ **`roomler status --json`'s overlay address is top-level `.overlay_ip`** —
-  there is no `.orgs[].self_v4`.
+  there is no `.orgs[].self_v4`. ⚠️ On a two-half Mac's **per-user** half it is
+  the ROOT half's (FR-97 P2h lends it), flagged by `.network_from` (#2892): a
+  cell reading the per-user half's own address must treat a present
+  `.network_from` as "none of its own".
 - ⚠️ **libvirt's default lease source misses leases** on the vmtest network (one
   run finds an IP, an identical next run times out); `domifaddr --source arp`
   finds the guest as soon as it sends traffic.
@@ -202,8 +216,10 @@ copied run directory in seconds.
 - ⚠️ **Windows guests**: `$ErrorActionPreference='Stop'` turns native stderr
   (all of `roomlerd`'s logging) into a terminating error; the SSH readiness probe
   must be `echo`, not `true` (absent in PowerShell); a `.ps1` must be ASCII; a
-  cloned Win11 guest boots **~3 h ahead of UTC**, which makes a fresh 10-minute
-  enrollment token look already expired — resync `w32time` first.
+  cloned Win11 guest boots **~3 h ahead of UTC**. A wizard older than #3523 refuses a
+  fresh 10-minute enrollment token there as already expired; from #3523 the wizard judges
+  the token on the server's clock and only warns. Resync `w32time` first anyway (other
+  things follow the device's clock, #3528), unless the cell tests the clock skew itself.
 - ⚠️ **macOS**: `tart stop` loses writes made in the running VM (shut down from
   inside); the vmnet resolver times out (DNS is pinned in the golden); `roomler
   exec` splits space-containing argv (use `roomler ssh`, ship scripts as base64);
@@ -245,6 +261,48 @@ bash vmtest/vmtest.sh destroy --all        # only when no other run is live
 
 The private `vmtest` skill wraps these as one command from the dev box and
 carries the per-host details.
+
+## The Wayland lab (FR-93)
+
+vmtest's cells are thrown away. FR-93's lab keeps its guests, so a measurement
+can be repeated on the same machine before and after a change. The guests are
+`wlab-*` on zeus: GNOME 50 and Plasma 6.7.5, each as a per-user and a system
+install. Their tooling lives beside the cells, in roomler-ai-deploy's
+`vmtest/lab/` (its README has the details), and the viewer specs it drives are
+here: `ui/e2e/vmtest-lifecycle*.spec.ts` and `vmtest-idle-hold*.spec.ts`. What
+the lab has proven is on [wayland.md](wayland.md).
+
+```mermaid
+flowchart LR
+    H["the harness on mars<br/>(lifecycle/run.sh)"] -- "QMP keys and pointer, ssh:<br/>lock, logout, switch user, blank…" --> G["a wlab guest<br/>(roomlerd under test)"]
+    H -- "starts, then stops" --> V["the viewer: Playwright in a container<br/>(ui/e2e/vmtest-lifecycle.spec.ts)"]
+    V -- "a remote-desktop session<br/>through roomler.ai" --> G
+    H -- "events.jsonl: what happened, when" --> J["verdict.py"]
+    V -- "samples.jsonl: what the viewer showed,<br/>every 500 ms" --> J
+    J --> R["each event: recovered, or named<br/>its reason, within 10 s?"]
+```
+
+| Tool (`vmtest/lab/`) | Measures | FR-93 |
+|---|---|---|
+| `lab.sh` | bakes, snapshots and reverts a guest; installs stock; plays the person at the screen from outside the guest (QMP keys and pointer, a password typed at a lock screen, `shot`) | P0 |
+| `guest-lock.sh` | one run per guest across sessions: every runner takes the guest first, and exits naming the holder | — |
+| `measure/viewer-input.sh` | input reaching a native client, and the cursor overlay | AC4, AC5 |
+| `lifecycle/run.sh` | a session held through lock, display blank, resolution change, user switch, logout, compositor crash | AC7 |
+| `measure/idle-cost.sh` | an idle session's CPU, every `roomlerd` process over two 60 s windows | AC8 |
+
+Rules that each cost a run:
+- **Take the guest first.** Two sessions once swapped and reverted one guest
+  four seconds apart, and both runs were void.
+- **A released build means the release's own package**, with its digest and
+  signature checked and `dpkg -V` clean, not a candidate built from the same
+  commit.
+- **A run started with `LC_PRE`** (a session opened during an event) reads
+  FAIL for that event by construction: the viewer did not exist yet. Read
+  `said.py` for when it connected and what it said.
+- **"Live" needs the probe's counter moving at the window's end.** GDM takes
+  2 s to hand the seat over, and frames still in flight made a frozen user
+  switch read as live.
+- **Shut a guest off when idle.** A running one holds 6 GiB of zeus.
 
 ## Related
 

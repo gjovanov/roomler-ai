@@ -33,9 +33,16 @@ dashmap.workspace = true
 futures.workspace = true
 hmac.workspace = true
 mediasoup.workspace = true
+# #3839 — the seat check reads the admissions from the primary.
+mongodb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+# The room-capacity bench (FR-115 O4, `examples/room_capacity.rs`) only.
+[dev-dependencies]
+rand.workspace = true
+tracing-subscriber.workspace = true

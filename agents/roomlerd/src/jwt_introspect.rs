@@ -31,6 +31,10 @@ pub struct JwtView {
     pub audience: Option<String>,
     /// `exp` claim as Unix seconds. None when missing or non-numeric.
     pub expires_at_unix: Option<i64>,
+    /// `iat` claim as Unix seconds. None when missing or non-numeric. FR-103
+    /// reads it to learn a token's whole lifetime, so a short-lived token is
+    /// renewed at half-life rather than only inside the long horizon.
+    pub issued_at_unix: Option<i64>,
     /// `sub` claim. None when missing.
     pub subject: Option<String>,
     /// `jti` claim. None when missing.
@@ -73,9 +77,30 @@ pub fn parse_unverified(token: &str) -> Result<JwtView, IntrospectError> {
         issuer: claims.iss,
         audience: claims.aud.and_then(audience_first),
         expires_at_unix: claims.exp,
+        issued_at_unix: claims.iat,
         subject: claims.sub,
         jti: claims.jti,
     })
+}
+
+/// FR-155 P3-2 — the token generation an agent token carries (its `gen`
+/// claim), read without verifying it, as the server reads it: absent is 0.
+/// `None` when the token does not parse, or its `gen` is not a `u32`, which
+/// the server never mints.
+pub fn generation(token: &str) -> Option<u32> {
+    let mut parts = token.split('.');
+    let (_header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes).ok()?;
+    match claims.get("gen") {
+        None => Some(0),
+        Some(value) => value.as_u64().and_then(|g| u32::try_from(g).ok()),
+    }
 }
 
 /// `true` when the token's `exp` claim is in the past (or missing —
@@ -99,6 +124,8 @@ struct RawClaims {
     aud: Option<serde_json::Value>,
     #[serde(default)]
     exp: Option<i64>,
+    #[serde(default)]
+    iat: Option<i64>,
     #[serde(default)]
     sub: Option<String>,
     #[serde(default)]
@@ -205,6 +232,30 @@ mod tests {
         assert!(is_likely_expired(&view, 1001));
         assert!(is_likely_expired(&view, 1000)); // boundary: exp <= now
         assert!(!is_likely_expired(&view, 999));
+    }
+
+    /// FR-155 P3-2 — `gen` as the server reads it: absent is 0, and a value
+    /// the server never mints reads as `None`.
+    #[test]
+    fn generation_reads_the_gen_claim_as_the_server_does() {
+        let gen_of = |claims: serde_json::Value| generation(&forge_token(claims));
+        assert_eq!(gen_of(serde_json::json!({ "exp": 1 })), Some(0));
+        assert_eq!(gen_of(serde_json::json!({ "gen": 3 })), Some(3));
+        for not_minted in [
+            serde_json::json!(-1),
+            serde_json::json!(4_294_967_296_u64),
+            serde_json::json!("1"),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                gen_of(serde_json::json!({ "gen": not_minted })),
+                None,
+                "{not_minted}"
+            );
+        }
+        assert_eq!(generation("aaa.bbb"), None);
+        assert_eq!(generation("aaa.!!!.ccc"), None);
     }
 
     #[test]

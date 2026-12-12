@@ -29,15 +29,14 @@ use axum::{
     Json,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
-use roomler_core::ApiError;
+use roomler_core::{ApiError, client_ip::PeerAddr};
 
-use crate::{FleetState, releases};
+use crate::{FleetState, install_trace, releases};
 
 /// Subset of GitHub's release JSON the agent actually consults. We
 /// don't need authors, body, html_url, or hundreds of bytes of CI
@@ -57,6 +56,11 @@ pub struct AgentReleaseAsset {
     /// case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// GitHub's word on the upload: `"uploaded"` once the asset is whole,
+    /// `"open"` or `"starter"` while it is being uploaded, which can be to a
+    /// release already published. Read to pick (FR-129 C), never forwarded.
+    #[serde(default, skip_serializing)]
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,7 +84,17 @@ pub struct AgentRelease {
 /// just a URL swap.
 pub async fn latest_release(
     State(state): State<FleetState>,
+    PeerAddr(peer): PeerAddr,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<AgentRelease>>, ApiError> {
+    // FR-102 P3 — counted before the upstream read, so an outage at GitHub
+    // hides no demand; the updater's own checks are never counted.
+    install_trace::count_fetch(
+        &state,
+        &headers,
+        peer,
+        install_trace::asset::AGENT_LATEST_RELEASE,
+    );
     let releases = releases::cached(&state).await?;
     Ok(Json(filter_component_releases(releases, "agent-v")))
 }
@@ -246,8 +260,17 @@ pub async fn installer_proxy(
     State(state): State<FleetState>,
     Path(flavour): Path<String>,
     Query(params): Query<InstallerQuery>,
+    PeerAddr(peer): PeerAddr,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let normalised = normalise_flavour(&flavour)?;
+    // FR-102 P3 — one fetch of this flavour by this client class.
+    install_trace::count_fetch(
+        &state,
+        &headers,
+        peer,
+        &install_trace::asset::installer(normalised),
+    );
     let releases = releases::cached(&state).await?;
     let release = pick_release(&releases, &params.version).ok_or_else(|| {
         ApiError::NotFound(format!("no release matching version={}", params.version))
@@ -259,11 +282,9 @@ pub async fn installer_proxy(
         ))
     })?;
 
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("roomler-ai-api/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| ApiError::Internal(format!("reqwest client build: {e}")))?;
+    // FR-129 C2b — a connect and an idle-read bound, never a total deadline:
+    // the MSI streams at the person's pace (`crate::asset_stream` says why).
+    let client = crate::asset_stream::client()?;
     let upstream = client
         .get(&asset.browser_download_url)
         .send()
@@ -375,6 +396,7 @@ mod tests {
             browser_download_url: format!("https://example/{name}"),
             size: 1024,
             digest: Some("sha256:deadbeef".to_string()),
+            state: None,
         }
     }
 

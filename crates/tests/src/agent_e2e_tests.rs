@@ -36,6 +36,7 @@ use crate::fixtures::test_app::TestApp;
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// Spawn the agent signaling loop with test-friendly defaults for the
 /// LocalAPI / consent handles `signaling::run` gained in the Unification
@@ -57,7 +58,11 @@ fn spawn_agent_signaling(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
-            signaling::OrgCtx::primary(),
+            // #4611 — every session peer this loop builds gathers on loopback.
+            signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
+                cfg.agent_token.clone(),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.
@@ -71,7 +76,10 @@ fn spawn_agent_signaling(
             // an empty slot is the correct value, not a stub.
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             // Remote config: tests never PUSH one, but the live `exec_enabled`
             // must still be SEEDED from the config this agent was handed —
             // which is exactly what `main.rs` does. See agent_exec_tests for
@@ -117,6 +125,11 @@ async fn enrol(
         enrollment_token: et["enrollment_token"].as_str().unwrap(),
         machine_id,
         machine_name,
+        install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect("agent enrollment")
@@ -239,6 +252,8 @@ async fn concurrent_sessions_each_get_distinct_session_ids() {
     // the contract makes a future refactor visible.
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("agent-e2e-concurrent").await;
+    // FR-115 P3 — several sessions at once in one org: Free runs one.
+    app.set_plan(&seeded.tenant_id, "business").await;
     let cfg = enrol(&app, &seeded, "mach-e2e-concurrent", "Concurrent test").await;
     let (sig_task, stop_tx) = spawn_agent_and_wait_online(&app, &seeded, &cfg).await;
 

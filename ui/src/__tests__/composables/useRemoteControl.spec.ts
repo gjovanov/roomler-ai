@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest'
+import { frameRateAnswerOf } from '@/composables/frameRate'
 
 // Pure helpers exported for testing. We can't import the full composable
 // here without mocking the WS store; the helpers below are self-contained
@@ -14,6 +15,7 @@ import {
   letterboxedNormalise,
   directVideoNormalise,
   extractStatsSnapshot,
+  selectedRelayProtocol,
   inspectBrowserVideoCodecs,
   base64ToBytes,
   shouldPreventDefault,
@@ -23,6 +25,7 @@ import {
   resolutionWireMessage,
   isWebCodecsSupported,
   isVp9_444DecodeSupported,
+  isVp9_420DecodeSupported,
   isChromeWithBrokenScriptTransform,
   chunkClipboardText,
   sendClipboardWriteOverDc,
@@ -40,13 +43,16 @@ import {
   createClipboardEchoGate,
   createHeldInputTracker,
   buildClipboardImageFrames,
+  grantAllowsClipboard,
+  dropClipboardChannel,
   buildClipboardHtmlFrames,
   buildClipboardNativeFrames,
   parseNativeClipPayload,
   bytesToBase64,
   VP9_444_DC_LABEL,
+  VIDEO_DEADLINE_DC_LABEL,
   videoDcOptions,
-  storedUnorderedVideo,
+  videoDeadlineDcOptions,
   readStoredAudioEnabled,
   persistAudioEnabled,
   audioRequestFields,
@@ -63,18 +69,50 @@ import {
   RC_STALL_FAIL_TICKS,
   isRetryableTerminateReason,
   friendlyEndReason,
+  parseConsentAsks,
+  awaitingConsentLabel,
   endedByHost,
   isRetryableRcErrorCode,
+  isFalloutOfEndedSession,
   readyRecoveryAction,
+  terminateAction,
   sessionGateAllows,
   nextStallAction,
+  nextStallTicks,
+  isDeadAir,
+  agentIsWaiting,
+  advanceEndsWait,
+  mediaStopAfterTick,
+  waitKeptAcrossReconnect,
+  isKeptSleepNotice,
+  mediaWaitingCopy,
+  RC_MEDIA_WAITING_GRACE_MS,
+  RC_MEDIA_WAITING_SETTLE_MS,
   classifyDegraded,
   RC_REHOME_MAX_REDIALS,
   rehomeRetryDecision,
   expectedOrgTid,
+  turnCredsPath,
   friendlyRcError,
   nextDirPath,
+  isRootsRequest,
+  isViewerOwnInput,
+  isSoftKeyboardTarget,
+  isDeferredPasteChord,
+  isCopyChord,
+  routeKeyEvent,
+  applyKeyRoute,
+  RC_CAPTURE_SELECTOR,
+  routeDeferredPaste,
+  drawerPasteFiles,
+  deferredPasteFrames,
+  DEFERRED_PASTE_FALLBACK_MS,
+  type KeyRoute,
+  type KeyRouteState,
+  type KeyRouteEffects,
   parseControlInbound,
+  hostLockedChipTitle,
+  idleSecondsLeft,
   layoutSetWireMessage,
   parseAppsListReply,
   parseAppsActionReply,
@@ -82,7 +120,10 @@ import {
   appsFocusWireMessage,
   appsLaunchWireMessage,
   decodeStatWireMessage,
+  decodeErrorWireMessage,
+  decodeErrorStage,
   displayMatchWireMessage,
+  HeldRequest,
   pickAutoTransport,
   AV1_CODEC_STRING,
   priorityWireMessage,
@@ -95,13 +136,41 @@ import {
   codecConnectAction,
   parseLocalRelayDescriptor,
   localRelayIceServer,
+  localRelayPlan,
+  withLocalRelays,
+  withSessionIceServers,
+  parseStoredThisDevices,
+  readStoredThisDevices,
+  persistThisDevices,
+  devicesToPairFromProbe,
+  distinctLocalRelays,
+  probeLocalRelays,
+  handedLocalRelays,
+  localRelayRequestFields,
+  loopbackProbeIsSilent,
+  thisDevicesFromPick,
+  mayLookAgain,
+  relayChoiceAfterProbe,
+  type LocalRelayDescriptor,
+  LOCAL_RELAYS_MAX,
   LOCAL_RELAY_PROBE_PORT,
   LOCAL_RELAY_PROBE_PORTS,
   clipboardBridgeUrl,
   storedDecodePref,
+  storedColorSpaceOverride,
+  COLORSPACE_STORAGE_KEY,
+  storedDecodeRecover,
+  DECODE_RECOVER_STORAGE_KEY,
+  storedDcWorker,
+  DC_WORKER_STORAGE_KEY,
+  DC_WORKER_DEFAULT,
+  mediaAdvanced,
   storedCtxMode,
   storedPerFrameMsg,
   storedFlowParams,
+  storedInputGapMs,
+  INPUT_GAP_STORAGE_KEY,
+  DEFAULT_INPUT_GAP_MS,
   diagHudEnabled,
   remoteCursorCssFor,
   storedSharpenMode,
@@ -110,7 +179,11 @@ import {
   DEFAULT_RC_METRICS,
   storedSharpness,
   HEVC_REXT_CODEC_STRING,
+  HEVC_MAIN_CODEC_STRING,
+  H264_DC_CODEC_CANDIDATES,
+  isHevcDecodeSupported,
   translateModifierForHost,
+  translateModsForHost,
   type AutoTransportInputs,
   type KeyDecision,
   type RcCodecChoice,
@@ -118,6 +191,7 @@ import {
   displayScale,
   resolutionOverrideHint,
   codecLabelFromDecoderConfig,
+  captureArmLabel,
 } from '@/composables/useRemoteControl'
 import {
   computeRenderTarget,
@@ -130,8 +204,8 @@ import {
   DEFAULT_RCAS_SHARPNESS,
 } from '@/workers/rc-fsr-render'
 import { codecMimeForShort } from '@/workers/rc-webcodecs-worker'
-import { parseFrameHeader, isKeyframe, shouldDecodeFrame } from '@/workers/rc-vp9-444-worker'
-import { shouldDecodeFrame as shouldDecodeFrameHevc, classifyCrop } from '@/workers/rc-hevc-worker'
+import { RC_DECODER_COLOR_SPACE, rcDecoderConfig } from '@/workers/rc-decoder-config'
+import { parseFrameHeader, isKeyframe, shouldDecodeFrame, classifyCrop } from '@/workers/rc-dc-worker'
 import {
   HopStats,
   StruggleWindow,
@@ -143,9 +217,12 @@ import {
   clockSample,
   frameAgeMs,
   QueueDrift,
-  DEFAULT_MAX_DECODE_QUEUE,
-  DEFAULT_STRUGGLE_QUEUE,
+  DEFAULT_MAX_BACKLOG_MS,
+  DEFAULT_STRUGGLE_BACKLOG_MS,
   DEFAULT_STRUGGLE_WINDOWS,
+  DecodeBacklog,
+  backlogShouldDrop,
+  isBadDecodeWindow,
 } from '@/workers/rc-hop-stats'
 
 function keyEvent(code: string, mods: Partial<{ ctrl: boolean; alt: boolean; meta: boolean; shift: boolean }> = {}): KeyboardEvent {
@@ -655,6 +732,91 @@ describe('extractStatsSnapshot', () => {
   })
 })
 
+describe('selectedRelayProtocol (FR-148 P4b-3b cell 1, the viewer reports its relay)', () => {
+  function makeReport(entries: Array<[string, Record<string, unknown>]>): RTCStatsReport {
+    const map = new Map<string, Record<string, unknown>>()
+    for (const [id, stats] of entries) map.set(id, { id, ...stats })
+    return map as unknown as RTCStatsReport
+  }
+
+  /** Chromium's shape: the transport names the selected pair, the pair its
+   *  local candidate, here given its fields. */
+  function chromium(local: Record<string, unknown>, more: Array<[string, Record<string, unknown>]> = []) {
+    return makeReport([
+      ['T01', { type: 'transport', dtlsState: 'connected', selectedCandidatePairId: 'CPsel' }],
+      ['CPsel', { type: 'candidate-pair', localCandidateId: 'ILsel', remoteCandidateId: 'IRsel', state: 'succeeded', nominated: true }],
+      ['CPother', { type: 'candidate-pair', localCandidateId: 'ILother', remoteCandidateId: 'IRsel', state: 'failed' }],
+      ['ILsel', { type: 'local-candidate', ...local }],
+      ['ILother', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'udp' }],
+      ['IRsel', { type: 'remote-candidate', candidateType: 'srflx' }],
+      ...more,
+    ])
+  }
+
+  it('reads the relayProtocol of the selected pair’s local candidate when it is a relay', () => {
+    for (const p of ['udp', 'tcp', 'tls'] as const) {
+      expect(selectedRelayProtocol(chromium({ candidateType: 'relay', relayProtocol: p, url: 'turns:x' }))).toBe(p)
+    }
+  })
+
+  it('gives none for a local candidate that is not a relay, whatever else it carries', () => {
+    for (const candidateType of ['host', 'srflx', 'prflx']) {
+      expect(selectedRelayProtocol(chromium({ candidateType })), candidateType).toBeNull()
+      expect(selectedRelayProtocol(chromium({ candidateType, relayProtocol: 'tls' })), candidateType).toBeNull()
+    }
+  })
+
+  it('gives none for a relay with no relayProtocol, or one outside udp, tcp and tls', () => {
+    expect(selectedRelayProtocol(chromium({ candidateType: 'relay' }))).toBeNull()
+    for (const relayProtocol of ['TLS', 'quic', 'Udp', 'tcp ', '', 6, null, true]) {
+      expect(selectedRelayProtocol(chromium({ candidateType: 'relay', relayProtocol })), String(relayProtocol)).toBeNull()
+    }
+  })
+
+  it('reads Firefox’s shape: no transport, the candidate-pair whose selected is true', () => {
+    const report = makeReport([
+      ['p1', { type: 'candidate-pair', localCandidateId: 'l1', selected: false, nominated: true }],
+      ['p2', { type: 'candidate-pair', localCandidateId: 'l2', selected: true, nominated: true }],
+      ['l1', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'udp' }],
+      ['l2', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'tls' }],
+    ])
+    expect(selectedRelayProtocol(report)).toBe('tls')
+  })
+
+  it('takes the pair the transport names over one marked selected', () => {
+    const report = chromium({ candidateType: 'relay', relayProtocol: 'udp' }, [
+      ['CPflag', { type: 'candidate-pair', localCandidateId: 'ILflag', selected: true }],
+      ['ILflag', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'tls' }],
+    ])
+    expect(selectedRelayProtocol(report)).toBe('udp')
+  })
+
+  it('gives none with no selected pair', () => {
+    expect(selectedRelayProtocol(makeReport([]))).toBeNull()
+    // A transport that names none yet, and pairs none of which is selected.
+    const checking = makeReport([
+      ['T01', { type: 'transport', dtlsState: 'new' }],
+      ['p1', { type: 'candidate-pair', localCandidateId: 'l1', state: 'in-progress' }],
+      ['l1', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'tls' }],
+    ])
+    expect(selectedRelayProtocol(checking)).toBeNull()
+    // A transport that names a pair the report does not hold: none, and the
+    // pair marked selected is not read in its place.
+    const gone = makeReport([
+      ['T01', { type: 'transport', selectedCandidatePairId: 'CPgone' }],
+      ['p1', { type: 'candidate-pair', localCandidateId: 'l1', selected: true }],
+      ['l1', { type: 'local-candidate', candidateType: 'relay', relayProtocol: 'tls' }],
+    ])
+    expect(selectedRelayProtocol(gone)).toBeNull()
+    // A selected pair whose local candidate the report does not hold.
+    const noLocal = makeReport([
+      ['T01', { type: 'transport', selectedCandidatePairId: 'p1' }],
+      ['p1', { type: 'candidate-pair', localCandidateId: 'lgone' }],
+    ])
+    expect(selectedRelayProtocol(noLocal)).toBeNull()
+  })
+})
+
 describe('inspectBrowserVideoCodecs', () => {
   // Stub `RTCRtpReceiver.getCapabilities` for each test case. jsdom
   // (vitest's default DOM) doesn't ship a real WebRTC API.
@@ -1075,6 +1237,41 @@ describe('isWebCodecsSupported', () => {
   })
 })
 
+describe('isVp9_420DecodeSupported (#2231)', () => {
+  const originalDecoder = (globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder
+  afterAll(() => {
+    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = originalDecoder
+  })
+
+  it('returns false when VideoDecoder is missing', async () => {
+    delete (globalThis as unknown as Record<string, unknown>).VideoDecoder
+    await expect(isVp9_420DecodeSupported()).resolves.toBe(false)
+  })
+
+  it('asks for VP9 profile 0 (the string the worker configures at 4:2:0) and returns its answer', async () => {
+    const asked: string[] = []
+    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
+      isConfigSupported: async (cfg: { codec: string }) => {
+        asked.push(cfg.codec)
+        // Firefox's WebCodecs: profile 0 yes, profile 1 no.
+        return { supported: cfg.codec === 'vp09.00.10.08' }
+      },
+    }
+    await expect(isVp9_420DecodeSupported()).resolves.toBe(true)
+    await expect(isVp9_444DecodeSupported()).resolves.toBe(false)
+    expect(asked).toEqual(['vp09.00.10.08', 'vp09.01.10.08'])
+  })
+
+  it('returns false when isConfigSupported throws', async () => {
+    ;(globalThis as unknown as Record<string, unknown>).VideoDecoder = {
+      isConfigSupported: async () => {
+        throw new TypeError('unsupported')
+      },
+    }
+    await expect(isVp9_420DecodeSupported()).resolves.toBe(false)
+  })
+})
+
 describe('isVp9_444DecodeSupported', () => {
   const originalDecoder = (globalThis as unknown as { VideoDecoder?: unknown }).VideoDecoder
   afterAll(() => {
@@ -1361,6 +1558,55 @@ describe('normalizeClipboardText (clipboard v2)', () => {
   })
 })
 
+describe('the clipboard follows the grant (FR-52 P4e)', () => {
+  it('reads CLIPBOARD out of the effective grant, by equality', () => {
+    expect(grantAllowsClipboard('VIEW | INPUT | CLIPBOARD | FILES')).toBe(true)
+    expect(grantAllowsClipboard('VIEW|CLIPBOARD')).toBe(true)
+    // An outsider's default — the case that made this matter.
+    expect(grantAllowsClipboard('VIEW | INPUT')).toBe(false)
+    expect(grantAllowsClipboard('VIEW')).toBe(false)
+    expect(grantAllowsClipboard('')).toBe(false)
+    // A newer bit that merely contains the name is not CLIPBOARD.
+    expect(grantAllowsClipboard('VIEW | CLIPBOARD_HISTORY')).toBe(false)
+  })
+
+  it('a grant the server did not report is the request, which asks for CLIPBOARD', () => {
+    expect(grantAllowsClipboard(undefined)).toBe(true)
+    expect(grantAllowsClipboard(null)).toBe(true)
+  })
+
+  it('drops the clipboard channel — closed and forgotten, so nothing can find it open', () => {
+    let closed = 0
+    const clipboard = {
+      close: () => {
+        closed += 1
+      },
+    } as unknown as RTCDataChannel
+    const input = {} as RTCDataChannel
+    const channels: Record<string, RTCDataChannel> = { clipboard, input }
+    expect(dropClipboardChannel(channels)).toBe(true)
+    expect(closed).toBe(1)
+    expect(channels.clipboard).toBeUndefined()
+    // Only the clipboard: input, control, cursor and files are untouched.
+    expect(channels.input).toBe(input)
+    // Idempotent: a second create (the #1045 echo) finds nothing to drop.
+    expect(dropClipboardChannel(channels)).toBe(false)
+    expect(closed).toBe(1)
+  })
+
+  it('a channel that throws on close is still forgotten', () => {
+    const channels: Record<string, RTCDataChannel> = {
+      clipboard: {
+        close: () => {
+          throw new Error('InvalidStateError')
+        },
+      } as unknown as RTCDataChannel,
+    }
+    expect(dropClipboardChannel(channels)).toBe(true)
+    expect(channels.clipboard).toBeUndefined()
+  })
+})
+
 describe('clipboard FNV-1a 64 hashes (clipboard v2)', () => {
   it('matches the published FNV-1a 64 vectors the agent locks too', () => {
     // Same vectors as clipboard::tests::fnv1a64_matches_published_vectors
@@ -1586,58 +1832,34 @@ describe('buildClipboardImageFrames (clipboard v2)', () => {
   })
 })
 
-describe('VP9_444_DC_LABEL + videoDcOptions', () => {
-  // The agent's `on_data_channel` arm matches on `"video-bytes"`
-  // exactly (see agents/roomlerd/src/peer.rs:494). A typo on
-  // either side silently turns the entire VP9-444 path into a
-  // log-only dead end, so lock the value here.
-  it('uses the exact label the agent matches on', () => {
+describe('the two video channels: labels and options (FR-148 P4b-2, D55)', () => {
+  // The agent's `on_data_channel` arm matches each label by equality
+  // (agents/roomlerd/src/peer.rs:1359) and attaches any other log-only. A
+  // typo on either side silently turns a video path into a log-only dead
+  // end, so lock the values here.
+  it('uses the exact labels the agent matches on', () => {
     expect(VP9_444_DC_LABEL).toBe('video-bytes')
+    expect(VIDEO_DEADLINE_DC_LABEL).toBe('video-deadline')
   })
 
-  // FR-17 stage B. The historical profile stays the default: reliable +
-  // ordered, because without framing SCTP's arrival order IS the
-  // reassembly and nothing else can recover it.
-  it('defaults to the reliable + ordered profile', () => {
-    expect(videoDcOptions(false, false)).toEqual({ ordered: true })
-    expect(videoDcOptions(true, false)).toEqual({ ordered: true })
+  it('names two labels neither of which is a prefix of the other', () => {
+    expect(VIDEO_DEADLINE_DC_LABEL.startsWith(VP9_444_DC_LABEL)).toBe(false)
+    expect(VP9_444_DC_LABEL.startsWith(VIDEO_DEADLINE_DC_LABEL)).toBe(false)
   })
 
-  // ⚠️ The invariant this function exists for. An unframed stream
-  // delivered out of order is not a degraded picture — it is garbage the
-  // decoder reports as corruption, because a bare byte stream has no way
-  // to tell "rest of this frame" from "start of the next". Asking for
-  // unordered without framing must therefore be REFUSED, not honoured.
-  it('refuses to go unordered without framing', () => {
-    expect(videoDcOptions(false, true)).toEqual({ ordered: true })
+  // Without framing SCTP's arrival order IS the reassembly and nothing else
+  // can recover it; with framing, `video-bytes` stays the reliable channel
+  // and the unordered shape lives only in `video-deadline`.
+  it('opens video-bytes reliable and ordered, with or without framing', () => {
+    expect(videoDcOptions()).toEqual({ ordered: true })
   })
 
-  it('goes unordered with no retransmits once framing is negotiated', () => {
-    // maxRetransmits: 0 is coupled to stage A's assembler, which treats a
-    // chunk-index jump as unrecoverable. A retransmitted chunk arriving
-    // an RTT late would be discarded as a gap — so 1-2 retransmits
-    // (stage C) needs a reorder buffer first and is NOT a number that
-    // can be turned up on its own.
-    expect(videoDcOptions(true, true)).toEqual({ ordered: false, maxRetransmits: 0 })
-  })
-})
-
-describe('FR-17 stage B opt-in', () => {
-  beforeEach(() => {
-    globalThis.localStorage?.clear()
-  })
-
-  it('is off unless explicitly enabled', () => {
-    expect(storedUnorderedVideo()).toBe(false)
-    globalThis.localStorage?.setItem('roomler-rc-unordered-video', '0')
-    expect(storedUnorderedVideo()).toBe(false)
-    globalThis.localStorage?.setItem('roomler-rc-unordered-video', 'true')
-    expect(storedUnorderedVideo()).toBe(false)
-  })
-
-  it('turns on for exactly the documented value', () => {
-    globalThis.localStorage?.setItem('roomler-rc-unordered-video', '1')
-    expect(storedUnorderedVideo()).toBe(true)
+  // ⚠️ Unordered is legal only WITH framing: an unframed stream delivered out
+  // of order is garbage the decoder reports as corruption. So without framing
+  // there is no second channel at all.
+  it('opens video-deadline unordered with no retransmits, and only with framing', () => {
+    expect(videoDeadlineDcOptions(true)).toEqual({ ordered: false, maxRetransmits: 0 })
+    expect(videoDeadlineDcOptions(false)).toBeNull()
   })
 })
 
@@ -1767,7 +1989,7 @@ describe('codecFromSdp', () => {
   })
 })
 
-describe('rc-vp9-444-worker frame header', () => {
+describe('rc-dc-worker frame header', () => {
   // Lock the wire format so any change to the agent-side encoder
   // emit gets caught here. Schema: u32 size LE + u8 flags + u64 ts LE.
 
@@ -1825,10 +2047,10 @@ describe('leading-delta keyframe gate (rc.103)', () => {
   // throws "A key frame is required after configure() or flush()" on a
   // leading delta, and the FFmpeg async encoder can ship a buffered delta
   // ahead of the DC-open IDR. The worker must DROP deltas until the first
-  // keyframe, then decode everything.
+  // keyframe, then decode everything. One worker serves every codec since
+  // FR-135 R3, so one gate.
   for (const [label, gate] of [
-    ['vp9-444', shouldDecodeFrame],
-    ['hevc', shouldDecodeFrameHevc],
+    ['rc-dc-worker', shouldDecodeFrame],
   ] as const) {
     describe(label, () => {
       it('drops a leading delta before any keyframe is seen', () => {
@@ -1866,7 +2088,7 @@ describe('leading-delta keyframe gate (rc.103)', () => {
   }
 })
 
-describe('classifyCrop — HEVC conformance-window handling', () => {
+describe('classifyCrop — conformance-window handling, every codec since FR-135 R3', () => {
   // Locks the WINHOST-F fix: QSV codes a 1920×1080 desktop as
   // 1920×1088 + an 8-row bottom crop (alignment padding = per-frame junk).
   // The NVDEC-bug rewrap (rc.102) must NOT override that legit crop — doing
@@ -1943,6 +2165,58 @@ describe('RC_RECONNECT_LADDER_MS', () => {
 })
 
 describe('parseControlInbound', () => {
+  it('FR-92: parses rc:keep-busy.state, and drops a malformed one', () => {
+    const r = parseControlInbound(
+      JSON.stringify({
+        t: 'rc:keep-busy.state',
+        rev: 3,
+        available: true,
+        on: true,
+        phase: 'running',
+        pattern: 'star',
+        size: 's',
+        speed: 'fast',
+        resume_after_s: 10,
+        warn: [],
+      }),
+    )
+    expect(r?.kind).toBe('keep_busy')
+    if (r?.kind === 'keep_busy') {
+      expect(r.state.on).toBe(true)
+      expect(r.state.pattern).toBe('star')
+      expect(r.state.resumeAfterS).toBe(10)
+    }
+    expect(parseControlInbound('{"t":"rc:keep-busy.state","on":"maybe"}')).toBeNull()
+  })
+
+  it('FR-97 P3c-1: parses rc:audio-unavailable and keeps a code it does not know', () => {
+    // The agent's payload, as `audio_unavailable_payload` builds it.
+    const r = parseControlInbound(
+      JSON.stringify({
+        t: 'rc:audio-unavailable',
+        code: 'no_monitor',
+        detail: 'devices: pipewire, pulse, default',
+        hint: 'This host sends no sound.',
+      }),
+    )
+    expect(r).toEqual({
+      kind: 'audio_unavailable',
+      reason: {
+        code: 'no_monitor',
+        detail: 'devices: pipewire, pulse, default',
+        hint: 'This host sends no sound.',
+      },
+    })
+    // Not the video notice: a viewer must not read "no pixels" from it.
+    expect(r?.kind).not.toBe('media_unavailable')
+    const newer = parseControlInbound('{"t":"rc:audio-unavailable","code":"from_a_newer_agent"}')
+    expect(newer).toEqual({
+      kind: 'audio_unavailable',
+      reason: { code: 'from_a_newer_agent', detail: '', hint: '' },
+    })
+    expect(parseControlInbound('{"t":"rc:audio-unavailable"}')).toBeNull()
+  })
+
   it('parses rc:clock.echo (FR-1 P7) and rejects non-numeric fields', () => {
     const r = parseControlInbound('{"t":"rc:clock.echo","t0":1500,"agent_us":5000}')
     expect(r).toEqual({ kind: 'clock_echo', t0: 1500, agentUs: 5000 })
@@ -1954,12 +2228,104 @@ describe('parseControlInbound', () => {
 
   it('parses a well-formed rc:host_locked locked=true', () => {
     const r = parseControlInbound('{"t":"rc:host_locked","locked":true}')
-    expect(r).toEqual({ kind: 'host_locked', locked: true })
+    expect(r).toEqual({ kind: 'host_locked', locked: true, input: 'suppressed' })
   })
 
   it('parses a well-formed rc:host_locked locked=false', () => {
     const r = parseControlInbound('{"t":"rc:host_locked","locked":false}')
-    expect(r).toEqual({ kind: 'host_locked', locked: false })
+    expect(r).toEqual({ kind: 'host_locked', locked: false, input: 'suppressed' })
+  })
+
+  it('FR-97 P3b: a Linux lock hint says the lock screen takes input', () => {
+    // The agent's payload (`host_locked_advisory_payload`, peer.rs).
+    const r = parseControlInbound('{"t":"rc:host_locked","locked":true,"input":"passes"}')
+    expect(r).toEqual({ kind: 'host_locked', locked: true, input: 'passes' })
+    // Only the known words count: anything else is Windows' meaning.
+    const other = parseControlInbound('{"t":"rc:host_locked","locked":true,"input":"suppressed"}')
+    expect(other).toEqual({ kind: 'host_locked', locked: true, input: 'suppressed' })
+    const odd = parseControlInbound('{"t":"rc:host_locked","locked":true,"input":"blocked"}')
+    expect(odd).toEqual({ kind: 'host_locked', locked: true, input: 'suppressed' })
+  })
+
+  it('FR-97 P2d-1: a Mac lock hint claims neither way about input', () => {
+    // `lock_state::LOCK_SCREEN_INPUT` on a Mac.
+    const r = parseControlInbound('{"t":"rc:host_locked","locked":true,"input":"unknown"}')
+    expect(r).toEqual({ kind: 'host_locked', locked: true, input: 'unknown' })
+  })
+
+  it('FR-97 P2d-1: the Host locked chip says only what the host said', () => {
+    expect(hostLockedChipTitle('passes')).toMatch(/type the password to unlock/)
+    expect(hostLockedChipTitle('suppressed')).toMatch(/input is suppressed/)
+    const unknown = hostLockedChipTitle('unknown')
+    expect(unknown).toBe('The remote host is on its lock screen.')
+    expect(unknown).not.toMatch(/input/i)
+  })
+
+  // FR-93 P1 — the agent's wire shape (input/reach.rs `payload`, locked there).
+  it('parses rc:input-reach, keeping an unknown reach and a missing reason', () => {
+    expect(
+      parseControlInbound(
+        '{"t":"rc:input-reach","reach":"none","reason":"XTest reaches no window at all"}',
+      ),
+    ).toEqual({
+      kind: 'input_reach',
+      reach: { reach: 'none', reason: 'XTest reaches no window at all' },
+    })
+    expect(parseControlInbound('{"t":"rc:input-reach","reach":"some_future_value"}')).toEqual({
+      kind: 'input_reach',
+      reach: { reach: 'some_future_value', reason: '' },
+    })
+    expect(parseControlInbound('{"t":"rc:input-reach"}')).toBeNull()
+  })
+
+  // FR-101 P4b-2b — the agent's wire shape (session_idle.rs `notice_json`,
+  // locked there): a duration in ms, or null to withdraw.
+  it('parses rc:idle: a countdown, its withdrawal, and nothing else', () => {
+    expect(parseControlInbound('{"t":"rc:idle","ends_in_ms":60000}')).toEqual({
+      kind: 'idle',
+      endsInMs: 60000,
+    })
+    expect(parseControlInbound('{"t":"rc:idle","ends_in_ms":null}')).toEqual({
+      kind: 'idle',
+      endsInMs: null,
+    })
+    for (const bad of [
+      '{"t":"rc:idle"}',
+      '{"t":"rc:idle","ends_in_ms":-5}',
+      '{"t":"rc:idle","ends_in_ms":"60s"}',
+    ]) {
+      expect(parseControlInbound(bad), bad).toBeNull()
+    }
+  })
+
+  it('FR-101 P4b-2b: counts the idle warning down in whole seconds, rounded up, never below zero', () => {
+    expect(idleSecondsLeft(null, 1000)).toBeNull()
+    expect(idleSecondsLeft(61_000, 1000)).toBe(60)
+    expect(idleSecondsLeft(60_500, 1000)).toBe(60)
+    expect(idleSecondsLeft(1_001, 1000)).toBe(1)
+    expect(idleSecondsLeft(1000, 1000)).toBe(0)
+    expect(idleSecondsLeft(500, 1000)).toBe(0)
+  })
+
+  // FR-93 P2d-2 — the agent's wire shape (peer.rs `media_waiting_payload`,
+  // locked there): a duration in ms, never a time of day.
+  it('parses rc:media-waiting, keeping an unknown `for` and a missing hint', () => {
+    expect(
+      parseControlInbound(
+        '{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":117250,"hint":"asked to share"}',
+      ),
+    ).toEqual({ kind: 'media_waiting', for: 'person_at_screen', waitsMs: 117250, hint: 'asked to share' })
+    expect(parseControlInbound('{"t":"rc:media-waiting","for":"some_future_wait","waits_ms":0}')).toEqual({
+      kind: 'media_waiting',
+      for: 'some_future_wait',
+      waitsMs: 0,
+      hint: '',
+    })
+    // No duration, or a nonsense one, is not a wait the watchdog can honour.
+    expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen"}')).toBeNull()
+    expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":-5}')).toBeNull()
+    expect(parseControlInbound('{"t":"rc:media-waiting","for":"person_at_screen","waits_ms":"120000"}')).toBeNull()
+    expect(parseControlInbound('{"t":"rc:media-waiting","waits_ms":1000}')).toBeNull()
   })
 
   it('returns null for non-string input', () => {
@@ -2511,6 +2877,741 @@ describe('nextDirPath', () => {
   })
 })
 
+describe('isRootsRequest (#2870)', () => {
+  it('the empty path and the legacy "~" ask for the roots view', () => {
+    expect(isRootsRequest('')).toBe(true)
+    expect(isRootsRequest('~')).toBe(true)
+  })
+
+  it('"/" is a directory — the Unix root — not the roots view', () => {
+    // The regression: `navigateTo` counted `/` as a roots request and the
+    // agent's `list_dir` answered `/` with the roots list, so on a Mac or
+    // Linux host the roots view's one entry, `/`, led back to itself.
+    expect(isRootsRequest('/')).toBe(false)
+  })
+
+  it('every other path is a directory to list', () => {
+    for (const p of ['C:\\', '\\\\?\\C:\\', '/Users', 'Drives', '//', '~/', ' ']) {
+      expect(isRootsRequest(p), p).toBe(false)
+    }
+  })
+})
+
+describe('files drawer: roots → "/" → child (#2870)', () => {
+  // Drives the drawer's two decisions exactly as RemoteControl.vue does.
+  // `navigateTo(path)` sets `isRootsView = isRootsRequest(path)` from the
+  // REQUEST and shows the agent's listing; `onEntryDblClick(entry)` asks
+  // `nextDirPath(entry, listing.path, isRootsView)` for the next request.
+  // The listings below are what the agent's `list_dir` (files.rs) answers.
+  type Entry = { name: string; is_dir: boolean }
+  type Listing = { path: string; parent: string | null; entries: Entry[] }
+  function open(request: string, listing: Listing) {
+    const isRootsView = isRootsRequest(request)
+    return {
+      isRootsView,
+      dblClick: (entry: Entry) => nextDirPath(entry, listing.path, isRootsView),
+    }
+  }
+
+  it('macOS / Linux: dbl-click "/" lists the real root; dbl-click "Users" there → /Users', () => {
+    // 1. The drawer opens on the roots view — one entry, `/`.
+    const roots = open('', { path: '/', parent: null, entries: [{ name: '/', is_dir: true }] })
+    expect(roots.isRootsView).toBe(true)
+    // 2. Dbl-click `/` → the next request is `/` itself ...
+    const second = roots.dblClick({ name: '/', is_dir: true })
+    expect(second).toBe('/')
+    // 3. ... which is a DIRECTORY: the agent lists the real root and the
+    //    drawer shows it as one, `parent: null` notwithstanding (that is
+    //    what `/` reports, like `\\?\C:\` does).
+    const root = open(second as string, {
+      path: '/',
+      parent: null,
+      entries: [
+        { name: 'Applications', is_dir: true },
+        { name: 'Users', is_dir: true },
+      ],
+    })
+    expect(root.isRootsView).toBe(false)
+    // 4. Dbl-click `Users` → appended to `/`, never shipped bare.
+    const third = root.dblClick({ name: 'Users', is_dir: true })
+    expect(third).toBe('/Users')
+    expect(isRootsRequest(third as string)).toBe(false)
+  })
+
+  it('the Parent button from "/" goes back to the roots view', () => {
+    // RemoteControl.vue: `navigateTo(currentParent || '')` — `/` has no
+    // parent, so the request is the empty path, the roots view.
+    const parentOfRoot: string | null = null
+    expect(isRootsRequest(parentOfRoot || '')).toBe(true)
+  })
+
+  it('Windows: the drives view → C:\\ → a child, unchanged', () => {
+    const drives = open('', {
+      path: 'Drives',
+      parent: null,
+      entries: [
+        { name: 'C:\\', is_dir: true },
+        { name: 'D:\\', is_dir: true },
+      ],
+    })
+    expect(drives.isRootsView).toBe(true)
+    const second = drives.dblClick({ name: 'C:\\', is_dir: true })
+    expect(second).toBe('C:\\')
+    // The agent canonicalises `C:\` to `\\?\C:\`, whose parent is None —
+    // still a directory, because the REQUEST was not a roots request.
+    const cRoot = open(second as string, {
+      path: '\\\\?\\C:\\',
+      parent: null,
+      entries: [{ name: 'Users', is_dir: true }],
+    })
+    expect(cRoot.isRootsView).toBe(false)
+    expect(cRoot.dblClick({ name: 'Users', is_dir: true })).toBe('\\\\?\\C:\\Users')
+  })
+
+  it('a typed path is a directory even when it is "/"', () => {
+    // The path field's Enter calls `navigateTo(dirPathInput)` verbatim.
+    const typed = open('/', {
+      path: '/',
+      parent: null,
+      entries: [{ name: 'Users', is_dir: true }],
+    })
+    expect(typed.isRootsView).toBe(false)
+    expect(typed.dblClick({ name: 'Users', is_dir: true })).toBe('/Users')
+  })
+})
+
+describe('isViewerOwnInput (#2869)', () => {
+  // The page as the viewer builds it: the stage (the host's surface), the
+  // files drawer with its path field, a dialog's fields, the soft keyboard.
+  function page() {
+    document.body.innerHTML = `
+      <div id="stage" tabindex="0"><video id="video"></video><canvas></canvas></div>
+      <aside id="drawer" tabindex="0">
+        <input id="path" type="text" placeholder="Path (Enter to go)" />
+        <button id="refresh">Refresh</button>
+        <div id="row" role="option" tabindex="0">C:\\</div>
+      </aside>
+      <div id="dialog" role="dialog">
+        <textarea id="reason"></textarea>
+        <input id="width" type="number" />
+        <input id="toggle" type="checkbox" />
+        <select id="native"><option>a</option></select>
+        <div id="editor" contenteditable="true"><span id="editor-span">x</span></div>
+        <div id="thumb" role="slider" tabindex="0"></div>
+        <input id="combo" role="combobox" type="text" readonly />
+        <div id="search" role="searchbox" tabindex="0"></div>
+        <button id="close">Close</button>
+      </div>
+      <div class="mobile-keyboard-shell">
+        <textarea id="soft" class="mobile-keyboard-capture" data-rc-capture="soft-keyboard"></textarea>
+        <button id="soft-esc" class="mkb-btn">Esc</button>
+      </div>
+    `
+    const q = (id: string) => document.getElementById(id) as HTMLElement
+    return { stage: q('stage'), q }
+  }
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it("the drawer's path field is the viewer's own: a key typed there is not forwarded", () => {
+    const { stage, q } = page()
+    expect(isViewerOwnInput(q('path'), stage)).toBe(true)
+  })
+
+  it("a dialog's fields and widgets are the viewer's own", () => {
+    const { stage, q } = page()
+    for (const id of ['reason', 'width', 'toggle', 'native', 'editor', 'editor-span', 'thumb', 'combo', 'search']) {
+      expect(isViewerOwnInput(q(id), stage), id).toBe(true)
+    }
+  })
+
+  it("the stage is the host's: the same key with the stage focused is still forwarded", () => {
+    const { stage, q } = page()
+    expect(isViewerOwnInput(stage, stage)).toBe(false)
+    expect(isViewerOwnInput(q('video'), stage)).toBe(false)
+    // Nothing focused: the body. Forwarded, as it always was.
+    expect(isViewerOwnInput(document.body, stage)).toBe(false)
+  })
+
+  it("the soft keyboard's capture textarea is the host's too (phones type through it)", () => {
+    const { stage, q } = page()
+    // Editable, and exempt: a Backspace on its always-empty textarea raises
+    // no `input` event, so the keydown this listener forwards is the only
+    // way it reaches the host. Its toolbar buttons were never editable.
+    expect(isViewerOwnInput(q('soft'), stage)).toBe(false)
+    expect(isViewerOwnInput(q('soft-esc'), stage)).toBe(false)
+  })
+
+  it("buttons, list rows and the drawer itself stay the host's (rc.18)", () => {
+    const { stage, q } = page()
+    for (const id of ['refresh', 'row', 'drawer', 'close', 'dialog']) {
+      expect(isViewerOwnInput(q(id), stage), id).toBe(false)
+    }
+  })
+
+  it('an editable element INSIDE the stage would be the host\'s', () => {
+    const { stage } = page()
+    const inner = document.createElement('input')
+    stage.appendChild(inner)
+    expect(isViewerOwnInput(inner, stage)).toBe(false)
+  })
+
+  it("a target that is not an element is never the viewer's own", () => {
+    const { stage } = page()
+    expect(isViewerOwnInput(null, stage)).toBe(false)
+    expect(isViewerOwnInput(window, stage)).toBe(false)
+    expect(isViewerOwnInput(document, stage)).toBe(false)
+    // No surface at all (a spec, a detached call): the target decides.
+    expect(isViewerOwnInput(document.getElementById('path'), null)).toBe(true)
+  })
+
+  it('reads the target the window-level CAPTURE listener sees, as attachInput registers it', () => {
+    // The production listener is `window.addEventListener('keydown', …,
+    // { capture: true })`, so it runs before the focused element's own
+    // handlers and `ev.target` is that element. Dispatch the same way.
+    const { stage, q } = page()
+    const seen: EventTarget[] = []
+    const listener = (ev: Event) => {
+      if (ev.target) seen.push(ev.target)
+    }
+    window.addEventListener('keydown', listener, { capture: true })
+    try {
+      q('path').dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', bubbles: true }))
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', bubbles: true }))
+      q('soft').dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', bubbles: true }))
+    } finally {
+      window.removeEventListener('keydown', listener, { capture: true })
+    }
+    expect(seen).toHaveLength(3)
+    expect(isViewerOwnInput(seen[0], stage)).toBe(true) // the path field: not sent
+    expect(isViewerOwnInput(seen[1], stage)).toBe(false) // the stage: sent
+    expect(isViewerOwnInput(seen[2], stage)).toBe(false) // the soft keyboard: sent
+  })
+})
+
+describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
+  // The page as the viewer builds it: the stage, the files drawer's path
+  // field (one of the viewer's own inputs, #2869) and the soft keyboard's
+  // capture textarea (the host's, `data-rc-capture`).
+  function page() {
+    document.body.innerHTML = `
+      <div id="stage" tabindex="-1"><video id="video"></video></div>
+      <input id="path" type="text" placeholder="Path (Enter to go)" />
+      <div class="mobile-keyboard-shell">
+        <textarea id="soft" class="mobile-keyboard-capture" data-rc-capture="soft-keyboard"></textarea>
+        <button id="soft-esc" class="mkb-btn">Esc</button>
+      </div>
+    `
+    const q = (id: string) => document.getElementById(id) as HTMLElement
+    return { stage: q('stage'), soft: q('soft'), path: q('path'), body: document.body }
+  }
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  const idle: Omit<KeyRouteState, 'surface'> = {
+    pointerInside: false,
+    keyboardLocked: false,
+    keyboardPaused: false,
+  }
+
+  /** Route a REAL key event dispatched on `target`, read by a window-level
+   *  CAPTURE listener exactly as `attachInput` registers it — so `ev.target`
+   *  is what production sees. */
+  function route(
+    target: EventTarget,
+    init: KeyboardEventInit,
+    down = true,
+    state: Partial<Omit<KeyRouteState, 'surface'>> = {},
+    getModifierState: (k: string) => boolean = () => false,
+  ): KeyRoute {
+    let out: KeyRoute | null = null
+    const type = down ? 'keydown' : 'keyup'
+    const listener = (e: Event) => {
+      out = routeKeyEvent(
+        e as KeyboardEvent,
+        down,
+        { ...idle, ...state, surface: document.getElementById('stage') },
+        getModifierState,
+      )
+    }
+    window.addEventListener(type, listener, { capture: true })
+    try {
+      target.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }))
+    } finally {
+      window.removeEventListener(type, listener, { capture: true })
+    }
+    if (out === null) throw new Error('the capture listener did not run')
+    return out
+  }
+
+  const K = {
+    a: { key: 'a', code: 'KeyA' },
+    A: { key: 'A', code: 'KeyA', shiftKey: true },
+    space: { key: ' ', code: 'Space' },
+    enter: { key: 'Enter', code: 'Enter' },
+    tab: { key: 'Tab', code: 'Tab' },
+    esc: { key: 'Escape', code: 'Escape' },
+    left: { key: 'ArrowLeft', code: 'ArrowLeft' },
+    backspace: { key: 'Backspace', code: 'Backspace' },
+    del: { key: 'Delete', code: 'Delete' },
+    home: { key: 'Home', code: 'Home' },
+    f2: { key: 'F2', code: 'F2' },
+    shift: { key: 'Shift', code: 'ShiftLeft' },
+    ctrlC: { key: 'c', code: 'KeyC', ctrlKey: true },
+    ctrlV: { key: 'v', code: 'KeyV', ctrlKey: true },
+    ctrlAltEnd: { key: 'End', code: 'End', ctrlKey: true, altKey: true },
+  } as const satisfies Record<string, KeyboardEventInit>
+
+  describe("the soft keyboard's textarea: the listener is the ONE owner", () => {
+    it('isSoftKeyboardTarget pairs with isViewerOwnInput on the one attribute', () => {
+      const { soft, path, stage, body } = page()
+      expect(RC_CAPTURE_SELECTOR).toBe('[data-rc-capture]')
+      expect(soft.matches(RC_CAPTURE_SELECTOR)).toBe(true)
+      expect(isSoftKeyboardTarget(soft)).toBe(true)
+      expect(isViewerOwnInput(soft, stage)).toBe(false)
+      for (const el of [path, stage, body, document.getElementById('soft-esc')]) {
+        expect(isSoftKeyboardTarget(el), el?.id ?? 'body').toBe(false)
+      }
+      expect(isSoftKeyboardTarget(null)).toBe(false)
+      expect(isSoftKeyboardTarget(window)).toBe(false)
+    })
+
+    it("a printable character is the TEXTAREA's: left untouched, so its `input` handler types it and applies the sticky modifiers", () => {
+      const { soft } = page()
+      for (const init of [K.a, K.A, K.space]) {
+        for (const state of [{}, { pointerInside: true }, { keyboardLocked: true }]) {
+          expect(route(soft, init, true, state), `${init.key} ${JSON.stringify(state)}`).toEqual({
+            kind: 'untouched',
+            why: 'soft-keyboard',
+          })
+        }
+      }
+      // iOS's software keyboard: a real keydown for a letter, with no physical
+      // code. Forwarded as text (by `key`), the listener would own the phone's
+      // own typing and leave an armed toolbar modifier for the next key.
+      expect(route(soft, { key: 'a', code: '' })).toEqual({ kind: 'untouched', why: 'soft-keyboard' })
+      // AltGr letters are printable too — AltGr is not a chord.
+      expect(
+        route(soft, { key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, true, {}, (k) => k === 'AltGraph'),
+      ).toEqual({ kind: 'untouched', why: 'soft-keyboard' })
+    })
+
+    it("a dead key is the textarea's too: the browser composes it, and the composed character arrives through compositionend", () => {
+      // On a viewer whose browser composes dead keys (macOS, Linux, iPadOS —
+      // the tablet case) a prevented dead keydown kills the composition: ´
+      // then e would reach the host as HID(dead) + "e" instead of "é".
+      const { soft, stage } = page()
+      for (const down of [true, false]) {
+        for (const state of [{}, { pointerInside: true }, { keyboardLocked: true }]) {
+          expect(route(soft, { key: 'Dead', code: 'Backquote' }, down, state), JSON.stringify(state)).toEqual({
+            kind: 'untouched',
+            why: 'soft-keyboard',
+          })
+          expect(route(soft, { key: 'Dead', code: 'Quote' }, down, state)).toEqual({ kind: 'untouched', why: 'soft-keyboard' })
+        }
+      }
+      // On the stage a dead key is forwarded as the HID usage of its position,
+      // as before: nothing composes there, and the host's own layout does.
+      expect(route(stage, { key: 'Dead', code: 'Backquote' })).toMatchObject({ kind: 'key', code: 0x35, down: true })
+      expect(route(stage, { key: 'Dead', code: 'Backquote' }, false)).toMatchObject({ kind: 'key', code: 0x35, down: false })
+      expect(route(document.body, { key: 'Dead', code: 'Quote' })).toMatchObject({ kind: 'key', code: 0x34 })
+    })
+
+    it('Enter, Tab, Escape, the arrows, Backspace, Delete, Home, F2, a modifier: one HID frame, default prevented, propagation stopped', () => {
+      const { soft } = page()
+      const expected: [KeyboardEventInit, number][] = [
+        [K.enter, 0x28],
+        [K.tab, 0x2b],
+        [K.esc, 0x29],
+        [K.left, 0x50],
+        [K.backspace, 0x2a],
+        [K.del, 0x4c],
+        [K.home, 0x4a],
+        [K.f2, 0x3b],
+        [K.shift, 0xe1],
+      ]
+      for (const [init, code] of expected) {
+        for (const down of [true, false]) {
+          const r = route(soft, init, down)
+          expect(r, `${init.code} ${down ? 'down' : 'up'}`).toEqual({
+            kind: 'key',
+            code,
+            down,
+            mods: 0,
+            preventDefault: true,
+            stopPropagation: true,
+            mirrorClipboard: false,
+          })
+        }
+      }
+    })
+
+    it('Ctrl+C: one chord frame, and the host clipboard is mirrored once (on the down)', () => {
+      const { soft } = page()
+      expect(route(soft, K.ctrlC)).toEqual({
+        kind: 'key',
+        code: 0x06,
+        down: true,
+        mods: 1,
+        preventDefault: true,
+        stopPropagation: true,
+        mirrorClipboard: true,
+      })
+      expect(route(soft, K.ctrlC, false)).toMatchObject({ kind: 'key', down: false, mirrorClipboard: false })
+    })
+
+    it('Ctrl+V is the deferral\'s — never preventDefault (the paste event must fire), propagation stopped, the up swallowed', () => {
+      const { soft } = page()
+      expect(route(soft, K.ctrlV)).toEqual({ kind: 'ctrl-v', down: true, mods: 1, stopPropagation: true })
+      expect(route(soft, K.ctrlV, false)).toEqual({ kind: 'ctrl-v', down: false, mods: 1, stopPropagation: true })
+    })
+
+    it('Ctrl+Alt+End is the SAS, fired once per held chord, nothing forwarded', () => {
+      const { soft } = page()
+      expect(route(soft, K.ctrlAltEnd)).toEqual({ kind: 'sas', fire: true })
+      expect(route(soft, { ...K.ctrlAltEnd, repeat: true })).toEqual({ kind: 'sas', fire: false })
+      expect(route(soft, K.ctrlAltEnd, false)).toEqual({ kind: 'sas', fire: false })
+      // AltGr+End on a German layout is typing, not a SAS: forwarded as End.
+      expect(route(soft, K.ctrlAltEnd, true, {}, (k) => k === 'AltGraph')).toMatchObject({ kind: 'key', code: 0x4d })
+    })
+
+    it("what the listener drops is left untouched, so the textarea's own path carries it: IME, keyCode 229, a code-less key, a printable's keyup", () => {
+      const { soft } = page()
+      const untouched = { kind: 'untouched', why: 'drop' }
+      // An IME keydown (Pinyin, Kana, Hangul — and Gboard's letters).
+      expect(route(soft, { ...K.a, isComposing: true })).toEqual(untouched)
+      expect(
+        routeKeyEvent(
+          { ...K.a, key: 'Unidentified', code: '', keyCode: 229, isComposing: false, altKey: false, metaKey: false, ctrlKey: false, shiftKey: false, repeat: false, target: soft },
+          true,
+          { ...idle, surface: null },
+        ),
+      ).toEqual(untouched)
+      // The OS soft keyboard's own Enter carries no physical code: the
+      // component's `onKeyDown` (or the textarea's `insertLineBreak`) has it.
+      expect(route(soft, { key: 'Enter', code: '' })).toEqual(untouched)
+      // A printable key's release: the text frame was press+release.
+      expect(route(soft, K.a, false)).toEqual(untouched)
+    })
+
+    it("the invariant behind one owner: a HID frame ⇒ default prevented AND propagation stopped; a printable character ⇒ untouched (the textarea's); deferred ⇒ propagation stopped; dropped ⇒ untouched", () => {
+      const { soft } = page()
+      const every: KeyboardEventInit[] = [
+        ...Object.values(K),
+        { ...K.a, isComposing: true },
+        { key: 'Enter', code: '' },
+        { key: 'Dead', code: 'Backquote' },
+      ]
+      for (const init of every) {
+        for (const down of [true, false]) {
+          for (const state of [{}, { pointerInside: true }, { keyboardLocked: true }]) {
+            const r = route(soft, init, down, state)
+            const label = `${init.code || init.key} ${down ? 'down' : 'up'} ${JSON.stringify(state)}`
+            expect(r.kind, `${label}: a printable character is never the listener's on this target`).not.toBe('text')
+            if (r.kind === 'key') {
+              expect(r.preventDefault && r.stopPropagation, label).toBe(true)
+            } else if (r.kind === 'ctrl-v') {
+              expect(r.stopPropagation, label).toBe(true)
+            } else {
+              expect(r.kind === 'untouched' || r.kind === 'sas', label).toBe(true)
+            }
+          }
+        }
+      }
+    })
+
+    it('a paused keyboard (a dialog has the typing) still wins over the soft keyboard', () => {
+      const { soft } = page()
+      expect(route(soft, K.enter, true, { keyboardPaused: true })).toEqual({ kind: 'untouched', why: 'paused' })
+    })
+  })
+
+  describe('everywhere else the policy is what it was (rc.18, #2869)', () => {
+    it('pointer OUTSIDE, nothing editable focused: forwarded, default kept, propagation kept — except Tab and Backspace', () => {
+      const { body } = page()
+      expect(route(body, K.a)).toEqual({ kind: 'text', text: 'a', preventDefault: false, stopPropagation: false, mirrorClipboard: false })
+      expect(route(body, K.enter)).toMatchObject({ kind: 'key', code: 0x28, preventDefault: false, stopPropagation: false })
+      expect(route(body, K.tab)).toMatchObject({ kind: 'key', code: 0x2b, preventDefault: true, stopPropagation: false })
+      expect(route(body, K.backspace)).toMatchObject({ kind: 'key', code: 0x2a, preventDefault: true, stopPropagation: false })
+      // Browser shortcuts stay the browser's with the pointer away.
+      expect(route(body, K.ctrlC)).toMatchObject({ kind: 'key', code: 0x06, mods: 1, preventDefault: false, mirrorClipboard: false })
+      expect(route(body, K.ctrlV)).toMatchObject({ kind: 'key', code: 0x19, mods: 1, preventDefault: false })
+      expect(route(body, K.ctrlAltEnd)).toMatchObject({ kind: 'key', code: 0x4d })
+      // A code-less letter with nothing editable focused is the listener's —
+      // nothing else could type it there.
+      expect(route(body, { key: 'a', code: '' })).toMatchObject({ kind: 'text', text: 'a' })
+    })
+
+    it('pointer INSIDE the stage: the browser-eaten chords are prevented, propagation stopped, Ctrl+V deferred, Ctrl+C mirrored, the SAS armed', () => {
+      const { stage } = page()
+      const inside = { pointerInside: true }
+      expect(route(stage, K.a, true, inside)).toMatchObject({ kind: 'text', preventDefault: false, stopPropagation: true })
+      expect(route(stage, K.enter, true, inside)).toMatchObject({ kind: 'key', preventDefault: false, stopPropagation: true })
+      expect(route(stage, K.ctrlC, true, inside)).toMatchObject({ kind: 'key', preventDefault: true, stopPropagation: true, mirrorClipboard: true })
+      expect(route(stage, K.ctrlV, true, inside)).toEqual({ kind: 'ctrl-v', down: true, mods: 1, stopPropagation: true })
+      expect(route(stage, K.ctrlAltEnd, true, inside)).toEqual({ kind: 'sas', fire: true })
+    })
+
+    it('keyboard lock: everything prevented and stopped, the pointer stale or not', () => {
+      const { body } = page()
+      const locked = { keyboardLocked: true }
+      for (const init of [K.a, K.enter, K.esc, K.f2]) {
+        expect(route(body, init, true, locked)).toMatchObject({ preventDefault: true, stopPropagation: true })
+      }
+      expect(route(body, K.ctrlV, true, locked)).toMatchObject({ kind: 'ctrl-v', stopPropagation: true })
+    })
+
+    it("the files drawer's path field keeps every key, chords and the SAS included, in every state", () => {
+      const { path } = page()
+      for (const init of Object.values(K)) {
+        for (const state of [{}, { pointerInside: true }, { keyboardLocked: true }]) {
+          expect(route(path, init, true, state), init.code).toEqual({ kind: 'untouched', why: 'viewer-own' })
+        }
+      }
+    })
+
+    it('isDeferredPasteChord / isCopyChord: the chord, when driving — the viewer-own carve-out lives upstream now', () => {
+      const v = { code: 'KeyV', ctrlKey: true, metaKey: false }
+      expect(isDeferredPasteChord(v, true)).toBe(true)
+      expect(isDeferredPasteChord(v, false)).toBe(false)
+      expect(isDeferredPasteChord({ ...v, ctrlKey: false, metaKey: true }, true)).toBe(true)
+      expect(isDeferredPasteChord({ ...v, ctrlKey: false }, true)).toBe(false)
+      expect(isDeferredPasteChord({ ...v, code: 'KeyC' }, true)).toBe(false)
+      const c = { code: 'KeyC', ctrlKey: true, metaKey: false }
+      expect(isCopyChord(c, true)).toBe(true)
+      expect(isCopyChord(c, false)).toBe(false)
+      expect(isCopyChord({ ...c, code: 'KeyV' }, true)).toBe(false)
+    })
+  })
+
+  describe('applyKeyRoute carries the verdict out — the one apply layer production and the harness share', () => {
+    function recorder(held = 0) {
+      const calls: string[] = []
+      const sent: Record<string, unknown>[] = []
+      const fx: KeyRouteEffects = {
+        send: (m) => {
+          sent.push(m)
+        },
+        hostKeyCode: (code, down) => {
+          calls.push(`hostKeyCode(${code},${down})`)
+          return code === 0xe0 ? 0xe3 : code
+        },
+        held: (code, down) => {
+          calls.push(`held(${code},${down})`)
+        },
+        heldCount: () => held,
+        releaseHeld: () => {
+          calls.push('releaseHeld')
+        },
+        sendCtrlAltDel: () => {
+          calls.push('sas')
+        },
+        deferPaste: (mods) => {
+          calls.push(`deferPaste(${mods})`)
+        },
+        mirrorClipboard: () => {
+          calls.push('mirror')
+        },
+      }
+      const ev = {
+        prevented: false,
+        stopped: false,
+        preventDefault() {
+          this.prevented = true
+        },
+        stopPropagation() {
+          this.stopped = true
+        },
+      }
+      return { calls, sent, fx, ev }
+    }
+
+    it('untouched: nothing sent, nothing prevented or stopped; viewer-own lets go of what is held, and only then', () => {
+      for (const why of ['paused', 'drop'] as const) {
+        const r = recorder(2)
+        applyKeyRoute({ kind: 'untouched', why }, r.ev, r.fx)
+        expect([r.calls, r.sent, r.ev.prevented, r.ev.stopped]).toEqual([[], [], false, false])
+      }
+      const held = recorder(1)
+      applyKeyRoute({ kind: 'untouched', why: 'viewer-own' }, held.ev, held.fx)
+      expect(held.calls).toEqual(['releaseHeld'])
+      expect([held.ev.prevented, held.ev.stopped]).toEqual([false, false])
+      const idleHands = recorder(0)
+      applyKeyRoute({ kind: 'untouched', why: 'viewer-own' }, idleHands.ev, idleHands.fx)
+      expect(idleHands.calls).toEqual([])
+    })
+
+    it('sas: prevented, stopped, fired once', () => {
+      const r = recorder()
+      applyKeyRoute({ kind: 'sas', fire: true }, r.ev, r.fx)
+      expect([r.ev.prevented, r.ev.stopped, r.calls]).toEqual([true, true, ['sas']])
+      const held = recorder()
+      applyKeyRoute({ kind: 'sas', fire: false }, held.ev, held.fx)
+      expect([held.ev.prevented, held.ev.stopped, held.calls]).toEqual([true, true, []])
+    })
+
+    it('ctrl-v: the down defers with its mods, the up defers nothing, and the default is NEVER prevented', () => {
+      const down = recorder()
+      applyKeyRoute({ kind: 'ctrl-v', down: true, mods: 1, stopPropagation: true }, down.ev, down.fx)
+      expect([down.calls, down.sent, down.ev.prevented, down.ev.stopped]).toEqual([['deferPaste(1)'], [], false, true])
+      const up = recorder()
+      applyKeyRoute({ kind: 'ctrl-v', down: false, mods: 1, stopPropagation: false }, up.ev, up.fx)
+      expect([up.calls, up.sent, up.ev.prevented, up.ev.stopped]).toEqual([[], [], false, false])
+    })
+
+    it('text: one key_text frame; key: one HID frame with the host\'s code (Ctrl→Cmd), tracked as held', () => {
+      const t = recorder()
+      applyKeyRoute({ kind: 'text', text: 'ä', preventDefault: true, stopPropagation: true, mirrorClipboard: false }, t.ev, t.fx)
+      expect(t.sent).toEqual([{ t: 'key_text', text: 'ä' }])
+      expect([t.ev.prevented, t.ev.stopped, t.calls]).toEqual([true, true, []])
+      const k = recorder()
+      applyKeyRoute({ kind: 'key', code: 0xe0, down: true, mods: 1, preventDefault: false, stopPropagation: false, mirrorClipboard: false }, k.ev, k.fx)
+      expect(k.sent).toEqual([{ t: 'key', code: 0xe3, down: true, mods: 1 }])
+      expect(k.calls).toEqual(['hostKeyCode(224,true)', 'held(227,true)'])
+      expect([k.ev.prevented, k.ev.stopped]).toEqual([false, false])
+    })
+
+    it('mirrorClipboard schedules the mirror after the frame', () => {
+      const r = recorder()
+      applyKeyRoute({ kind: 'key', code: 0x06, down: true, mods: 1, preventDefault: true, stopPropagation: true, mirrorClipboard: true }, r.ev, r.fx)
+      expect(r.calls).toEqual(['hostKeyCode(6,true)', 'held(6,true)', 'mirror'])
+    })
+  })
+
+  describe('routeDeferredPaste / deferredPasteFrames — the deferral consumes its paste', () => {
+    /** A paste event as the browser dispatches it: `clipboardData` (or none),
+     *  and a `preventDefault` that records every call and, as in the browser,
+     *  sets `defaultPrevented` — `prevented` is a paste an earlier listener on
+     *  the window already consumed (the files drawer's, #2910). */
+    function pasteEvent(data: { text?: string; html?: string; files?: File[] } | null, prevented = false) {
+      const calls: string[] = []
+      const dt =
+        data === null
+          ? null
+          : {
+              files: data.files ?? [],
+              getData: (type: string) => (type === 'text/html' ? (data.html ?? '') : (data.text ?? '')),
+            }
+      const ev = {
+        clipboardData: dt as unknown as DataTransfer | null,
+        defaultPrevented: prevented,
+        preventDefault() {
+          calls.push('preventDefault')
+          ev.defaultPrevented = true
+        },
+      }
+      return { ev, calls }
+    }
+
+    it("no deferral pending: not ours — untouched, so an editable field keeps its own paste", () => {
+      const { ev, calls } = pasteEvent({ text: 'x' })
+      expect(routeDeferredPaste(ev, false, true)).toEqual({ kind: 'ignore' })
+      expect(calls).toEqual([])
+    })
+
+    it('a deferral pending: the event is CONSUMED, whatever the clipboard holds — the textarea must not also receive it', () => {
+      // The one `preventDefault` of the paste half of #2888. Remove it and the
+      // browser pastes into the soft keyboard's textarea, whose `input` handler
+      // types the clipboard on the host on top of the flushed Ctrl+V.
+      for (const data of [null, { text: 'x' }, { html: '<b>x</b>', text: 'x' }, { files: [new File(['a'], 'a.txt')] }]) {
+        const { ev, calls } = pasteEvent(data)
+        routeDeferredPaste(ev, true, true)
+        expect(calls, JSON.stringify(data)).toEqual(['preventDefault'])
+      }
+    })
+
+    it('no clipboardData at all: flush the plain Ctrl+V', () => {
+      const { ev } = pasteEvent(null)
+      expect(routeDeferredPaste(ev, true, true)).toEqual({ kind: 'flush' })
+    })
+
+    it('files, with an upload sink: the files — the remote app gets no keystroke', () => {
+      const files = [new File(['a'], 'a.txt'), new File(['b'], 'b.txt')]
+      const { ev } = pasteEvent({ files, text: 'ignored' })
+      expect(routeDeferredPaste(ev, true, true)).toEqual({ kind: 'files', files })
+    })
+
+    it('files, without an upload sink: the content path, as before', () => {
+      const { ev } = pasteEvent({ files: [new File(['a'], 'a.txt')], text: 'a.txt' })
+      expect(routeDeferredPaste(ev, true, false)).toEqual({ kind: 'content', text: 'a.txt', html: '' })
+    })
+
+    it('text and html: both, for the clipboard channels to mirror before the flush', () => {
+      const { ev } = pasteEvent({ text: 'hello', html: '<p>hello</p>' })
+      expect(routeDeferredPaste(ev, true, true)).toEqual({ kind: 'content', text: 'hello', html: '<p>hello</p>' })
+    })
+
+    it("deferredPasteFrames: one V press, down then up, with the chord's mods", () => {
+      expect(deferredPasteFrames(1)).toEqual([
+        { t: 'key', code: 0x19, down: true, mods: 1 },
+        { t: 'key', code: 0x19, down: false, mods: 1 },
+      ])
+      expect(deferredPasteFrames(9).map((f) => f.mods)).toEqual([9, 9])
+    })
+
+    it('the fallback flush waits 50 ms: below keystroke perception, above paste-event scheduling', () => {
+      expect(DEFERRED_PASTE_FALLBACK_MS).toBe(50)
+    })
+
+    it('a paste the files drawer already consumed is `taken` (#2910): no second upload, no keystroke, not consumed twice', () => {
+      // The drawer's listener runs first (registered at mount, before
+      // `attachInput`); answering `files` here uploaded every file again.
+      const { ev, calls } = pasteEvent({ files: [new File(['a'], 'a.txt')] }, true)
+      expect(routeDeferredPaste(ev, true, true)).toEqual({ kind: 'taken' })
+      expect(calls).toEqual([])
+    })
+
+    it('a consumed paste with no deferral pending is still not ours', () => {
+      const { ev } = pasteEvent({ files: [new File(['a'], 'a.txt')] }, true)
+      expect(routeDeferredPaste(ev, false, true)).toEqual({ kind: 'ignore' })
+    })
+  })
+
+  describe("drawerPasteFiles — the files drawer's half of a paste (#2910)", () => {
+    const files = [new File(['a'], 'a.txt'), new File(['b'], 'b.txt')]
+    function pasteOn(target: EventTarget | null, opts: { files?: File[]; prevented?: boolean } = {}) {
+      return {
+        clipboardData: { files: opts.files ?? files } as unknown as DataTransfer,
+        defaultPrevented: opts.prevented ?? false,
+        target,
+      }
+    }
+
+    it('the drawer open, files pasted over the stage: the drawer uploads them', () => {
+      expect(drawerPasteFiles(pasteOn(document.createElement('div')), true)).toEqual(files)
+    })
+
+    it('the drawer shut: not its paste', () => {
+      expect(drawerPasteFiles(pasteOn(document.createElement('div')), false)).toBeNull()
+    })
+
+    it('no files on the clipboard: not its paste', () => {
+      expect(drawerPasteFiles(pasteOn(document.createElement('div'), { files: [] }), true)).toBeNull()
+      expect(drawerPasteFiles({ clipboardData: null, defaultPrevented: false, target: null }, true)).toBeNull()
+    })
+
+    it('already consumed — the deferred Ctrl+V ran first: not its paste, whichever listener the window calls first', () => {
+      expect(drawerPasteFiles(pasteOn(document.createElement('div'), { prevented: true }), true)).toBeNull()
+    })
+
+    it("a form field's own paste (the path input, a textarea, contenteditable): not its paste", () => {
+      const editable = document.createElement('div')
+      // jsdom does not compute `isContentEditable`: model the browser's answer.
+      Object.defineProperty(editable, 'isContentEditable', { value: true })
+      for (const target of [document.createElement('input'), document.createElement('textarea'), editable]) {
+        expect(drawerPasteFiles(pasteOn(target), true), target.tagName).toBeNull()
+      }
+    })
+
+    it('a paste aimed at the window or the document (no element): the drawer still takes it', () => {
+      expect(drawerPasteFiles(pasteOn(document), true)).toEqual(files)
+      expect(drawerPasteFiles(pasteOn(null), true)).toEqual(files)
+    })
+  })
+})
+
 describe('pickAutoTransport (rc.190 HW×HW codec auto-rank)', () => {
   const base = (over: Partial<AutoTransportInputs>): AutoTransportInputs => ({
     agentTransports: [],
@@ -2522,6 +3623,81 @@ describe('pickAutoTransport (rc.190 HW×HW codec auto-rank)', () => {
     viewerVp9Decodable: false,
     viewerH264Hw: false,
     ...over,
+  })
+
+  // #2231 — Firefox's WebCodecs decodes VP9 profile 0, not profile 1. Before
+  // the profile-0 rung it fell to the RTP track, where an agent offering only
+  // H.264 left a Firefox without OpenH264 with no codec in common.
+  it('a browser with VP9 profile 0 only and no H.264 takes the VP9 DataChannel at 4:2:0 (#2231)', () => {
+    const r = pickAutoTransport(
+      base({
+        agentTransports: ['data-channel-vp9-444'],
+        agentHwEncoders: ['libvpx-vp9-444-sw'],
+        viewerVp9Decodable: false,
+        viewerVp9_420Decodable: true,
+        viewerRtpH264: false,
+      }),
+    )
+    expect(r.transport).toBe('data-channel-vp9-444')
+    expect(r.chromaOverride).toBe('yuv420')
+  })
+
+  it('profile 0 only never gets 4:4:4, whatever the dial or the dropdown asks (#2231)', () => {
+    for (const over of [{ priority: 'sharper' as const }, { chromaPref: 'yuv444' as const }]) {
+      const r = pickAutoTransport(
+        base({
+          agentTransports: ['data-channel-vp9-444'],
+          viewerVp9Decodable: false,
+          viewerVp9_420Decodable: true,
+          viewerRtpH264: false,
+          ...over,
+        }),
+      )
+      expect(r.transport).toBe('data-channel-vp9-444')
+      expect(r.chromaOverride).toBe('yuv420')
+    }
+  })
+
+  // A profile-0-only browser that decodes H.264 (Safari, a Firefox with
+  // OpenH264) keeps the RTP track it has always used: the rung rescues the
+  // broken case and moves no working one.
+  it('a profile-0-only browser that decodes H.264 keeps the RTP track (#2231)', () => {
+    for (const viewerRtpH264 of [true, undefined]) {
+      const r = pickAutoTransport(
+        base({
+          agentTransports: ['data-channel-vp9-444'],
+          viewerVp9Decodable: false,
+          viewerVp9_420Decodable: true,
+          viewerRtpH264,
+        }),
+      )
+      expect(r.transport).toBeNull()
+    }
+  })
+
+  it('an absent profile-0 probe changes nothing, and nor does an agent without the VP9 DataChannel (#2231)', () => {
+    expect(
+      pickAutoTransport(base({ agentTransports: ['data-channel-vp9-444'], viewerRtpH264: false }))
+        .transport,
+    ).toBeNull()
+    expect(
+      pickAutoTransport(
+        base({ agentTransports: [], viewerVp9_420Decodable: true, viewerRtpH264: false }),
+      ).transport,
+    ).toBeNull()
+  })
+
+  it('a browser that decodes profile 1 keeps its rung: Sharper still means 4:4:4 (#2231)', () => {
+    const r = pickAutoTransport(
+      base({
+        agentTransports: ['data-channel-vp9-444'],
+        viewerVp9Decodable: true,
+        viewerVp9_420Decodable: true,
+        priority: 'sharper',
+      }),
+    )
+    expect(r.transport).toBe('data-channel-vp9-444')
+    expect(r.chromaOverride).toBe('yuv444')
   })
 
   it('DEVBOX→capable-viewer pair picks AV1 (HW on both ends)', () => {
@@ -2754,6 +3930,36 @@ describe('displayMatchWireMessage (rc.191)', () => {
   })
 })
 
+/** #2638 - the per-connect display-match re-send is made when the session turns
+ *  `connected`, before the control channel opens; it is held, and the channel's
+ *  open sends it. */
+describe('HeldRequest (#2638)', () => {
+  it('holds nothing until asked, and gives a held request back once', () => {
+    const held = new HeldRequest<{ width: number; height: number } | null>()
+    expect(held.take()).toBeNull()
+    held.hold({ width: 946, height: 598 })
+    expect(held.take()).toEqual({ value: { width: 946, height: 598 } })
+    // Taken: the open that sent it cannot send it twice.
+    expect(held.take()).toBeNull()
+  })
+
+  it('keeps the newest, and a held "turn it off" is a request too', () => {
+    const held = new HeldRequest<{ width: number; height: number } | null>()
+    held.hold({ width: 946, height: 598 })
+    held.hold(null)
+    // `null` is a value here, not "nothing held": the toggle went off before
+    // the channel opened, and the host must hear that.
+    expect(held.take()).toEqual({ value: null })
+  })
+
+  it('a new session clears what an earlier one held', () => {
+    const held = new HeldRequest<{ width: number; height: number } | null>()
+    held.hold({ width: 1280, height: 720 })
+    held.clear()
+    expect(held.take()).toBeNull()
+  })
+})
+
 describe('AV1_CODEC_STRING (rc.190)', () => {
   it('is Main profile, level 5.1, Main tier, 8-bit — covers 4K@60', () => {
     // The declared level is a MAX (HEVC L3.1 lesson: too low a level
@@ -2841,12 +4047,21 @@ describe('decodeStatWireMessage (rc.188 viewer-rate feedback)', () => {
       t: 'rc:decodestat',
       fps: 59,
       struggling: true,
+      de: 1,
     })
     expect(decodeStatWireMessage(30, false)).toEqual({
       t: 'rc:decodestat',
       fps: 30,
       struggling: false,
+      de: 1,
     })
+  })
+
+  it('FR-132 P1: says on every window that this viewer counts its decode errors', () => {
+    // The agent's `viewer_counts_decode_errors` reads exactly `de: 1`; without
+    // it the session's decode errors read as "not counted", never as zero.
+    expect(decodeStatWireMessage(30, false).de).toBe(1)
+    expect(decodeStatWireMessage(0, true, null, null, null, null).de).toBe(1)
   })
 
   it('FR-15: carries the paint-age window when the clock probe has locked', () => {
@@ -2856,6 +4071,7 @@ describe('decodeStatWireMessage (rc.188 viewer-rate feedback)', () => {
       struggling: false,
       age_ms: 123,
       age_min_ms: 62,
+      de: 1,
     })
   })
 
@@ -2879,6 +4095,7 @@ describe('decodeStatWireMessage (rc.188 viewer-rate feedback)', () => {
       struggling: false,
       rx_bps: 395_122,
       queue_ms: 240,
+      de: 1,
     })
     // A DRAINING queue must survive as a negative number; clamping it at 0
     // would make recovery indistinguishable from stability.
@@ -2966,6 +4183,161 @@ describe('decodeStatWireMessage (rc.188 viewer-rate feedback)', () => {
   })
 })
 
+describe('decodeStatWireMessage — FR-135 R0, the worker’s window for the agent', () => {
+  const hist = (bucket: number, n = 1) => Array.from({ length: 12 }, (_, i) => (i === bucket ? n : 0))
+  const window = {
+    dec: hist(3, 50),
+    paint: hist(0, 60),
+    fwd: hist(0, 61),
+    backlog: hist(1, 59),
+    arrGap: hist(4, 58),
+    gate: hist(8),
+    chunkGaps: 2,
+    freezes: 1,
+    painted: 1_234,
+    decoderHw: true,
+  }
+  const NEW_KEYS = [
+    'dec_ms',
+    'paint_ms',
+    'fwd_ms',
+    'backlog_ms',
+    'arr_gap_ms',
+    'gate_ms',
+    'chunk_gaps',
+    'freezes',
+    'painted',
+    'decoder_hw',
+  ]
+  const link = { rxBps: 395_122, queueMs: 240 }
+  const age = { avgMs: 123.4, minMs: 61.8 }
+
+  it('carries every field the worker counted, in the wire’s names', () => {
+    const m = decodeStatWireMessage(30, false, age, 12, link, { avgMs: 100 }, window)
+    expect(m).toMatchObject({
+      dec_ms: hist(3, 50),
+      paint_ms: hist(0, 60),
+      fwd_ms: hist(0, 61),
+      backlog_ms: hist(1, 59),
+      arr_gap_ms: hist(4, 58),
+      gate_ms: hist(8),
+      chunk_gaps: 2,
+      freezes: 1,
+      painted: 1_234,
+      decoder_hw: true,
+    })
+    expect(decodeStatWireMessage(30, false, null, null, null, null, { ...window, decoderHw: false }).decoder_hw).toBe(
+      false,
+    )
+  })
+
+  it('leaves every field it carried before exactly as it was, queue_ms and fps included', () => {
+    // FR-63's shadow and the live law read these; the window only adds keys.
+    const before = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 100 })
+    const after = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 100 }, window)
+    for (const [k, v] of Object.entries(before)) expect(after[k], k).toEqual(v)
+    expect(Object.keys(after).filter((k) => !(k in before)).sort()).toEqual([...NEW_KEYS].sort())
+  })
+
+  it('sends none of them from an older worker, or a window that is not one', () => {
+    for (const media of [undefined, null]) {
+      const m = decodeStatWireMessage(30, false, null, null, null, null, media)
+      for (const k of NEW_KEYS) expect(k in m, k).toBe(false)
+    }
+  })
+
+  it('drops a field it cannot read, and keeps the rest: absent is not counted, never zero', () => {
+    const m = decodeStatWireMessage(30, false, null, null, null, null, {
+      ...window,
+      dec: hist(3).slice(0, 11), // too short
+      paint: [...hist(0).slice(0, 11), -1], // a negative count
+      fwd: [...hist(0).slice(0, 11), 1.5], // not a count
+      chunkGaps: -1,
+      freezes: Number.NaN,
+      painted: undefined,
+      decoderHw: null, // the browser did not say
+    })
+    for (const k of ['dec_ms', 'paint_ms', 'fwd_ms', 'chunk_gaps', 'freezes', 'painted', 'decoder_hw']) {
+      expect(k in m, k).toBe(false)
+    }
+    expect(m.backlog_ms).toEqual(hist(1, 59))
+    expect(m.gate_ms).toEqual(hist(8))
+    // A zero the worker measured is sent as a zero.
+    const zero = decodeStatWireMessage(30, false, null, null, null, null, { ...window, freezes: 0, gate: hist(0, 0) })
+    expect(zero.freezes).toBe(0)
+    expect(zero.gate_ms).toEqual(hist(0, 0))
+  })
+
+  it('clamps a bucket into the u32 the agent reads it as', () => {
+    const m = decodeStatWireMessage(30, false, null, null, null, null, { ...window, gate: hist(2, 2 ** 40) })
+    expect((m.gate_ms as number[])[2]).toBe(4_294_967_295)
+  })
+})
+
+describe('decodeStatWireMessage — FR-148 P4b-3b cell 2, the viewer’s relay for the agent’s pick', () => {
+  it('carries relay only when it is udp, tcp or tls', () => {
+    for (const relay of ['udp', 'tcp', 'tls']) {
+      expect(decodeStatWireMessage(30, false, null, null, null, null, null, null, relay)).toEqual({
+        t: 'rc:decodestat',
+        fps: 30,
+        struggling: false,
+        relay,
+        de: 1,
+      })
+    }
+    for (const relay of [undefined, null, '', 'TLS', 'Tcp', 'quic', 'relay', 'tls ']) {
+      const m = decodeStatWireMessage(30, false, null, null, null, null, null, null, relay)
+      expect('relay' in m, String(relay)).toBe(false)
+    }
+  })
+
+  it('leaves every other key exactly as it was', () => {
+    const age = { avgMs: 123.4, minMs: 61.8 }
+    const link = { rxBps: 395_122, queueMs: 240 }
+    const media = { freezes: 1, painted: 1_234, decoderHw: true }
+    const before = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 100 }, media, -7)
+    const after = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 100 }, media, -7, 'tls')
+    for (const [k, v] of Object.entries(before)) expect(after[k], k).toEqual(v)
+    expect(Object.keys(after).filter((k) => !(k in before))).toEqual(['relay'])
+    expect(after.relay).toBe('tls')
+  })
+})
+
+describe('decodeErrorWireMessage (FR-132 P1, decode errors counted)', () => {
+  it('names the stage the agent matches by equality, for every worker error type', () => {
+    expect(decodeErrorStage('decoder-configure-error')).toBe('configure')
+    expect(decodeErrorStage('decoder-error')).toBe('decode')
+    expect(decodeErrorStage('decode-error')).toBe('decode')
+    expect(decodeErrorStage('reader-error')).toBe('pipe')
+    expect(decodeErrorStage('pipe-error')).toBe('pipe')
+  })
+
+  it('builds the one rc:decode-error a failed decoder sends before the fallback', () => {
+    expect(
+      decodeErrorWireMessage('hevc', 'decoder-error', 'Decoding error.', 'hev1.1.6.L153.B0'),
+    ).toEqual({
+      t: 'rc:decode-error',
+      stage: 'decode',
+      path: 'hevc',
+      codec: 'hev1.1.6.L153.B0',
+      error: 'Decoding error.',
+    })
+    expect(decodeErrorWireMessage('webcodecs', 'decoder-configure-error', undefined, null)).toEqual({
+      t: 'rc:decode-error',
+      stage: 'configure',
+      path: 'webcodecs',
+    })
+  })
+
+  it('cuts the codec and the message short, and stringifies a non-string error', () => {
+    const m = decodeErrorWireMessage('vp9-444', 'decode-error', 'x'.repeat(1000), 'c'.repeat(200))
+    expect((m.error as string).length).toBe(160)
+    expect((m.codec as string).length).toBe(64)
+    expect(decodeErrorWireMessage('hevc', 'decode-error', 42).error).toBe('42')
+    expect('codec' in decodeErrorWireMessage('hevc', 'decode-error', 'e', '')).toBe(false)
+  })
+})
+
 describe('priorityWireMessage (rc.199 Priority dial)', () => {
   it('builds the rc:priority envelope for each dial', () => {
     expect(priorityWireMessage('balanced')).toEqual({ t: 'rc:priority', mode: 'balanced' })
@@ -3034,6 +4406,30 @@ describe('codecChoiceToSettings (rc.199 unified Codec picker)', () => {
       renderPath: 'video',
     })
   })
+
+  it('#3651 — HEVC and H.264 with "Standard (4:2:0)": the plain choice\'s transport, chroma pinned to yuv420', () => {
+    expect(codecChoiceToSettings('hevc-420')).toEqual({
+      videoTransport: 'data-channel-hevc',
+      chroma: 'yuv420',
+      preferredCodec: null,
+      renderPath: 'webcodecs',
+    })
+    expect(codecChoiceToSettings('h264-420')).toEqual({
+      videoTransport: 'data-channel-h264',
+      chroma: 'yuv420',
+      preferredCodec: 'h264',
+      renderPath: 'webcodecs',
+    })
+    // The escape hatch keeps its meaning for this choice too: the RTP track,
+    // which is 4:2:0 only, so it is exactly what the person picked. H.264
+    // 4:4:4 ignores the hatch because the RTP track cannot carry it.
+    expect(codecChoiceToSettings('h264-420', { h264Rtp: true })).toEqual({
+      videoTransport: 'webrtc',
+      chroma: 'yuv420',
+      preferredCodec: 'h264',
+      renderPath: 'video',
+    })
+  })
 })
 
 describe('settingsToCodecChoice (rc.199 reverse map)', () => {
@@ -3042,9 +4438,11 @@ describe('settingsToCodecChoice (rc.199 reverse map)', () => {
     expect(settingsToCodecChoice('data-channel-av1', 'auto')).toBe('av1')
     expect(settingsToCodecChoice('data-channel-hevc', 'auto')).toBe('hevc')
     // P7 — explicit yuv444 on the HEVC transport reads back as the Rext
-    // pick; yuv420 (and legacy auto above) stay plain HEVC.
+    // pick; #3651 — an explicit yuv420 reads back as "Standard (4:2:0)"
+    // (connect already ran it at 4:2:0 while the picker showed Auto), and
+    // the legacy `auto` above stays the dial-following plain HEVC.
     expect(settingsToCodecChoice('data-channel-hevc', 'yuv444')).toBe('hevc-444')
-    expect(settingsToCodecChoice('data-channel-hevc', 'yuv420')).toBe('hevc')
+    expect(settingsToCodecChoice('data-channel-hevc', 'yuv420')).toBe('hevc-420')
     expect(settingsToCodecChoice('data-channel-vp9-444', 'yuv444')).toBe('vp9-444')
     expect(settingsToCodecChoice('data-channel-vp9-444', 'yuv420')).toBe('vp9-420')
     // FR-77 — a vp9-444 transport with chroma 'auto' is the dial-following
@@ -3054,6 +4452,13 @@ describe('settingsToCodecChoice (rc.199 reverse map)', () => {
     expect(settingsToCodecChoice('webrtc', 'auto')).toBe('h264')
     // P2 — both H.264 transports read back as the single picker choice.
     expect(settingsToCodecChoice('data-channel-h264', 'auto')).toBe('h264')
+    // #3651 — …with its chroma: an explicit yuv420 is "Standard (4:2:0)" on
+    // either transport. The RTP track cannot carry 4:4:4, so a legacy
+    // (webrtc, yuv444) from the old toggles stays plain H.264.
+    expect(settingsToCodecChoice('data-channel-h264', 'yuv420')).toBe('h264-420')
+    expect(settingsToCodecChoice('webrtc', 'yuv420')).toBe('h264-420')
+    expect(settingsToCodecChoice('webrtc', 'yuv444')).toBe('h264')
+    expect(settingsToCodecChoice('data-channel-h264', 'yuv444')).toBe('h264-444')
     // FR-77 — codec Auto remembers an explicit chroma.
     expect(settingsToCodecChoice('auto', 'yuv444')).toBe('auto-444')
     expect(settingsToCodecChoice('auto', 'yuv420')).toBe('auto-420')
@@ -3064,6 +4469,13 @@ describe('settingsToCodecChoice (rc.199 reverse map)', () => {
     // without a settings mapping fails here instead of in the picker.
     for (const c of RC_CODEC_CHOICES) {
       const s = codecChoiceToSettings(c)
+      expect(settingsToCodecChoice(s.videoTransport, s.chroma)).toBe(c)
+    }
+  })
+
+  it('#3651 — …and with the legacy H.264 RTP mapping on, which must not drop a chroma either', () => {
+    for (const c of RC_CODEC_CHOICES) {
+      const s = codecChoiceToSettings(c, { h264Rtp: true })
       expect(settingsToCodecChoice(s.videoTransport, s.chroma)).toBe(c)
     }
   })
@@ -3133,10 +4545,124 @@ describe('per-agent codec override (2026-07-28)', () => {
 })
 
 describe('P7 — HEVC Rext 4:4:4 codec string', () => {
-  it('locks the Rext profile fields alongside the Main-profile default', () => {
-    // Same Annex-B no-description contract as the worker's default
-    // hev1.1.6.L153.B0; profile_idc 4 + the Rext compat flag + Level 5.1.
+  it('locks the Rext profile fields alongside the Main-profile string', () => {
+    // Same Annex-B no-description contract as HEVC_MAIN_CODEC_STRING
+    // (hev1.1.6.L153.B0); profile_idc 4 + the Rext compat flag + Level 5.1.
     expect(HEVC_REXT_CODEC_STRING).toBe('hev1.4.10.L153.B0')
+  })
+})
+
+describe('FR-135 R3 — the codec strings the one data-channel worker is given', () => {
+  it('names HEVC Main at Level 5.1, the HEVC worker default it replaces (rc.94)', () => {
+    expect(HEVC_MAIN_CODEC_STRING).toBe('hev1.1.6.L153.B0')
+  })
+
+  it('probes HEVC at the string the worker then configures', async () => {
+    const asked: string[] = []
+    vi.stubGlobal('VideoDecoder', {
+      isConfigSupported: async (cfg: { codec: string }) => {
+        asked.push(cfg.codec)
+        return { supported: true }
+      },
+    })
+    try {
+      expect(await isHevcDecodeSupported()).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(asked).toEqual([HEVC_MAIN_CODEC_STRING])
+  })
+
+  it('agrees with the worker specs’ codec list', async () => {
+    const { DC_CODECS } = await import('../workers/dcCodecs')
+    expect(DC_CODECS.map((c) => c.codec)).toEqual([
+      'vp09.01.10.08',
+      'vp09.00.10.08',
+      AV1_CODEC_STRING,
+      H264_DC_CODEC_CANDIDATES[0],
+      HEVC_MAIN_CODEC_STRING,
+      HEVC_REXT_CODEC_STRING,
+    ])
+  })
+})
+
+// FR-119 P1 — the frame-rate answer rides trailing optional keys of
+// rc:video-info, exactly as the agent's `encode::frame_rate::video_info_fields`
+// writes them (its Rust test locks the same bytes).
+describe('rc:video-info frame rate (FR-119 P1)', () => {
+  const head = '{"t":"rc:video-info","codec":"h265","encoder":"hevc_nvenc","hardware":true,"chroma":"yuv420","transport":"direct","native_w":1920,"native_h":1080,"viewers":1'
+
+  it('parses the stream rate and a refused ask with its reason', () => {
+    const refused = parseControlInbound(`${head},"fps":60,"fps_asked":120,"fps_reason":"unproven"}`)
+    expect(refused?.kind).toBe('video_info')
+    if (refused?.kind === 'video_info') {
+      expect(refused.info.fps).toBe(60)
+      expect(refused.info.fps_asked).toBe(120)
+      expect(refused.info.fps_reason).toBe('unproven')
+      // FR-119 P2b-3 — `trial` joins the answer: false unless the agent says
+      // a trial runs.
+      expect(frameRateAnswerOf(refused.info)).toEqual({ fps: 60, asked: 120, reason: 'unproven', trial: false })
+    }
+    const granted = parseControlInbound(`${head},"fps":60}`)
+    if (granted?.kind === 'video_info') {
+      expect(granted.info.fps).toBe(60)
+      expect('fps_asked' in granted.info).toBe(false)
+      expect(frameRateAnswerOf(granted.info)).toEqual({ fps: 60, asked: null, reason: null, trial: false })
+    }
+  })
+
+  it('carries no frame rate from an agent without fps-high, and drops half a refusal', () => {
+    const plain = parseControlInbound(`${head}}`)
+    if (plain?.kind === 'video_info') {
+      expect('fps' in plain.info).toBe(false)
+      expect(frameRateAnswerOf(plain.info)).toBeNull()
+    }
+    const half = parseControlInbound(`${head},"fps":60,"fps_asked":120}`)
+    if (half?.kind === 'video_info') {
+      expect('fps_asked' in half.info).toBe(false)
+    }
+  })
+})
+
+// FR-93 P2 — the Linux capture arm rides two trailing optional keys
+// (`capture_arm`, `attended`), and the capture pill names it.
+describe('rc:video-info capture_arm (FR-93 P2)', () => {
+  const head = '{"t":"rc:video-info","codec":"vp9","encoder":"libvpx","hardware":false,"chroma":"yuv444","transport":"direct","native_w":1280,"native_h":800,"viewers":1'
+
+  it('parses capture_arm and attended, and leaves both absent otherwise', () => {
+    const mutter = parseControlInbound(`${head},"capture_arm":"mutter","attended":false}`)
+    expect(mutter?.kind).toBe('video_info')
+    if (mutter?.kind === 'video_info') {
+      expect(mutter.info.capture_arm).toBe('mutter')
+      expect(mutter.info.attended).toBe(false)
+    }
+    const portal = parseControlInbound(`${head},"capture_arm":"portal","attended":true}`)
+    if (portal?.kind === 'video_info') {
+      expect(portal.info.attended).toBe(true)
+    }
+    // Windows, macOS and older agents send neither key: the parsed info
+    // carries neither, so there is no pill at all.
+    const plain = parseControlInbound(`${head}}`)
+    expect(plain?.kind).toBe('video_info')
+    if (plain?.kind === 'video_info') {
+      expect('capture_arm' in plain.info).toBe(false)
+      expect('attended' in plain.info).toBe(false)
+    }
+  })
+
+  it('names the arm, and says whether anyone at the screen was asked', () => {
+    const vi = (capture_arm: string, attended: boolean) => ({
+      codec: 'vp9', encoder: 'libvpx', hardware: false, chroma: 'yuv444', transport: 'direct',
+      native_w: 1280, native_h: 800, viewers: 1, capture_arm, attended,
+    })
+    expect(captureArmLabel(vi('mutter', false))).toBe('GNOME screencast · asks nobody')
+    expect(captureArmLabel(vi('drm', false))).toBe('DRM scanout · asks nobody')
+    expect(captureArmLabel(vi('portal', true))).toBe('desktop portal · allowed at the screen')
+    expect(captureArmLabel(vi('x11', false))).toBe('X11')
+    // A newer agent's arm is shown by its own name, never dropped.
+    expect(captureArmLabel(vi('pipewire-direct', false))).toBe('pipewire-direct · asks nobody')
+    expect(captureArmLabel(null)).toBe('')
+    expect(captureArmLabel({ ...vi('x11', false), capture_arm: undefined })).toBe('')
   })
 })
 
@@ -3442,6 +4968,376 @@ describe('parseLocalRelayDescriptor (Phase 2 loopback-TURN corp-relay)', () => {
     expect(parseLocalRelayDescriptor({ ...base, username: 5 })).toBeNull()
     expect(parseLocalRelayDescriptor({ ...base, credential: undefined })).toBeNull()
   })
+
+  it('FR-121 — keeps a well-formed agent_id and drops anything else in it', () => {
+    const base = { turn_port: 47990, overlay_ip: 'x', username: 'u', credential: 'c' }
+    expect(
+      parseLocalRelayDescriptor({ ...base, agent_id: '507f1f77bcf86cd799439012' })?.agent_id,
+    ).toBe('507f1f77bcf86cd799439012')
+    expect(parseLocalRelayDescriptor({ ...base, agent_id: 'evil' })).toEqual(base)
+    expect(parseLocalRelayDescriptor({ ...base, agent_id: 7 })).toEqual(base)
+  })
+})
+
+describe('FR-121 — the relays of the devices this browser runs on', () => {
+  const target = '507f1f77bcf86cd799439099'
+  const mine = '507f1f77bcf86cd799439012'
+  // FR-121 P3b (#2774) — the field case: the same computer's WSL agent.
+  const wsl = '507f1f77bcf86cd799439013'
+  const theirs = '507f1f77bcf86cd799439077'
+  const relay = (turn_port: number, agent_id?: string): LocalRelayDescriptor => ({
+    turn_port,
+    overlay_ip: `100.64.0.${turn_port - 47980}`,
+    username: '1700000600:uid',
+    credential: 'abc',
+    ...(agent_id ? { agent_id } : {}),
+  })
+  const plan = (
+    thisDevices: string[] | 'none' | null,
+    enabled = true,
+    external = false,
+  ) => localRelayPlan({ enabled, external, thisDevices, target })
+
+  it('names the known devices instead of probing, and probes only while none is known', () => {
+    expect(plan([mine])).toEqual({ kind: 'from', devices: [mine] })
+    expect(plan([mine, wsl])).toEqual({ kind: 'from', devices: [mine, wsl] })
+    expect(plan(null)).toEqual({ kind: 'probe' })
+  })
+
+  it('does neither when switched off, external, none of my devices, or viewing itself', () => {
+    expect(plan([mine], false)).toEqual({ kind: 'none' })
+    expect(plan(null, false)).toEqual({ kind: 'none' })
+    expect(plan([mine], true, true)).toEqual({ kind: 'none' })
+    expect(plan('none')).toEqual({ kind: 'none' })
+    expect(plan([target])).toEqual({ kind: 'none' })
+  })
+
+  it('P3b — leaves the device being viewed out, and still names the others', () => {
+    expect(plan([target, wsl])).toEqual({ kind: 'from', devices: [wsl] })
+  })
+
+  it('adds the handed-over relays first, in order, and keeps every other setting', () => {
+    const cfg: RTCConfiguration = {
+      iceServers: [{ urls: ['stun:stun.example:3478'] }],
+      bundlePolicy: 'max-bundle',
+    }
+    const out = withLocalRelays(cfg, [relay(47990), relay(47991)])
+    expect(out.bundlePolicy).toBe('max-bundle')
+    expect(out.iceServers?.map((s) => s.urls)).toEqual([
+      ['turn:127.0.0.1:47990'],
+      ['turn:127.0.0.1:47991'],
+      ['stun:stun.example:3478'],
+    ])
+    expect(out.iceServers?.[0]).toEqual({
+      urls: ['turn:127.0.0.1:47990'],
+      username: '1700000600:uid',
+      credential: 'abc',
+    })
+    expect(cfg.iceServers).toHaveLength(1)
+  })
+
+  it('a probe pairs an unanswered browser with every own device it found, in probe order', () => {
+    const owns = (id: string) => id === mine || id === wsl
+    const pair = (probed: LocalRelayDescriptor[], thisDevices: string[] | 'none' | null = null) =>
+      devicesToPairFromProbe({ thisDevices, legacy: false, probed, ownsDevice: owns })
+    // P3b — both agents of this computer, not the first to answer
+    expect(pair([relay(47989, wsl), relay(47990, mine)])).toEqual([wsl, mine])
+    // someone else's beside mine: only mine
+    expect(pair([relay(47989, theirs), relay(47990, mine)])).toEqual([mine])
+    // someone else's machine: keep probing instead of a refusal forever
+    expect(pair([relay(47989, theirs)])).toBeNull()
+    // already answered (devices, or none): a probe never overrides it
+    expect(pair([relay(47989, wsl)], [mine])).toBeNull()
+    expect(pair([relay(47989, mine)], 'none')).toBeNull()
+    // an old agent's descriptor names no device; no ownership oracle, no pair
+    expect(pair([relay(47989)])).toBeNull()
+    expect(
+      devicesToPairFromProbe({
+        thisDevices: null,
+        legacy: false,
+        probed: [relay(47989, mine)],
+        ownsDevice: undefined,
+      }),
+    ).toBeNull()
+  })
+
+  it('P3b — a device stored before P3b widens to every own device found, in probe order', () => {
+    const owns = (id: string) => id === mine || id === wsl
+    const repair = (probed: LocalRelayDescriptor[], stored = [wsl]) =>
+      devicesToPairFromProbe({ thisDevices: stored, legacy: true, probed, ownsDevice: owns })
+    // the field case: paired with the WSL agent; the Windows one answers first
+    expect(repair([relay(47989, mine), relay(47990, wsl)])).toEqual([mine, wsl])
+    // probe order whatever was stored: the stored device was a race too
+    expect(repair([relay(47989, wsl), relay(47990, mine)], [mine])).toEqual([wsl, mine])
+    // its own agent restarting right now: still paired with it
+    expect(repair([relay(47989, mine)])).toEqual([mine, wsl])
+    // nothing of the person's own answered: left as it is
+    expect(repair([relay(47989, theirs)])).toBeNull()
+    expect(repair([])).toBeNull()
+  })
+
+  it('reads the list, or else the one device stored before P3b (marked legacy)', () => {
+    expect(parseStoredThisDevices(null, null)).toEqual({ devices: null, legacy: false })
+    expect(parseStoredThisDevices(null, mine)).toEqual({ devices: [mine], legacy: true })
+    expect(parseStoredThisDevices(null, 'none')).toEqual({ devices: 'none', legacy: false })
+    expect(parseStoredThisDevices(null, 'something else')).toEqual({
+      devices: null,
+      legacy: false,
+    })
+    expect(parseStoredThisDevices(`${mine},${wsl}`, mine)).toEqual({
+      devices: [mine, wsl],
+      legacy: false,
+    })
+    expect(parseStoredThisDevices('none', 'none')).toEqual({ devices: 'none', legacy: false })
+    // each id once, nothing that is not one, at most LOCAL_RELAYS_MAX
+    expect(parseStoredThisDevices(`${mine},${mine},evil,${wsl}`, mine).devices).toEqual([
+      mine,
+      wsl,
+    ])
+    const many = Array.from({ length: 6 }, (_, i) => `507f1f77bcf86cd79943901${i}`)
+    expect(parseStoredThisDevices(many.join(','), many[0]).devices).toEqual(
+      many.slice(0, LOCAL_RELAYS_MAX),
+    )
+    // a list that holds nothing usable falls back to the single key
+    expect(parseStoredThisDevices('garbage', mine)).toEqual({ devices: [mine], legacy: true })
+  })
+
+  it('P3b — a choice a tab on an older bundle made since wins over the list', () => {
+    // that tab writes the single key alone, so it no longer echoes the list
+    expect(parseStoredThisDevices(`${mine},${wsl}`, 'none')).toEqual({
+      devices: 'none',
+      legacy: false,
+    })
+    expect(parseStoredThisDevices(`${mine},${wsl}`, null)).toEqual({
+      devices: null,
+      legacy: false,
+    })
+    expect(parseStoredThisDevices(`${mine},${wsl}`, wsl)).toEqual({
+      devices: [wsl],
+      legacy: true,
+    })
+    expect(parseStoredThisDevices('none', mine)).toEqual({ devices: [mine], legacy: true })
+  })
+
+  it('P3b — looks again only at a legacy pairing the device list in view vouches for', () => {
+    const owns = (id: string) => id === mine || id === wsl
+    const may = (
+      over: Partial<Parameters<typeof mayLookAgain>[0]> = {},
+    ): boolean =>
+      mayLookAgain({
+        planKind: 'from',
+        legacy: true,
+        thisDevices: [wsl],
+        ownsDevice: owns,
+        ...over,
+      })
+    expect(may()).toBe(true)
+    expect(may({ legacy: false })).toBe(false)
+    expect(may({ planKind: 'probe' })).toBe(false)
+    expect(may({ planKind: 'none' })).toBe(false)
+    // another organization in view, or a list that failed to load: wait
+    expect(may({ ownsDevice: () => false })).toBe(false)
+    expect(may({ ownsDevice: undefined })).toBe(false)
+    expect(may({ thisDevices: 'none' })).toBe(false)
+  })
+
+  it('P3b — what a connect does with its probe: send what it found, or name the devices', () => {
+    const owns = (id: string) => id === mine || id === wsl
+    const W = relay(47989, mine)
+    const L = relay(47990, wsl)
+    const T = relay(47991, theirs)
+    const choose = (over: Partial<Parameters<typeof relayChoiceAfterProbe>[0]>) =>
+      relayChoiceAfterProbe({
+        lookAgain: false,
+        thisDevices: null,
+        legacy: false,
+        found: [],
+        ownsDevice: owns,
+        target,
+        ...over,
+      })
+    // an unanswered browser: pairs with its own, sends everything it found
+    expect(choose({ found: [W, L, T] })).toEqual({
+      store: [mine, wsl],
+      probed: [W, L, T],
+      named: [],
+    })
+    expect(choose({ found: [T] })).toEqual({ store: undefined, probed: [T], named: [] })
+    // the one look at a legacy pairing names the devices, in probe order
+    const look = { lookAgain: true, thisDevices: [wsl], legacy: true }
+    expect(choose({ ...look, found: [W, L] })).toEqual({
+      store: [mine, wsl],
+      probed: [],
+      named: [mine, wsl],
+    })
+    // ...leaving out the device being viewed
+    expect(choose({ ...look, found: [W, L], target: mine })).toEqual({
+      store: [mine, wsl],
+      probed: [],
+      named: [wsl],
+    })
+    // found none of its own: it keeps its device, stored the new way (once)
+    expect(choose({ ...look, found: [T] })).toEqual({
+      store: [wsl],
+      probed: [],
+      named: [wsl],
+    })
+  })
+
+  it('stores the list, and the first device where an older bundle reads it', () => {
+    const list = 'roomler-rc-this-devices'
+    const single = 'roomler-rc-this-device'
+    try {
+      persistThisDevices([mine, wsl])
+      expect(localStorage.getItem(list)).toBe(`${mine},${wsl}`)
+      expect(localStorage.getItem(single)).toBe(mine)
+      expect(readStoredThisDevices()).toEqual({ devices: [mine, wsl], legacy: false })
+      persistThisDevices('none')
+      expect([localStorage.getItem(list), localStorage.getItem(single)]).toEqual([
+        'none',
+        'none',
+      ])
+      persistThisDevices([])
+      expect([localStorage.getItem(list), localStorage.getItem(single)]).toEqual([null, null])
+      expect(readStoredThisDevices()).toEqual({ devices: null, legacy: false })
+      // what a browser paired before P3b holds
+      localStorage.setItem(single, wsl)
+      expect(readStoredThisDevices()).toEqual({ devices: [wsl], legacy: true })
+    } finally {
+      localStorage.removeItem(list)
+      localStorage.removeItem(single)
+    }
+  })
+
+  it('P3b — the picker: not set or none just picked wins, else the devices picked', () => {
+    expect(thisDevicesFromPick([], [mine])).toEqual([mine])
+    expect(thisDevicesFromPick([mine], [mine, wsl])).toEqual([mine, wsl])
+    expect(thisDevicesFromPick([mine, wsl], [wsl])).toEqual([wsl])
+    expect(thisDevicesFromPick([mine], [])).toBeNull()
+    expect(thisDevicesFromPick(['none'], ['none', mine])).toEqual([mine])
+    expect(thisDevicesFromPick([mine], [mine, 'none'])).toBe('none')
+    expect(thisDevicesFromPick([mine], [mine, ''])).toBeNull()
+  })
+})
+
+describe('FR-121 P3b (#2774) — every relay on this computer, not the first to answer', () => {
+  const relay = (turn_port: number, overlay_ip = '100.64.0.2'): LocalRelayDescriptor => ({
+    turn_port,
+    overlay_ip,
+    username: 'u',
+    credential: 'c',
+  })
+
+  it('keeps each relay once, in port order, at most LOCAL_RELAYS_MAX', () => {
+    expect(
+      distinctLocalRelays([
+        null,
+        relay(47989),
+        relay(47990, '100.64.0.33'),
+        relay(47989),
+        null,
+        relay(47991, '100.64.0.4'),
+        relay(47992, '100.64.0.5'),
+        relay(47993, '100.64.0.6'),
+      ]).map((d) => d.turn_port),
+    ).toEqual([47989, 47990, 47991, 47992])
+  })
+
+  it('probes every port at once and returns every answer in port order', async () => {
+    const asked: string[] = []
+    const answers: Record<number, LocalRelayDescriptor> = {
+      47990: { ...relay(47990, '100.64.0.33'), agent_id: '507f1f77bcf86cd799439013' },
+      47989: { ...relay(47989), agent_id: '507f1f77bcf86cd799439012' },
+    }
+    const pending: Array<() => void> = []
+    const fakeFetch = ((url: string) => {
+      asked.push(url)
+      const port = Number(new URL(url).port)
+      return new Promise((resolve, reject) => {
+        // Nothing answers until every port has been asked: a probe that
+        // waited for one port before the next would never finish here. Then
+        // the answers land last port first, so a probe that kept them in
+        // arrival order would come back reversed.
+        pending.push(() =>
+          answers[port]
+            ? resolve({ ok: true, json: async () => answers[port] })
+            : reject(new TypeError('connection refused')),
+        )
+        if (pending.length === LOCAL_RELAY_PROBE_PORTS.length) {
+          pending.slice().reverse().forEach((go) => go())
+        }
+      })
+    }) as unknown as typeof fetch
+    const found = await probeLocalRelays(fakeFetch)
+    expect(asked).toHaveLength(LOCAL_RELAY_PROBE_PORTS.length)
+    expect(found.map((d) => [d.turn_port, d.agent_id])).toEqual([
+      [47989, '507f1f77bcf86cd799439012'],
+      [47990, '507f1f77bcf86cd799439013'],
+    ])
+  })
+
+  it('a probe with nothing on any port finds nothing', async () => {
+    const refuse = (() => Promise.reject(new TypeError('refused'))) as unknown as typeof fetch
+    expect(await probeLocalRelays(refuse)).toEqual([])
+  })
+
+  it('reads the handed-over relays: local_relay, then local_relay_also, untrusted', () => {
+    const a = relay(47989)
+    const b = relay(47990, '100.64.0.33')
+    expect(handedLocalRelays({ local_relay: a, local_relay_also: [b, { evil: 1 }] })).toEqual([
+      a,
+      b,
+    ])
+    expect(handedLocalRelays({ local_relay: a, local_relay_also: 'not a list' })).toEqual([a])
+    expect(handedLocalRelays({})).toEqual([])
+    // an older server sends the first alone
+    expect(handedLocalRelays({ local_relay: a })).toEqual([a])
+  })
+
+  it('asks with the first of each list where an older server reads it, the rest beside', () => {
+    const a = relay(47989)
+    const b = relay(47990, '100.64.0.33')
+    const [mine, wsl] = ['507f1f77bcf86cd799439012', '507f1f77bcf86cd799439013']
+    expect(localRelayRequestFields([a, b], [mine])).toEqual({
+      local_relay: a,
+      local_relay_also: [b],
+    })
+    expect(localRelayRequestFields([a], [])).toEqual({ local_relay: a })
+    expect(localRelayRequestFields([], [mine, wsl])).toEqual({
+      local_relay_from: mine,
+      local_relay_from_also: [wsl],
+    })
+    expect(localRelayRequestFields([], [mine])).toEqual({ local_relay_from: mine })
+    expect(localRelayRequestFields([], [])).toEqual({})
+  })
+
+  it('looks again only where the permission is already granted, and never guesses', async () => {
+    const answering =
+      (states: Record<string, PermissionState>) =>
+      (name: string): Promise<PermissionState> =>
+        name in states ? Promise.resolve(states[name]) : Promise.reject(new TypeError(name))
+    // Chrome 156, as measured: loopback has its own permission
+    expect(
+      await loopbackProbeIsSilent(
+        answering({ 'loopback-network': 'granted', 'local-network-access': 'granted' }),
+      ),
+    ).toBe(true)
+    // the loopback permission decides, not the older umbrella one
+    expect(
+      await loopbackProbeIsSilent(
+        answering({ 'loopback-network': 'prompt', 'local-network-access': 'granted' }),
+      ),
+    ).toBe(false)
+    // before the split
+    expect(await loopbackProbeIsSilent(answering({ 'local-network-access': 'granted' }))).toBe(
+      true,
+    )
+    expect(await loopbackProbeIsSilent(answering({ 'local-network-access': 'denied' }))).toBe(
+      false,
+    )
+    // a browser that knows neither name: no look
+    expect(await loopbackProbeIsSilent(answering({}))).toBe(false)
+  })
 })
 
 describe('localRelayIceServer (Phase 2)', () => {
@@ -3472,6 +5368,33 @@ describe('localRelayIceServer (Phase 2)', () => {
   })
 })
 
+describe('storedInputGapMs (FR-98 C3)', () => {
+  afterEach(() => {
+    localStorage.removeItem(INPUT_GAP_STORAGE_KEY)
+  })
+
+  it('keeps the FR-1 P6 gap of 8 ms unless set', () => {
+    expect(DEFAULT_INPUT_GAP_MS).toBe(8)
+    expect(storedInputGapMs()).toBe(8)
+    localStorage.setItem(INPUT_GAP_STORAGE_KEY, 'fast')
+    expect(storedInputGapMs()).toBe(8)
+  })
+
+  it('takes 0..16, clamping the rest', () => {
+    for (const [raw, want] of [
+      ['0', 0],
+      ['2', 2],
+      ['4', 4],
+      ['16', 16],
+      ['40', 16],
+      ['-3', 0],
+    ] as const) {
+      localStorage.setItem(INPUT_GAP_STORAGE_KEY, raw)
+      expect(storedInputGapMs(), raw).toBe(want)
+    }
+  })
+})
+
 describe('storedDecodePref (2026-07-24 decode-stall A/B)', () => {
   afterEach(() => {
     localStorage.removeItem('roomler-rc-decode-pref')
@@ -3488,6 +5411,55 @@ describe('storedDecodePref (2026-07-24 decode-stall A/B)', () => {
     expect(storedDecodePref()).toBe('no-preference')
     localStorage.setItem('roomler-rc-decode-pref', 'banana')
     expect(storedDecodePref()).toBe('no-preference')
+  })
+})
+
+describe('FR-130 P2 — the decoder colour space and its kill switch', () => {
+  const base: VideoDecoderConfig = { codec: 'vp09.01.10.08', optimizeForLatency: true, hardwareAcceleration: 'no-preference' }
+
+  afterEach(() => {
+    localStorage.removeItem(COLORSPACE_STORAGE_KEY)
+  })
+
+  it('is the key the spec names', () => {
+    expect(COLORSPACE_STORAGE_KEY).toBe('roomler-rc-colorspace')
+  })
+
+  it('tells the decoder set S by default', () => {
+    expect(storedColorSpaceOverride()).toBe(true)
+    expect(rcDecoderConfig(base, storedColorSpaceOverride())).toEqual({
+      ...base,
+      colorSpace: { matrix: 'smpte170m', primaries: 'bt709', transfer: 'iec61966-2-1', fullRange: false },
+    })
+    expect(rcDecoderConfig(base, true).colorSpace).toEqual(RC_DECODER_COLOR_SPACE)
+  })
+
+  it('carries no colorSpace once the kill switch says off, in any case', () => {
+    for (const raw of ['off', 'OFF', ' Off ']) {
+      localStorage.setItem(COLORSPACE_STORAGE_KEY, raw)
+      expect(storedColorSpaceOverride(), raw).toBe(false)
+      const cfg = rcDecoderConfig(base, storedColorSpaceOverride())
+      expect('colorSpace' in cfg, raw).toBe(false)
+      expect(cfg).toEqual(base)
+    }
+  })
+
+  it('leaves the override on for anything else', () => {
+    for (const raw of ['on', '1', '0', 'false', 'banana', '']) {
+      localStorage.setItem(COLORSPACE_STORAGE_KEY, raw)
+      expect(storedColorSpaceOverride(), raw).toBe(true)
+    }
+  })
+
+  it('leaves it on when storage cannot be read', () => {
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError')
+    })
+    try {
+      expect(storedColorSpaceOverride()).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 
@@ -3633,35 +5605,57 @@ describe('P1 — viewer diagnosis localStorage knobs', () => {
 
 describe('P6 — flow-control knobs + sustained-window struggle rule', () => {
   afterEach(() => {
+    localStorage.removeItem('roomler-rc-max-backlog-ms')
+    localStorage.removeItem('roomler-rc-struggle-backlog-ms')
     localStorage.removeItem('roomler-rc-max-queue')
     localStorage.removeItem('roomler-rc-struggle-queue')
     localStorage.removeItem('roomler-rc-struggle-windows')
   })
 
-  it('storedFlowParams defaults match the pre-P6 baked constants', () => {
+  it('storedFlowParams defaults are P6’s frame counts as the time they meant at 60 fps', () => {
     expect(storedFlowParams()).toEqual({
-      maxQueue: DEFAULT_MAX_DECODE_QUEUE,
-      struggleQueue: DEFAULT_STRUGGLE_QUEUE,
+      maxBacklogMs: DEFAULT_MAX_BACKLOG_MS,
+      struggleBacklogMs: DEFAULT_STRUGGLE_BACKLOG_MS,
       struggleWindows: DEFAULT_STRUGGLE_WINDOWS,
     })
-    // Lock the actual values too — these ARE the wire behaviour.
-    expect(storedFlowParams()).toEqual({ maxQueue: 4, struggleQueue: 2, struggleWindows: 2 })
+    // Lock the actual values too — these ARE the wire behaviour: 4 and 2
+    // frames at 60 fps.
+    expect(storedFlowParams()).toEqual({
+      maxBacklogMs: 67,
+      struggleBacklogMs: 33,
+      struggleWindows: 2,
+    })
   })
 
   it('storedFlowParams honours the localStorage overrides with clamps', () => {
-    localStorage.setItem('roomler-rc-max-queue', '8')
-    localStorage.setItem('roomler-rc-struggle-queue', '0')
+    localStorage.setItem('roomler-rc-max-backlog-ms', '120')
+    localStorage.setItem('roomler-rc-struggle-backlog-ms', '50')
     localStorage.setItem('roomler-rc-struggle-windows', '1')
-    expect(storedFlowParams()).toEqual({ maxQueue: 8, struggleQueue: 0, struggleWindows: 1 })
+    expect(storedFlowParams()).toEqual({
+      maxBacklogMs: 120,
+      struggleBacklogMs: 50,
+      struggleWindows: 1,
+    })
     // Out-of-range clamps instead of trusting the raw value.
-    localStorage.setItem('roomler-rc-max-queue', '9999')
+    localStorage.setItem('roomler-rc-max-backlog-ms', '99999')
+    localStorage.setItem('roomler-rc-struggle-backlog-ms', '0')
     localStorage.setItem('roomler-rc-struggle-windows', '0')
     const clamped = storedFlowParams()
-    expect(clamped.maxQueue).toBe(60)
+    expect(clamped.maxBacklogMs).toBe(2000)
+    expect(clamped.struggleBacklogMs).toBe(1)
     expect(clamped.struggleWindows).toBe(1)
     // Garbage falls back to the defaults.
-    localStorage.setItem('roomler-rc-max-queue', 'banana')
-    expect(storedFlowParams().maxQueue).toBe(DEFAULT_MAX_DECODE_QUEUE)
+    localStorage.setItem('roomler-rc-max-backlog-ms', 'banana')
+    expect(storedFlowParams().maxBacklogMs).toBe(DEFAULT_MAX_BACKLOG_MS)
+  })
+
+  it('FR-119 P2b-7 — a retired frame-count knob is read as the ms it meant at 60 fps', () => {
+    localStorage.setItem('roomler-rc-max-queue', '8')
+    localStorage.setItem('roomler-rc-struggle-queue', '4')
+    expect(storedFlowParams()).toMatchObject({ maxBacklogMs: 133, struggleBacklogMs: 67 })
+    // The ms knob wins over a legacy one still lying around.
+    localStorage.setItem('roomler-rc-max-backlog-ms', '90')
+    expect(storedFlowParams().maxBacklogMs).toBe(90)
   })
 
   it('normalizeIntKnob parses, truncates, clamps, and defaults', () => {
@@ -3675,6 +5669,95 @@ describe('P6 — flow-control knobs + sustained-window struggle rule', () => {
     expect(normalizeIntKnob('', 4, 1, 60)).toBe(4)
     expect(normalizeIntKnob('banana', 4, 1, 60)).toBe(4)
     expect(normalizeIntKnob(Number.NaN, 4, 1, 60)).toBe(4)
+  })
+
+  describe('FR-119 P2b-7 — decode health in TIME, not frames', () => {
+    // A synthetic decoder: frame i arrives at i × `periodMs` and decodes in
+    // `decodeMs(i)`, one frame at a time, in order. Outputs due by an arrival
+    // are delivered before it is sampled, as the worker sees them. Returns the
+    // largest backlog seen at an arrival, the window mean, and how many
+    // arriving deltas the shed rule dropped.
+    function run(periodMs: number, frames: number, decodeMs: (i: number) => number) {
+      const backlog = new DecodeBacklog()
+      const outputs: Array<{ ts: number; at: number }> = []
+      let decoderFreeAt = 0
+      let maxAge = 0
+      let drops = 0
+      for (let i = 0; i < frames; i++) {
+        const now = i * periodMs
+        while (outputs.length > 0 && outputs[0].at <= now) {
+          const o = outputs.shift()!
+          backlog.output(o.ts, o.at)
+        }
+        const age = backlog.sample(now)
+        maxAge = Math.max(maxAge, age)
+        // Frame 0 is the keyframe, which the shed rule never drops.
+        if (i > 0 && backlogShouldDrop(age, DEFAULT_MAX_BACKLOG_MS)) {
+          drops++
+          continue
+        }
+        backlog.submitted(i, now)
+        decoderFreeAt = Math.max(decoderFreeAt, now) + decodeMs(i)
+        outputs.push({ ts: i, at: decoderFreeAt })
+      }
+      return { maxAge, mean: backlog.takeWindow().meanMs, drops }
+    }
+
+    it('one slow keyframe is the same backlog at every rate, and sheds nothing', () => {
+      for (const fps of [30, 60, 120, 144]) {
+        // A 40 ms keyframe, then deltas that decode in 2 ms.
+        const r = run(1000 / fps, fps, (i) => (i === 0 ? 40 : 2))
+        expect(r.maxAge, `${fps} fps`).toBeLessThanOrEqual(40)
+        expect(r.drops, `${fps} fps`).toBe(0)
+        expect(isBadDecodeWindow(r.drops, r.mean, DEFAULT_STRUGGLE_BACKLOG_MS), `${fps} fps`).toBe(
+          false,
+        )
+      }
+      // What P6's frame count did with the same 40 ms at 120 fps: 5 frames
+      // queued behind the keyframe, over its 4, so it dropped and asked for
+      // an IDR — the cascade the MacBook run measured every ~30 s.
+      expect(Math.ceil(40 / (1000 / 120))).toBeGreaterThan(4)
+    })
+
+    it('a decoder that cannot keep up is still shed and reported, at any rate', () => {
+      for (const fps of [60, 120]) {
+        // Every frame takes 1.5 periods, so the backlog grows without bound.
+        const period = 1000 / fps
+        const r = run(period, fps, () => period * 1.5)
+        expect(r.drops, `${fps} fps`).toBeGreaterThan(0)
+        expect(isBadDecodeWindow(r.drops, r.mean, DEFAULT_STRUGGLE_BACKLOG_MS), `${fps} fps`).toBe(
+          true,
+        )
+      }
+    })
+
+    it('a frame the decoder skipped does not fake a backlog', () => {
+      const b = new DecodeBacklog()
+      b.submitted(1, 0)
+      b.submitted(2, 5) // never output: the decoder skipped it
+      b.submitted(3, 10)
+      expect(b.output(1, 12)).toBe(12)
+      expect(b.ageMs(20)).toBe(15) // frame 2, waiting since 5
+      expect(b.output(3, 22)).toBe(12) // 3 is out, so 2 was skipped
+      expect(b.ageMs(500)).toBe(0)
+      expect(b.output(99, 600)).toBeUndefined() // never submitted
+    })
+
+    it('the window mean and max are taken and reset', () => {
+      const b = new DecodeBacklog()
+      b.submitted(1, 0)
+      b.sample(10)
+      b.sample(30)
+      expect(b.takeWindow()).toEqual({ meanMs: 20, maxMs: 30 })
+      expect(b.takeWindow()).toEqual({ meanMs: 0, maxMs: 0 })
+    })
+
+    it('a window is bad on a drop, or on a sustained backlog over the threshold', () => {
+      expect(isBadDecodeWindow(1, 0, 33)).toBe(true)
+      expect(isBadDecodeWindow(0, 34, 33)).toBe(true)
+      expect(isBadDecodeWindow(0, 33, 33)).toBe(false)
+      expect(isBadDecodeWindow(0, 5, 33)).toBe(false)
+    })
   })
 
   it('StruggleWindow needs the configured consecutive run and resets on one clean window', () => {
@@ -3775,6 +5858,16 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
     expect(isRetryableTerminateReason('')).toBe(false)
     expect(isRetryableTerminateReason('some_future_reason')).toBe(false)
   })
+
+  it('#2251: never retries an error the device named no_common_codec', () => {
+    // The same offer would meet the same refusal: a loop that never says why.
+    expect(isRetryableTerminateReason('error', 'no_common_codec')).toBe(false)
+    // Every other error still retries, named or not (an older server drops
+    // the code and sends the bare `error` it always did).
+    expect(isRetryableTerminateReason('error', undefined)).toBe(true)
+    expect(isRetryableTerminateReason('error', 'some_future_limit')).toBe(true)
+    expect(isRetryableTerminateReason('agent_disconnect', undefined)).toBe(true)
+  })
 })
 
 describe('FR-27: friendlyEndReason', () => {
@@ -3799,6 +5892,71 @@ describe('FR-27: friendlyEndReason', () => {
     }
     expect(friendlyEndReason(undefined)).toBeNull()
     expect(friendlyEndReason('some_future_reason')).toBeNull()
+  })
+
+  it('#2810: words a consent end for the person who was actually asked', () => {
+    // Field, 2026-10-23: an `email` session nobody approved ended with "ask
+    // the person there" - but under `email`/`push` nobody at the device is
+    // asked; the device's OWNER is.
+    const ownerTimeout = friendlyEndReason('consent_timeout', undefined, 'owner')!
+    expect(ownerTimeout).toMatch(/owner/)
+    expect(ownerTimeout).toMatch(/nothing was declined/i)
+    expect(ownerTimeout).not.toMatch(/person there|on that device/i)
+    const ownerDenied = friendlyEndReason('user_denied', undefined, 'owner')!
+    expect(ownerDenied).toMatch(/owner declined/)
+    expect(ownerDenied).not.toMatch(/at that device/)
+    // `prompt_then_email` asks both: a final timeout means neither answered,
+    // and a "no" may have come from either.
+    expect(friendlyEndReason('consent_timeout', undefined, 'both')).toMatch(/at that device or by the device's owner/)
+    expect(friendlyEndReason('user_denied', undefined, 'both')).toMatch(/either at that device or by the device's owner/)
+    // The host, an `auto` grant (null) and an older server (undefined) keep
+    // the host wording, unchanged.
+    for (const asks of ['host', null, undefined] as const) {
+      expect(friendlyEndReason('consent_timeout', undefined, asks)).toBe(friendlyEndReason('consent_timeout'))
+      expect(friendlyEndReason('user_denied', undefined, asks)).toBe('Someone at that device declined the request.')
+    }
+    // Who was asked never makes a nominal ending speak.
+    expect(friendlyEndReason('controller_hangup', undefined, 'owner')).toBeNull()
+  })
+
+  it('#2810: reads consent_asks, ignoring a word this build does not know', () => {
+    expect(parseConsentAsks('host')).toBe('host')
+    expect(parseConsentAsks('owner')).toBe('owner')
+    expect(parseConsentAsks('both')).toBe('both')
+    for (const v of [undefined, null, '', 'group', 42, {}]) expect(parseConsentAsks(v)).toBeNull()
+  })
+
+  it('#2810: says who the wait is for', () => {
+    expect(awaitingConsentLabel('owner')).toMatch(/device's owner to approve/)
+    expect(awaitingConsentLabel('both')).toMatch(/someone at that device, or the device's owner/)
+    expect(awaitingConsentLabel('host')).toBe('Waiting for the host to allow the connection…')
+    expect(awaitingConsentLabel(null)).toBe('Waiting for the host to allow the connection…')
+  })
+
+  it("FR-101 P4b: names the org's maximum length when that is the limit that ended it", () => {
+    expect(friendlyEndReason('idle_timeout', 'max_duration')).toMatch(/maximum length/)
+    // The limit only explains an `idle_timeout`; anything else is unchanged.
+    expect(friendlyEndReason('idle_timeout', undefined)).toBeNull()
+    expect(friendlyEndReason('idle_timeout', 'some_future_limit')).toBeNull()
+    expect(friendlyEndReason('controller_hangup', 'max_duration')).toBeNull()
+  })
+
+  it('FR-101 P4b-2: says the session ended for want of activity when the idle limit ended it', () => {
+    expect(friendlyEndReason('idle_timeout', 'idle')).toMatch(/no activity/)
+    // Not the maximum length's words, and only with the reason it belongs to.
+    expect(friendlyEndReason('idle_timeout', 'idle')).not.toMatch(/maximum length/)
+    expect(friendlyEndReason('host_disconnect', 'idle')).toBeNull()
+  })
+
+  it('#2251: says the browser cannot decode what the device sends, and what would help', () => {
+    const msg = friendlyEndReason('error', 'no_common_codec')!
+    expect(msg).toMatch(/can't decode/)
+    expect(msg).toMatch(/OpenH264/)
+    // Not "try again": a retry meets the same refusal.
+    expect(msg).not.toMatch(/again/i)
+    // The code explains only the `error` it rides on; a bare error is unchanged.
+    expect(friendlyEndReason('error', undefined)).toBe('The session could not be established.')
+    expect(friendlyEndReason('idle_timeout', 'no_common_codec')).toBeNull()
   })
 })
 
@@ -3846,6 +6004,28 @@ describe('FR-27 P10: the host\'s Disconnect', () => {
   })
 })
 
+// #2251 - after a refusal the viewer showed "session ... not found" instead of
+// the refusal's own sentence: a scoped session_not_found for a candidate still
+// in flight reached failWith. Measured on agent 0.4.139 + hosted-32a9095.
+describe('#2251: an error for a session the server already ended', () => {
+  it('is fallout once that session is closed', () => {
+    expect(isFalloutOfEndedSession('closed', 'abc', 'abc')).toBe(true)
+  })
+
+  it('still acts on an error for a live attempt', () => {
+    for (const phase of ['requesting', 'awaiting_consent', 'negotiating', 'connected']) {
+      expect(isFalloutOfEndedSession(phase, 'abc', 'abc')).toBe(false)
+    }
+  })
+
+  it('never swallows an error for another session, or an unscoped one', () => {
+    expect(isFalloutOfEndedSession('closed', 'other', 'abc')).toBe(false)
+    expect(isFalloutOfEndedSession('closed', undefined, 'abc')).toBe(false)
+    expect(isFalloutOfEndedSession('closed', null, 'abc')).toBe(false)
+    expect(isFalloutOfEndedSession('closed', 'abc', null)).toBe(false)
+  })
+})
+
 describe('S3 resilience: isRetryableRcErrorCode', () => {
   it('advances the ladder on the three mid-reconnect transients', () => {
     expect(isRetryableRcErrorCode('agent_busy')).toBe(true)
@@ -3858,6 +6038,26 @@ describe('S3 resilience: isRetryableRcErrorCode', () => {
     expect(isRetryableRcErrorCode('invalid_token')).toBe(false)
     expect(isRetryableRcErrorCode(undefined)).toBe(false)
     expect(isRetryableRcErrorCode('')).toBe(false)
+  })
+
+  // FR-115 P3 — waiting does not free a slot someone is using, so the
+  // ladder must not keep asking: the person ends that session or upgrades.
+  it('never retries the org session cap', () => {
+    expect(isRetryableRcErrorCode('org_session_limit')).toBe(false)
+  })
+})
+
+describe('FR-115 P3: friendlyRcError for the org session cap', () => {
+  it("shows the server's sentence, which names who holds the slot", () => {
+    const sentence =
+      "Your organization's plan runs one remote session at a time, and Ana is connected to Office PC right now. End that session, or upgrade the plan for one remote session per user."
+    expect(friendlyRcError('org_session_limit', sentence)).toBe(sentence)
+  })
+
+  it('still says what to do when the server sent no message', () => {
+    const msg = friendlyRcError('org_session_limit', null)
+    expect(msg).toContain('one remote session at a time')
+    expect(msg).toContain('upgrade')
   })
 })
 
@@ -3880,6 +6080,37 @@ describe('2026-08-05 consent wedge: readyRecoveryAction', () => {
 
   it('fails honestly when there is nothing to retry with', () => {
     expect(readyRecoveryAction(true, false, false)).toBe('fail')
+  })
+})
+
+describe('FR-100 P2a field: terminateAction', () => {
+  it('leaves a failed session failed, whatever the terminate says', () => {
+    // Field-caught on prod 2026-10-19: a key-changed refusal sent rc:terminate
+    // and failed the session, the server's echo then turned the error into a
+    // plain close, and the error view, with "Trust the new key and connect",
+    // never showed.
+    for (const retryable of [true, false]) {
+      for (const canReplay of [true, false]) {
+        expect(terminateAction({ phase: 'error', retryable, canReplay })).toBe('keep-error')
+      }
+    }
+  })
+
+  it('reconnects an involuntary end it can replay, and closes everything else', () => {
+    expect(terminateAction({ phase: 'connected', retryable: true, canReplay: true })).toBe(
+      'reconnect',
+    )
+    expect(terminateAction({ phase: 'negotiating', retryable: true, canReplay: true })).toBe(
+      'reconnect',
+    )
+    expect(terminateAction({ phase: 'connected', retryable: true, canReplay: false })).toBe(
+      'close',
+    )
+    expect(terminateAction({ phase: 'connected', retryable: false, canReplay: true })).toBe(
+      'close',
+    )
+    expect(terminateAction({ phase: 'idle', retryable: true, canReplay: true })).toBe('close')
+    expect(terminateAction({ phase: 'closed', retryable: true, canReplay: true })).toBe('close')
   })
 })
 
@@ -3907,6 +6138,132 @@ describe('S3 resilience: sessionGateAllows', () => {
   })
 })
 
+describe('FR-135 R3 — the switch that moves the video channel into the worker', () => {
+  afterEach(() => {
+    localStorage.removeItem(DC_WORKER_STORAGE_KEY)
+  })
+
+  it('is the key the spec names, and ships off', () => {
+    expect(DC_WORKER_STORAGE_KEY).toBe('roomler-rc-dc-worker')
+    // S11 decides the default; until then the transfer is opt-in.
+    expect(DC_WORKER_DEFAULT).toBe(false)
+  })
+
+  it('is on at 1, off at 0, and the default otherwise', () => {
+    expect(storedDcWorker(), 'absent').toBe(DC_WORKER_DEFAULT)
+    for (const raw of ['1', ' 1 ']) {
+      localStorage.setItem(DC_WORKER_STORAGE_KEY, raw)
+      expect(storedDcWorker(), raw).toBe(true)
+    }
+    for (const raw of ['0', ' 0 ']) {
+      localStorage.setItem(DC_WORKER_STORAGE_KEY, raw)
+      expect(storedDcWorker(), raw).toBe(false)
+    }
+    for (const raw of ['', 'on', 'true', 'yes', '2']) {
+      localStorage.setItem(DC_WORKER_STORAGE_KEY, raw)
+      expect(storedDcWorker(), raw).toBe(DC_WORKER_DEFAULT)
+    }
+  })
+
+  it('is the default when storage cannot be read', () => {
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('denied')
+    })
+    expect(storedDcWorker()).toBe(DC_WORKER_DEFAULT)
+    spy.mockRestore()
+  })
+})
+
+describe('FR-135 R3 — the queue read at arrival, beside queue_ms', () => {
+  const link = { rxBps: 8_000_000, queueMs: 40 }
+
+  it('rides as queue_arr_ms when the worker counted it, clamped and rounded like queue_ms', () => {
+    expect(decodeStatWireMessage(60, false, null, null, link, null, null, 0).queue_arr_ms).toBe(0)
+    expect(decodeStatWireMessage(60, false, null, null, link, null, null, -12.6).queue_arr_ms).toBe(-13)
+    expect(decodeStatWireMessage(60, false, null, null, null, null, null, 7).queue_arr_ms).toBe(7)
+    expect(decodeStatWireMessage(60, false, null, null, null, null, null, 99_999).queue_arr_ms).toBe(32767)
+    expect(decodeStatWireMessage(60, false, null, null, null, null, null, -99_999).queue_arr_ms).toBe(-32768)
+  })
+
+  it('is absent when the worker did not count it: absent is not counted, never zero', () => {
+    for (const v of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect('queue_arr_ms' in decodeStatWireMessage(60, false, null, null, link, null, null, v), String(v)).toBe(false)
+    }
+  })
+
+  it('leaves every key it sent before as it was, queue_ms included', () => {
+    // The live law and FR-63's shadow read queue_ms; R3 only adds a key.
+    const age = { avgMs: 80, minMs: 40 }
+    const before = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 60 })
+    const after = decodeStatWireMessage(58.7, true, age, 12, link, { avgMs: 60 }, null, -3)
+    for (const [k, v] of Object.entries(before)) expect(after[k], k).toEqual(v)
+    expect(Object.keys(after).filter((k) => !(k in before))).toEqual(['queue_arr_ms'])
+    expect(after.queue_ms).toBe(40)
+  })
+})
+
+describe('FR-135 R1 — the kill switch and what the watchdog counts', () => {
+  afterEach(() => {
+    localStorage.removeItem(DECODE_RECOVER_STORAGE_KEY)
+  })
+
+  it('is the key the spec names, on unless it says 0', () => {
+    expect(DECODE_RECOVER_STORAGE_KEY).toBe('roomler-rc-decode-recover')
+    expect(storedDecodeRecover()).toBe(true)
+    for (const raw of ['1', 'on', 'off', '']) {
+      localStorage.setItem(DECODE_RECOVER_STORAGE_KEY, raw)
+      expect(storedDecodeRecover(), raw).toBe(true)
+    }
+    for (const raw of ['0', ' 0 ']) {
+      localStorage.setItem(DECODE_RECOVER_STORAGE_KEY, raw)
+      expect(storedDecodeRecover(), raw).toBe(false)
+    }
+  })
+
+  it('stays on when storage cannot be read', () => {
+    const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('denied')
+    })
+    expect(storedDecodeRecover()).toBe(true)
+    spy.mockRestore()
+  })
+
+  it('names a recovery as the decode stage on the wire', () => {
+    expect(decodeErrorStage('decode-recovering')).toBe('decode')
+    expect(decodeErrorWireMessage('vp9-444', 'decode-recovering', 'Decoding error.', 'vp09.01.10.08')).toEqual({
+      t: 'rc:decode-error',
+      stage: 'decode',
+      path: 'vp9-444',
+      codec: 'vp09.01.10.08',
+      error: 'Decoding error.',
+    })
+  })
+
+  const at = (rtpBytes: number, dcFrames = 0) => ({ rtpBytes, dcFrames })
+
+  it('counts frames on a data-channel session, and RTP bytes no longer hold off the re-create', () => {
+    expect(mediaAdvanced(at(0, 10), at(0, 11), true)).toBe(true)
+    expect(mediaAdvanced(at(100, 10), at(200, 10), true)).toBe(false)
+  })
+
+  it('still counts RTP bytes before a first data-channel frame: an agent that ignores the channel sends RTP', () => {
+    expect(mediaAdvanced(at(100), at(200), true)).toBe(true)
+    expect(mediaAdvanced(at(100), at(100), true)).toBe(false)
+  })
+
+  it('judges a <video> fallback on RTP again once the path is down', () => {
+    // stopDcPath zeroes the counter.
+    expect(mediaAdvanced(at(100, 10), at(200, 0), true)).toBe(true)
+    expect(mediaAdvanced(at(100, 10), at(100, 0), true)).toBe(false)
+  })
+
+  it('is the old rule under the kill switch', () => {
+    expect(mediaAdvanced(at(100, 10), at(200, 10), false)).toBe(true)
+    expect(mediaAdvanced(at(100, 10), at(100, 11), false)).toBe(true)
+    expect(mediaAdvanced(at(100, 10), at(100, 10), false)).toBe(false)
+  })
+})
+
 describe('S3 resilience: nextStallAction', () => {
   it('does nothing below the probe threshold', () => {
     for (let t = 0; t < RC_STALL_PROBE_TICKS; t++) {
@@ -3931,6 +6288,164 @@ describe('S3 resilience: nextStallAction', () => {
     // A live agent needs time to answer the keyframe probe before we
     // declare the pipe dead — at least 2 ticks.
     expect(RC_STALL_FAIL_TICKS - RC_STALL_PROBE_TICKS).toBeGreaterThanOrEqual(2)
+  })
+})
+
+// FR-93 — the agent said this session will produce no pixels (rc:media-
+// unavailable). Measured on the FR-93 lab before this: every attempt received
+// the reason, the watchdog tore each one down 10 s later, and after three the
+// viewer backed off with "its network may be blocking the connection".
+describe('FR-93: an agent that says it cannot capture is believed', () => {
+  /** Run the watchdog's two pure decisions over `ticks` frameless seconds. */
+  const actionsOver = (ticks: number, agentSaidNoPixels: boolean) => {
+    let stall = 0
+    const actions: string[] = []
+    for (let i = 0; i < ticks; i++) {
+      stall = nextStallTicks(stall, false, agentSaidNoPixels)
+      actions.push(nextStallAction(stall))
+    }
+    return actions
+  }
+
+  it('a frameless minute after the reason neither probes nor re-creates the session', () => {
+    const actions = actionsOver(60, true)
+    expect(actions.every((a) => a === 'none')).toBe(true)
+  })
+
+  it('without the reason, the same minute still probes and then re-creates (the control)', () => {
+    const actions = actionsOver(60, false)
+    expect(actions[RC_STALL_PROBE_TICKS - 1]).toBe('probe')
+    expect(actions[RC_STALL_FAIL_TICKS - 1]).toBe('reconnect')
+  })
+
+  it('progress resets the count, and so does the reason; nothing else does', () => {
+    expect(nextStallTicks(9, true, false)).toBe(0)
+    expect(nextStallTicks(9, false, true)).toBe(0)
+    expect(nextStallTicks(9, false, false)).toBe(10)
+  })
+
+  it('a stall count held at zero shows no media_stalled badge', () => {
+    const stall = nextStallTicks(RC_STALL_FAIL_TICKS, false, true)
+    expect(classifyDegraded({ pcState: 'connected', wsConnected: true, stallTicks: stall })).toBe(null)
+  })
+
+  // FR-93 P2d-2 — the agent said it waits for the person at the screen.
+  it('a wait is honoured until its deadline plus the grace, and not after', () => {
+    const w = { for: 'person_at_screen', deadlineMs: 1_000_000, hint: '' }
+    expect(agentIsWaiting(null, 0)).toBe(false)
+    expect(agentIsWaiting(w, 999_999)).toBe(true)
+    expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS - 1)).toBe(true)
+    expect(agentIsWaiting(w, 1_000_000 + RC_MEDIA_WAITING_GRACE_MS)).toBe(false)
+  })
+
+  // FR-93 P5f — the agent's last frame travels on the video channel and its
+  // notice on the control one, so a tick that counted frames from before the
+  // notice (plus one stats poll) must not end the wait. Measured on the lab:
+  // it did, and the watchdog re-created the session 10 s later.
+  it('only media counted after the notice settles ends a wait', () => {
+    const since = 10_000
+    expect(advanceEndsWait(true, 9_500, since)).toBe(false)
+    expect(advanceEndsWait(true, since + RC_MEDIA_WAITING_SETTLE_MS - 1, since)).toBe(false)
+    expect(advanceEndsWait(true, since + RC_MEDIA_WAITING_SETTLE_MS, since)).toBe(true)
+    expect(advanceEndsWait(false, since + 5_000, since)).toBe(false)
+  })
+
+  // FR-135 R2 — the same race on the device's own stop: a frame it sent before
+  // stopping must not take down the sentence that says why the picture froze.
+  it('a frame the device sent before it stopped does not erase why it stopped', () => {
+    const stop = { title: 'This device\'s video encoder stopped.' }
+    const since = 10_000
+    // The tick that counted the last frames began before the stop arrived.
+    expect(mediaStopAfterTick(stop, true, 9_500, since)).toBe(stop)
+    // The worker's 1 s stats can carry them into the next interval as well.
+    expect(mediaStopAfterTick(stop, true, since + RC_MEDIA_WAITING_SETTLE_MS - 1, since)).toBe(stop)
+    // Past that, a frame is a picture that came after the stop.
+    expect(mediaStopAfterTick(stop, true, since + RC_MEDIA_WAITING_SETTLE_MS, since)).toBeNull()
+    // Nothing moved: it stands however long it has been.
+    expect(mediaStopAfterTick(stop, false, since + 60_000, since)).toBe(stop)
+    expect(mediaStopAfterTick(null, true, since + 60_000, since)).toBeNull()
+  })
+
+  // FR-93 P5b — the overlay says what the host waits for. GNOME's lock screen
+  // (#2145) ends no request, so it shows no "if nobody answers" deadline; an
+  // unknown `for` from a newer agent reads as the dialog it most likely is.
+  it('words the waiting overlay by what the host waits for', () => {
+    const lock = mediaWaitingCopy('screen_unlock')
+    expect(lock.title).toMatch(/screen to be unlocked/)
+    expect(lock.status).toBe('waiting for the screen to be unlocked')
+    expect(lock.showsDeadline).toBe(false)
+    const dialog = mediaWaitingCopy('person_at_screen')
+    expect(dialog.title).toBe('Waiting for the person at the screen to share it.')
+    expect(dialog.status).toBe('waiting for the person at the screen')
+    expect(dialog.showsDeadline).toBe(true)
+    expect(mediaWaitingCopy('something_newer')).toEqual(dialog)
+    // FR-93 P3e — a display switched off: it wakes to input, nothing ends.
+    const dark = mediaWaitingCopy('display_wake')
+    expect(dark.title).toMatch(/display is asleep/)
+    expect(dark.status).toBe('waiting for the display to wake')
+    expect(dark.showsDeadline).toBe(false)
+    // FR-93 P5f — this user's session in the background (a user switch).
+    const away = mediaWaitingCopy('session_away')
+    expect(away.title).toMatch(/another session/)
+    expect(away.status).toBe("waiting for this user's session to be on screen")
+    expect(away.showsDeadline).toBe(false)
+    // FR-93 P5h — the computer going to sleep: it comes back when it wakes.
+    const asleep = mediaWaitingCopy('host_sleep')
+    expect(asleep.title).toMatch(/going to sleep/)
+    expect(asleep.status).toBe('the computer is asleep')
+    expect(asleep.showsDeadline).toBe(false)
+  })
+
+  it('FR-93 P5j — a computer going to sleep keeps saying so through the redial, and holds nothing back', () => {
+    const now = 1_000_000
+    const asleep = { for: 'host_sleep', deadlineMs: now + 120_000, hint: 'This computer is going to sleep.' }
+    const kept = waitKeptAcrossReconnect(asleep, now)
+    expect(kept).not.toBeNull()
+    expect(kept?.for).toBe('host_sleep')
+    expect(kept?.hint).toBe(asleep.hint)
+    // The notice stays on screen, but its deadline is spent: the watchdog does
+    // not wait on it, so a new session that stays silent is re-created as usual.
+    expect(agentIsWaiting(kept, now)).toBe(false)
+    expect(agentIsWaiting(asleep, now)).toBe(true)
+    // Any other wait belonged to the session that ended.
+    for (const f of ['person_at_screen', 'screen_unlock', 'display_wake', 'session_away', 'something_newer']) {
+      expect(waitKeptAcrossReconnect({ ...asleep, for: f }, now)).toBeNull()
+    }
+    expect(waitKeptAcrossReconnect(null, now)).toBeNull()
+    // A notice already past its deadline stays past it.
+    const old = { ...asleep, deadlineMs: now - 600_000 }
+    expect(waitKeptAcrossReconnect(old, now)?.deadlineMs).toBe(old.deadlineMs)
+    // A session that connects ends the kept notice, but not the live session's
+    // own: an ICE flap that session recovers from is not a wake.
+    expect(isKeptSleepNotice(kept, now)).toBe(true)
+    expect(isKeptSleepNotice(asleep, now)).toBe(false)
+    expect(isKeptSleepNotice({ ...kept!, for: 'screen_unlock' }, now)).toBe(false)
+    expect(isKeptSleepNotice(null, now)).toBe(false)
+  })
+
+  it('a frameless two minutes inside a wait neither probes nor re-creates the session', () => {
+    const w = { for: 'person_at_screen', deadlineMs: 120_000, hint: '' }
+    let stall = 0
+    const actions: string[] = []
+    for (let s = 0; s < 120; s++) {
+      stall = nextStallTicks(stall, false, agentIsWaiting(w, s * 1000))
+      actions.push(nextStallAction(stall))
+    }
+    expect(actions.every((a) => a === 'none')).toBe(true)
+    // Past the deadline and the grace, a silent session counts again (the control).
+    for (let s = 120 + RC_MEDIA_WAITING_GRACE_MS / 1000; s < 120 + RC_MEDIA_WAITING_GRACE_MS / 1000 + 30; s++) {
+      stall = nextStallTicks(stall, false, agentIsWaiting(w, s * 1000))
+      actions.push(nextStallAction(stall))
+    }
+    expect(actions).toContain('reconnect')
+  })
+
+  it('a session that said why it has no frames is not dead air', () => {
+    expect(isDeadAir({ mediaEverFlowed: false, connected: true, agentSaidNoPixels: true })).toBe(false)
+    // The dead-air rule itself is unchanged.
+    expect(isDeadAir({ mediaEverFlowed: false, connected: true, agentSaidNoPixels: false })).toBe(true)
+    expect(isDeadAir({ mediaEverFlowed: true, connected: true, agentSaidNoPixels: false })).toBe(false)
+    expect(isDeadAir({ mediaEverFlowed: false, connected: false, agentSaidNoPixels: false })).toBe(false)
   })
 })
 
@@ -4056,6 +6571,25 @@ describe('PR-1 rehome: expectedOrgTid', () => {
     expect(expectedOrgTid(null, '/dashboard')).toBeNull()
     expect(expectedOrgTid(null, '/tenant/nothex/agent')).toBeNull()
     expect(expectedOrgTid(null, '')).toBeNull()
+  })
+})
+
+describe('FR-115 P4b: turnCredsPath', () => {
+  const org = '69a1dbbad2000f26adc875ce'
+  const agent = '6a975e17971e2d55ddcdeda1'
+
+  it('names the device and its org, for the server to charge', () => {
+    expect(turnCredsPath(agent, org)).toBe(
+      `/turn/credentials?tenant_id=${org}&agent_id=${agent}`,
+    )
+  })
+
+  it('falls back to the plain path without both ids', () => {
+    expect(turnCredsPath(agent, null)).toBe('/turn/credentials')
+    expect(turnCredsPath(agent, 'not-hex')).toBe('/turn/credentials')
+    // An external session names its device by a connect code, not an id.
+    expect(turnCredsPath('ABCD-1234', org)).toBe('/turn/credentials')
+    expect(turnCredsPath('', org)).toBe('/turn/credentials')
   })
 })
 
@@ -4283,6 +6817,19 @@ describe('P7 — FSR localStorage knobs', () => {
 })
 
 // ─── FR-13 (#789): mac-host Ctrl→Cmd translation ─────────────────────────
+
+describe('translateModsForHost (#3046: a sticky Ctrl has no key of its own to rewrite)', () => {
+  it('turns the Ctrl bit into the Meta bit on a Mac host, keeping the others', () => {
+    expect(translateModsForHost(0x01, true)).toBe(0x08)
+    expect(translateModsForHost(0x01 | 0x04, true)).toBe(0x08 | 0x04)
+    expect(translateModsForHost(0x08, true)).toBe(0x08)
+    expect(translateModsForHost(0, true)).toBe(0)
+  })
+  it('changes nothing with the substitution off: another host, or a literal Ctrl', () => {
+    expect(translateModsForHost(0x01, false)).toBe(0x01)
+    expect(translateModsForHost(0x01 | 0x02, false)).toBe(0x01 | 0x02)
+  })
+})
 
 describe('translateModifierForHost (FR-13 mac Ctrl→Cmd)', () => {
   it('rewrites left/right Control to LeftGui when enabled', () => {
@@ -4591,5 +7138,60 @@ describe('the record channel (FR-85 P3c)', () => {
     expect(opened).toEqual(['record'])
     // No PeerConnection (a create racing teardown): nothing to open it on.
     expect(openRecordChannel(null, {}, 'VIEW | RECORD')).toBeNull()
+  })
+})
+
+// FR-52 P5 (F3): an outsider's pre-fetch cannot be charged, because they are no
+// member of the device's org and never learn its ids. Relay bytes on those
+// credentials were counted as nobody's. `rc:ready` carries credentials the Hub
+// charged to the session's org, the device's, so an external viewer takes them
+// before the offer's first gathering.
+describe('withSessionIceServers', () => {
+  const preFetch: RTCConfiguration = {
+    iceServers: [
+      { urls: ['stun:stun.example:3478'] },
+      { urls: ['turn:coturn.example:3478'], username: '1792000000:uid', credential: 'uncharged' },
+    ],
+    bundlePolicy: 'max-bundle',
+  }
+  const charged = {
+    urls: ['turn:worker-b.example:3478', 'turn:worker-a.example:3478'],
+    username: '1792000000:uid:org-6a975e17971e2d55ddcdedb2',
+    credential: 'charged',
+  }
+
+  it("takes the session's credentials in place of the pre-fetch's and keeps every other setting", () => {
+    const stun = { urls: ['stun:stun.example:3478'] }
+    const out = withSessionIceServers(preFetch, [stun, charged])
+    expect(out.iceServers).toEqual([stun, charged])
+    expect(out.bundlePolicy).toBe('max-bundle')
+    expect(preFetch.iceServers).toHaveLength(2)
+  })
+
+  it('reads a turns: URL as TURN too', () => {
+    const tls = { ...charged, urls: ['turns:coturn.example:443?transport=tcp'] }
+    expect(withSessionIceServers(preFetch, [tls]).iceServers).toEqual([tls])
+  })
+
+  // Connecting uncharged beats not connecting: a frame that cannot relay must
+  // never take away the pre-fetch's TURN server.
+  it.each([
+    ['no list at all', undefined],
+    ['null', null],
+    ['not a list', { urls: ['turn:x'] }],
+    ['an empty list', []],
+    ['STUN only', [{ urls: ['stun:stun.example:3478'] }]],
+    ['TURN with no credential', [{ urls: ['turn:coturn.example:3478'], username: 'u' }]],
+    ['TURN with no username', [{ urls: ['turn:coturn.example:3478'], credential: 'c' }]],
+    ['an entry with no URLs', [{ urls: [], username: 'u', credential: 'c' }]],
+    ['entries that are not servers', ['turn:coturn.example:3478', null, 7]],
+  ])('leaves the pre-fetch in place on %s', (_name, servers) => {
+    expect(withSessionIceServers(preFetch, servers)).toBe(preFetch)
+  })
+
+  it('drops an unusable entry beside a usable one', () => {
+    expect(withSessionIceServers(preFetch, [null, charged, { urls: 'turn:x' }]).iceServers).toEqual([
+      charged,
+    ])
   })
 })

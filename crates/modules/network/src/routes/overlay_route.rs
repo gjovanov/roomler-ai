@@ -9,15 +9,17 @@
 //! instead of waiting for the next join.
 
 use roomler_ai_services::quota;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
 };
 use bson::{doc, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
-use roomler_ai_remote_control::models::{AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OverlayNode};
+use roomler_ai_remote_control::models::{
+    AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OsKind, OverlayNode,
+};
 use serde::{Deserialize, Serialize};
 
 use roomler_core::guards::require_permission;
@@ -56,10 +58,24 @@ pub struct OverlayNodeResponse {
     pub agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_client_id: Option<String>,
+    /// FR-97 P0b — the backing agent's OS (`linux` | `macos` | `windows`), so
+    /// an admin approving an exit or a subnet router sees what the device is.
+    /// Display only: what a device can serve is what IT says
+    /// (`route_offer_withheld`), never inferred from its OS. `None` for a
+    /// tunnel client, or when the agent row could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<OsKind>,
+    /// FR-97 P0b — the device's own reason for offering no `/0` and no subnet
+    /// route although it was configured to (it cannot forward or NAT for the
+    /// overlay). Such a node advertises nothing, so without this it would not
+    /// appear among the routes at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_offer_withheld: Option<String>,
 }
 
 impl OverlayNodeResponse {
-    fn from_node(n: OverlayNode, will_rejoin: bool) -> Self {
+    fn from_node(n: OverlayNode, will_rejoin: bool, os: Option<OsKind>) -> Self {
+        let route_offer_withheld = n.route_offer_withheld.clone();
         let can_be_exit_node = n.advertised_routes.iter().any(|r| r == DEFAULT_ROUTE_V4);
         let (agent_id, tunnel_client_id) = match &n.node_ref {
             NodeRef::Agent { agent_id } => (Some(agent_id.to_hex()), None),
@@ -92,6 +108,8 @@ impl OverlayNodeResponse {
             is_exit_node: n.is_exit_node,
             can_be_exit_node,
             last_seen_at: n.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
+            os,
+            route_offer_withheld,
         }
     }
 }
@@ -102,10 +120,30 @@ impl From<OverlayNode> for OverlayNodeResponse {
     /// cascades from the device to its node, so a live node cannot outlive its
     /// backing agent / tunnel-client. Only the LIST endpoint resolves this for
     /// real, because pre-cascade fleets can still hold nodes whose device was
-    /// deleted before the release feature existed.
+    /// deleted before the release feature existed. No `os`: the handlers that
+    /// answer with ONE node use [`single_node_response`], which reads it.
     fn from(n: OverlayNode) -> Self {
-        Self::from_node(n, true)
+        Self::from_node(n, true, None)
     }
+}
+
+/// FR-97 P0b — a single-node response WITH its backing agent's OS. The admin
+/// UI replaces the row it acted on with this response, so a response without
+/// the OS would drop the row's OS chip on every toggle. Tenant-scoped read.
+async fn single_node_response(state: &NetworkState, n: OverlayNode) -> OverlayNodeResponse {
+    let os = match n.node_ref {
+        NodeRef::Agent { agent_id } => state
+            .fleet
+            .agents
+            .base
+            .find_one(doc! { "_id": agent_id, "tenant_id": n.tenant_id })
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.os),
+        NodeRef::TunnelClient { .. } => None,
+    };
+    OverlayNodeResponse::from_node(n, true, os)
 }
 
 /// Resolve `will_rejoin` for a batch of nodes in two queries: a node rejoins iff
@@ -114,7 +152,7 @@ async fn resolve_will_rejoin(
     state: &NetworkState,
     tenant_id: ObjectId,
     nodes: &[OverlayNode],
-) -> HashSet<ObjectId> {
+) -> (HashSet<ObjectId>, HashMap<ObjectId, OsKind>) {
     let mut agent_ids = Vec::new();
     let mut client_ids = Vec::new();
     for n in nodes {
@@ -124,6 +162,8 @@ async fn resolve_will_rejoin(
         }
     }
     let mut live = HashSet::new();
+    // FR-97 P0b — each live agent's OS, from the same query.
+    let mut os = HashMap::new();
     if !agent_ids.is_empty()
         && let Ok(rows) = state
             .fleet
@@ -135,7 +175,12 @@ async fn resolve_will_rejoin(
             )
             .await
     {
-        live.extend(rows.into_iter().filter_map(|a| a.id));
+        for a in rows {
+            if let Some(id) = a.id {
+                live.insert(id);
+                os.insert(id, a.os);
+            }
+        }
     }
     if !client_ids.is_empty()
         && let Ok(rows) = state
@@ -149,7 +194,7 @@ async fn resolve_will_rejoin(
     {
         live.extend(rows.into_iter().filter_map(|c| c.id));
     }
-    live
+    (live, os)
 }
 
 /// The id of whatever device backs this node — the key `resolve_will_rejoin`
@@ -186,12 +231,16 @@ pub async fn list_overlay_nodes(
         .overlay_nodes
         .list_active_in_network(tid, network_id)
         .await?;
-    let live_devices = resolve_will_rejoin(&state, tid, &nodes).await;
+    let (live_devices, os_by_agent) = resolve_will_rejoin(&state, tid, &nodes).await;
     let items: Vec<OverlayNodeResponse> = nodes
         .into_iter()
         .map(|n| {
             let will_rejoin = live_devices.contains(&backing_device_id(&n));
-            OverlayNodeResponse::from_node(n, will_rejoin)
+            let os = match n.node_ref {
+                NodeRef::Agent { agent_id } => os_by_agent.get(&agent_id).copied(),
+                NodeRef::TunnelClient { .. } => None,
+            };
+            OverlayNodeResponse::from_node(n, will_rejoin, os)
         })
         .collect();
     Ok(Json(serde_json::json!({ "items": items })))
@@ -200,16 +249,19 @@ pub async fn list_overlay_nodes(
 /// PUT /api/tenant/{tenant_id}/overlay-node/{node_id}/approved-routes — set the
 /// admin-approved subset of a node's advertised routes. Only routes the node
 /// actually advertised may be approved; the change is re-fanned to peers.
+///
+/// The gate is decided FIRST, before the node id is parsed or the body read
+/// (#4218): a caller without `MANAGE_AGENTS` gets one 403 whatever the id and
+/// the body are. A holder is answered a body that does not parse as the
+/// `Json` extractor answered it (`ApiError::JsonBody`), whatever the id.
 pub async fn set_approved_routes(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, node_id)): Path<(String, String)>,
-    Json(body): Json<SetApprovedRoutesRequest>,
+    body: Result<Json<SetApprovedRoutesRequest>, JsonRejection>,
 ) -> Result<Json<OverlayNodeResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let nid = ObjectId::parse_str(&node_id)
-        .map_err(|_| ApiError::BadRequest("Invalid node_id".to_string()))?;
     // Distributing a subnet route (or an exit node's /0) exposes a whole
     // network to the mesh, and overlay traffic bypasses the tunnel ACL — so
     // this is an agent-management action, not something bare tenant
@@ -222,6 +274,9 @@ pub async fn set_approved_routes(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
+    let nid = ObjectId::parse_str(&node_id)
+        .map_err(|_| ApiError::BadRequest("Invalid node_id".to_string()))?;
     let network = state.overlay_networks.get_or_create(tid).await?;
     let network_id = network
         .id
@@ -299,7 +354,7 @@ pub async fn set_approved_routes(
         .await?;
     // Push the change to peers now, not on their next join.
     crate::overlay::refan_node(&state, &updated).await;
-    Ok(Json(updated.into()))
+    Ok(Json(single_node_response(&state, updated).await))
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,16 +366,17 @@ pub struct SetExitNodeRequest {
 /// un-designate) a node as an exit node (P5). Enabling requires the node to have
 /// advertised `0.0.0.0/0`; it sets `is_exit_node` and adds `/0` to the node's
 /// `approved_routes` (the data-plane signal). Re-fanned to peers immediately.
+///
+/// Gate first, then the body, then the node id, as on `set_approved_routes`
+/// (#4218).
 pub async fn set_exit_node(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, node_id)): Path<(String, String)>,
-    Json(body): Json<SetExitNodeRequest>,
+    body: Result<Json<SetExitNodeRequest>, JsonRejection>,
 ) -> Result<Json<OverlayNodeResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let nid = ObjectId::parse_str(&node_id)
-        .map_err(|_| ApiError::BadRequest("Invalid node_id".to_string()))?;
     // Distributing a subnet route (or an exit node's /0) exposes a whole
     // network to the mesh, and overlay traffic bypasses the tunnel ACL — so
     // this is an agent-management action, not something bare tenant
@@ -333,6 +389,9 @@ pub async fn set_exit_node(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
+    let nid = ObjectId::parse_str(&node_id)
+        .map_err(|_| ApiError::BadRequest("Invalid node_id".to_string()))?;
 
     // FR-32 P1a — `exit_nodes` is advertised per plan and was enforced nowhere.
     // ⚠ Only ENABLING is gated. Turning an exit node OFF must always be
@@ -340,11 +399,10 @@ pub async fn set_exit_node(
     // they cannot withdraw, which is worse than the feature being free.
     if body.enabled {
         let tenant = state.tenants.base.find_by_id(tid).await?;
-        if let Err(d) = quota::require_feature(
-            tenant.plan.clone(),
-            tenant.settings.plan_enforcement,
-            quota::Limit::ExitNodes,
-        ) {
+        // FR-102 P4 — through core, which also counts the collision per org.
+        if let Err(d) =
+            roomler_core::quota::require_feature(&state, &tenant, quota::Limit::ExitNodes)
+        {
             return Err(ApiError::Forbidden(d.message()));
         }
     }
@@ -373,7 +431,7 @@ pub async fn set_exit_node(
 
     let updated = state.overlay_nodes.set_exit_node(nid, body.enabled).await?;
     crate::overlay::refan_node(&state, &updated).await;
-    Ok(Json(updated.into()))
+    Ok(Json(single_node_response(&state, updated).await))
 }
 
 #[derive(Debug, Serialize)]
@@ -467,6 +525,11 @@ pub struct SetMagicDnsRequest {
 }
 
 /// GET /api/tenant/{tenant_id}/magic-dns — the tenant's current MagicDNS config.
+///
+/// Any member reads it, deliberately, unlike the write below and unlike the
+/// tunnel ACL's list: every overlay node of the org receives the domain and the
+/// upstreams in its netmap anyway, and a member reaches peers by
+/// `<node>.<domain>`. Nothing here is news to a member with a device in the mesh.
 pub async fn get_magic_dns(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -486,17 +549,35 @@ pub async fn get_magic_dns(
 
 /// PUT /api/tenant/{tenant_id}/magic-dns — set the MagicDNS domain + upstreams.
 /// An empty domain disables MagicDNS.
+///
+/// `MANAGE_AGENTS`, decided FIRST: before the body is read or normalized, the
+/// plan gate or the domain checks. Every overlay node of the org applies these
+/// settings: its resolver answers for the domain and forwards every other name
+/// to the upstreams, and under an exit node the host's whole DNS goes there.
+/// Changing them is a device-management action, like the overlay ACL's mode and
+/// the retired-key switch. A member without the bit gets one 403 `forbidden`
+/// whatever the body says (switching MagicDNS off included, and a body that
+/// does not parse: #4218), never `not_a_member`; someone outside the org still
+/// gets `not_a_member`, from the membership read inside `require_permission`.
+/// A holder is answered a body that does not parse as the `Json` extractor
+/// answered it (`ApiError::JsonBody`).
 pub async fn set_magic_dns(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<SetMagicDnsRequest>,
+    body: Result<Json<SetMagicDnsRequest>, JsonRejection>,
 ) -> Result<Json<MagicDnsResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    if !state.tenants.is_member(tid, auth.user_id).await? {
-        return Err(ApiError::NotAMember);
-    }
+    require_permission(
+        &state,
+        tid,
+        auth.user_id,
+        permissions::MANAGE_AGENTS,
+        "MANAGE_AGENTS",
+    )
+    .await?;
+    let Json(body) = body?;
     // Normalize: blank domain → None (off); lowercase, strip surrounding dots.
     let domain = body
         .magic_dns_domain
@@ -509,11 +590,10 @@ pub async fn set_magic_dns(
     // must never leave a tenant unable to switch the feature off.
     if domain.is_some() {
         let tenant = state.tenants.base.find_by_id(tid).await?;
-        if let Err(d) = quota::require_feature(
-            tenant.plan.clone(),
-            tenant.settings.plan_enforcement,
-            quota::Limit::MagicDns,
-        ) {
+        // FR-102 P4 — through core, which also counts the collision per org.
+        if let Err(d) =
+            roomler_core::quota::require_feature(&state, &tenant, quota::Limit::MagicDns)
+        {
             return Err(ApiError::Forbidden(d.message()));
         }
     }

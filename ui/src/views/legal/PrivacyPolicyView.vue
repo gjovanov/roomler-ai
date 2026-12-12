@@ -9,8 +9,8 @@
           Back to home
         </router-link>
 
-        <h1 class="text-h3 font-weight-bold mb-2">Privacy Policy</h1>
-        <p class="text-body-2 legal-muted mb-8">Last updated: September 2026</p>
+        <h1 class="text-h4 text-md-h3 font-weight-bold mb-2">Privacy Policy</h1>
+        <p class="text-body-2 legal-muted mb-8">Last updated: November 2026</p>
 
         <section class="mb-8">
           <h2 class="text-h5 font-weight-bold mb-3">1. Introduction</h2>
@@ -62,9 +62,9 @@
 
           <h3 class="text-h6 font-weight-bold mb-2">2.5 Call Recordings</h3>
           <p class="text-body-1 legal-muted mb-4">
-            If recording is enabled for a video or audio call, the recording
-            is stored on our servers. Recordings are only created when explicitly initiated by an authorized
-            participant, and all participants are notified when recording begins.
+            We do not record video or audio calls, and no recording of a call is stored on our servers. A
+            recording of a remote computer's screen is made on that computer, and we never receive it, just as
+            we never receive the rest of a remote-desktop session (section 3).
           </p>
 
           <h3 class="text-h6 font-weight-bold mb-2">2.6 Sign-In Provider Data</h3>
@@ -79,8 +79,8 @@
           <h3 class="text-h6 font-weight-bold mb-2">2.7 Conferencing Data</h3>
           <p class="text-body-1 legal-muted mb-4">
             During video and audio calls, your media streams are routed through our media server for delivery to
-            other participants. They are processed in real time and are <strong>not stored</strong> unless
-            recording has been explicitly enabled for the call. Connection metadata (IP addresses, codec
+            other participants. They are processed in real time and are <strong>not stored</strong>: calls
+            are not recorded (section 2.5). Connection metadata (IP addresses, codec
             information, bandwidth statistics) may be temporarily logged for quality monitoring and
             troubleshooting.
           </p>
@@ -90,7 +90,8 @@
             When you enroll a device, we store a record of it so it can be addressed on your private network and
             shown in your workspace: a machine identifier, the device name you choose, its operating system,
             the agent version, its assigned address on the private network, its public key for the encrypted
-            network, and which user enrolled and owns it. The agent reports periodic status so the workspace can
+            network, which user enrolled and owns it, and how it was installed (the setup wizard, an install
+            script or by hand, and for the whole machine or one user). The agent reports periodic status so the workspace can
             show whether a device is online, together with capability information (for example which video
             encoders and displays it has).
           </p>
@@ -100,8 +101,10 @@
             To connect two devices directly wherever possible, the agent and our servers exchange candidate
             network addresses — including public and local IP addresses and ports — and measurements about which
             paths work. We keep connection diagnostics (which route was chosen, latency, packet loss, whether a
-            relay was needed) to operate the network and to investigate faults. This is metadata about
-            connections; it is not the contents of them.
+            relay was needed) to operate the network and to investigate faults. For a remote-desktop session we
+            also note the kind of path it used — direct, through a relay, or through the private network — with
+            the session's own record, and we count sessions by path, per day and without naming anyone, to
+            measure remote-desktop quality. This is metadata about connections; it is not the contents of them.
           </p>
 
           <h3 class="text-h6 font-weight-bold mb-2">2.10 Access and Audit Records</h3>
@@ -130,6 +133,18 @@
             payment card details on our servers. We may store your Stripe customer ID, subscription plan details,
             billing email, and transaction history for account management and invoicing purposes.
           </p>
+          <p class="text-body-1 legal-muted mb-4">
+            For a workspace with a paid subscription we keep a record of what Stripe reports about it: the
+            subscription being created, changed, cancelled or reaching the end of its trial, and each invoice
+            paid or failed — with the plan, the number of seats, the amount billed and its currency, the billing
+            period, and Stripe's identifiers for the invoice and the subscription. It names the workspace, never a
+            card, an address or a person. We use it for one purpose: to know what the service earns — billed
+            revenue, renewals, cancellations — and what serving each workspace costs against it. We also count,
+            per workspace and per day, how often it reaches one of its plan's limits (for example the number of
+            members or devices), to see which workspaces outgrow their plan. Both are kept for as long as the
+            workspace exists and are deleted with it; monthly revenue totals, which name no workspace, are kept.
+            The legal basis is our legitimate interest in running the service as a business (Art. 6(1)(f) GDPR).
+          </p>
 
           <h3 class="text-h6 font-weight-bold mb-2">2.13 Notifications and Email</h3>
           <p class="text-body-1 legal-muted mb-4">
@@ -153,6 +168,24 @@
             opted out — so that it is not silently added again — and stop sending. We do not sell, rent or share
             this list, and we do not use it for advertising.
           </p>
+          <p class="text-body-1 legal-muted mb-4">
+            For each issue we send, we keep a record of which addresses it was sent to and whether our email
+            delivery provider accepted it. The provider then reports, and we record with that send, whether the
+            message was <strong>delivered, bounced, dropped, or reported as spam</strong>. We use this for one
+            purpose: to keep the list deliverable and to know how each issue fared. If the provider reports that an
+            address does not exist (a hard bounce) or that its owner marked the email as spam, we stop sending to
+            it until you subscribe again. <strong>We never record whether you opened an email or clicked a
+            link</strong>: there are no tracking pixels, and the provider's open and click tracking is switched off.
+          </p>
+          <p class="text-body-1 legal-muted mb-4">
+            The links in an issue that point to our own website carry that issue's name (for example
+            <code>utm_campaign=nl-october-notes</code>) so our analytics (2.15) can count visits per issue. The tag is
+            <strong>identical for every reader</strong> — the only part of the email that is specific to you is
+            your unsubscribe link, which also names the issue it came in. If you unsubscribe through it, we note
+            which issue it was. This record is kept with the subscription record (see section 7) and erased with it
+            on request; the legal basis is our legitimate interest in sending a newsletter people want
+            (Art. 6(1)(f) GDPR).
+          </p>
 
           <h3 class="text-h6 font-weight-bold mb-2">2.15 Analytics</h3>
           <p class="text-body-1 legal-muted mb-4">
@@ -162,6 +195,27 @@
             address. It also records a few named events: creating an account, subscribing to product updates,
             copying an install command, and following a link to our source code. We do not use third-party
             advertising or cross-site tracking services.
+          </p>
+          <p class="text-body-1 legal-muted mb-4">
+            The setup wizard can also send us <strong>anonymous setup diagnostics</strong>, but only if you tick
+            the box on its first page; it is unticked by default and not remembered for the next run. If you do,
+            it sends one record per step of the install: the step's name, whether it passed, failed or was
+            cancelled, how long it took, a short error code from a fixed list when it failed, the operating
+            system family and the wizard's version — under a random identifier for that run. The record cannot
+            carry the enrollment token, a name, a file path, a hostname or a network address, and we store
+            neither the address nor the browser-style identifier the request came with. The records go to the
+            server you enroll into: a self-hosted server receives its own and sends nothing to us. We use them
+            to see where installs stop, and keep them for 90 days; after that only daily counts remain.
+          </p>
+          <p class="text-body-1 legal-muted mb-4">
+            After a remote-desktop session of thirty seconds or more, the viewer may ask how it went: a thumbs
+            up or down and, if you like, one or more reasons from a fixed list (lag, picture, mouse or
+            keyboard, couldn't connect, something else). It asks <strong>at most once a day</strong>, you can
+            dismiss it, and there is no text field. If you answer, the server you are signed in to stores the
+            rating with that session's identifier, the workspace, your account identifier and the time, for
+            25 months; it is deleted with your account, and we read it only as counts — how many sessions
+            were rated well or badly, and which reasons were given. A self-hosted server keeps its own
+            ratings and sends none to us, and its administrator can switch the question off entirely.
           </p>
 
           <h3 class="text-h6 font-weight-bold mb-2">2.16 How You Found Us</h3>
@@ -178,6 +232,14 @@
             analytics records that full address, as your browser reports it (2.15).
           </p>
           <p class="text-body-1 legal-muted mb-4">
+            You can also reach a page of our blog from another website with no campaign tag, for example from a
+            search engine. Our pages then pass on two things, in the same links and in the same way: that
+            website's name and the path of the blog page. Our analytics sees them in those addresses too. If you
+            then create an account, those two are what we store with it. A visit with no campaign tag that does not
+            start on our blog, or that your browser does not report as coming from another website, passes on
+            nothing.
+          </p>
+          <p class="text-body-1 legal-muted mb-4">
             The sign-up form also asks "How did you hear about Roomler?". Answering is optional; if you choose an
             answer, we store it with the account in the same way. If you sign up through Google or another
             provider, these details wait on our server for at most ten minutes while you sign in there, and are
@@ -185,14 +247,34 @@
           </p>
           <p class="text-body-1 legal-muted mb-4">
             We use this for one purpose: to learn which of our channels bring people to Roomler, and we look at it
-            as counts per channel. It is recorded once, when the account is created, and never changed. It is not
+            as counts per channel and per page. It is recorded once, when the account is created, and never changed. It is not
             shown on your profile or to anyone in your workspace, and it is deleted together with your account. The
             legal basis is our legitimate interest in knowing which of our channels work (Art. 6(1)(f) GDPR); you
             can object to it at any time (section 9).
           </p>
           <p class="text-body-1 legal-muted mb-4">
             <strong>Nothing about this is stored on your device</strong>: no cookie, no local storage, no session
-            storage. The tags travel only in the links you follow.
+            storage. These details travel only in the links you follow.
+          </p>
+
+          <h3 class="text-h6 font-weight-bold mb-2">2.17 YouTube</h3>
+          <p class="text-body-1 legal-muted mb-4">
+            Roomler uses YouTube API Services to publish Roomler's own videos to the Roomler YouTube channel and to
+            read that channel's statistics. This tool is used only by Roomler; it does not access, collect or store
+            data about other YouTube users or channels. Using it is subject to the
+            <a href="https://www.youtube.com/t/terms" class="text-primary" target="_blank" rel="noopener">YouTube Terms of Service</a>
+            and the
+            <a href="https://policies.google.com/privacy" class="text-primary" target="_blank" rel="noopener">Google Privacy Policy</a>.
+            We store only the statistics of our own videos. Access we granted can be revoked at any time through
+            <a href="https://myaccount.google.com/permissions" class="text-primary" target="_blank" rel="noopener">Google's security settings</a>,
+            and we delete the stored YouTube data within 30 days of a revocation or on request to
+            <a href="mailto:privacy@roomler.ai" class="text-primary">privacy@roomler.ai</a>.
+          </p>
+          <p class="text-body-1 legal-muted mb-4">
+            Some of our pages show one of our videos. Until you press play, such a page shows a picture we host
+            ourselves, and <strong>your browser requests nothing from YouTube</strong>. When you press play, the
+            player loads from <code>www.youtube-nocookie.com</code>, and the YouTube Terms of Service and the Google
+            Privacy Policy named above apply to what happens in it.
           </p>
         </section>
 
@@ -221,7 +303,7 @@
             terminal would mean shipping whatever an operator typed into it — passwords included — off the
             machine, which is precisely the property this design exists to avoid. What we do keep is the
             <em>metadata</em> in sections 2.9 and 2.10: that a session happened, between whom, and when. Chat
-            messages, uploaded files and call recordings are different — those are stored on our servers, as
+            messages and uploaded files are different — those are stored on our servers, as
             described above, because delivering them is what the collaboration features do.
           </p>
         </section>
@@ -250,7 +332,6 @@
             <li class="mb-1">Deliver chat messages, files, and video/audio streams to the intended recipients</li>
             <li class="mb-1">Establish connections between your devices and route them over the private network</li>
             <li class="mb-1">Enforce the access rules you configure, and give you an audit trail of who reached what</li>
-            <li class="mb-1">Process call recordings when recording is enabled</li>
             <li class="mb-1">Process payments and manage subscription billing</li>
             <li class="mb-1">Send service-related communications (e.g., account verification, security alerts)</li>
             <li class="mb-1">Learn which of our channels bring people to Roomler, counted per channel (section 2.16)</li>
@@ -280,11 +361,16 @@
           </p>
           <ul class="text-body-1 legal-muted ml-6 mb-2">
             <li class="mb-1">Chat message history is retained according to your workspace plan limits.</li>
-            <li class="mb-1">Files are retained until deleted by you or a workspace administrator; call recordings according to your workspace settings.</li>
-            <li class="mb-1">Access and audit records — remote sessions, command execution, SSH decisions and device-reported activity — are deleted automatically <strong>90 days</strong> after they are written.</li>
-            <li class="mb-1">Short-lived operational data such as connection diagnostics and crash reports is deleted automatically on a shorter cycle, typically <strong>7 days</strong>.</li>
-            <li class="mb-1">Enrollment tokens and similar one-time credentials expire within minutes to hours.</li>
+            <li class="mb-1">Files are retained until deleted by you or a workspace administrator.</li>
+            <li class="mb-1">Access and audit records — the audit trail of remote sessions, command execution, SSH decisions and device-reported activity — are deleted automatically <strong>90 days</strong> after they are written.</li>
+            <li class="mb-1">The record of a remote-desktop session itself — who controlled which device, when, for how long, its connection quality and the kind of network path it used — is deleted automatically <strong>25 months</strong> after the session began. Daily counts derived from these records name no one and are kept.</li>
+            <li class="mb-1">Short-lived operational data such as connection diagnostics is deleted automatically on a shorter cycle, typically <strong>7 days</strong>. Crash reports (2.11) are deleted automatically <strong>30 days</strong> after we receive them.</li>
+            <li class="mb-1">Enrollment tokens and similar one-time credentials expire within minutes to hours. The record that an administrator issued one, and whether a device used it — never the token itself — is deleted automatically after <strong>90 days</strong>.</li>
             <li class="mb-1">Product-update subscriptions are kept until you unsubscribe. After that we retain only the fact that the address opted out, so it cannot be re-added silently; ask us and we will erase that too.</li>
+            <li class="mb-1">The record of which issues were sent to an address — with the delivery status our email provider reported (delivered, bounced, dropped, reported as spam) and, if you unsubscribed through an issue's link, which issue — is kept with that subscription record and erased with it on request.</li>
+            <li class="mb-1">A workspace's billing events (what Stripe reported about its subscription and invoices) and its daily count of plan-limit hits are kept for as long as the workspace exists and deleted with it; monthly revenue totals, which name no workspace, are kept.</li>
+            <li class="mb-1">Setup diagnostics the wizard sent with your consent (2.15) are deleted automatically <strong>90 days</strong> after they are written; the daily counts derived from them name no one and are kept.</li>
+            <li class="mb-1">A rating you give a remote-desktop session from the viewer (2.15) is kept for <strong>25 months</strong> and deleted with your account.</li>
           </ul>
           <p class="text-body-1 legal-muted">
             These deletions are enforced by the database itself rather than by a manual process. When you delete

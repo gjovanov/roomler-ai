@@ -2,35 +2,45 @@
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
   <v-card>
-    <v-card-title class="d-flex align-center">
-      <div>
-        <span>Overlay ACL</span>
-        <div class="text-caption text-medium-emphasis font-weight-regular">
-          Peer visibility + routes — enforced on direct, TURN-relayed and
-          DERP-relayed paths alike
-        </div>
-      </div>
+    <!-- The caption lives in a wrapping subtitle: inside the title (which
+         never wraps) its one long line pushed Refresh and New rule past the
+         card's edge below ~800 px — no rule could be created on a phone. -->
+    <v-card-title class="d-flex align-center flex-wrap ga-2">
+      <span>Overlay ACL</span>
       <v-spacer />
       <v-btn
         prepend-icon="mdi-refresh"
         variant="text"
         size="small"
+        class="d-none d-sm-inline-flex"
         :loading="store.loading"
         @click="refresh"
       >
         Refresh
       </v-btn>
       <v-btn
+        icon="mdi-refresh"
+        variant="text"
+        size="small"
+        class="d-sm-none"
+        aria-label="Refresh"
+        :loading="store.loading"
+        @click="refresh"
+      />
+      <v-btn
         prepend-icon="mdi-plus"
         color="primary"
         variant="flat"
         size="small"
-        class="ml-2"
         @click="openCreate"
       >
         New rule
       </v-btn>
     </v-card-title>
+    <v-card-subtitle class="text-wrap pb-2">
+      Peer visibility + routes — enforced on direct, TURN-relayed and
+      DERP-relayed paths alike
+    </v-card-subtitle>
 
     <v-card-text>
       <v-alert
@@ -76,6 +86,20 @@
         port-narrowed rule currently grants the whole peer at L3.
       </v-alert>
 
+      <!-- #4188: the store reads every page of the list up to its page cap;
+           past it, the tab says how much of the list it shows. -->
+      <v-alert
+        v-if="store.truncated"
+        type="warning"
+        variant="tonal"
+        density="compact"
+        class="mb-4"
+        data-testid="overlay-acl-truncated"
+      >
+        Showing the first {{ store.policies.length }} of this organization's
+        {{ store.total }} rules.
+      </v-alert>
+
       <p v-if="!store.loading && store.policies.length === 0" class="text-medium-emphasis">
         No overlay rules yet. While enforcement is <code>off</code> every node
         sees every peer and all of its approved routes — the pre-ACL behaviour.
@@ -87,7 +111,9 @@
         <v-progress-circular indeterminate />
       </div>
 
-      <v-table v-else-if="store.policies.length > 0" density="compact">
+      <!-- A card per rule below 600 px (table-stack-xs): the destinations and
+           the edit/delete actions were off-screen to the right on a phone. -->
+      <v-table v-else-if="store.policies.length > 0" density="compact" class="table-stack-xs">
         <thead>
           <tr>
             <th>Name</th>
@@ -99,7 +125,7 @@
         </thead>
         <tbody>
           <tr v-for="p in store.policies" :key="p.id">
-            <td>
+            <td data-label="Name">
               <div class="font-weight-medium">
                 {{ p.name }}
                 <v-chip v-if="!p.enabled" size="x-small" variant="tonal" class="ml-1">
@@ -107,7 +133,7 @@
                 </v-chip>
               </div>
             </td>
-            <td>
+            <td data-label="Sources">
               <v-chip
                 v-for="(s, i) in p.sources"
                 :key="`s-${i}`"
@@ -118,7 +144,7 @@
                 {{ selectorLabel(s) }}
               </v-chip>
             </td>
-            <td>
+            <td data-label="Via">
               <v-chip
                 v-for="(t, i) in p.via"
                 :key="`t-${i}`"
@@ -129,9 +155,9 @@
                 {{ targetLabel(t) }}
               </v-chip>
             </td>
-            <td>
+            <td data-label="Destinations">
               <div v-for="(d, i) in p.destinations" :key="`d-${i}`" class="text-caption">
-                <code>{{ d.cidr }}:{{ portLabel(d.port_range) }}</code>
+                <code class="text-break">{{ d.cidr }}:{{ portLabel(d.port_range) }}</code>
                 <span class="text-medium-emphasis">/{{ d.proto }}</span>
               </div>
             </td>
@@ -151,7 +177,7 @@
     </v-card-text>
 
     <!-- Create / edit ─────────────────────────────────────────────── -->
-    <v-dialog v-model="editDialog" max-width="900" persistent>
+    <v-dialog v-model="editDialog" max-width="900" persistent scrollable :fullscreen="fullscreen">
       <v-card>
         <v-card-title>{{ editingId ? 'Edit overlay rule' : 'New overlay rule' }}</v-card-title>
         <v-card-text>
@@ -186,7 +212,7 @@
           </div>
 
           <!-- Sources -->
-          <div class="d-flex align-center mb-2">
+          <div class="d-flex align-center flex-wrap ga-1 mb-2">
             <strong>Sources</strong>
             <span class="text-medium-emphasis text-caption ml-2">
               Which nodes this rule grants access FROM.
@@ -249,7 +275,7 @@
           <v-divider class="my-4" />
 
           <!-- Via -->
-          <div class="d-flex align-center mb-2">
+          <div class="d-flex align-center flex-wrap ga-1 mb-2">
             <strong>Via</strong>
             <span class="text-medium-emphasis text-caption ml-2">
               The peer they may reach — and the gateway for its subnet routes.
@@ -292,7 +318,7 @@
           <v-divider class="my-4" />
 
           <!-- Destinations -->
-          <div class="d-flex align-center mb-2">
+          <div class="d-flex align-center flex-wrap ga-1 mb-2">
             <strong>Destinations</strong>
             <span class="text-medium-emphasis text-caption ml-2">
               CIDRs only — the overlay is L3, so hostnames can never match.
@@ -380,7 +406,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   useOverlayAclStore,
   type OverlayAclMode,
@@ -390,6 +416,8 @@ import {
   type OverlayTarget,
 } from '@/stores/overlayAcl'
 import { useOverlayRoutesStore } from '@/stores/overlayRoutes'
+import { useNodeLabel } from '@/composables/useNodeLabel'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useRoleStore } from '@/stores/role'
 import { useMembersStore, type Member } from '@/stores/members'
 
@@ -422,9 +450,13 @@ const protoKinds = [
 
 // Pickers over what the existing stores already expose — never hand-typed
 // ObjectIds (the tunnel-policy form's worst trait).
+// Nodes by their device's name (FR-116), the DNS label only for a node
+// whose device is not known here.
+const { nodeLabel, ensureLoaded } = useNodeLabel()
+const { fullscreen } = useResponsiveDialog()
 const nodeItems = computed(() =>
   nodesStore.nodes.map((n) => ({
-    title: `${n.name || '(unnamed)'} — ${n.overlay_ip}`,
+    title: `${nodeLabel(n) || '(unnamed)'} — ${n.overlay_ip}`,
     value: n.id,
   })),
 )
@@ -610,15 +642,26 @@ async function doDelete() {
   }
 }
 
+/** An id no list here holds (a node or role since removed, a member who left)
+ *  reads as its kind and these first 6 characters, as on the Tunnel ACL tab,
+ *  never as the bare kind: two of them must not read the same (#4190). */
+function shortId(id: string): string {
+  return id.length > 8 ? `${id.slice(0, 6)}…` : id
+}
+
 function selectorLabel(s: OverlaySelector): string {
   if (s.kind === 'all_nodes') return 'All nodes'
-  if (s.kind === 'node_id') return nodeItems.value.find((n) => n.value === s.id)?.title ?? 'Node'
-  if (s.kind === 'role_id') return roleItems.value.find((r) => r.value === s.id)?.title ?? 'Role'
-  return memberItems.value.find((m) => m.value === s.id)?.title ?? 'User'
+  if (s.kind === 'node_id') {
+    return nodeItems.value.find((n) => n.value === s.id)?.title ?? `Node ${shortId(s.id)}`
+  }
+  if (s.kind === 'role_id') {
+    return roleItems.value.find((r) => r.value === s.id)?.title ?? `Role ${shortId(s.id)}`
+  }
+  return memberItems.value.find((m) => m.value === s.id)?.title ?? `User ${shortId(s.id)}`
 }
 function targetLabel(t: OverlayTarget): string {
   if (t.kind === 'all_nodes') return 'All nodes'
-  return nodeItems.value.find((n) => n.value === t.id)?.title ?? 'Node'
+  return nodeItems.value.find((n) => n.value === t.id)?.title ?? `Node ${shortId(t.id)}`
 }
 function portLabel(r: { low: number; high: number }): string {
   if (r.low === 1 && r.high === 65535) return 'any'
@@ -626,6 +669,7 @@ function portLabel(r: { low: number; high: number }): string {
 }
 
 async function refresh() {
+  ensureLoaded(props.tenantId, { tunnels: true })
   await Promise.all([
     store.fetchPolicies(props.tenantId),
     nodesStore.fetchNodes(props.tenantId),
@@ -634,5 +678,21 @@ async function refresh() {
   ])
 }
 
-refresh()
+// #4248 — the tab follows its org. The route reuses this section when only
+// the tenant id in the URL changes, so a load from setup alone kept the
+// previous org's rules, posture and pickers under the new org's URL. An editor
+// or a delete prompt open on the previous org's rule is closed: its save would
+// go to the new org.
+watch(
+  () => props.tenantId,
+  (_tenantId, previous) => {
+    if (previous !== undefined) {
+      editDialog.value = false
+      deleteDialog.value = false
+      deleteTarget.value = null
+    }
+    void refresh()
+  },
+  { immediate: true },
+)
 </script>

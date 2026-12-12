@@ -46,15 +46,19 @@ CLIENT_PATHS=(
   agents/roomlerd
   agents/roomler-desktop
   agents/roomler-cli-shim
+  agents/roomlerdw
+  agents/roomler-msi-ca
   agents/roomler-setup
   agents/roomler-cli
   crates/agent-core
-  crates/hive-node
   crates/roomler-setup-core
   crates/tunnel-core
   crates/remote_control
   crates/localapi
   crates/tcp-turn-conn
+  # #3403 — a dev-dependency of server and agent crates alike, so the weaker
+  # side's licence, by the same rule.
+  crates/log-capture
 )
 
 # CLIENT files inside a SERVER path: a single FILE compiled into both the web
@@ -87,7 +91,6 @@ SERVER_CRATES=(
   roomler-ai-mod-fleet
   roomler-ai-mod-remote
   roomler-ai-mod-network
-  roomler-ai-mod-hive
   roomler-ai-services
   roomler-ai-db
   roomler-ai-config
@@ -99,15 +102,17 @@ CLIENT_CRATES=(
   roomlerd
   roomler-desktop
   roomler-cli-shim
+  roomlerdw
+  roomler-msi-ca
   roomler-setup
   roomler-cli
   roomler-node-core
-  roomler-hive-node
   roomler-setup-core
   roomler-ai-tunnel-core
   roomler-ai-remote-control
   roomler-localapi
   tcp-turn-conn
+  roomler-log-capture
 )
 
 # Binaries we actually ship to end users. The licensing workflow asserts that no
@@ -115,6 +120,8 @@ CLIENT_CRATES=(
 # the header sweep, is what stops the split from silently rotting.
 SHIPPED_AGENT_CRATES=(
   roomlerd
+  roomlerdw
+  roomler-msi-ca
   roomler-cli
   roomler-cli-shim
   roomler-desktop

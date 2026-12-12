@@ -364,6 +364,15 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
         ],
     ));
 
+    // FR-162 — one document per pod, process and hour: how many sockets each
+    // role's identities held at most (`roomler_core::ws::budget_record`).
+    // Counts only, and already hourly, so it is kept as long as the hourly
+    // rollups are. `ts` is the hour's start: the expiry and every read.
+    sets.push(set(
+        "stats_sockets",
+        vec![index_ttl(bson::doc! { "ts": 1 }, 90 * 24 * 60 * 60)],
+    ));
+
     // Presence transition ledger (online|stale|offline), appended after the
     // `agents.last_presence` CAS — exactly-once across pods by construction.
     // Long TTL: transitions are rare and the 1-year uptime strips need them.
@@ -404,6 +413,138 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
     // Wave 3 — the per-user usage reads' (user, time) indexes on
     // `remote_sessions` and `tunnel_audit` are the `remote` (P6) and
     // `network` (P7a) modules' now.
+
+    // ── Growth observability (FR-102) ─────────────────────────────────────
+    // Core-level like `stats_*` (spec §3o): written by the host's growth
+    // routes and jobs, read by every growth number.
+
+    // P1c — the platform admin's explicit exclusion list: one row per
+    // `(kind, id)`, so the same org cannot be listed twice with two reasons.
+    // The implicit exclusions (platform admins and the orgs they own) have
+    // no row — `roomler_core::growth::ExclusionSet` folds both in.
+    sets.push(set(
+        "growth_exclusions",
+        vec![index_unique(bson::doc! { "kind": 1, "id": 1 })],
+    ));
+
+    // P1d — one digest per closed UTC day, `_id` the day: the unique `_id`
+    // is the once-only claim (the insert decides which pod computes and
+    // sends). Kept 25 months (spec §3l) from the day it was computed; a row
+    // that never computed (a claim that died) has no `computed_at` and is
+    // re-claimed by the job, not reaped.
+    sets.push(set(
+        "growth_digests",
+        vec![index_ttl(
+            bson::doc! { "computed_at": 1 },
+            25 * 30 * 24 * 60 * 60,
+        )],
+    ));
+
+    // P2 — one row per org per UTC day with any activity, `_id` =
+    // `"{tenant}:{yyyy-mm-dd}"` (spec §3d). Read per org (the timeline, the
+    // first/last value day) and per day range (the funnel, cohorts, WAO —
+    // `day` is `YYYY-MM-DD`, which sorts as a date). Kept 25 months from the
+    // day itself; it outlives the 90-day audit rows it was computed from.
+    // `GrowthDao::purge_tenant` takes an org's rows with it, but no org
+    // hard-delete path exists yet, so the TTL is what bounds it for now.
+    sets.push(set(
+        "growth_org_daily",
+        vec![
+            index(bson::doc! { "tenant_id": 1, "day": 1 }),
+            index(bson::doc! { "day": 1 }),
+            index_ttl(bson::doc! { "day_start": 1 }, 25 * 30 * 24 * 60 * 60),
+        ],
+    ));
+
+    // P3 — the frozen daily totals: one row per `(source, metric, dims, day)`
+    // with `_id` the four joined (the upsert's own key). The digest reads one
+    // `(source, metric)` over a day range, which is this index. No TTL
+    // (spec §3o: kept indefinitely — they carry no person).
+    sets.push(set(
+        "growth_daily",
+        vec![index(bson::doc! { "source": 1, "metric": 1, "day": 1 })],
+    ));
+
+    // P6 — one pull-status row per `(source, UTC day)` a puller attempted,
+    // `_id = "<source>:<day>"` (the upsert's own key): whether the day was
+    // pulled, when, and what the newest attempt met. It is how a reader of
+    // `growth_daily` tells "not pulled" (no row) or "failed" from a pulled
+    // zero. Read per source over a day range. No TTL, like the rows it
+    // describes.
+    sets.push(set(
+        "growth_pulls",
+        vec![index(bson::doc! { "source": 1, "day": 1 })],
+    ));
+
+    // P8 — machine keys for the growth surface (D12): only a hash and a
+    // display prefix, never the key. The hash is what a request is looked
+    // up by, so it is unique (two keys colliding is a 2^-192 event, and the
+    // index makes it a refused insert rather than an ambiguous lookup).
+    sets.push(set(
+        "growth_keys",
+        vec![
+            index_unique(bson::doc! { "hash": 1 }),
+            index(bson::doc! { "kind": 1, "created_at": -1 }),
+        ],
+    ));
+
+    // P8 — social reach as the promotion pipeline pushes it: a post is
+    // `(platform, platform_id)` and a snapshot `(platform, platform_id,
+    // snapshot)`. The unique pairs ARE the idempotency (AC18: a snapshot
+    // pushed twice is stored once); the views read posts by publish time.
+    // No TTL — aggregates about our own content, no person (spec §3p).
+    sets.push(set(
+        "growth_posts",
+        vec![
+            index_unique(bson::doc! { "platform": 1, "platform_id": 1 }),
+            index(bson::doc! { "published_at": 1 }),
+        ],
+    ));
+    sets.push(set(
+        "growth_post_snapshots",
+        vec![index_unique(
+            bson::doc! { "platform": 1, "platform_id": 1, "snapshot": 1 },
+        )],
+    ));
+
+    // P10 — the weekly roll-ups: one row per closed ISO week, `_id =
+    // "YYYY-Www"`, the daily digest's claim and statuses in a collection of
+    // their own, and the same 25-month TTL from the compute.
+    sets.push(set(
+        "growth_weekly",
+        vec![index_ttl(
+            bson::doc! { "computed_at": 1 },
+            25 * 30 * 24 * 60 * 60,
+        )],
+    ));
+
+    // P10 — alerts: at most ONE open row per `(rule, key)`. The partial
+    // unique index is the fire's arbiter across pods (a second pod's insert
+    // is a duplicate key, read back as "already open", never a second
+    // alert); `$type: "null"` so only an explicit null — an open row —
+    // takes part, and a cleared row never blocks the next fire. Kept 90
+    // days from `fired_at` (spec §3o).
+    sets.push(set(
+        "growth_alerts",
+        vec![
+            index_unique_partial(
+                bson::doc! { "rule": 1, "key": 1 },
+                bson::doc! { "cleared_at": { "$type": "null" } },
+            ),
+            index_ttl(bson::doc! { "fired_at": 1 }, 90 * 24 * 60 * 60),
+        ],
+    ));
+
+    // P9a — remote-desktop quality per UTC day, scope and agent version,
+    // `_id = "{day}:{scope}:{version}"`, frozen nightly by the host: the one
+    // place FR-22's time to first frame survives the 7-day `agent_logs`
+    // TTL. Read per scope over a day range (the Quality view, the digest,
+    // the weekly roll-up). No TTL — aggregates about the product, no org
+    // and no person (spec §3o), like `growth_daily`.
+    sets.push(set(
+        "growth_quality_daily",
+        vec![index(bson::doc! { "scope": 1, "day": 1 })],
+    ));
 
     // Hourly rollups (90 d) and daily rollups (730 d). The rollup task
     // whole-bucket-replaces via $merge on _id, so these are also upserts.
@@ -479,6 +620,32 @@ pub fn index_unique_partial(keys: bson::Document, filter: bson::Document) -> Ind
             IndexOptions::builder()
                 .unique(true)
                 .partial_filter_expression(filter)
+                .build(),
+        )
+        .build()
+}
+
+/// [`index_unique_partial`] under an explicit `name`.
+///
+/// Needed when the plan REPLACES an index on the same key pattern with one of
+/// different options — Mongo derives the default name from the keys alone, so
+/// the replacement would inherit the old name, and a `DropIndexIfPresent`
+/// pre-op keyed on that name would then drop the replacement on every boot
+/// and recreate it, leaving a window with no guard on each roll. A distinct
+/// name makes the pre-op a one-time migration: it finds the legacy index
+/// once, and "not found" (tolerated) ever after.
+pub fn index_unique_partial_named(
+    keys: bson::Document,
+    filter: bson::Document,
+    name: &'static str,
+) -> IndexModel {
+    IndexModel::builder()
+        .keys(keys)
+        .options(
+            IndexOptions::builder()
+                .unique(true)
+                .partial_filter_expression(filter)
+                .name(name.to_string())
                 .build(),
         )
         .build()

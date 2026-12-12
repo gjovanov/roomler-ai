@@ -111,8 +111,16 @@ blake2 = { version = "0.10", optional = true }
 # WireGuard mac1, which its own doc calls "a ROUTER's pre-filter, not an
 # authenticator"), so its comparison must be constant-time. Already in the
 # lock transitively; this makes it a real dependency rather than an accident.
-subtle = { version = "2.6", optional = true, default-features = false }
-base64 = { workspace = true, optional = true }
+# Unconditional, not behind `overlay` (FR-90 made it so, and FR-137 keeps it:
+# moving a dependency back under a feature buys nothing).
+subtle = { version = "2.6", default-features = false }
+# Unconditional since FR-97 P6b: `pgp_verify` de-armors the release `.asc`
+# sidecars for the agent's updater AND the CLI's `self-update`, and the CLI
+# builds this crate without `overlay`.
+base64 = { workspace = true }
+# `pgp_verify`'s ed25519 check. Already in the graph through rustls, quinn and
+# rcgen (all ring-only, above), so a direct dependency compiles nothing new.
+ring = "0.17"
 
 # Overlay direct LAN path (rc.131/132): enumerate the node's local interface
 # IPv4s so a multi-homed host advertises ALL its LAN endpoints (not just the
@@ -139,7 +147,7 @@ tun = { version = "0.8", optional = true, features = ["async"] }
 # default-features off to drop the Unix-only phy backends (`phy-tuntap_interface`)
 # and the protocols we don't terminate; we feed/drain raw IP packets ourselves
 # via a channel-backed `phy::Device`, so only the `medium-ip` surface is needed.
-smoltcp = { version = "0.13", optional = true, default-features = false, features = [
+smoltcp = { version = "0.14", optional = true, default-features = false, features = [
     "std",
     "medium-ip",
     "proto-ipv4",
@@ -148,6 +156,14 @@ smoltcp = { version = "0.13", optional = true, default-features = false, feature
     # Inert until a node assigns a v6 address (see docs/overlay-communication.md).
     "proto-ipv6",
     "socket-tcp",
+    # #2876: without a congestion controller smoltcp pushes its whole window at line
+    # rate and recovers by 1 s RTOs, so a policed path (the relay allowance) holds
+    # 48.5 kbit/s where kernel TCP holds the bucket's 0.86 Mbit/s. Reno, not Cubic:
+    # smoltcp 0.13's Cubic computed its curve in bytes and pinned the window. And 0.14,
+    # not 0.13: 0.13 doubled the RTO on every FAST retransmit too, and resent the whole
+    # window for it, so on a 30 ms path the timer climbed to 60 s and the same scp held
+    # 33 kbit/s. 0.14 resends one segment, backs off only on a timeout (netstack.rs).
+    "socket-tcp-reno",
     "socket-udp",
     "socket-icmp",
     # Auto-answer ICMP echo requests to our own overlay IP at the iface layer, so
@@ -175,11 +191,29 @@ features = [
     "Win32_NetworkManagement_Ndis",                     # NET_LUID_LH (fallback)
     "Win32_Networking_WinSock",                         # setsockopt IP_UNICAST_IF (rc.144 direct egress pin)
     "Win32_System_Registry",                            # RegOpenKeyExW/RegEnumValueW — read the firewall rule store (winfw, #1698)
+    "Win32_System_Threading",                           # OpenProcess/GetProcessTimes/WaitForSingleObject — the exit-DNS purge handoff (#3440)
 ]
+
+# FR-97 P1c — macOS DNS steering through the SCDynamicStore
+# (`overlay::dns::scdns`). The versions reqwest already resolves on macOS
+# (system-configuration 0.7 on core-foundation 0.9): no new crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+system-configuration-sys = "0.6"
+core-foundation = "0.9"
+# #3080 — `child`'s `poll`, `fcntl` and `getrlimit` (Linux has it below).
+# Already in the lock through roomlerd, so no new crate.
+libc = "0.2"
+
+# FR-110: `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` for the carrier sockets (socket2
+# has no FORCE options). Already in the lock through roomlerd and agent-core, so
+# no new crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [features]
 # Userspace WireGuard L3 overlay (Phase 2+). Off by default.
-overlay = ["dep:boringtun", "dep:base64", "dep:if-addrs", "dep:blake2", "dep:subtle"]
+overlay = ["dep:boringtun", "dep:if-addrs", "dep:blake2"]
 # Phase 3: the OS TUN device (`overlay::tun::SystemTun`) on top of the WG
 # core. `overlay` alone gives the WG device + the bridge logic + the
 # in-memory MockTun loopback test (no real device); `overlay-l3` adds the
@@ -195,3 +229,8 @@ overlay-netstack = ["overlay", "dep:smoltcp"]
 
 [dev-dependencies]
 tokio-test = { workspace = true }
+# FR-68 AC9 — captures the overlap WARN `own_adapters::register` emits, so the
+# test asserts the line an operator would read rather than only the decision.
+tracing-subscriber = { workspace = true }
+# #3403 — the one way a test reads its own log lines.
+roomler-log-capture = { path = "../log-capture" }

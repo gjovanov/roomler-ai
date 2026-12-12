@@ -57,6 +57,18 @@ pub struct SendOptions {
     /// campaign mail carries the newsletter identity without touching the
     /// transactional From that activation/invite mail depends on.
     pub from: Option<(String, String)>,
+    /// FR-102 P5 — SendGrid `custom_args`: carried into the Event Webhook's
+    /// events for this message, and NOT into the message a recipient
+    /// receives. The newsletter passes one, the issue's slug — the same for
+    /// every recipient. Ignored by the SMTP backend.
+    pub custom_args: Vec<(String, String)>,
+    /// FR-102 P5 (D6) — switch SendGrid's open, click, subscription and
+    /// Google Analytics tracking OFF for this message, whatever the account
+    /// settings say: open tracking is a per-recipient pixel, click tracking
+    /// rewrites every link into a per-recipient one, and Google Analytics
+    /// tracking rewrites the issue's own UTM tags. Ignored by SMTP (which
+    /// tracks nothing).
+    pub no_tracking: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +81,73 @@ struct SendGridRequest {
     /// Omitted entirely when empty — the v3 API rejects an empty object here.
     #[serde(skip_serializing_if = "Option::is_none")]
     headers: Option<BTreeMap<String, String>>,
+    /// FR-102 P5 — omitted when empty, like `headers`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_args: Option<BTreeMap<String, String>>,
+    /// FR-102 P5 — every tracking switch, explicitly off; omitted unless
+    /// asked, so transactional mail is byte-for-byte what it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracking_settings: Option<TrackingOff>,
+}
+
+/// SendGrid v3 `tracking_settings`, every one of them `enable: false`.
+#[derive(Debug, Serialize)]
+struct TrackingOff {
+    click_tracking: ClickTrackingOff,
+    open_tracking: Switch,
+    subscription_tracking: Switch,
+    ganalytics: Switch,
+}
+
+#[derive(Debug, Serialize)]
+struct ClickTrackingOff {
+    enable: bool,
+    enable_text: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Switch {
+    enable: bool,
+}
+
+impl TrackingOff {
+    fn new() -> Self {
+        Self {
+            click_tracking: ClickTrackingOff {
+                enable: false,
+                enable_text: false,
+            },
+            open_tracking: Switch { enable: false },
+            subscription_tracking: Switch { enable: false },
+            ganalytics: Switch { enable: false },
+        }
+    }
+}
+
+/// FR-102 P5 — SendGrid's ACCOUNT-level open and click tracking, as read
+/// back at startup. The newsletter turns both off per message anyway; this
+/// is the check that the account does not track the rest of the mail (and
+/// that nobody turned it on expecting newsletter numbers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TrackingReport {
+    pub open: bool,
+    pub click: bool,
+}
+
+/// `GET /v3/tracking_settings/open` answers `{"enabled": bool}`;
+/// `GET /v3/tracking_settings/click` answers `{"enabled": bool,
+/// "enable_text": bool}`. A missing field reads as ON — the check exists to
+/// warn, and an answer it cannot read must not read as reassurance.
+pub fn tracking_report(open: &serde_json::Value, click: &serde_json::Value) -> TrackingReport {
+    let on = |v: &serde_json::Value, k: &str| v.get(k).and_then(|b| b.as_bool()).unwrap_or(true);
+    TrackingReport {
+        open: on(open, "enabled"),
+        click: on(click, "enabled")
+            || click
+                .get("enable_text")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -216,7 +295,56 @@ impl EmailService {
             } else {
                 Some(opts.headers.iter().cloned().collect())
             },
+            custom_args: if opts.custom_args.is_empty() {
+                None
+            } else {
+                Some(opts.custom_args.iter().cloned().collect())
+            },
+            tracking_settings: opts.no_tracking.then(TrackingOff::new),
         }
+    }
+
+    /// Whether this service sends through SendGrid (the only backend with
+    /// account tracking settings and an Event Webhook).
+    pub fn is_sendgrid(&self) -> bool {
+        matches!(self.backend, EmailBackend::SendGrid { .. })
+    }
+
+    /// FR-102 P5 — read SendGrid's account-level open and click tracking
+    /// (`GET /v3/tracking_settings/{open,click}`). `None` on the SMTP
+    /// backend. Each request is bounded at 10 s; an error is the HTTP
+    /// status (a key without the `tracking_settings.read` scope answers
+    /// 403), never the key.
+    pub async fn tracking_settings(&self) -> Option<Result<TrackingReport, String>> {
+        let EmailBackend::SendGrid { client, api_key } = &self.backend else {
+            return None;
+        };
+        let get = |path: &'static str| {
+            let client = client.clone();
+            let api_key = api_key.clone();
+            async move {
+                let resp = client
+                    .get(format!(
+                        "https://api.sendgrid.com/v3/tracking_settings/{path}"
+                    ))
+                    .bearer_auth(api_key)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{path}: {}", e.without_url()))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("{path}: HTTP {}", status.as_u16()));
+                }
+                resp.json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| format!("{path}: unreadable answer ({})", e.without_url()))
+            }
+        };
+        Some(match (get("open").await, get("click").await) {
+            (Ok(open), Ok(click)) => Ok(tracking_report(&open, &click)),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        })
     }
 
     /// The exact RFC 5322 message an SMTP send submits — split out for the
@@ -367,6 +495,23 @@ consent prompt.</p>
         self.send(to_email, &subject, &html).await
     }
 
+    /// FR-129 A1 — tell an org's other `MANAGE_AGENTS` holders that a
+    /// device was paired into the org through `/pair`: who approved, which
+    /// machine, of which kind, from which country (or "an unknown
+    /// location" — never a guess). Informational; the device list is the
+    /// link. Admin-to-admin, so the approver themselves never receives it.
+    /// Rendered by [`render_device_paired_notice`], which escapes every
+    /// field: the machine name is the installer's own text, and a tunnel
+    /// client is paired by any member.
+    pub async fn send_device_paired_notice(
+        &self,
+        to_email: &str,
+        notice: &DevicePairedNotice,
+    ) -> anyhow::Result<()> {
+        let (subject, html) = render_device_paired_notice(notice);
+        self.send(to_email, &subject, &html).await
+    }
+
     /// Send a mention notification email.
     pub async fn send_mention_notification(
         &self,
@@ -407,23 +552,7 @@ consent prompt.</p>
         activation_url: &str,
         ttl_minutes: u64,
     ) -> anyhow::Result<()> {
-        let subject = "Activate your Roomler account".to_string();
-        let html = format!(
-            r#"<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
-<h2>Welcome, {name}!</h2>
-<p>Please activate your account by clicking the button below. This link expires in {ttl} minutes.</p>
-<p style="margin: 32px 0;">
-  <a href="{url}" style="background: #1976d2; color: #fff; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: bold;">
-    Activate Account
-  </a>
-</p>
-<p style="color: #666; font-size: 13px;">Or copy this link: <a href="{url}">{url}</a></p>
-<p style="color: #999; font-size: 12px; margin-top: 32px;">If you did not create an account, please ignore this email.</p>
-</div>"#,
-            name = display_name,
-            url = activation_url,
-            ttl = ttl_minutes,
-        );
+        let (subject, html) = render_activation(display_name, activation_url, ttl_minutes);
         self.send(to_email, &subject, &html).await
     }
 
@@ -441,7 +570,7 @@ consent prompt.</p>
 <p>Your Roomler account is now active. You can <a href="{url}">sign in here</a>.</p>
 <p style="color: #999; font-size: 12px; margin-top: 32px;">— The Roomler Team</p>
 </div>"#,
-            name = display_name,
+            name = crate::newsletter::escape_html(display_name),
             url = login_url,
         );
         self.send(to_email, &subject, &html).await
@@ -473,6 +602,156 @@ consent prompt.</p>
     }
 }
 
+/// FR-129 A1 — what the "device paired" notice says. Every string field is
+/// treated as untrusted text: `machine_name` is whatever the installer
+/// sent (clamped, never refused), `approver_name` and `org_name` are
+/// free-text profile fields, and a tunnel client is paired by any member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicePairedNotice {
+    pub approver_name: String,
+    pub machine_name: String,
+    /// `Linux` · `macOS` · `Windows`.
+    pub os_label: String,
+    /// What the pairing enrolls — "a tunnel client" or the full daemon —
+    /// so an admin can tell a `roomler` CLI from a SYSTEM/root `roomlerd`.
+    pub role_label: String,
+    pub org_name: String,
+    /// A country, or "an unknown location".
+    pub location: String,
+    pub devices_url: String,
+}
+
+/// Printable text for a header line: every control character (a newline
+/// would end the subject and start a header) is dropped.
+fn header_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The notice's `(subject, html)`. Pure, so the escaping is a unit test:
+/// every interpolated value goes through [`crate::newsletter::escape_html`]
+/// (the body) or [`header_text`] (the subject, plain text).
+pub fn render_device_paired_notice(n: &DevicePairedNotice) -> (String, String) {
+    use crate::newsletter::escape_html;
+    let subject = format!(
+        "{} paired {} into {}",
+        header_text(&n.approver_name),
+        header_text(&n.machine_name),
+        header_text(&n.org_name)
+    );
+    let html = format!(
+        r#"<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
+<h2>A device was paired into {org}</h2>
+<p><strong>{approver}</strong> paired <strong>{machine}</strong> ({os}) into
+<strong>{org}</strong> from {location}.</p>
+<p>What it enrolls: <strong>{role}</strong>.</p>
+<p style="margin: 24px 0;">
+  <a href="{url}" style="background: #1976d2; color: #fff; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: bold;">
+    Open the device list
+  </a>
+</p>
+<p style="color: #b45309; font-size: 12px;">
+  If nobody in your organization was setting this device up, remove it from the
+  device list and review who holds the permission to add devices.
+</p>
+<p style="color: #999; font-size: 12px; margin-top: 32px;">— The Roomler Team</p>
+</div>"#,
+        approver = escape_html(&n.approver_name),
+        machine = escape_html(&n.machine_name),
+        os = escape_html(&n.os_label),
+        role = escape_html(&n.role_label),
+        org = escape_html(&n.org_name),
+        location = escape_html(&n.location),
+        url = escape_html(&n.devices_url),
+    );
+    (subject, html)
+}
+
+/// The activation mail's `(subject, html)`. Pure, so the escaping is a unit
+/// test.
+///
+/// ⚠️ `display_name` is whatever the sign-up typed, and #3199's resend lets a
+/// stranger have this mail sent again. Unescaped, that is their HTML in a mail
+/// from our own domain, on demand. The URL stays raw: the server built it, and
+/// mail clients and the e2e helpers read it back as written.
+pub fn render_activation(
+    display_name: &str,
+    activation_url: &str,
+    ttl_minutes: u64,
+) -> (String, String) {
+    let subject = "Activate your Roomler account".to_string();
+    let html = format!(
+        r#"<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
+<h2>Welcome, {name}!</h2>
+<p>Please activate your account by clicking the button below. This link expires in {ttl} minutes. If it runs out, open it anyway: the page will offer you a new one.</p>
+<p style="margin: 32px 0;">
+  <a href="{url}" style="background: #1976d2; color: #fff; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: bold;">
+    Activate Account
+  </a>
+</p>
+<p style="color: #666; font-size: 13px;">Or copy this link: <a href="{url}">{url}</a></p>
+<p style="color: #999; font-size: 12px; margin-top: 32px;">If you did not create an account, please ignore this email.</p>
+</div>"#,
+        name = crate::newsletter::escape_html(display_name),
+        url = activation_url,
+        ttl = ttl_minutes,
+    );
+    (subject, html)
+}
+
+#[cfg(test)]
+mod device_paired_notice_tests {
+    use super::*;
+
+    fn notice(machine_name: &str) -> DevicePairedNotice {
+        DevicePairedNotice {
+            approver_name: "Ada <b>Admin</b>".into(),
+            machine_name: machine_name.into(),
+            os_label: "Linux".into(),
+            role_label: "a tunnel client (the roomler CLI)".into(),
+            org_name: "Acme & Co".into(),
+            location: "an unknown location".into(),
+            devices_url: "https://example.test/tenant/0123456789abcdef01234567/devices".into(),
+        }
+    }
+
+    /// F1 — an installer's machine name is text, never markup: a pairing
+    /// named like a password-reset link renders as its own characters.
+    #[test]
+    fn every_field_is_escaped_in_the_body() {
+        let evil = r#"<a href="//evil.test">Reset your password</a>"#;
+        let (_, html) = render_device_paired_notice(&notice(evil));
+        assert!(!html.contains(evil), "the markup must not survive");
+        assert!(!html.contains("<a href=\"//evil"));
+        assert!(
+            html.contains("&lt;a href=&quot;//evil.test&quot;&gt;Reset your password&lt;/a&gt;")
+        );
+        assert!(html.contains("Ada &lt;b&gt;Admin&lt;/b&gt;"));
+        assert!(html.contains("Acme &amp; Co"));
+        assert!(html.contains("a tunnel client (the roomler CLI)"));
+        // The one link in the mail is ours.
+        assert_eq!(html.matches("<a href=").count(), 1);
+        assert!(
+            html.contains(
+                r#"<a href="https://example.test/tenant/0123456789abcdef01234567/devices""#
+            )
+        );
+    }
+
+    /// F1 — the subject is a header line: plain text, no control
+    /// characters (a newline there would start a header of the attacker's
+    /// choosing), and markup stays visibly markup.
+    #[test]
+    fn the_subject_is_plain_text_without_control_characters() {
+        let (subject, _) =
+            render_device_paired_notice(&notice("lap\r\nBcc: victim@example.test\u{7}top"));
+        assert_eq!(
+            subject,
+            "Ada <b>Admin</b> paired lapBcc: victim@example.testtop into Acme & Co"
+        );
+        assert!(!subject.chars().any(char::is_control));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +765,22 @@ mod tests {
             smtp_host: smtp_host.map(|s| s.to_string()),
             smtp_port,
         }
+    }
+
+    /// #3199 — the name is the sign-up's own text, and a stranger can now have
+    /// this mail sent again, so it must arrive as text.
+    #[test]
+    fn the_activation_mail_escapes_the_name_and_keeps_the_link_readable() {
+        let url = "https://roomler.ai/auth/activate?userId=ab&token=cd";
+        let (subject, html) =
+            render_activation("<a href=\"https://evil.example\">a prize</a>", url, 5);
+
+        assert_eq!(subject, "Activate your Roomler account");
+        assert!(!html.contains("https://evil.example\">"), "{html}");
+        assert!(html.contains("&lt;a href="), "{html}");
+        assert!(html.contains(&format!("<a href=\"{url}\"")), "{html}");
+        assert!(html.contains("expires in 5 minutes"), "{html}");
+        assert!(html.contains("offer you a new one"), "{html}");
     }
 
     #[test]
@@ -562,8 +857,67 @@ mod tests {
             json.get("headers").is_none(),
             "no options ⇒ no `headers` key at all (the v3 API rejects an empty object)"
         );
+        // FR-102 P5 — transactional mail carries neither key: its request
+        // body is what it was before the newsletter grew options.
+        assert!(json.get("custom_args").is_none());
+        assert!(json.get("tracking_settings").is_none());
         assert_eq!(json["from"]["email"], "noreply@test.local");
         assert_eq!(json["from"]["name"], "Test");
+    }
+
+    /// FR-102 P5 — the newsletter's two additions: the issue as a custom
+    /// arg (the Event Webhook's correlation key, the same for every
+    /// recipient) and every tracking switch explicitly off (D6).
+    #[test]
+    fn sendgrid_request_carries_custom_args_and_turns_every_tracking_switch_off() {
+        let svc = EmailService::from_settings(&settings("sg.key", None, None)).unwrap();
+        let opts = SendOptions {
+            custom_args: vec![("nl_issue".to_string(), "october-notes".to_string())],
+            no_tracking: true,
+            ..Default::default()
+        };
+        let req = svc.sendgrid_request("to@example.com", "Subj", "<p>hi</p>", &opts);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["custom_args"]["nl_issue"], "october-notes");
+        let t = &json["tracking_settings"];
+        assert_eq!(t["open_tracking"]["enable"], false);
+        assert_eq!(t["click_tracking"]["enable"], false);
+        assert_eq!(t["click_tracking"]["enable_text"], false);
+        assert_eq!(t["subscription_tracking"]["enable"], false);
+        assert_eq!(t["ganalytics"]["enable"], false);
+        assert!(
+            json["personalizations"][0].get("custom_args").is_none(),
+            "the arg is the send's, not a per-recipient one"
+        );
+    }
+
+    /// FR-102 P5 — the startup check's reading of SendGrid's answers. An
+    /// answer it cannot read is ON: the check warns, and a malformed body
+    /// must not read as reassurance.
+    #[test]
+    fn the_tracking_report_reads_off_only_when_sendgrid_says_off() {
+        use serde_json::json;
+        assert_eq!(
+            tracking_report(
+                &json!({ "enabled": false }),
+                &json!({ "enabled": false, "enable_text": false })
+            ),
+            TrackingReport {
+                open: false,
+                click: false
+            }
+        );
+        assert!(tracking_report(&json!({ "enabled": true }), &json!({ "enabled": false })).open);
+        assert!(
+            tracking_report(
+                &json!({ "enabled": false }),
+                &json!({ "enabled": false, "enable_text": true })
+            )
+            .click,
+            "click tracking of plain-text links is click tracking"
+        );
+        let unreadable = tracking_report(&json!({}), &json!([]));
+        assert!(unreadable.open && unreadable.click);
     }
 
     #[test]
@@ -572,6 +926,7 @@ mod tests {
         let opts = SendOptions {
             headers: unsub_headers(),
             from: Some(("news@test.local".to_string(), "Field Notes".to_string())),
+            ..Default::default()
         };
         let req = svc.sendgrid_request("to@example.com", "Subj", "<p>hi</p>", &opts);
         let json = serde_json::to_value(&req).unwrap();
@@ -594,6 +949,7 @@ mod tests {
         let opts = SendOptions {
             headers: unsub_headers(),
             from: Some(("news@test.local".to_string(), "Field Notes".to_string())),
+            ..Default::default()
         };
         let msg = svc
             .smtp_message("to@example.com", "Subj", "<p>hi</p>", &opts)
@@ -618,7 +974,7 @@ mod tests {
             EmailService::from_settings(&settings("", Some("mailpit.local"), Some(1025))).unwrap();
         let opts = SendOptions {
             headers: vec![("Bad Name:".to_string(), "v".to_string())],
-            from: None,
+            ..Default::default()
         };
         assert!(svc.smtp_message("to@example.com", "S", "b", &opts).is_err());
     }

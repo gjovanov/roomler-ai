@@ -1,6 +1,114 @@
 {
   "routes": [
     {
+      "path": "/api/admin/growth/alerts",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/alerts/evaluate",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/billing/backfill",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/campaigns",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/channels",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/cohorts",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/content",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/digest",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/digest/preview",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/digest/run",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/digests",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/exclusions",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/admin/growth/funnel",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/ingest/posts",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/ingest/snapshots",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/keys",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/admin/growth/keys/{key_id}",
+      "methods": "DELETE"
+    },
+    {
+      "path": "/api/admin/growth/newsletter",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/org-daily/backfill",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/org/{tenant_id}/timeline",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/orgs",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/quality",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/quality/backfill",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/growth/revenue",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/weeklies",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/weekly",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/growth/weekly/run",
+      "methods": "POST"
+    },
+    {
       "path": "/api/admin/newsletter/issues",
       "methods": "GET,HEAD,POST"
     },
@@ -35,6 +143,18 @@
     {
       "path": "/api/admin/plan-compliance",
       "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/admin/rc-resume-scope",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/admin/rc-sessions/close-dead",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/admin/room-members/prune",
+      "methods": "POST"
     },
     {
       "path": "/api/admin/stats/attribution",
@@ -77,6 +197,14 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/admin/tunnel-clients/prune",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/anchor",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/crash",
       "methods": "POST"
     },
@@ -105,7 +233,35 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/agent/self/renew",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/self/rotate",
+      "methods": "POST"
+    },
+    {
       "path": "/api/agent/self/unenroll",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/service/renew",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/service/rpc/{request_id}/claim",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/service/rpc/{request_id}/result",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/agent/service/ssh-host-key",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/agent/service/ssh/{grant_id}/claim",
       "methods": "POST"
     },
     {
@@ -130,6 +286,10 @@
     },
     {
       "path": "/api/auth/register",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/auth/resend-activation",
       "methods": "POST"
     },
     {
@@ -197,6 +357,26 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/pair/approve",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/pair/deny",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/pair/lookup",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/pair/poll",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/pair/start",
+      "methods": "POST"
+    },
+    {
       "path": "/api/push/config",
       "methods": "GET,HEAD"
     },
@@ -215,6 +395,18 @@
     {
       "path": "/api/releases/refresh",
       "methods": "POST"
+    },
+    {
+      "path": "/api/sendgrid/webhook",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/setup/diagnostics",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/setup/features",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/setup/install.ps1",
@@ -241,6 +433,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/stripe/change-plan",
+      "methods": "POST"
+    },
+    {
       "path": "/api/stripe/checkout",
       "methods": "POST"
     },
@@ -251,6 +447,10 @@
     {
       "path": "/api/stripe/portal",
       "methods": "POST"
+    },
+    {
+      "path": "/api/stripe/summary",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/stripe/webhook",
@@ -309,6 +509,10 @@
       "methods": "DELETE,GET,HEAD,PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/connect-code",
+      "methods": "GET,HEAD,POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/crash",
       "methods": "GET,HEAD"
     },
@@ -321,12 +525,24 @@
       "methods": "POST"
     },
     {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/exec-anchor",
+      "methods": "DELETE"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/exec-policy",
       "methods": "PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/exec/{request_id}/cancel",
       "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/external-access-policy",
+      "methods": "PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/external-principals/{user_id}",
+      "methods": "PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/join-org",
@@ -389,6 +605,18 @@
       "methods": "POST"
     },
     {
+      "path": "/api/tenant/{tenant_id}/external-access",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/external-principals",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/external-rc-audit",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/file",
       "methods": "GET,HEAD"
     },
@@ -405,38 +633,6 @@
       "methods": "GET,HEAD"
     },
     {
-      "path": "/api/tenant/{tenant_id}/hive",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/brain",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/brain/{fact_id}",
-      "methods": "DELETE,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session",
-      "methods": "GET,HEAD,POST"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/participant",
-      "methods": "GET,HEAD"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/participant/{user_id}",
-      "methods": "DELETE,PUT"
-    },
-    {
-      "path": "/api/tenant/{tenant_id}/hive/session/{session_id}/stop",
-      "methods": "POST"
-    },
-    {
       "path": "/api/tenant/{tenant_id}/invite",
       "methods": "GET,HEAD,POST"
     },
@@ -447,6 +643,14 @@
     {
       "path": "/api/tenant/{tenant_id}/invite/{invite_id}",
       "methods": "DELETE"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/keep-busy-history",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/keep-busy-settings",
+      "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/magic-dns",
@@ -505,12 +709,28 @@
       "methods": "PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/overlay-retired-keys",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/peer-relay",
       "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/peer-relay-audit",
       "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/privacy-activity/{agent_id}",
+      "methods": "GET,HEAD"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/rc-session-limits",
+      "methods": "GET,HEAD,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/rc-session-policy",
+      "methods": "GET,HEAD,PUT"
     },
     {
       "path": "/api/tenant/{tenant_id}/recording-activity/{agent_id}",
@@ -641,6 +861,10 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/tenant/{tenant_id}/session/{session_id}/feedback",
+      "methods": "POST"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/session/{session_id}/terminate",
       "methods": "POST"
     },
@@ -701,6 +925,18 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/tenant/{tenant_id}/touch-preset",
+      "methods": "GET,HEAD,POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/touch-preset/{preset_id}",
+      "methods": "DELETE,PUT"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/transfer-activity/{agent_id}",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/tunnel-client",
       "methods": "GET,HEAD"
     },
@@ -730,6 +966,10 @@
     },
     {
       "path": "/api/tunnel-client/enroll",
+      "methods": "POST"
+    },
+    {
+      "path": "/api/tunnel-client/renew",
       "methods": "POST"
     },
     {
@@ -804,30 +1044,6 @@
         ]
       },
       {
-        "collection": "agent_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "approval_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
         "collection": "agent_crashes",
         "indexes": [
           {
@@ -841,7 +1057,7 @@
             "key": {
               "reported_at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -889,31 +1105,6 @@
         ]
       },
       {
-        "collection": "agent_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "owner_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "location.device_id": 1,
-              "status": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "agents",
         "indexes": [
           {
@@ -940,6 +1131,17 @@
               "deleted_at": 1,
               "last_seen_at": 1
             }
+          },
+          {
+            "key": {
+              "connect_code": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "connect_code": {
+                "$exists": true
+              }
+            }
           }
         ]
       },
@@ -962,28 +1164,35 @@
         ]
       },
       {
-        "collection": "brain_budgets",
+        "collection": "billing_events",
         "indexes": [
           {
             "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1
+              "event_id": 1
             },
+            "sparse": true,
             "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "brain_facts",
-        "indexes": [
+          },
+          {
+            "key": {
+              "kind": 1,
+              "stripe_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "kind": "invoice_paid"
+            }
+          },
           {
             "key": {
               "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1,
-              "status": 1,
-              "created_at": 1
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "kind": 1,
+              "ts": 1
             }
           }
         ]
@@ -1082,6 +1291,49 @@
         ]
       },
       {
+        "collection": "device_pairings",
+        "indexes": [
+          {
+            "key": {
+              "device_code_hash": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "user_code": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "status": "pending"
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "enroll_token_issued",
+        "indexes": [
+          {
+            "key": {
+              "issued_at": 1,
+              "tenant_id": 1
+            }
+          },
+          {
+            "key": {
+              "issued_at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "enrollment_key_uses",
         "indexes": [
           {
@@ -1147,6 +1399,71 @@
         ]
       },
       {
+        "collection": "exec_pending",
+        "indexes": [
+          {
+            "key": {
+              "request_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "external_principals",
+        "indexes": [
+          {
+            "key": {
+              "agent_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "last_session_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "external_rc_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "files",
         "indexes": [
           {
@@ -1179,36 +1496,172 @@
         ]
       },
       {
-        "collection": "hive_audit",
+        "collection": "growth_alerts",
         "indexes": [
           {
             "key": {
-              "tenant_id": 1,
-              "at": -1
+              "rule": 1,
+              "key": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "cleared_at": {
+                "$type": "null"
+              }
             }
           },
           {
             "key": {
-              "session_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
+              "fired_at": 1
             },
             "expireAfterSeconds": 7776000
           }
         ]
       },
       {
-        "collection": "hive_session_memory",
+        "collection": "growth_content",
         "indexes": [
           {
             "key": {
-              "created_at": 1
+              "published_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_daily",
+        "indexes": [
+          {
+            "key": {
+              "source": 1,
+              "metric": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_digests",
+        "indexes": [
+          {
+            "key": {
+              "computed_at": 1
             },
-            "expireAfterSeconds": 86400
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "growth_exclusions",
+        "indexes": [
+          {
+            "key": {
+              "kind": 1,
+              "id": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "growth_keys",
+        "indexes": [
+          {
+            "key": {
+              "hash": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "kind": 1,
+              "created_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_org_daily",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "day": 1
+            }
+          },
+          {
+            "key": {
+              "day": 1
+            }
+          },
+          {
+            "key": {
+              "day_start": 1
+            },
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "growth_post_snapshots",
+        "indexes": [
+          {
+            "key": {
+              "platform": 1,
+              "platform_id": 1,
+              "snapshot": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "growth_posts",
+        "indexes": [
+          {
+            "key": {
+              "platform": 1,
+              "platform_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "published_at": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_pulls",
+        "indexes": [
+          {
+            "key": {
+              "source": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_quality_daily",
+        "indexes": [
+          {
+            "key": {
+              "scope": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_weekly",
+        "indexes": [
+          {
+            "key": {
+              "computed_at": 1
+            },
+            "expireAfterSeconds": 64800000
           }
         ]
       },
@@ -1225,6 +1678,24 @@
             "key": {
               "tenant_id": 1,
               "status": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "keep_busy_events",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
             }
           }
         ]
@@ -1283,6 +1754,12 @@
           {
             "key": {
               "mentions.users": 1
+            }
+          },
+          {
+            "key": {
+              "room_id": 1,
+              "deleted_at": 1
             }
           },
           {
@@ -1453,6 +1930,18 @@
               "tenant_id": 1,
               "node_ref.id": 1
             }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "wg_public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "retired_keys.public_key": 1
+            }
           }
         ]
       },
@@ -1479,6 +1968,35 @@
           {
             "key": {
               "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "pairing_audit",
+        "indexes": [
+          {
+            "key": {
+              "pairing_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "user_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
             },
             "expireAfterSeconds": 7776000
           }
@@ -1512,6 +2030,42 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "privacy_activity",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "session_id": 1,
+              "at": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "rc_resume_scope",
+        "indexes": [
+          {
+            "key": {
+              "kind": 1,
+              "id": 1
+            },
+            "unique": true
           }
         ]
       },
@@ -1612,6 +2166,12 @@
               "tenant_id": 1,
               "phase": 1
             }
+          },
+          {
+            "key": {
+              "created_at": 1
+            },
+            "expireAfterSeconds": 64800000
           }
         ]
       },
@@ -1622,6 +2182,24 @@
             "key": {
               "tenant_id": 1,
               "created_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "remote_sessions",
+        "indexes": [
+          {
+            "key": {
+              "agent_id": 1,
+              "phase": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "phase": 1,
+              "created_at": 1
             }
           }
         ]
@@ -1708,6 +2286,51 @@
         ]
       },
       {
+        "collection": "session_feedback",
+        "indexes": [
+          {
+            "key": {
+              "session_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "ts": -1
+            }
+          },
+          {
+            "key": {
+              "user_id": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "setup_diagnostics",
+        "indexes": [
+          {
+            "key": {
+              "run": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "ssh_activity",
         "indexes": [
           {
@@ -1764,6 +2387,23 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "ssh_pending",
+        "indexes": [
+          {
+            "key": {
+              "grant_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -2052,6 +2692,17 @@
         ]
       },
       {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "stats_usage",
         "indexes": [
           {
@@ -2175,6 +2826,65 @@
         ]
       },
       {
+        "collection": "token_rotation_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "touch_presets",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "name": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "transfer_activity",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "session_id": 1,
+              "at": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "tunnel_audit",
         "indexes": [
           {
@@ -2228,6 +2938,18 @@
           {
             "key": {
               "tenant_id": 1,
+              "instance_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "instance_id": {
+                "$type": "string"
+              }
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
               "status": 1
             }
           },
@@ -2252,6 +2974,37 @@
               "tenant_id": 1,
               "name": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -2346,30 +3099,6 @@
         ]
       },
       {
-        "collection": "agent_approvals",
-        "indexes": [
-          {
-            "key": {
-              "session_id": 1,
-              "approval_id": 1
-            },
-            "unique": true
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "requested_at": -1
-            }
-          },
-          {
-            "key": {
-              "requested_at": 1
-            },
-            "expireAfterSeconds": 7776000
-          }
-        ]
-      },
-      {
         "collection": "agent_crashes",
         "indexes": [
           {
@@ -2383,7 +3112,7 @@
             "key": {
               "reported_at": 1
             },
-            "expireAfterSeconds": 7776000
+            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -2431,31 +3160,6 @@
         ]
       },
       {
-        "collection": "agent_sessions",
-        "indexes": [
-          {
-            "key": {
-              "tenant_id": 1,
-              "owner_id": 1,
-              "created_at": -1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "location.device_id": 1,
-              "status": 1
-            }
-          },
-          {
-            "key": {
-              "tenant_id": 1,
-              "status": 1
-            }
-          }
-        ]
-      },
-      {
         "collection": "agents",
         "indexes": [
           {
@@ -2482,6 +3186,17 @@
               "deleted_at": 1,
               "last_seen_at": 1
             }
+          },
+          {
+            "key": {
+              "connect_code": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "connect_code": {
+                "$exists": true
+              }
+            }
           }
         ]
       },
@@ -2504,28 +3219,35 @@
         ]
       },
       {
-        "collection": "brain_budgets",
+        "collection": "billing_events",
         "indexes": [
           {
             "key": {
-              "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1
+              "event_id": 1
             },
+            "sparse": true,
             "unique": true
-          }
-        ]
-      },
-      {
-        "collection": "brain_facts",
-        "indexes": [
+          },
+          {
+            "key": {
+              "kind": 1,
+              "stripe_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "kind": "invoice_paid"
+            }
+          },
           {
             "key": {
               "tenant_id": 1,
-              "scope": 1,
-              "owner_id": 1,
-              "status": 1,
-              "created_at": 1
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "kind": 1,
+              "ts": 1
             }
           }
         ]
@@ -2624,6 +3346,49 @@
         ]
       },
       {
+        "collection": "device_pairings",
+        "indexes": [
+          {
+            "key": {
+              "device_code_hash": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "user_code": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "status": "pending"
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "enroll_token_issued",
+        "indexes": [
+          {
+            "key": {
+              "issued_at": 1,
+              "tenant_id": 1
+            }
+          },
+          {
+            "key": {
+              "issued_at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "enrollment_key_uses",
         "indexes": [
           {
@@ -2689,6 +3454,71 @@
         ]
       },
       {
+        "collection": "exec_pending",
+        "indexes": [
+          {
+            "key": {
+              "request_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "external_principals",
+        "indexes": [
+          {
+            "key": {
+              "agent_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "last_session_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "external_rc_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "user_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "files",
         "indexes": [
           {
@@ -2721,36 +3551,172 @@
         ]
       },
       {
-        "collection": "hive_audit",
+        "collection": "growth_alerts",
         "indexes": [
           {
             "key": {
-              "tenant_id": 1,
-              "at": -1
+              "rule": 1,
+              "key": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "cleared_at": {
+                "$type": "null"
+              }
             }
           },
           {
             "key": {
-              "session_id": 1,
-              "at": 1
-            }
-          },
-          {
-            "key": {
-              "at": 1
+              "fired_at": 1
             },
             "expireAfterSeconds": 7776000
           }
         ]
       },
       {
-        "collection": "hive_session_memory",
+        "collection": "growth_content",
         "indexes": [
           {
             "key": {
-              "created_at": 1
+              "published_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_daily",
+        "indexes": [
+          {
+            "key": {
+              "source": 1,
+              "metric": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_digests",
+        "indexes": [
+          {
+            "key": {
+              "computed_at": 1
             },
-            "expireAfterSeconds": 86400
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "growth_exclusions",
+        "indexes": [
+          {
+            "key": {
+              "kind": 1,
+              "id": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "growth_keys",
+        "indexes": [
+          {
+            "key": {
+              "hash": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "kind": 1,
+              "created_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_org_daily",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "day": 1
+            }
+          },
+          {
+            "key": {
+              "day": 1
+            }
+          },
+          {
+            "key": {
+              "day_start": 1
+            },
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "growth_post_snapshots",
+        "indexes": [
+          {
+            "key": {
+              "platform": 1,
+              "platform_id": 1,
+              "snapshot": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "growth_posts",
+        "indexes": [
+          {
+            "key": {
+              "platform": 1,
+              "platform_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "published_at": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_pulls",
+        "indexes": [
+          {
+            "key": {
+              "source": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_quality_daily",
+        "indexes": [
+          {
+            "key": {
+              "scope": 1,
+              "day": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "growth_weekly",
+        "indexes": [
+          {
+            "key": {
+              "computed_at": 1
+            },
+            "expireAfterSeconds": 64800000
           }
         ]
       },
@@ -2767,6 +3733,24 @@
             "key": {
               "tenant_id": 1,
               "status": 1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "keep_busy_events",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
             }
           }
         ]
@@ -2825,6 +3809,12 @@
           {
             "key": {
               "mentions.users": 1
+            }
+          },
+          {
+            "key": {
+              "room_id": 1,
+              "deleted_at": 1
             }
           },
           {
@@ -2893,6 +3883,11 @@
             "op": "drop_index_if_present",
             "index": "network_id_1",
             "why": "multi-block schema — one-block-per-network guard removed"
+          },
+          {
+            "op": "drop_index_if_present",
+            "index": "network_id_1_seq_1",
+            "why": "multi-block schema — the plain (network_id, seq) read index is replaced by the assigned-unique position guard"
           }
         ],
         "indexes": [
@@ -2916,6 +3911,11 @@
             "key": {
               "network_id": 1,
               "seq": 1
+            },
+            "name": "network_id_1_seq_1_assigned",
+            "unique": true,
+            "partialFilterExpression": {
+              "state": "assigned"
             }
           }
         ]
@@ -2993,6 +3993,18 @@
               "tenant_id": 1,
               "node_ref.id": 1
             }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "wg_public_key": 1
+            }
+          },
+          {
+            "key": {
+              "network_id": 1,
+              "retired_keys.public_key": 1
+            }
           }
         ]
       },
@@ -3019,6 +4031,35 @@
           {
             "key": {
               "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "pairing_audit",
+        "indexes": [
+          {
+            "key": {
+              "pairing_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "user_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
             },
             "expireAfterSeconds": 7776000
           }
@@ -3052,6 +4093,42 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "privacy_activity",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "session_id": 1,
+              "at": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "rc_resume_scope",
+        "indexes": [
+          {
+            "key": {
+              "kind": 1,
+              "id": 1
+            },
+            "unique": true
           }
         ]
       },
@@ -3152,6 +4229,12 @@
               "tenant_id": 1,
               "phase": 1
             }
+          },
+          {
+            "key": {
+              "created_at": 1
+            },
+            "expireAfterSeconds": 64800000
           }
         ]
       },
@@ -3162,6 +4245,24 @@
             "key": {
               "tenant_id": 1,
               "created_at": -1
+            }
+          }
+        ]
+      },
+      {
+        "collection": "remote_sessions",
+        "indexes": [
+          {
+            "key": {
+              "agent_id": 1,
+              "phase": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "phase": 1,
+              "created_at": 1
             }
           }
         ]
@@ -3248,6 +4349,51 @@
         ]
       },
       {
+        "collection": "session_feedback",
+        "indexes": [
+          {
+            "key": {
+              "session_id": 1,
+              "user_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "ts": -1
+            }
+          },
+          {
+            "key": {
+              "user_id": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 64800000
+          }
+        ]
+      },
+      {
+        "collection": "setup_diagnostics",
+        "indexes": [
+          {
+            "key": {
+              "run": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "ssh_activity",
         "indexes": [
           {
@@ -3304,6 +4450,23 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "ssh_pending",
+        "indexes": [
+          {
+            "key": {
+              "grant_id": 1
+            },
+            "unique": true
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -3592,6 +4755,17 @@
         ]
       },
       {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "stats_usage",
         "indexes": [
           {
@@ -3715,6 +4889,65 @@
         ]
       },
       {
+        "collection": "token_rotation_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "touch_presets",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "name": 1
+            },
+            "unique": true
+          }
+        ]
+      },
+      {
+        "collection": "transfer_activity",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "agent_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "session_id": 1,
+              "at": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "tunnel_audit",
         "indexes": [
           {
@@ -3768,6 +5001,18 @@
           {
             "key": {
               "tenant_id": 1,
+              "instance_id": 1
+            },
+            "unique": true,
+            "partialFilterExpression": {
+              "instance_id": {
+                "$type": "string"
+              }
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
               "status": 1
             }
           },
@@ -3792,6 +5037,37 @@
               "tenant_id": 1,
               "name": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },
@@ -3872,6 +5148,7 @@
   "wire": [
     "rc:agent.hello",
     "rc:agent.heartbeat",
+    "rc:agent.sleeping",
     "rc:relay.probe_report",
     "rc:session.stats",
     "rc:relay.derp_ticket_request",
@@ -3879,25 +5156,18 @@
     "rc:rpc.request",
     "rc:ssh.request",
     "rc:recording.activity",
+    "rc:privacy.activity",
     "rc:ssh.activity",
     "rc:ssh.grant_ack",
     "rc:agent.config_status",
     "rc:agent.key_rotated",
-    "rc:hive.start_ack",
-    "rc:hive.state",
-    "rc:hive.turn",
-    "rc:hive.approval",
-    "rc:hive.manifest",
-    "rc:hive.adopt",
-    "rc:hive.view.grant_ack",
-    "rc:hive.view.answer",
-    "rc:hive.view.ice",
-    "rc:hive.view.closed",
+    "rc:agent.local_relay",
     "rc:sdp.answer",
     "rc:consent",
     "rc:consent.pending",
     "rc:session.request",
     "rc:sdp.offer",
+    "rc:session.rejoin",
     "rc:ice",
     "rc:terminate",
     "rc:ping",
@@ -3926,6 +5196,12 @@
     "rc:overlay.relay_probe",
     "rc:overlay.relay_request",
     "rc:overlay.warm_relay_request",
+    "rc:extauth.start",
+    "rc:extauth.finish",
+    "rc:extauth.ke2",
+    "rc:extauth.outcome",
+    "rc:extauth.session",
+    "rc:tunnel.flows",
     "rc:session.created",
     "rc:request",
     "rc:sdp.offer",
@@ -3934,16 +5210,24 @@
     "rc:consent.pending",
     "rc:ready",
     "rc:terminate",
+    "rc:agent.resume_window",
+    "rc:agent.handover",
+    "rc:agent.tunnel_resume_window",
+    "rc:session.resumed",
+    "rc:tunnel.resumed",
+    "rc:session.detached",
     "rc:pong",
     "rc:error",
     "rc:goodbye",
     "rc:agent.update",
     "rc:agent.config",
     "rc:agent.key_rotate",
+    "rc:agent.keep_busy_policy",
     "rc:agent.join_org",
     "rc:rpc.exec",
     "rc:rpc.cancel",
     "rc:ssh.grant",
+    "rc:ssh.revoke",
     "rc:ssh.response",
     "rc:rpc.response",
     "rc:tunnel.opened",
@@ -3975,15 +5259,12 @@
     "rc:overlay.join_refused",
     "rc:relay.regions",
     "rc:relay.derp_ticket",
-    "rc:hive.start",
-    "rc:hive.stop",
-    "rc:hive.memory",
-    "rc:hive.adopt_ack",
-    "rc:hive.view.grant",
-    "rc:hive.view.renew",
-    "rc:hive.view.offer",
-    "rc:hive.view.ice",
-    "rc:hive.view.close",
+    "rc:extauth.ke1",
+    "rc:extauth.ke3",
+    "rc:extauth.challenge",
+    "rc:extauth.result",
+    "rc:tunnel.tcp.end",
+    "rc:tunnel.udp.end",
     "rc:pong",
     "rc:error",
     "rc:overlay.netmap"
@@ -3993,18 +5274,15 @@
     "rc:agent.heartbeat": "fleet",
     "rc:agent.hello": "fleet",
     "rc:agent.key_rotated": "network",
+    "rc:agent.local_relay": "remote",
+    "rc:agent.sleeping": "fleet",
     "rc:consent": "fleet",
     "rc:consent.pending": "fleet",
-    "rc:hive.adopt": "hive",
-    "rc:hive.approval": "hive",
-    "rc:hive.manifest": "hive",
-    "rc:hive.start_ack": "hive",
-    "rc:hive.state": "hive",
-    "rc:hive.turn": "hive",
-    "rc:hive.view.answer": "hive",
-    "rc:hive.view.closed": "hive",
-    "rc:hive.view.grant_ack": "hive",
-    "rc:hive.view.ice": "hive",
+    "rc:extauth.finish": "remote",
+    "rc:extauth.ke2": "remote",
+    "rc:extauth.outcome": "remote",
+    "rc:extauth.session": "remote",
+    "rc:extauth.start": "remote",
     "rc:ice": "remote",
     "rc:overlay.endpoints": "network",
     "rc:overlay.join": "network",
@@ -4015,6 +5293,7 @@
     "rc:overlay.srflx": "network",
     "rc:overlay.warm_relay_request": "network",
     "rc:ping": "fleet",
+    "rc:privacy.activity": "remote",
     "rc:recording.activity": "remote",
     "rc:relay.derp_ticket_request": "network",
     "rc:relay.probe_report": "network",
@@ -4022,12 +5301,14 @@
     "rc:rpc.result": "fleet",
     "rc:sdp.answer": "remote",
     "rc:sdp.offer": "remote",
+    "rc:session.rejoin": "remote",
     "rc:session.request": "remote",
     "rc:session.stats": "remote",
     "rc:ssh.activity": "network",
     "rc:ssh.grant_ack": "network",
     "rc:ssh.request": "network",
     "rc:terminate": "remote",
+    "rc:tunnel.flows": "network",
     "rc:tunnel.hello": "network",
     "rc:tunnel.ice": "network",
     "rc:tunnel.open": "network",

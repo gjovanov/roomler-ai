@@ -39,6 +39,9 @@ pub mod input;
 pub mod input_route;
 /// FR-45 P5 — `org.gnome.Mutter.ScreenCast` direct, no portal. ⚠️ UNATTENDED.
 pub mod mutter;
+/// FR-93 P2d — one attended portal request per host, handed to the newest
+/// session.
+pub mod pending;
 /// FR-45 P3a — reaching `libpipewire` through `dlopen`, never a link.
 pub mod pipewire;
 /// FR-45 P3b — SPA POD serialisation, so a format can be negotiated.
@@ -159,6 +162,76 @@ pub fn detect() -> PortalStatus {
     std::thread::spawn(detect_blocking)
         .join()
         .unwrap_or_else(|_| PortalStatus::Unknown("detection thread panicked".into()))
+}
+
+/// FR-93 P2d-3 — [`detect`], bounded. The automatic portal arm asks this inside
+/// a session's capture open, before it raises a dialog, so a wedged session bus
+/// (or a portal that hangs while D-Bus starts it) costs a reason rather than
+/// the open: [`detect`] alone waits out D-Bus's own 25 s method timeout.
+pub fn detect_within(timeout: std::time::Duration) -> PortalStatus {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The receiver may already have timed out; nothing to do about that.
+        let _ = tx.send(detect_blocking());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(status) => status,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => PortalStatus::Unknown(format!(
+            "{PORTAL_BUS} did not answer within {}s",
+            timeout.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            PortalStatus::Unknown("detection thread panicked".into())
+        }
+    }
+}
+
+/// How long [`reachable`] waits: two calls to the bus daemon itself.
+const REACHABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// FR-93 P2d-3 — is a desktop portal on this process's session bus, running or
+/// installed to start on demand? For the desktop brief, which asks every
+/// minute. Unlike [`detect`] it never starts the portal: a name's owner and the
+/// bus's activatable names are read from the bus daemon, which activates
+/// nothing. So it cannot say whether ScreenCast is served. The brief is a plan,
+/// not a promise, and the session's own open asks [`detect_within`].
+pub fn reachable() -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = (|| {
+            let conn = zbus::blocking::Connection::session()
+                .map_err(|e| format!("no session bus: {e}"))?;
+            let bus = zbus::blocking::fdo::DBusProxy::new(&conn)
+                .map_err(|e| format!("the session bus: {e}"))?;
+            let name = zbus::names::BusName::try_from(PORTAL_BUS)
+                .map_err(|e| format!("{PORTAL_BUS}: {e}"))?;
+            if bus.name_has_owner(name).unwrap_or(false) {
+                return Ok(());
+            }
+            let activatable = bus
+                .list_activatable_names()
+                .map_err(|e| format!("the session bus's activatable names: {e}"))?;
+            if activatable.iter().any(|n| n.as_str() == PORTAL_BUS) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "no {PORTAL_BUS} on this session's bus, running or installed"
+                ))
+            }
+        })();
+        // The receiver may already have timed out; nothing to do about that.
+        let _ = tx.send(answer);
+    });
+    match rx.recv_timeout(REACHABLE_TIMEOUT) {
+        Ok(answer) => answer,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "the session bus did not answer within {}s",
+            REACHABLE_TIMEOUT.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("the portal probe thread panicked".to_string())
+        }
+    }
 }
 
 fn detect_blocking() -> PortalStatus {
@@ -356,6 +429,378 @@ pub mod helper {
     /// detection result by a helper built from another revision.
     const STREAM_MARKER: &str = "ROOMLER_PORTAL_STREAM:";
 
+    /// FR-93 P2d-4 — marks the line a streaming helper writes when it fails
+    /// before its stream starts: why, as a JSON string, in the words the
+    /// viewer is shown. Before it, the helper only logged the reason and
+    /// exited, and the parent could say no more than "the portal helper exited
+    /// before announcing a stream". Measured on the FR-93 lab's KDE guest on
+    /// 0.4.135, where the person at the screen had declined both dialogs.
+    /// [`STREAM_MARKER`] is not a prefix of it (`:` against `_`), so neither is
+    /// ever read as the other. A parent from before it skips the line as noise.
+    const STREAM_FAILED_MARKER: &str = "ROOMLER_PORTAL_STREAM_FAILED:";
+
+    /// Child side: say why on stdout for the parent, log it, and exit `1`.
+    fn fail_stream(why: impl std::fmt::Display) -> ! {
+        let why = why.to_string();
+        eprintln!("portal-helper: {why}");
+        if let Ok(j) = serde_json::to_string(&why) {
+            println!("{STREAM_FAILED_MARKER}{j}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+        std::process::exit(1);
+    }
+
+    /// FR-93 P5b — the streaming helper's exit status when the compositor
+    /// closed its session (GNOME, at a screen lock). Distinct from `1`, a
+    /// failure, so the journal tells the two apart; the parent reopens either.
+    const EXIT_SESSION_CLOSED: i32 = 3;
+
+    /// FR-93 P5c — the exit status when the compositor ended the stream but
+    /// not the session: mutter ends a monitor's recording when that monitor's
+    /// configuration changes (a resolution change, a hotplug), and (P5d) a
+    /// compositor that restarts (KWin, after a crash) takes every stream with
+    /// it. The parent reopens, which records the monitor anew.
+    const EXIT_STREAM_ENDED: i32 = 4;
+
+    /// FR-93 P6c — the exit status when the person at the screen stopped the
+    /// share with the desktop's own control: Stop on GNOME's screen-sharing
+    /// indicator, End on KDE's. The parent does NOT reopen: it ends the
+    /// remote-control session as the person's Disconnect does. Reopening is
+    /// what made the control a no-op (measured on 0.4.135: GNOME's Stop undone
+    /// 0.5 s later by a new unattended screencast).
+    pub(crate) const EXIT_STOPPED_AT_SCREEN: i32 = 5;
+
+    /// FR-93 P6c — who closed the session a streaming helper records, as far
+    /// as the helper can tell once it is closed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ClosedBy {
+        /// The screen locked (GNOME closes every screen cast at its lock). The
+        /// parent reopens, and the reopen waits for the unlock (P5b).
+        Lock,
+        /// The person at the screen, with the desktop's own control.
+        Person,
+        /// The compositor restarted (KWin after a crash, P5d): the parent
+        /// reopens, which restores the session from its token.
+        Restart,
+        /// Nothing could tell. The parent reopens, the rule before P6c, so a
+        /// doubt never ends anyone's session.
+        Unknown,
+    }
+
+    impl ClosedBy {
+        fn exit_code(self) -> i32 {
+            match self {
+                ClosedBy::Person => EXIT_STOPPED_AT_SCREEN,
+                ClosedBy::Restart => EXIT_STREAM_ENDED,
+                ClosedBy::Lock | ClosedBy::Unknown => EXIT_SESSION_CLOSED,
+            }
+        }
+
+        fn reads(self) -> &'static str {
+            match self {
+                ClosedBy::Lock => "the screen is locked",
+                ClosedBy::Person => {
+                    "the person at the screen stopped the share with the desktop's own control"
+                }
+                ClosedBy::Restart => "its compositor restarted",
+                ClosedBy::Unknown => "nothing could tell why",
+            }
+        }
+    }
+
+    /// FR-93 P6c — mutter closed its own session. Only its refusal of a new
+    /// one tells GNOME's lock from the person's Stop
+    /// ([`super::mutter::creation_inhibited`]), and a probe that could not ask
+    /// is a doubt.
+    fn closed_mutter(inhibited: Option<bool>) -> ClosedBy {
+        match inhibited {
+            Some(true) => ClosedBy::Lock,
+            Some(false) => ClosedBy::Person,
+            None => ClosedBy::Unknown,
+        }
+    }
+
+    /// FR-93 P6c — the desktop portal closed its session. Where mutter answers
+    /// (GNOME's portal) its probe decides, as on mutter's own arm. Elsewhere
+    /// (KDE): a compositor that restarted, else the lock as the desktop says
+    /// it; only a screen positively read as unlocked is the person.
+    ///
+    /// ⚠️ KDE's portal also closes a session whose last stream the compositor
+    /// ended, such as a monitor unplugged while shared, and that reads as the
+    /// person here. Nothing on the bus tells the two apart.
+    fn closed_portal(
+        mutter_inhibited: Option<bool>,
+        compositor_restarted: bool,
+        locked: Option<bool>,
+    ) -> ClosedBy {
+        if mutter_inhibited.is_some() {
+            return closed_mutter(mutter_inhibited);
+        }
+        if compositor_restarted {
+            return ClosedBy::Restart;
+        }
+        match locked {
+            Some(true) => ClosedBy::Lock,
+            Some(false) => ClosedBy::Person,
+            None => ClosedBy::Unknown,
+        }
+    }
+
+    /// Say who closed the session, and end the helper with the status that
+    /// tells the parent what to do.
+    fn end_closed(arm: &str, by: ClosedBy) -> ! {
+        eprintln!(
+            "portal-helper: {arm} closed the session: {}; ending the capture",
+            by.reads()
+        );
+        std::process::exit(by.exit_code());
+    }
+
+    /// FR-93 P6c — KWin's well-known name, whose owner changes when KWin
+    /// restarts: its wrapper restarts it after a crash (P5d).
+    const KWIN_BUS: &str = "org.kde.KWin";
+
+    /// How long a closed portal session waits before asking who closed it, so
+    /// a compositor that crashed has left the bus by then.
+    const CLOSED_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The unique name that owns `name` on the session bus, or `None`.
+    fn name_owner(conn: &zbus::blocking::Connection, name: &str) -> Option<String> {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &(name,),
+            )
+            .ok()?;
+        reply.body().deserialize::<String>().ok()
+    }
+
+    /// FR-93 P6c — whether the screen is locked, as KDE (and every desktop
+    /// that follows its API) says over `org.freedesktop.ScreenSaver`. `None`
+    /// where nothing answers.
+    fn screensaver_active(conn: &zbus::blocking::Connection) -> Option<bool> {
+        ["/org/freedesktop/ScreenSaver", "/ScreenSaver"]
+            .into_iter()
+            .find_map(|path| {
+                let reply = conn
+                    .call_method(
+                        Some("org.freedesktop.ScreenSaver"),
+                        path,
+                        Some("org.freedesktop.ScreenSaver"),
+                        "GetActive",
+                        &(),
+                    )
+                    .ok()?;
+                reply.body().deserialize::<bool>().ok()
+            })
+    }
+
+    /// The helper's frame loop, both arms: frames to `out` (stdout) until the
+    /// parent closes the pipe (the normal end, quietly) or, FR-93 P5c/P5d, the
+    /// stream's source is gone. Frames alone cannot tell that apart from an
+    /// idle desktop, which sends none either but stays STREAMING, so the
+    /// stream's state is read between frames; once it has been outside
+    /// STREAMING for [`SOURCE_GONE_AFTER`], `gone` is said and the capture ends
+    /// with [`EXIT_STREAM_ENDED`].
+    ///
+    /// FR-93 P5e — the frame that settled the format goes out first: on a
+    /// still desktop it is the only picture the compositor sends until
+    /// something on screen changes.
+    fn write_frames(
+        handle: &mut super::pipewire::StreamHandle,
+        out: &mut impl std::io::Write,
+        gone: &str,
+    ) {
+        let mut next = handle.first.take();
+        let mut not_streaming_since = None;
+        loop {
+            let frame = match next.take() {
+                Some(first) => Ok(first),
+                None => handle
+                    .frames
+                    .recv_timeout(std::time::Duration::from_millis(500)),
+            };
+            match frame {
+                Ok((h, bytes)) => {
+                    // A write failure means the parent closed the pipe — the
+                    // normal way this process ends. Return quietly rather
+                    // than logging a shutdown as an error.
+                    if out.write_all(&h.encode()).is_err() || out.write_all(&bytes).is_err() {
+                        return;
+                    }
+                    if out.flush().is_err() {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            let state = handle.state.load(std::sync::atomic::Ordering::Relaxed);
+            if source_gone(state, &mut not_streaming_since, std::time::Instant::now()) {
+                eprintln!("{gone}");
+                std::process::exit(EXIT_STREAM_ENDED);
+            }
+        }
+    }
+
+    /// FR-93 P5c — how long a stream may sit outside `STREAMING` before its
+    /// source counts as gone. A renegotiation pauses it for milliseconds; a
+    /// source that vanished leaves it paused for good.
+    const SOURCE_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// FR-93 P5c — whether a stream's source is gone: it has been outside
+    /// `STREAMING` for [`SOURCE_GONE_AFTER`], counted from `since`, which this
+    /// keeps (cleared by any return to `STREAMING`).
+    fn source_gone(
+        state: i32,
+        since: &mut Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> bool {
+        if state == super::pipewire::PW_STREAM_STATE_STREAMING {
+            *since = None;
+            return false;
+        }
+        let at = *since.get_or_insert(now);
+        now.saturating_duration_since(at) >= SOURCE_GONE_AFTER
+    }
+
+    #[cfg(test)]
+    mod source_gone_tests {
+        use super::{SOURCE_GONE_AFTER, source_gone};
+        use crate::capture::portal::pipewire::PW_STREAM_STATE_STREAMING;
+        use std::time::{Duration, Instant};
+
+        const PAUSED: i32 = 2;
+
+        /// P5c — a pause as short as a renegotiation is not an end; one that
+        /// lasts SOURCE_GONE_AFTER is, and streaming again starts the count over.
+        #[test]
+        fn only_a_lasting_pause_ends_the_stream() {
+            let t0 = Instant::now();
+            let mut since = None;
+            assert!(!source_gone(PW_STREAM_STATE_STREAMING, &mut since, t0));
+            assert!(!source_gone(PAUSED, &mut since, t0));
+            assert!(!source_gone(
+                PAUSED,
+                &mut since,
+                t0 + Duration::from_millis(1900)
+            ));
+            assert!(!source_gone(
+                PW_STREAM_STATE_STREAMING,
+                &mut since,
+                t0 + Duration::from_secs(2)
+            ));
+            assert!(since.is_none(), "streaming again starts the count over");
+            let t1 = t0 + Duration::from_secs(3);
+            assert!(!source_gone(PAUSED, &mut since, t1));
+            assert!(source_gone(PAUSED, &mut since, t1 + SOURCE_GONE_AFTER));
+            assert!(
+                source_gone(0, &mut since, t1 + SOURCE_GONE_AFTER),
+                "unconnected too"
+            );
+        }
+
+        /// P5e — the frame that settled the format is written before any
+        /// other: on a still desktop it is the only picture there is.
+        #[test]
+        fn the_first_frame_goes_out_first() {
+            use crate::capture::portal::pipewire::{NegotiatedFormat, StreamHandle};
+            use crate::capture::portal::wire::FrameHeader;
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicI32;
+            let header = |w: u32| FrameHeader {
+                width: w,
+                height: 1,
+                stride: 4,
+                video_format: 8,
+                len: 4,
+            };
+            let (tx, frames) = std::sync::mpsc::sync_channel(2);
+            tx.send((header(2), vec![2u8; 4])).unwrap();
+            // The loop ends where the stream does: the sender goes away.
+            drop(tx);
+            let mut handle = StreamHandle {
+                format: NegotiatedFormat {
+                    video_format: 8,
+                    width: 1,
+                    height: 1,
+                    fps_num: 0,
+                    fps_denom: 1,
+                },
+                frames,
+                state: Arc::new(AtomicI32::new(PW_STREAM_STATE_STREAMING)),
+                first: Some((header(1), vec![1u8; 4])),
+            };
+            let mut out = Vec::new();
+            super::write_frames(&mut handle, &mut out, "gone");
+            let mut want = header(1).encode().to_vec();
+            want.extend([1u8; 4]);
+            want.extend(header(2).encode());
+            want.extend([2u8; 4]);
+            assert_eq!(out, want, "the first frame, then the stream's");
+            assert!(handle.first.is_none(), "written once");
+        }
+    }
+
+    #[cfg(test)]
+    mod closed_tests {
+        use super::{
+            ClosedBy, EXIT_SESSION_CLOSED, EXIT_STOPPED_AT_SCREEN, EXIT_STREAM_ENDED,
+            closed_mutter, closed_portal,
+        };
+
+        /// FR-93 P6c — mutter's refusal of a new session is the lock; a new
+        /// session allowed is the person's Stop; a probe that could not ask
+        /// is a doubt, which reopens as before P6c.
+        #[test]
+        fn mutter_tells_the_lock_from_the_person_by_its_refusal() {
+            assert_eq!(closed_mutter(Some(true)), ClosedBy::Lock);
+            assert_eq!(closed_mutter(Some(false)), ClosedBy::Person);
+            assert_eq!(closed_mutter(None), ClosedBy::Unknown);
+        }
+
+        /// P6c — the portal's close: mutter's probe first wherever it answers
+        /// (GNOME's portal), whatever the other readings say; then a
+        /// restarted compositor; then only an unlocked screen, positively
+        /// read, is the person.
+        #[test]
+        fn the_portal_ends_the_session_only_on_an_unlocked_screen() {
+            assert_eq!(closed_portal(Some(true), true, Some(false)), ClosedBy::Lock);
+            assert_eq!(closed_portal(Some(false), false, None), ClosedBy::Person);
+            assert_eq!(closed_portal(None, true, Some(false)), ClosedBy::Restart);
+            assert_eq!(closed_portal(None, false, Some(true)), ClosedBy::Lock);
+            assert_eq!(closed_portal(None, false, Some(false)), ClosedBy::Person);
+            assert_eq!(closed_portal(None, false, None), ClosedBy::Unknown);
+        }
+
+        /// P6c — only the person's close stops the reopen. The parent reads
+        /// these numbers, so each verdict keeps the status it had before.
+        #[test]
+        fn only_the_person_exits_with_the_status_that_ends_the_session() {
+            assert_eq!(ClosedBy::Person.exit_code(), EXIT_STOPPED_AT_SCREEN);
+            assert_eq!(ClosedBy::Restart.exit_code(), EXIT_STREAM_ENDED);
+            assert_eq!(ClosedBy::Lock.exit_code(), EXIT_SESSION_CLOSED);
+            assert_eq!(ClosedBy::Unknown.exit_code(), EXIT_SESSION_CLOSED);
+            let all = [
+                EXIT_SESSION_CLOSED,
+                EXIT_STREAM_ENDED,
+                EXIT_STOPPED_AT_SCREEN,
+            ];
+            assert!(
+                !all.contains(&0) && !all.contains(&1),
+                "neither the normal end nor a failure"
+            );
+            assert_eq!(
+                all.iter().collect::<std::collections::HashSet<_>>().len(),
+                3
+            );
+        }
+    }
+
     /// P3c-ii, child side — open a session, then write frames on stdout until
     /// the parent goes away.
     ///
@@ -381,7 +826,7 @@ pub mod helper {
         // silent fallback from "asks" to "does not ask" is precisely the kind
         // of thing that must never happen by accident.
         if use_mutter {
-            run_stream_mutter();
+            run_stream_mutter(with_input);
             return;
         }
         // The session shape is decided by what the portal OFFERS, not by
@@ -430,41 +875,30 @@ pub mod helper {
                 eprintln!("portal-helper: the input session failed ({e}) — retrying capture-only");
                 match super::screencast::open(SessionKind::CaptureOnly, source) {
                     Ok(s) => s,
-                    Err(e2) => {
-                        eprintln!("portal-helper: {e2}");
-                        std::process::exit(1);
-                    }
+                    Err(e2) => fail_stream(e2),
                 }
             }
-            Err(e) => {
-                eprintln!("portal-helper: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => fail_stream(e),
         };
         // `take`, not destructure: the session must stay WHOLE — its D-Bus
         // connection keeps the portal session (and so the PipeWire node and
         // the input grant) alive, and the input context still needs it.
         let Some(fd) = session.pipewire_fd.take() else {
-            eprintln!("portal-helper: the portal gave no PipeWire fd");
-            std::process::exit(1);
+            fail_stream("the portal gave no PipeWire fd");
         };
         let Some(first) = session.report.streams.first() else {
-            eprintln!("portal-helper: the portal gave no stream to attach to");
-            std::process::exit(1);
+            fail_stream("the portal gave no stream to attach to");
         };
         let node_id = first.node_id;
         let advertised = (first.width, first.height);
 
-        let handle = match super::pipewire::stream(
+        let mut handle = match super::pipewire::stream(
             super::pipewire::PwSource::Fd(fd),
             node_id,
             DEFAULT_MAX_FPS,
         ) {
             Ok(h) => h,
-            Err(e) => {
-                eprintln!("portal-helper: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => fail_stream(e),
         };
         eprintln!(
             "portal-helper: streaming {}x{} (spa format {})",
@@ -538,72 +972,155 @@ pub mod helper {
             std::process::exit(1);
         }
 
-        // From here on stdout carries nothing but frames.
-        let mut out = std::io::stdout().lock();
-        while let Ok((h, bytes)) = handle.frames.recv() {
-            // A write failure means the parent closed the pipe — the normal
-            // way this process ends. Exit quietly rather than logging a
-            // shutdown as an error.
-            if out.write_all(&h.encode()).is_err() || out.write_all(&bytes).is_err() {
-                break;
-            }
-            if out.flush().is_err() {
-                break;
-            }
-        }
+        // FR-93 P6c — the portal closes the session when the person at the
+        // screen ends the share with the desktop's own control (KDE's End),
+        // and the stream then ends with it: before this the reopen restored
+        // the session from its token 3 s later, undoing the End. Whose close
+        // it was is asked once it happened; KWin's bus owner, read now, is
+        // what tells a crashed compositor apart (P5d's reopen). Read OFF this
+        // thread, which is the runtime's: zbus's blocking API panics on it
+        // (the input context's rule above).
+        let kwin = {
+            let conn = session.connection().clone();
+            std::thread::spawn(move || name_owner(&conn, KWIN_BUS))
+                .join()
+                .ok()
+                .flatten()
+        };
+        session.on_closed(move || {
+            std::thread::sleep(CLOSED_SETTLE);
+            let conn = zbus::blocking::Connection::session().ok();
+            let restarted =
+                kwin.is_some() && conn.as_ref().and_then(|c| name_owner(c, KWIN_BUS)) != kwin;
+            end_closed(
+                "the desktop portal",
+                closed_portal(
+                    super::mutter::creation_inhibited(),
+                    restarted,
+                    conn.as_ref().and_then(screensaver_active),
+                ),
+            )
+        });
+
+        // From here on stdout carries nothing but frames. FR-93 P5d — a
+        // compositor that restarts (KWin, after a crash) takes the portal's
+        // stream with it and leaves ours paused, with no error: measured on
+        // Plasma 6.7, the viewer kept the last frame for good.
+        write_frames(
+            &mut handle,
+            &mut std::io::stdout().lock(),
+            "portal-helper: the portal's stream ended (its compositor restarted, or ended the \
+             screen cast); ending the capture",
+        );
     }
 
     /// FR-45 P5, child side — the same streaming loop, but the node id comes
-    /// from `org.gnome.Mutter.ScreenCast` instead of the portal.
+    /// from `org.gnome.Mutter.ScreenCast` instead of the portal; with
+    /// `with_input`, driven by mutter's RemoteDesktop, which takes the viewer's
+    /// input on stdin (FR-93 P4).
     ///
     /// ⚠️⚠️ **No consent dialog is shown on this path.** See
     /// [`super::mutter`] for why that is acceptable and why it is NOT a portal
     /// variant. It exists for hosts where no portal backend can run at all —
     /// measured on WSL2, where `xdg-desktop-portal-gnome` exits immediately
     /// without a GNOME session while mutter itself works fine.
-    fn run_stream_mutter() {
-        eprintln!("portal-helper: opening an org.gnome.Mutter.ScreenCast session (UNATTENDED)");
-        let session = match super::mutter::open() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("portal-helper: {e}");
-                std::process::exit(1);
+    fn run_stream_mutter(with_input: bool) {
+        eprintln!(
+            "portal-helper: opening an org.gnome.Mutter.ScreenCast session (UNATTENDED){}",
+            if with_input {
+                ", driven by its RemoteDesktop for input"
+            } else {
+                ""
             }
+        );
+        // ⚠️ Input must never cost capture, the portal path's rule: a mutter
+        // whose RemoteDesktop refuses (a build without it, a session it will not
+        // create) still records, view-only. "Not GNOME" is not retried.
+        let session = match super::mutter::open(with_input) {
+            Ok(s) => s,
+            Err(super::mutter::MutterError::Unavailable) => {
+                fail_stream(super::mutter::MutterError::Unavailable)
+            }
+            Err(e) if with_input => {
+                eprintln!(
+                    "portal-helper: mutter's RemoteDesktop session failed ({e}) — retrying \
+                     capture-only"
+                );
+                match super::mutter::open(false) {
+                    Ok(s) => s,
+                    Err(e2) => fail_stream(e2),
+                }
+            }
+            Err(e) => fail_stream(e),
         };
         eprintln!(
-            "portal-helper: mutter node {} on {} (ScreenCast v{:?}, {} ms)",
+            "portal-helper: mutter node {} on {} (ScreenCast v{:?}, {} ms, input {})",
             session.report.node_id,
             session.report.connector,
             session.report.version,
-            session.report.elapsed_ms
+            session.report.elapsed_ms,
+            if session.report.input {
+                "via RemoteDesktop"
+            } else {
+                "none"
+            }
         );
 
         // 🔑 `PwSource::Session`, not a portal fd: mutter hands out a node id
         // and expects us to reach the session's own PipeWire — which is right,
         // because this helper already runs AS the session user.
-        let handle = match super::pipewire::stream(
+        let mut handle = match super::pipewire::stream(
             super::pipewire::PwSource::Session,
             session.report.node_id,
             DEFAULT_MAX_FPS,
         ) {
             Ok(h) => h,
-            Err(e) => {
-                eprintln!("portal-helper: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => fail_stream(e),
         };
         eprintln!(
             "portal-helper: streaming {}x{} (spa format {})",
             handle.format.width, handle.format.height, handle.format.video_format
         );
 
+        // FR-93 P4 — the input pump, as the portal path builds it: the context
+        // OFF the runtime thread (zbus's blocking API panics on one), on the
+        // session's own connection (mutter takes `Notify*` only from it). A
+        // mutter stream's coordinates are the stream's own size; mutter divides
+        // by the monitor's scale itself.
+        let mut input_ok = false;
+        if let Some(rd) = session.input.clone() {
+            let space = (
+                f64::from(handle.format.width),
+                f64::from(handle.format.height),
+            );
+            let conn = session.connection().clone();
+            let built = std::thread::spawn(move || {
+                super::input::InputContext::new_mutter(&conn, &rd, space)
+            })
+            .join();
+            match built {
+                Ok(Ok(ctx)) => {
+                    std::thread::spawn(move || super::input::run_pump(ctx, std::io::stdin()));
+                    input_ok = true;
+                    eprintln!(
+                        "portal-helper: mutter input pump ready ({}x{})",
+                        space.0, space.1
+                    );
+                }
+                Ok(Err(e)) => {
+                    eprintln!("portal-helper: mutter input context failed: {e} — capture only");
+                }
+                Err(_) => {
+                    eprintln!("portal-helper: mutter input context thread panicked — capture only");
+                }
+            }
+        }
+
         let started = StreamStarted {
             width: handle.format.width,
             height: handle.format.height,
             video_format: handle.format.video_format,
-            // Mutter's ScreenCast carries no input; its RemoteDesktop sibling
-            // is a separate interface and is not wired here.
-            input_ok: false,
+            input_ok,
             // `mutter::open` always asks for `cursor-mode` 1, embedded.
             cursor_embedded: true,
         };
@@ -619,17 +1136,34 @@ pub mod helper {
             std::process::exit(1);
         }
 
+        // FR-93 P5b (#2145) — GNOME closes every remote desktop and screen cast
+        // when its screen locks, and the stream then goes idle, not to an
+        // error: the loop below would wait for frames forever and the viewer
+        // keep the last one. End the capture instead. The daemon's pump reopens
+        // it, and the reopen waits for the unlock with the controller told why
+        // (`capture::open_through_wait`).
+        //
+        // FR-93 P6c — Stop on GNOME's screen-sharing indicator closes it too,
+        // and the reopen undid it 0.5 s later. mutter's refusal of a new
+        // session tells the lock from the person, whose Stop ends the
+        // remote-control session instead (`EXIT_STOPPED_AT_SCREEN`).
+        session.on_closed(|| {
+            let inhibited = super::mutter::creation_inhibited();
+            end_closed("mutter", closed_mutter(inhibited))
+        });
+
         // ⚠️ `session` must stay alive for the whole loop — mutter tears the
         // session down with the D-Bus connection inside it, taking the node.
-        let mut out = std::io::stdout().lock();
-        while let Ok((h, bytes)) = handle.frames.recv() {
-            if out.write_all(&h.encode()).is_err() || out.write_all(&bytes).is_err() {
-                break;
-            }
-            if out.flush().is_err() {
-                break;
-            }
-        }
+        // FR-93 P5c — mutter ends a monitor's recording when that monitor's
+        // configuration changes, and leaves both sessions open: no `Closed`,
+        // no error, the stream paused for good. The reopen records the
+        // monitor at its new size.
+        write_frames(
+            &mut handle,
+            &mut std::io::stdout().lock(),
+            "portal-helper: mutter ended the stream (it ends a monitor's recording when the \
+             monitor's configuration changes); ending the capture",
+        );
         drop(session);
     }
 
@@ -643,21 +1177,22 @@ pub mod helper {
         use_mutter: bool,
         window: bool,
     ) -> anyhow::Result<std::process::Child> {
-        let mut args: Vec<&str> = match (with_input, use_mutter) {
-            // ⚠️ No --input with --mutter: mutter's ScreenCast API carries no
-            // input, and its RemoteDesktop sibling is a separate interface not
-            // wired here. Asking for both would silently give capture only.
-            (_, true) => vec!["--stream", "--mutter"],
-            (true, false) => vec!["--stream", "--input"],
-            (false, false) => vec!["--stream"],
-        };
+        let mut args: Vec<&str> = vec!["--stream"];
+        if use_mutter {
+            args.push("--mutter");
+        }
+        // FR-93 P4 — `--input` with `--mutter` means mutter's RemoteDesktop,
+        // which drives the screencast it records.
+        if with_input {
+            args.push("--input");
+        }
         if window {
             args.push("--window");
         }
         // stdin is the input wire, piped exactly when input is wanted — a
         // helper that will never read it should see EOF, not a pipe nothing
         // writes to.
-        spawn_child(&args, with_input && !use_mutter).map_err(|e| match e {
+        spawn_child(&args, with_input).map_err(|e| match e {
             SpawnError::NoSession => {
                 anyhow::anyhow!("nobody is at this machine's screen — the portal is attended-only")
             }
@@ -665,17 +1200,30 @@ pub mod helper {
         })
     }
 
+    /// #3695 — the longest handshake line the daemon reads from the helper:
+    /// 64 KiB, the control-frame limit FR-142 sets for the session worker.
+    /// The largest legitimate line is the stream-failed reason, one sentence;
+    /// a [`StreamStarted`] is about 200 bytes.
+    pub const HANDSHAKE_LINE_MAX: usize = 64 * 1024;
+
     /// Read the streaming handshake line, skipping anything the child wrote
-    /// before it.
+    /// before it. #3695 — at most 64 lines of at most [`HANDSHAKE_LINE_MAX`]
+    /// bytes each; a longer line ends the handshake with the limit named.
     pub fn read_stream_handshake(r: &mut impl std::io::BufRead) -> anyhow::Result<StreamStarted> {
-        let mut line = String::new();
         for _ in 0..64 {
-            line.clear();
-            if r.read_line(&mut line)? == 0 {
+            let line = crate::line_limit::read_line(r, HANDSHAKE_LINE_MAX)
+                .map_err(|e| anyhow::anyhow!("the portal helper's handshake: {e}"))?;
+            let Some(line) = line else {
                 anyhow::bail!("the portal helper exited before announcing a stream");
-            }
+            };
             if let Some(json) = line.trim().strip_prefix(STREAM_MARKER) {
                 return Ok(serde_json::from_str(json)?);
+            }
+            // FR-93 P2d-4 — the helper's own reason, e.g. that the person at
+            // the screen declined.
+            if let Some(json) = line.trim().strip_prefix(STREAM_FAILED_MARKER) {
+                let why: String = serde_json::from_str(json).unwrap_or_else(|_| json.to_string());
+                anyhow::bail!("{why}");
             }
         }
         anyhow::bail!("the portal helper never announced a stream")
@@ -744,6 +1292,9 @@ pub mod helper {
     ///
     /// `NoSession` is split out because it is the one arm that is a legitimate
     /// answer rather than a failure, and every caller maps it differently.
+    /// #3857 — so a session walk that gave no answer in time is `Other`, with
+    /// its reason: who is at the screen is then not known, not nobody.
+    #[derive(Debug)]
     pub(crate) enum SpawnError {
         NoSession,
         Other(String),
@@ -760,18 +1311,53 @@ pub mod helper {
     /// collect-and-wait path and the streaming one, so the session lookup, the
     /// session environment and the privilege drop exist exactly once — the
     /// three things that must not drift between two ways of running the same
-    /// child.
-    fn spawn_child(
+    /// child. FR-92 P9's keep-busy helper (`--keep-busy`) is the third way,
+    /// and reuses it for exactly that reason.
+    pub(crate) fn spawn_child(
         extra_args: &[&str],
         piped_stdin: bool,
     ) -> Result<std::process::Child, SpawnError> {
-        let sess = match crate::companion::graphical_session() {
-            Ok(s) => s,
-            Err(e) => {
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        spawn_child_in(&helper_session(euid)?, euid, extra_args, piped_stdin)
+    }
+
+    /// #3857 — the graphical session the helper runs in, from the walk every
+    /// caller on a blocking thread shares
+    /// ([`crate::companion::graphical_session_within`]). logind's own "nobody"
+    /// is [`SpawnError::NoSession`], as ever; a walk that gave no answer in
+    /// time is `Other`, with its reason.
+    pub(crate) fn helper_session(
+        euid: u32,
+    ) -> Result<crate::companion::GraphicalSession, SpawnError> {
+        use crate::companion::NoGraphicalSession;
+        // A per-user daemon may open the portal only in its OWN session, so it
+        // looks for that one: on a machine where two people are logged in,
+        // "the first active session" could be the other person's.
+        let want_uid = (euid != 0).then_some(euid);
+        match crate::companion::graphical_session_within(want_uid, false) {
+            Ok(s) => Ok(s),
+            Err(NoGraphicalSession::Answered(e)) => {
                 tracing::debug!(%e, "portal: no graphical session to run the helper in");
-                return Err(SpawnError::NoSession);
+                Err(SpawnError::NoSession)
             }
-        };
+            Err(NoGraphicalSession::NotKnown(why)) => {
+                tracing::warn!(%why, "portal: the helper's graphical session is not known");
+                Err(SpawnError::Other(why))
+            }
+        }
+    }
+
+    /// #3857 — [`spawn_child`] in `sess`, the session [`helper_session`]
+    /// found: a caller whose reason to start the helper can end while logind
+    /// answers (the notification prompt's question) asks for the two one at
+    /// a time.
+    pub(crate) fn spawn_child_in(
+        sess: &crate::companion::GraphicalSession,
+        euid: u32,
+        extra_args: &[&str],
+        piped_stdin: bool,
+    ) -> Result<std::process::Child, SpawnError> {
         let exe = std::env::current_exe()
             .map_err(|e| SpawnError::Other(format!("resolving our own path: {e}")))?;
 
@@ -805,16 +1391,72 @@ pub mod helper {
             cmd.env("WAYLAND_DISPLAY", w);
         }
 
-        // The one privilege story. Not `CommandExt::uid()`: that leaves the
-        // child in root's supplementary groups, which is a silent retention
-        // bug rather than a visible failure.
-        if let Err(e) = crate::exec::drop_to_std(&mut cmd, &sess.name) {
-            return Err(SpawnError::Other(format!(
-                "cannot run the portal helper as the session's owner: {e}"
-            )));
+        match run_as(euid, sess.uid) {
+            // The one privilege story. Not `CommandExt::uid()`: that leaves
+            // the child in root's supplementary groups, which is a silent
+            // retention bug rather than a visible failure.
+            RunAs::Drop => {
+                if let Err(e) = crate::exec::drop_to_std(&mut cmd, &sess.name) {
+                    return Err(SpawnError::Other(format!(
+                        "cannot run the portal helper as the session's owner: {e}"
+                    )));
+                }
+                // #3866 — the helper's folders are the session owner's own,
+                // beneath the home the drop names: none of this process's
+                // XDG folder variables goes with it.
+                for name in [
+                    "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME",
+                    "XDG_STATE_HOME",
+                    "XDG_CACHE_HOME",
+                ] {
+                    cmd.env_remove(name);
+                }
+            }
+            // HOME, USER and LOGNAME are already this account's.
+            RunAs::Ourselves => {}
+            RunAs::Refuse { euid, owner } => {
+                return Err(SpawnError::Other(format!(
+                    "this daemon runs as uid {euid}, not as the session's owner (uid {owner}) — \
+                     a per-user daemon can open the portal only in its own session"
+                )));
+            }
         }
+        // It keeps its stdio and nothing else of the daemon's.
+        tunnel_core::child::inherit_only_stdio(&mut cmd);
         cmd.spawn()
             .map_err(|e| SpawnError::Other(format!("spawning the portal helper: {e}")))
+    }
+
+    /// How the helper comes to run as the session's owner.
+    #[derive(Debug, PartialEq, Eq)]
+    enum RunAs {
+        /// A root daemon: the verified drop to the session's owner.
+        Drop,
+        /// The daemon already IS the session's owner — a per-user install.
+        Ourselves,
+        /// Neither root nor the owner: another user's session is not ours to
+        /// open, and nothing this process can do would make it so.
+        Refuse { euid: u32, owner: u32 },
+    }
+
+    /// ⚠️ "Dropping" to the account we already run as is NOT a no-op.
+    /// `setgroups(2)` needs `CAP_SETGID` even to set the groups a process
+    /// already holds, so in a per-user daemon (`roomler.service`, the desktop
+    /// default) `drop_to_std`'s pre-exec hook failed `EPERM`, the helper never
+    /// started, and the cascade fell through to XShm on Xwayland's empty root:
+    /// a live black stream on every per-user install that set
+    /// `portal_capture`. FR-45 was only ever field-verified under a ROOT
+    /// daemon, which is how it stayed hidden until the vmtest per-user cell
+    /// ran with the keys set (#1719 run B).
+    fn run_as(euid: u32, owner: u32) -> RunAs {
+        if euid == 0 {
+            RunAs::Drop
+        } else if euid == owner {
+            RunAs::Ourselves
+        } else {
+            RunAs::Refuse { euid, owner }
+        }
     }
 
     pub(crate) fn spawn_in_session(
@@ -826,14 +1468,8 @@ pub mod helper {
         // Drain stdout on another thread while waiting: a child that filled
         // the pipe would otherwise deadlock against our own wait.
         let out = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = String::new();
-            if let Some(mut s) = out {
-                let _ = s.read_to_string(&mut buf);
-            }
-            buf
-        });
+        let reader =
+            std::thread::spawn(move || out.map(read_answer).unwrap_or_else(|| Ok(String::new())));
 
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -858,7 +1494,44 @@ pub mod helper {
             }
         }
 
-        Ok(reader.join().unwrap_or_default())
+        match reader.join() {
+            Ok(Ok(answer)) => Ok(answer),
+            // #3695 — the answer is over [`ANSWER_MAX`] or is not text: the
+            // caller hears why, as it does for a helper that hung.
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "portal: the helper's answer was refused");
+                Err(SpawnError::Other(e.to_string()))
+            }
+            Err(_) => Ok(String::new()),
+        }
+    }
+
+    /// #3695 — the longest answer the daemon reads from a one-shot run of the
+    /// helper ([`spawn_in_session`]: the probe, the screencast session report,
+    /// the notification probe). Each answer is one marked line on stdout, and
+    /// diagnostics go to stderr; the largest, the screencast session's report,
+    /// is about 1 KiB. 64 KiB is the limit a handshake line has
+    /// ([`HANDSHAKE_LINE_MAX`]).
+    pub const ANSWER_MAX: usize = 64 * 1024;
+
+    /// The helper's answer: its stdout, read to the end. #3695 — at most
+    /// [`ANSWER_MAX`] bytes of it: a longer answer is an error that names the
+    /// limit, and the rest is read and dropped, so the helper never blocks on
+    /// a full pipe while the daemon waits for it to exit.
+    fn read_answer(mut out: impl std::io::Read) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut kept = Vec::new();
+        (&mut out)
+            .take(ANSWER_MAX as u64 + 1)
+            .read_to_end(&mut kept)?;
+        if kept.len() > ANSWER_MAX {
+            let _ = std::io::copy(&mut out, &mut std::io::sink());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the portal helper's answer is longer than {ANSWER_MAX} bytes"),
+            ));
+        }
+        String::from_utf8(kept).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Pull the status out of the child's stdout.
@@ -964,6 +1637,173 @@ pub mod helper {
             assert_eq!(parse_marked(""), None);
             assert_eq!(parse_marked("portal is fine, honest\n"), None);
             assert_eq!(parse_marked(&format!("{MARKER}not json")), None);
+        }
+
+        /// FR-93 P2d-4 — a streaming helper that failed before its stream says
+        /// why, and the parent hands that reason on. Before it the parent saw
+        /// only an exit, which is still what a helper that says nothing reads as.
+        #[test]
+        fn a_helper_that_failed_says_why() {
+            let why = "the person at the screen declined the request";
+            let failed = format!(
+                "{STREAM_FAILED_MARKER}{}\n",
+                serde_json::to_string(why).unwrap()
+            );
+            let mut r = std::io::Cursor::new(format!("portal-helper noise\n{failed}"));
+            assert_eq!(read_stream_handshake(&mut r).unwrap_err().to_string(), why);
+            // Neither marker is read as the other.
+            assert!(!STREAM_FAILED_MARKER.starts_with(STREAM_MARKER));
+            let mut silent = std::io::Cursor::new(String::new());
+            let e = read_stream_handshake(&mut silent).unwrap_err().to_string();
+            assert!(e.contains("exited before announcing a stream"), "{e}");
+        }
+
+        /// #3695 — the handshake's line reader has a limit: a line over it
+        /// ends the read with the limit named, before anything behind it.
+        #[test]
+        fn a_handshake_line_over_the_limit_is_refused() {
+            let failed = format!(
+                "{STREAM_FAILED_MARKER}{}\n",
+                serde_json::to_string("declined").unwrap()
+            );
+            let mut input = "x".repeat(64 * 1024 + 1);
+            input.push('\n');
+            input.push_str(&failed);
+            let mut r = std::io::Cursor::new(input);
+            let e = read_stream_handshake(&mut r).unwrap_err().to_string();
+            assert!(e.contains("65536"), "{e}");
+        }
+
+        /// #3695 — the helper's one-shot answer (the probe, the screencast
+        /// session report, the notification probe) is read up to a limit: an
+        /// answer over it is refused with the limit named, and one at it is
+        /// read whole.
+        #[test]
+        fn an_answer_over_the_limit_is_refused() {
+            let at = "x".repeat(64 * 1024);
+            assert_eq!(read_answer(at.as_bytes()).unwrap(), at);
+            let over = "x".repeat(64 * 1024 + 1);
+            let e = read_answer(over.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("65536"), "{e}");
+        }
+
+        /// #1719 run B: only a root daemon drops privilege; a per-user daemon
+        /// IS the session's owner and runs the helper as itself; anyone else
+        /// is refused with both uids named.
+        #[test]
+        fn only_root_drops_and_a_per_user_daemon_runs_as_itself() {
+            assert_eq!(run_as(0, 1000), RunAs::Drop);
+            assert_eq!(
+                run_as(0, 0),
+                RunAs::Drop,
+                "root at the seat keeps the verified path"
+            );
+            assert_eq!(run_as(1000, 1000), RunAs::Ourselves);
+            assert_eq!(
+                run_as(1001, 1000),
+                RunAs::Refuse {
+                    euid: 1001,
+                    owner: 1000
+                }
+            );
+        }
+
+        /// The root cause, demonstrated rather than asserted: an unprivileged
+        /// process cannot "drop" to its OWN account through `drop_to_std`,
+        /// because `setgroups(2)` needs `CAP_SETGID` whatever the groups are.
+        /// This is why `RunAs::Ourselves` must skip the drop entirely.
+        #[test]
+        fn an_unprivileged_drop_to_ourselves_is_refused_by_the_kernel() {
+            // SAFETY: plain credential reads.
+            let euid = unsafe { libc::geteuid() };
+            if euid == 0 {
+                // Root holds CAP_SETGID, so the failing case cannot arise here.
+                return;
+            }
+            // SAFETY: `getpwuid` returns a pointer into static storage or
+            // null; it is read once, immediately, on this thread.
+            let name = unsafe {
+                let pw = libc::getpwuid(euid);
+                assert!(!pw.is_null(), "no passwd entry for uid {euid}");
+                std::ffi::CStr::from_ptr((*pw).pw_name)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut cmd = std::process::Command::new("true");
+            crate::exec::drop_to_std(&mut cmd, &name).expect("resolving our own account");
+            let err = cmd
+                .spawn()
+                .expect_err("setgroups must refuse an unprivileged caller");
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{err}");
+        }
+
+        /// #3857 — the helper's session comes from the walk every blocking
+        /// caller shares (capture, audio, keep busy, the notification
+        /// prompt): with logind held, a root daemon and a per-user one are
+        /// each refused within the walk's wait, with the reason, as not
+        /// known, never as nobody at the screen.
+        ///
+        /// Red before #3857: the walk ran on the caller's thread for as long
+        /// as logind held it.
+        #[test]
+        fn a_held_walk_refuses_the_helper_within_its_wait_with_its_reason() {
+            use crate::companion::SESSION_WALK_WAIT;
+            use crate::companion::session_walk_stand_in::{
+                Held, OpenedAtTheEnd, StandIn, ana, blocking,
+            };
+            let held = Held::default();
+            let _opened = OpenedAtTheEnd(held.clone());
+            let stood = StandIn::held(&held, ana());
+            for euid in [0, 4242] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let stood = stood.clone();
+                std::thread::spawn(move || {
+                    let asked = std::time::Instant::now();
+                    let found = blocking(&stood, || helper_session(euid));
+                    let _ = tx.send((found, asked.elapsed()));
+                });
+                let (found, waited) = rx
+                    .recv_timeout(SESSION_WALK_WAIT + std::time::Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("euid {euid}: no answer within the walk's wait"));
+                match found {
+                    Err(SpawnError::Other(why)) => assert!(
+                        why.contains("no answer"),
+                        "euid {euid}: the reason says logind gave no answer: {why}"
+                    ),
+                    other => panic!("euid {euid}: logind held, and the helper got {other:?}"),
+                }
+                assert!(
+                    waited >= SESSION_WALK_WAIT,
+                    "euid {euid}: refused in {waited:?}, before the walk's wait"
+                );
+            }
+        }
+
+        /// The control: a walk in time gives the helper its session as
+        /// before. Root asks for anyone's, a per-user daemon for its own
+        /// uid's, neither for persons only, and logind's "nobody" is
+        /// `NoSession`.
+        #[test]
+        fn a_walk_in_time_gives_the_helper_its_session_as_today() {
+            use crate::companion::session_walk_stand_in::{StandIn, ana, blocking};
+            let stood = StandIn::new(|want_uid, users_only| {
+                assert!(!users_only, "the helper never asks for persons only");
+                match want_uid {
+                    None | Some(4242) => Ok(ana()),
+                    Some(_) => Err(
+                        "no active graphical session — nobody is at this machine's screen".into(),
+                    ),
+                }
+            });
+            assert_eq!(blocking(&stood, || helper_session(0)).ok(), Some(ana()));
+            assert_eq!(blocking(&stood, || helper_session(4242)).ok(), Some(ana()));
+            assert!(
+                matches!(
+                    blocking(&stood, || helper_session(1000)),
+                    Err(SpawnError::NoSession)
+                ),
+                "logind's own nobody stays NoSession"
+            );
         }
     }
 }

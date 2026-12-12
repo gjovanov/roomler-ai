@@ -35,11 +35,43 @@
       </v-btn>
     </v-card>
 
-    <v-list v-else>
-      <template v-for="room in roomStore.rootRooms" :key="room.id">
-        <room-tree-item :room="room" :tenant-id="tenantId" :depth="0" />
-      </template>
-    </v-list>
+    <template v-else>
+      <!-- FR-120 P4 — the room tree was shown whole, at every width: on a
+           phone, a room among dozens was a long scroll away. A search lists
+           the rooms whose name matches, each with the path to it, and an
+           empty search gives the tree back. -->
+      <v-text-field
+        v-model="roomQuery"
+        density="compact"
+        variant="outlined"
+        hide-details
+        clearable
+        prepend-inner-icon="mdi-magnify"
+        placeholder="Search rooms"
+        aria-label="Search rooms"
+        class="mb-2"
+        data-testid="room-search"
+      />
+      <v-list v-if="!roomNeedle">
+        <template v-for="room in roomStore.rootRooms" :key="room.id">
+          <room-tree-item :room="room" :tenant-id="tenantId" :depth="0" />
+        </template>
+      </v-list>
+      <v-list v-else data-testid="room-search-results">
+        <v-list-item
+          v-for="r in roomMatches"
+          :key="r.id"
+          :to="`/tenant/${tenantId}/room/${r.id}`"
+          :title="r.name"
+          :subtitle="roomPath(r)"
+          prepend-icon="mdi-pound"
+          density="compact"
+        />
+        <v-list-item v-if="!roomMatches.length" class="text-medium-emphasis">
+          No room's name contains "{{ roomQuery }}".
+        </v-list-item>
+      </v-list>
+    </template>
 
     <!-- Create room dialog -->
     <v-dialog v-model="showCreate" max-width="500">
@@ -71,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, reactive, provide } from 'vue'
+import { ref, computed, reactive, provide, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useRoomStore } from '@/stores/rooms'
 import { ApiError } from '@/api/client'
@@ -86,6 +118,28 @@ const { rules } = useValidation()
 
 const tenantId = computed(() => route.params.tenantId as string)
 const showCreate = ref(false)
+
+// FR-120 P4 — the room search: rooms whose name contains the query, by name,
+// each with the path of its parents.
+const roomQuery = ref<string | null>('')
+const roomNeedle = computed(() => (roomQuery.value ?? '').trim().toLowerCase())
+const roomMatches = computed(() =>
+  roomStore.rooms
+    .filter((r) => r.name.toLowerCase().includes(roomNeedle.value))
+    .sort((a, b) => a.name.localeCompare(b.name)),
+)
+const roomsById = computed(() => new Map(roomStore.rooms.map((r) => [r.id, r])))
+function roomPath(r: { parent_id?: string }): string {
+  const names: string[] = []
+  const seen = new Set<string>()
+  for (let id = r.parent_id; id && !seen.has(id); id = roomsById.value.get(id)?.parent_id) {
+    seen.add(id)
+    const parent = roomsById.value.get(id)
+    if (!parent) break
+    names.unshift(parent.name)
+  }
+  return names.join(' / ')
+}
 
 const newRoom = reactive({
   name: '',
@@ -133,7 +187,24 @@ async function createRoom() {
   }
 }
 
-onMounted(() => {
-  roomStore.fetchRooms(tenantId.value)
-})
+// #4257 — the org's rooms follow the org in the URL. No route remounts on
+// the org, so a link, back or forward to another org's Rooms page reuses this
+// page: a watch that runs at once replaces the one-shot mount load. On a
+// change the shell has already reloaded the rooms (AppLayout's org watch), so
+// the page asks the store for THIS org's (no second GET), and it closes a
+// create dialog opened under the previous org: its parent picker offered that
+// org's rooms, and its save would create the room in the new one.
+watch(
+  tenantId,
+  (tid, previous) => {
+    if (previous === undefined) {
+      void roomStore.fetchRooms(tid).catch(() => {})
+      return
+    }
+    showCreate.value = false
+    newRoom.parent_id = null
+    void roomStore.ensureRooms(tid).catch(() => {})
+  },
+  { immediate: true },
+)
 </script>

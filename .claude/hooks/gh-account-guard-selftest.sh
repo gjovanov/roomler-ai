@@ -26,9 +26,27 @@ if git ls-files --error-unmatch "$HOOK" >/dev/null 2>&1; then
   [ -x "$HOOK" ] || bad "$HOOK is tracked but not executable"
 fi
 
-export CLAUDE_PROJECT_DIR="$PWD"
 tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
+
+# The hook reads who owns the repository from `origin`, so the repository the
+# assertions run against is MADE here, with an origin this file chooses.
+#
+# ⚠️ Until 2026-12-08 this was `CLAUDE_PROJECT_DIR="$PWD"`: the checkout's own
+# origin, whatever it was. The day the repository moved to an organisation,
+# every "correct account" assertion below failed, in CI too, and none of them
+# said why -- the variable that had changed was one no assertion named. Section
+# 8 names it.
+repo_with_origin() {  # $1 = a name, $2 = the origin's url -> prints the directory
+  mkdir -p "$tmp/repo-$1" \
+    && git -C "$tmp/repo-$1" init -q >/dev/null 2>&1 \
+    && git -C "$tmp/repo-$1" remote add origin "$2" >/dev/null 2>&1 \
+    && printf '%s' "$tmp/repo-$1"
+}
+# Sections 1 to 7: a repository a PERSON owns, where the owner is the account.
+CLAUDE_PROJECT_DIR=$(repo_with_origin person https://github.com/gjovanov/roomler-ai.git)
+[ -n "$CLAUDE_PROJECT_DIR" ] || { echo "FAIL: could not make a repository to test against"; exit 1; }
+export CLAUDE_PROJECT_DIR
 
 # Two configs differing ONLY in the active account, so every assertion below
 # isolates that one variable.
@@ -159,6 +177,105 @@ case "$out" in (*"did not run"*) :;; (*) bad "no config: allowed SILENTLY -- mus
 printf '{"tool_name":"Read","tool_input":{"file_path":"gh issue create"}}' \
   | GH_CONFIG_DIR="$tmp/wrong" bash "$HOOK" >/dev/null 2>&1 \
   || bad "a Read tool call was blocked"
+
+# ── 7. the script that writes the file this hook reads ─────────────────────
+# scripts/gh-scoped-config.sh is the only writer of the scoped hosts.yml, and
+# the label in it is what this hook compares. So a bad run of that script IS
+# this hook blocking every session's writes: `--print-dir` on 2026-10-30 and
+# `--help` on 2026-10-31 each became the account name, and each was written
+# before it was checked.
+#
+# A stub `gh` answers for the API, so nothing here needs a network, a keyring
+# or the real config. HOME moves too, because the default DEST lives under it.
+SCRIPT="scripts/gh-scoped-config.sh"
+mkdir -p "$tmp/bin" "$tmp/scoped"
+cat > "$tmp/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+# `gh api user` answers as $STUB_LOGIN. Nothing else succeeds, which is also
+# what a one-account config answers to a switch.
+[ "$1 ${2-}" = "api user" ] && { echo "$STUB_LOGIN"; exit 0; }
+exit 1
+STUB
+chmod +x "$tmp/bin/gh"
+
+scoped() {  # $1 = the hosts.yml DEST starts from, the rest = args -> exit status
+  cp "$1" "$tmp/scoped/hosts.yml"; shift
+  PATH="$tmp/bin:$PATH" HOME="$tmp" STUB_LOGIN="${LOGIN-gjovanov}" GH_CONFIG_DIR="$tmp/right" \
+    bash "$SCRIPT" "$@" >"$tmp/scoped.out" 2>&1
+}
+untouched() { cmp -s "$tmp/right/hosts.yml" "$tmp/scoped/hosts.yml"; }
+
+# Both incidents. Asking for help must still get help.
+scoped "$tmp/right/hosts.yml" --help "$tmp/scoped"; rc=$?
+[ "$rc" -eq 0 ] || bad "script --help: expected 0, got $rc"
+grep -q '^Usage:' "$tmp/scoped.out" || bad "script --help printed no usage"
+untouched || bad "script --help rewrote hosts.yml"
+
+scoped "$tmp/right/hosts.yml" --print-dir "$tmp/scoped"; rc=$?
+[ "$rc" -eq 2 ] || bad "script --print-dir: expected 2, got $rc"
+untouched || bad "script --print-dir rewrote hosts.yml"
+
+# In second place a flag would be the destination, which is no better.
+scoped "$tmp/right/hosts.yml" gjovanov --print-dir; rc=$?
+[ "$rc" -eq 2 ] || bad "a flag as DEST: expected 2, got $rc"
+
+# Not a flag, but not who the API says it is: refused, with the file left alone.
+scoped "$tmp/right/hosts.yml" someone-else "$tmp/scoped"; rc=$?
+[ "$rc" -eq 1 ] || bad "an owner the API denies: expected 1, got $rc"
+untouched || bad "an owner the API denies was written before it was verified"
+
+# ⚠️ Nobody answering is not an answer. An empty OWNER (an unset variable in the
+# caller) equals the empty answer of a `gh` that cannot reach the API, and the
+# blank `user:` that wrote is the one label this hook lets through: it reads as
+# "no account found", so a failed run would switch the guard off.
+LOGIN= scoped "$tmp/right/hosts.yml" "" "$tmp/scoped"; rc=$?
+[ "$rc" -eq 1 ] || bad "an empty owner with no answer: expected 1, got $rc"
+untouched || bad "an empty owner with no answer was written"
+
+# ⚠️ The positive control: everything above also passes for a script that never
+# writes at all. This is the repair, from the state both incidents left behind,
+# and the hook must then allow a write again.
+printf 'github.com:\n    git_protocol: https\n    user: --help\n' > "$tmp/junk.yml"
+scoped "$tmp/junk.yml" gjovanov "$tmp/scoped"; rc=$?
+[ "$rc" -eq 0 ] || bad "repairing a junk label: expected 0, got $rc"
+run "$tmp/scoped" 'gh issue create --title x' || bad "the repaired config is still blocked"
+[ "$(ls -A "$tmp/scoped")" = "hosts.yml" ] || bad "the script left something behind in DEST"
+
+# ── 8. a repository an ORGANISATION owns ───────────────────────────────────
+# Nobody can be signed in as an organisation, so "write as the owner" names an
+# account that does not exist. Before section 3b of the hook, that made it
+# refuse every write there as every account -- which is where this repository
+# was on 2026-12-08, the day it moved to `roomler`: no session could push,
+# merge or comment, and this selftest was red in CI.
+in_repo() {  # $1 = repository, $2 = config dir, $3 = command text -> exit status
+  ( export CLAUDE_PROJECT_DIR="$1"; run "$2" "$3" )
+}
+org=$(repo_with_origin org https://github.com/roomler/roomler-ai.git)
+org_ssh=$(repo_with_origin org-ssh git@github.com:roomler/roomler-ai.git)
+unlisted=$(repo_with_origin unlisted https://github.com/an-owner-nobody-listed/x.git)
+[ -n "$org" ] && [ -n "$org_ssh" ] && [ -n "$unlisted" ] || bad "could not make the repositories of section 8"
+
+for c in "${WRITES[@]}"; do
+  in_repo "$org"     "$tmp/right" "$c" || bad "org repo, the account that writes there: write was blocked -> $c"
+  in_repo "$org_ssh" "$tmp/right" "$c" || bad "org repo over ssh, the account that writes there: write was blocked -> $c"
+  # ⚠️ POSITIVE CONTROL. Section 3b names ONE account. It does not open the
+  # organisation's repositories to whoever happens to be signed in, and this
+  # is the line that goes red if it ever does.
+  in_repo "$org" "$tmp/wrong" "$c" && bad "org repo, WRONG account: write was ALLOWED -> $c"
+  # ...and it names ONE organisation. An owner nobody listed keeps its own
+  # name, so the account that may write to `roomler` may not write there.
+  in_repo "$unlisted" "$tmp/right" "$c" && bad "an owner that is not listed: write was ALLOWED -> $c"
+done
+for c in "${READS[@]}"; do
+  in_repo "$org" "$tmp/wrong" "$c" || bad "org repo, WRONG account: read was blocked -> $c"
+done
+
+# The refusal must name an account somebody can switch to. `gh auth switch
+# --user roomler` is advice nobody can follow.
+out=$(printf '{"tool_name":"Bash","tool_input":{"command":"gh pr merge 5"}}' \
+        | CLAUDE_PROJECT_DIR="$org" GH_CONFIG_DIR="$tmp/wrong" bash "$HOOK" 2>&1 >/dev/null)
+case "$out" in (*"--user gjovanov"*) :;; (*) bad "org repo: the refusal does not name the account to switch to";; esac
+case "$out" in (*"'roomler'"*) :;; (*) bad "org repo: the refusal does not say which owner the account writes for";; esac
 
 if [ "$fail" -eq 0 ]; then echo "gh-account-guard selftest: ok"; else
   echo "gh-account-guard selftest: FAILED"; fi

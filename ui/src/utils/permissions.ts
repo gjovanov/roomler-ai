@@ -33,7 +33,7 @@ export interface PermissionFlag {
 
 export const ADMINISTRATOR = 1 << 23
 
-/** All 31 defined flags, grouped for the role-editor UI. */
+/** All 35 defined flags, grouped for the role-editor UI. */
 export const PERMISSION_FLAGS: PermissionFlag[] = [
   // ── General ──────────────────────────────────────────────────────
   { key: 'VIEW_CHANNELS', bit: 1 << 0, label: 'View channels', group: 'General' },
@@ -75,7 +75,8 @@ export const PERMISSION_FLAGS: PermissionFlag[] = [
     bit: 1 << 24,
     label: 'Manage devices',
     group: 'Remote control',
-    description: 'Enroll, rename, delete, reassign and set policy for remote-control devices.',
+    description:
+      'Enroll, rename, delete, reassign and set policy for remote-control devices, read their crash reports and uploaded logs, and manage the network ACLs (tunnel and overlay).',
   },
   {
     key: 'REMOTE_CONTROL',
@@ -102,7 +103,7 @@ export const PERMISSION_FLAGS: PermissionFlag[] = [
     label: 'Run commands on devices',
     group: 'Fleet access',
     description:
-      'Run a command on a device via Fleet RPC. Commands execute as SYSTEM (Windows) or root (Linux). Also requires the org switch, the device policy, and the device-local key.',
+      'Run a command on a device via Fleet RPC. Commands execute as root (Linux) or, on Windows, as SYSTEM through the device\'s service once an administrator has anchored it. A Windows device that is not anchored runs them as the signed-in user on an attended install, and as SYSTEM in SystemContext mode. Also requires the org switch, the device policy, and the device-local key.',
   },
   {
     key: 'VIEW_EXEC_AUDIT',
@@ -134,16 +135,6 @@ export const PERMISSION_FLAGS: PermissionFlag[] = [
     group: 'Fleet access',
     description:
       'Record a device’s screen during a remote-control session. The device must allow it, and the person there sees it. A recording outlives the session, so no role gets this by default.',
-  },
-  {
-    key: 'HIVE_RUN',
-    // FR-90 — the first flag above bit 31: `2 ** 32`, which a shift cannot
-    // even express in JS (`1 << 32` is 1).
-    bit: 2 ** 32,
-    label: 'Run agent sessions',
-    group: 'Fleet access',
-    description:
-      'Start and drive AI agent sessions on a device. A session runs as the account the device maps you to — never SYSTEM or root — and only where the device allows it. It runs commands on that device, so no role gets this by default.',
   },
 ]
 
@@ -203,12 +194,14 @@ export const DEFAULT_ADMIN = maskUnion(
 )
 
 /**
- * Every defined bit — server `ALL = (1 << 33) - 1` = bits 0–32.
- * Written as `2 ** 33 - 1` because the Rust spelling is not a JS expression
- * at all: a shift coerces to int32, so `1 << 33` is 2 (see the int32 note at
+ * Every defined bit — server `ALL = (1 << 35) - 1` = bits 0–34. Bits 32–34
+ * were FR-90's and are RESERVED since FR-137 (decision D1): stored masks keep
+ * them, so `ALL` does too, while the catalog above lists none of them.
+ * Written as `2 ** 35 - 1` because the Rust spelling is not a JS expression
+ * at all: a shift coerces to int32, so `1 << 35` is 8 (see the int32 note at
  * the top of this file).
  */
-export const ALL_PERMISSIONS = 2 ** 33 - 1
+export const ALL_PERMISSIONS = 2 ** 35 - 1
 
 /**
  * Mask arithmetic that is exact to `Number.MAX_SAFE_INTEGER`, i.e. bits 0–52.
@@ -350,6 +343,59 @@ export function canQueryAnalytics(mask: number | null, isOwner: boolean): boolea
 }
 
 /**
+ * May this caller read a device's diagnostics: its crash reports and its
+ * uploaded logs (`…/agent/{id}/crash`, `…/agent/{id}/logs`)? Server gate:
+ * `MANAGE_AGENTS` (owner/ADMINISTRATOR bypass included), the bit the connect
+ * code is read under. The ordinary device list needs only membership; these
+ * are the least-filtered view of a device.
+ *
+ * Deliberately FAIL-OPEN on `mask === null`, unlike {@link canQueryAnalytics}:
+ * the device menu renders before `/member/me` lands, and a holder whose fetch
+ * failed would lose both views for the session. Guessing wrong costs one
+ * refusal, and the dialogs explain a refusal rather than show it as an error.
+ */
+export function canReadDeviceDiagnostics(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return true
+  return hasPermission(mask, byKeys(['MANAGE_AGENTS']))
+}
+
+/**
+ * May this caller read and write the org's tunnel policies (the Tunnel ACL tab,
+ * `…/tunnel-policy`)? Server gate: `MANAGE_AGENTS` (owner/ADMINISTRATOR bypass
+ * included) on every route, the reads too, as on the Overlay ACL beside it. A
+ * policy is an access grant, and the list is the org's whole ACL: who may reach
+ * which device, and which hosts and ports behind it.
+ *
+ * Deliberately FAIL-OPEN on `mask === null`, like
+ * {@link canReadDeviceDiagnostics}: the store awaits the membership first, so
+ * `null` means that fetch failed, and a holder must not lose the page over it.
+ * The server then decides, and its 403 lands in the same refused state.
+ */
+export function canManageTunnelPolicies(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return true
+  return hasPermission(mask, byKeys(['MANAGE_AGENTS']))
+}
+
+/**
+ * May this caller CHANGE the org's MagicDNS domain and upstream resolvers
+ * (`PUT …/magic-dns`)? Server gate: `MANAGE_AGENTS` (owner/ADMINISTRATOR bypass
+ * included): every overlay node of the org applies them, its whole DNS under an
+ * exit node. Reading them stays any member's (`GET …/magic-dns`), so this gates
+ * the editor, not the page.
+ *
+ * FAIL-OPEN on `mask === null`, like {@link canManageTunnelPolicies}: the page
+ * awaited the membership, so `null` means that fetch failed; the server then
+ * decides, and its 403 turns the editor read-only rather than erroring.
+ */
+export function canEditMagicDns(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return true
+  return hasPermission(mask, byKeys(['MANAGE_AGENTS']))
+}
+
+/**
  * Nav gate for the Invites surface (sidebar item + dashboard card).
  * Deliberately FAIL-CLOSED on `mask === null`, like {@link canQueryAnalytics}
  * and unlike {@link canSeeFleetNav}: `list_invites` requires INVITE_MEMBERS,
@@ -384,6 +430,33 @@ export function canViewSshAudit(mask: number | null, isOwner: boolean): boolean 
   if (isOwner) return true
   if (mask === null) return false
   return hasPermission(mask, byKeys(['VIEW_SSH_AUDIT']))
+}
+
+/**
+ * FR-52 P5 — the external-access log and the people list beside it. Server
+ * gate: `VIEW_REMOTE_AUDIT`, the bit the remote-session audit reads under.
+ */
+export function canViewExternalAudit(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return false
+  return hasPermission(mask, byKeys(['VIEW_REMOTE_AUDIT']))
+}
+
+/**
+ * FR-52 P5 — gate 2's rule, for one person: `MANAGE_AGENTS` alone shuts the door,
+ * because barring someone grants nothing. Letting them back opens it, so that
+ * takes `REMOTE_CONTROL` too. Server gate: `decide_revocation`.
+ */
+export function canBarExternalPerson(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return false
+  return hasPermission(mask, byKeys(['MANAGE_AGENTS']))
+}
+
+export function canLetBackExternalPerson(mask: number | null, isOwner: boolean): boolean {
+  if (isOwner) return true
+  if (mask === null) return false
+  return hasPermission(mask, byKeys(['MANAGE_AGENTS', 'REMOTE_CONTROL']))
 }
 
 /**

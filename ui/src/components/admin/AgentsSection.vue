@@ -12,13 +12,24 @@
         size="small"
         class="mr-2 d-none d-sm-inline-flex"
         :disabled="agentStore.agents.length === 0"
-        @click="updateAllDialogOpen = true"
+        @click="openUpdateAll"
       >
         Update all
       </v-btn>
-      <!-- ONE enroll entry point for both kinds — the tunnel-clients card
-           (and its enroll button) is mobile-only now that desktop rows are
-           unified into the grid. -->
+      <!-- The phone fallback (docs/ui.md: a toolbar item hidden below sm
+           keeps a way in): the same action, icon-only. -->
+      <v-btn
+        icon="mdi-update"
+        variant="tonal"
+        size="small"
+        density="comfortable"
+        class="mr-2 d-sm-none"
+        :disabled="agentStore.agents.length === 0"
+        aria-label="Update all"
+        title="Update all"
+        @click="openUpdateAll"
+      />
+      <!-- ONE enroll entry point for both kinds, at every width. -->
       <v-menu>
         <template #activator="{ props: menuProps }">
           <v-btn
@@ -64,69 +75,87 @@
         {{ updateNotice }}
       </v-alert>
 
-      <!-- Mobile-only initial spinner — the desktop grid carries its own
-           :loading state and must render during the first fetch. -->
-      <div
-        v-if="mobile && agentStore.loading && agentStore.agents.length === 0"
-        class="d-flex justify-center pa-8"
+      <!-- FR-156 P2a — the last update push's result, a line per target: how
+           long it may wait for its live work, that it installs at once, that
+           it is offline, or why it was not pushed. -->
+      <v-alert
+        v-if="updateResults.length > 0"
+        type="info"
+        variant="tonal"
+        closable
+        @click:close="updateResults = []"
+        class="mb-4"
       >
-        <v-progress-circular indeterminate />
+        {{ pushSummary }}
+        <ul class="ml-4 mt-1 push-results" data-testid="update-push-results">
+          <li v-for="r in updateResults" :key="r.agent_id">
+            <strong>{{ pushTargetName(r.agent_id) }}</strong>: {{ pushLine(r) }}
+          </li>
+        </ul>
+      </v-alert>
+
+      <!-- ONE toolbar for the grid and the cards: the same search, the same
+           kind filter and the same count at every width. Phones used to get
+           none of it (an unsearchable list of every device, then a separate
+           tunnel-clients table). -->
+      <div class="d-flex align-center mb-2 flex-wrap" :class="{ 'ga-2': mobile }">
+        <v-text-field
+          v-model="gridSearch"
+          data-tour="device-search"
+          density="compact"
+          variant="outlined"
+          hide-details
+          clearable
+          prepend-inner-icon="mdi-magnify"
+          placeholder="Search name, tag, IP, MagicDNS…"
+          :class="mobile ? 'device-search--full' : undefined"
+          :style="mobile ? undefined : 'max-width: 340px'"
+          aria-label="Search devices"
+        />
+        <!-- Kind filter. Default = devices WITHOUT tunnel clients — the
+             remote-desktop fleet is what this page is about day-to-day;
+             tunnels are one radio away. Server-side (`kind` param). -->
+        <v-radio-group
+          v-model="gridKind"
+          inline
+          hide-details
+          density="compact"
+          :class="mobile ? 'flex-grow-0' : 'ml-4 flex-grow-0'"
+          aria-label="Filter by device kind"
+        >
+          <v-radio label="Devices" value="agent" density="compact" />
+          <v-radio label="Tunnels" value="tunnel_client" density="compact" />
+          <v-radio label="Both" value="both" density="compact" />
+        </v-radio-group>
+        <v-spacer />
+        <span class="text-caption text-medium-emphasis mr-2">
+          {{ deviceStore.total }}
+          {{ gridKind === 'tunnel_client' ? (deviceStore.total === 1 ? 'tunnel' : 'tunnels') : deviceStore.total === 1 ? 'device' : 'devices' }}
+        </span>
+        <!-- Columns are a grid concept; the cards have none. -->
+        <v-btn
+          v-if="!mobile"
+          icon="mdi-cog-outline"
+          size="small"
+          variant="text"
+          :color="colsCustomized ? 'primary' : undefined"
+          title="Configure columns"
+          aria-label="Configure columns"
+          @click="colDialogOpen = true"
+        />
       </div>
 
-      <!-- Desktop / tablet (≥ sm): the UNIFIED server-driven grid — agents +
-           tunnel clients in ONE v-data-table-server. Search / sort /
+      <!-- Desktop / landscape tablet (≥ md): the UNIFIED server-driven grid —
+           agents + tunnel clients in ONE v-data-table-server. Search / sort /
            pagination run on the SERVER (GET /tenant/{tid}/device — q matches
            across the overlay join incl. IP + MagicDNS), and column
            visibility/order are per-user (useGridColumns → localStorage).
            The grid rows are the lean DeviceRow feed; rich agent-only cells
            (consent, codecs, the action menu) look the full Agent up from
            agentStore by id. Action column stays LEFTMOST so it never falls
-           off the right edge (field bug 2026-05-01). Below sm the dedicated
-           card lists render further down. -->
-      <template v-else-if="!mobile">
-        <div class="d-flex align-center mb-2 flex-wrap">
-          <v-text-field
-            v-model="gridSearch"
-            data-tour="device-search"
-            density="compact"
-            variant="outlined"
-            hide-details
-            clearable
-            prepend-inner-icon="mdi-magnify"
-            placeholder="Search name, tag, IP, MagicDNS…"
-            style="max-width: 340px"
-            aria-label="Search devices"
-          />
-          <!-- Kind filter. Default = devices WITHOUT tunnel clients — the
-               remote-desktop fleet is what this page is about day-to-day;
-               tunnels are one radio away. Server-side (`kind` param). -->
-          <v-radio-group
-            v-model="gridKind"
-            inline
-            hide-details
-            density="compact"
-            class="ml-4 flex-grow-0"
-            aria-label="Filter by device kind"
-          >
-            <v-radio label="Devices" value="agent" density="compact" />
-            <v-radio label="Tunnels" value="tunnel_client" density="compact" />
-            <v-radio label="Both" value="both" density="compact" />
-          </v-radio-group>
-          <v-spacer />
-          <span class="text-caption text-medium-emphasis mr-2">
-            {{ deviceStore.total }}
-            {{ gridKind === 'tunnel_client' ? (deviceStore.total === 1 ? 'tunnel' : 'tunnels') : deviceStore.total === 1 ? 'device' : 'devices' }}
-          </span>
-          <v-btn
-            icon="mdi-cog-outline"
-            size="small"
-            variant="text"
-            :color="colsCustomized ? 'primary' : undefined"
-            title="Configure columns"
-            aria-label="Configure columns"
-            @click="colDialogOpen = true"
-          />
-        </div>
+           off the right edge (field bug 2026-05-01). Below md the SAME rows
+           render as cards further down. -->
+      <template v-if="!mobile">
         <v-data-table-server
           data-tour="device-grid"
           v-model:page="gridPage"
@@ -151,150 +180,21 @@
                 color="primary"
                 :disabled="!item.is_online"
                 :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
-                :aria-label="`Connect to agent ${item.name}`"
+                :aria-label="`Connect to ${deviceLabel(item)}`"
               />
-              <v-menu v-if="item.kind === 'agent' && agentFor(item)">
-                <template #activator="{ props: menuProps }">
-                  <v-btn
-                    v-bind="menuProps"
-                    icon="mdi-dots-vertical"
-                    size="small"
-                    variant="text"
-                    :aria-label="`Actions for ${item.name}`"
-                  />
-                </template>
-                <v-list density="compact" min-width="230">
-                  <v-list-subheader>Maintenance</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-update"
-                    title="Update now"
-                    :disabled="updateBusy === item.id"
-                    @click="triggerUpdate(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    v-if="caps.has('network')"
-                    prepend-icon="mdi-key-change"
-                    title="Rotate overlay key…"
-                    :disabled="rotateKeyBusy === item.id"
-                    @click="openRotateKey(agentFor(item)!)"
-                  />
-                  <v-list-subheader>Diagnostics</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-alert-circle-outline"
-                    title="Crash reports"
-                    @click="openCrashes(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-text-box-search-outline"
-                    title="Agent logs"
-                    @click="openLogs(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-console"
-                    title="Device console"
-                    @click="openConsole(agentFor(item)!)"
-                  />
-                  <v-list-subheader>Access</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-rename-box"
-                    title="Edit name &amp; tags"
-                    @click="openEdit(item)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-domain-plus"
-                    title="Add to another organization"
-                    @click="openJoinOrg(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-account-switch"
-                    title="Reassign owner"
-                    @click="openReassign(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-shield-key-outline"
-                    title="Execution policy"
-                    @click="openExecPolicy(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    v-if="caps.has('network')"
-                    prepend-icon="mdi-console-network-outline"
-                    title="SSH policy"
-                    @click="openSshPolicy(agentFor(item)!)"
-                  />
-                  <!-- Writes an INTENT the device may refuse (step 5 of
-                       docs/remote-config.md) — unlike the two policies above,
-                       which take effect the moment they save. The dialog leads
-                       with that difference. -->
-                  <v-list-item
-                    prepend-icon="mdi-cog-transfer-outline"
-                    title="Device configuration"
-                    @click="openRemoteConfig(agentFor(item)!)"
-                  />
-                  <v-list-subheader>Network</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-ip-network-outline"
-                    title="Tunnel mesh routes"
-                    @click="openRoutes(agentFor(item)!)"
-                  />
-                  <v-list-item
-                    v-if="nodeForAgent(item.id)"
-                    prepend-icon="mdi-lan-disconnect"
-                    :title="nodeForAgent(item.id)?.will_rejoin ? 'Evict / reassign overlay address' : 'Remove from mesh'"
-                    @click="confirmEvict(nodeForAgent(item.id)!)"
-                  />
-                  <v-list-item
-                    v-if="nodeForAgent(item.id)"
-                    prepend-icon="mdi-lan-connect"
-                    title="Overlay routes"
-                    :to="{ path: `/tenant/${tenantId}/network/subnet-routes`, query: { node: nodeForAgent(item.id)!.id } }"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-shield-lock-outline"
-                    title="Overlay ACL"
-                    :to="{ path: `/tenant/${tenantId}/network/acl`, query: { tab: 'overlay' } }"
-                  />
-                  <v-divider />
-                  <v-list-item
-                    prepend-icon="mdi-delete"
-                    title="Delete device"
-                    base-color="error"
-                    @click="confirmDelete(agentFor(item)!)"
-                  />
-                </v-list>
-              </v-menu>
-              <v-menu v-else-if="item.kind === 'tunnel_client'">
-                <template #activator="{ props: menuProps }">
-                  <v-btn
-                    v-bind="menuProps"
-                    icon="mdi-dots-vertical"
-                    size="small"
-                    variant="text"
-                    :aria-label="`Actions for ${item.name}`"
-                  />
-                </template>
-                <v-list density="compact" min-width="230">
-                  <v-list-item
-                    prepend-icon="mdi-rename-box"
-                    title="Edit name &amp; tags"
-                    @click="openEdit(item)"
-                  />
-                  <v-list-subheader>Network</v-list-subheader>
-                  <v-list-item
-                    v-if="nodeForTunnelClient(item.id)"
-                    prepend-icon="mdi-lan-disconnect"
-                    :title="nodeForTunnelClient(item.id)?.will_rejoin ? 'Evict / reassign overlay address' : 'Remove from mesh'"
-                    @click="confirmEvict(nodeForTunnelClient(item.id)!)"
-                  />
-                  <v-divider />
-                  <v-list-item
-                    v-if="clientFor(item)"
-                    prepend-icon="mdi-delete"
-                    title="Delete tunnel client"
-                    base-color="error"
-                    @click="confirmTunnelDelete(clientFor(item)!)"
-                  />
-                </v-list>
-              </v-menu>
+              <DeviceActionsMenu
+                :tenant-id="tenantId"
+                :row="item"
+                :agent="agentFor(item)"
+                :client="clientFor(item)"
+                :node="nodeFor(item)"
+                :network-mounted="caps.has('network')"
+                :may-read-diagnostics="mayReadDiagnostics"
+                :update-busy="updateBusy === item.id"
+                :rotate-key-busy="rotateKeyBusy === item.id"
+                :update-blocked="updateBlockedText(agentFor(item))"
+                @action="(a: DeviceAction) => onDeviceAction(item, a)"
+              />
             </div>
           </template>
           <template #item.name="{ item }">
@@ -307,21 +207,21 @@
               >
                 {{ rowPresenceIcon(item) }}
               </v-icon>
-              <span class="font-weight-medium">{{ item.display_name || item.name }}</span>
+              <span class="font-weight-medium">{{ deviceLabel(item) }}</span>
               <!-- FR-51 — the vanishing must never be a surprise: this device
                    removes itself (reaped after silence; immediately on a clean
                    stop), and a later enrollment is a NEW device. -->
-              <v-chip
+              <FactChip
                 v-if="item.ephemeral"
                 size="x-small"
                 color="warning"
                 variant="tonal"
                 class="ml-2"
                 prepend-icon="mdi-clock-fast"
-                title="Ephemeral device — removes itself after inactivity or on clean shutdown; removal is final"
+                explain="Ephemeral device — removes itself after inactivity or on clean shutdown; removal is final"
               >
                 ephemeral
-              </v-chip>
+              </FactChip>
               <v-btn
                 :icon="copiedAgentId === item.id ? 'mdi-check' : 'mdi-content-copy'"
                 size="x-small"
@@ -329,7 +229,7 @@
                 :color="copiedAgentId === item.id ? 'success' : undefined"
                 class="ml-1"
                 @click="copyAgentId(item.id)"
-                :aria-label="`Copy device ID for ${item.name}`"
+                :aria-label="`Copy device ID for ${deviceLabel(item)}`"
                 :title="copiedAgentId === item.id ? 'Copied!' : 'Copy device ID'"
               />
             </div>
@@ -343,7 +243,7 @@
               </span>
               <span class="mx-1">·</span>
               <span :title="`machine_id: ${item.machine_id}`">{{ shortId(item.machine_id) }}</span>
-              <span v-if="item.version"> · v{{ item.version }}</span>
+              <span :title="versionTitle(item)"> · {{ versionLabel(item.version) }}</span>
               <!-- FR-27 — the companion's own version, and only when it
                    DISAGREES with the daemon's. Shown at all because the two
                    update by different mechanisms on every platform, so
@@ -358,6 +258,16 @@
               >
                 · desktop v{{ companionSkew(item) }}
               </span>
+              <!-- FR-100 P1a — the device's own key, as a person reads it, so
+                   what a browser pins can be checked against this list. Absent
+                   until the device sends one. -->
+              <span
+                v-if="item.kind === 'agent' && agentFor(item)?.peer_auth_fingerprint"
+                class="ml-1 text-mono"
+                :title="`Device key fingerprint: ${agentFor(item)!.peer_auth_fingerprint}`"
+              >
+                · key {{ agentFor(item)!.peer_auth_fingerprint!.slice(0, 9) }}…
+              </span>
             </div>
           </template>
           <template #item.kind="{ item }">
@@ -366,13 +276,85 @@
             </v-chip>
           </template>
           <template #item.status="{ item }">
-            <v-chip
+            <!-- FR-120 P1 — each chip's meaning opens on a tap (FactChip): a
+                 `title` reaches a mouse only, and a touch tablet gets this grid. -->
+            <FactChip
               size="small"
               :color="rowStatusColor(item)"
               variant="flat"
-              :title="rowPresenceTitle(item)"
+              :explain="rowPresenceTitle(item)"
             >
               {{ rowStatusLabel(item) }}
+            </FactChip>
+            <!-- FR-103 — only when the device's credential needs someone. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && credentialChip(agentFor(item)!.token_expires_at)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-key-alert"
+              :color="credentialChip(agentFor(item)!.token_expires_at)!.color"
+              :explain="credentialChip(agentFor(item)!.token_expires_at)!.tooltip"
+            >
+              {{ credentialChip(agentFor(item)!.token_expires_at)!.text }}
+            </FactChip>
+            <!-- FR-106 — only when an online device has not installed a
+                 release that has been out for a day. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && stallChip(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-update"
+              :color="stallChip(agentFor(item)!)!.color"
+              :explain="stallChip(agentFor(item)!)!.tooltip"
+              data-testid="agent-update-stall-chip"
+            >
+              {{ stallChip(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- FR-67 P5 — only when the last install needs a look: at work,
+                 never reported, or a verdict short of verified. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && installChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-package-down"
+              :color="installChipFor(agentFor(item)!)!.color"
+              :explain="installChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-install-chip"
+            >
+              {{ installChipFor(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- FR-156 P2a — an update push: sent and not answered yet, or
+                 the device's own word for it (waits, installing, dropped). -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && pushChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-timer-sand"
+              :color="pushChipFor(agentFor(item)!)!.color"
+              :explain="pushChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-push-chip"
+            >
+              {{ pushChipFor(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- #3332 — only while the host crashes or its crash ladder has
+                 tripped. Its tap opens the crash reports, which say what it
+                 means, so it stays a plain chip (FactChip's rule). -->
+            <v-chip
+              v-if="item.kind === 'agent' && agentFor(item) && crashChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-alert-octagon-outline"
+              :color="crashChipFor(agentFor(item)!)!.color"
+              :title="crashChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-crash-chip"
+              @click="openCrashes(agentFor(item)!)"
+            >
+              {{ crashChipFor(agentFor(item)!)!.text }}
             </v-chip>
             <v-chip
               v-if="item.kind === 'agent' && agentFor(item) && remoteConfigChip(agentFor(item)!)"
@@ -386,17 +368,17 @@
             >
               {{ remoteConfigChip(agentFor(item)!)!.text }}
             </v-chip>
-            <v-chip
+            <FactChip
               v-if="item.kind === 'agent' && agentFor(item) && keyRotationChip(agentFor(item)!)"
               size="x-small"
               variant="tonal"
               class="mt-1"
               :color="keyRotationChip(agentFor(item)!)!.color"
               :prepend-icon="keyRotationChip(agentFor(item)!)!.icon"
-              :title="keyRotationChip(agentFor(item)!)!.tooltip"
+              :explain="keyRotationChip(agentFor(item)!)!.tooltip"
             >
               {{ keyRotationChip(agentFor(item)!)!.text }}
-            </v-chip>
+            </FactChip>
           </template>
           <template #item.os="{ item }">
             <v-chip size="x-small" :prepend-icon="osIcon(item.os as any)" variant="tonal">
@@ -405,9 +387,9 @@
           </template>
           <template #item.overlay_ip="{ item }">
             <template v-if="item.overlay_ip">
-              <div class="text-caption font-mono">{{ item.overlay_ip }}</div>
+              <div class="text-caption text-mono">{{ item.overlay_ip }}</div>
               <div
-                class="text-caption text-medium-emphasis font-mono"
+                class="text-caption text-medium-emphasis text-mono"
                 :title="deriveOverlayV6(item.overlay_ip) ?? undefined"
               >
                 {{ deriveOverlayV6(item.overlay_ip) }}
@@ -416,7 +398,7 @@
                    changed key rather than trusted from a chip. -->
               <div
                 v-if="item.overlay_public_key"
-                class="text-caption text-medium-emphasis font-mono"
+                class="text-caption text-medium-emphasis text-mono"
                 :title="`Overlay public key, epoch ${item.overlay_key_epoch ?? 0}: ${item.overlay_public_key}`"
               >
                 key {{ item.overlay_public_key.slice(0, 10) }}… · e{{ item.overlay_key_epoch ?? 0 }}
@@ -426,92 +408,66 @@
           </template>
           <template #item.magic_dns="{ item }">
             <div v-if="item.magic_dns_fqdn" class="d-flex align-center">
-              <span class="text-caption font-mono">{{ item.magic_dns_fqdn }}</span>
+              <span class="text-caption text-mono">{{ item.magic_dns_fqdn }}</span>
               <v-btn
                 :icon="copiedAgentId === item.magic_dns_fqdn ? 'mdi-check' : 'mdi-content-copy'"
                 size="x-small"
                 variant="text"
                 class="ml-1"
                 @click="copyAgentId(item.magic_dns_fqdn!)"
-                :aria-label="`Copy MagicDNS name for ${item.name}`"
+                :aria-label="`Copy MagicDNS name for ${deviceLabel(item)}`"
               />
             </div>
-            <span v-else-if="item.magic_dns_name" class="text-caption font-mono" title="Tenant has no MagicDNS domain configured — bare overlay label">
+            <span v-else-if="item.magic_dns_name" class="text-caption text-mono" title="Tenant has no MagicDNS domain configured — bare overlay label">
               {{ item.magic_dns_name }}
             </span>
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
           <template #item.tags="{ item }">
-            <div v-if="item.tags?.length" class="d-flex flex-nowrap gap-1">
+            <div v-if="item.tags?.length" class="d-flex flex-nowrap ga-1">
               <v-chip v-for="t in item.tags.slice(0, 3)" :key="t" size="x-small" variant="tonal">
                 {{ t }}
               </v-chip>
-              <v-chip
+              <FactChip
                 v-if="item.tags.length > 3"
                 size="x-small"
                 variant="tonal"
-                :title="item.tags.slice(3).join(', ')"
+                :explain="item.tags.slice(3).join(', ')"
               >
                 +{{ item.tags.length - 3 }}
-              </v-chip>
+              </FactChip>
             </div>
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
           <template #item.consent="{ item }">
+            <!-- FR-116 D1 — the six access controls on demand, as on a phone:
+                 the row shows the policy's summary (the card's Access line)
+                 and the chevron opens the controls in place. Every control
+                 open kept each row ~210 px tall. -->
             <template v-if="item.kind === 'agent' && agentFor(item)">
-              <v-select
-                :model-value="agentFor(item)!.access_policy.consent_mode ?? 'prompt'"
-                :items="CONSENT_MODE_ITEMS"
-                density="compact"
+              <button
+                type="button"
+                class="consent-toggle"
+                :aria-expanded="consentOpen.has(item.id)"
+                :data-testid="`consent-toggle-${item.id}`"
+                @click="toggleConsent(item.id)"
+              >
+                <span class="text-body-2">{{ consentSummary(agentFor(item)!) }}</span>
+                <v-icon size="small">{{ consentOpen.has(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}</v-icon>
+              </button>
+              <DeviceAccessPolicyFields
+                v-if="consentOpen.has(item.id)"
+                class="mt-1"
+                :agent="agentFor(item)!"
+                :busy="consentBusy === item.id"
+                :owned-by-me="isOwnedByMe(agentFor(item)!)"
                 variant="plain"
-                hide-details
-                :disabled="consentBusy === item.id"
-                :loading="consentBusy === item.id"
-                class="consent-select"
-                :aria-label="`Consent mode for ${item.name}`"
-                @update:model-value="(m) => onConsentModeChange(agentFor(item)!, m as ConsentMode)"
-              />
-              <!-- FR-27 — the owner shortcut, made visible. Controlling your
-                   OWN device auto-consents server-side BEFORE this mode is
-                   read, so on a fleet where one person owns everything the
-                   select above had no observable effect and nothing said so.
-                   Shown only on devices YOU own; for everyone else the mode
-                   already applies and the row would be noise. -->
-              <v-checkbox
-                v-if="isOwnedByMe(agentFor(item)!)"
-                :model-value="agentFor(item)!.access_policy.prompt_owner ?? false"
-                density="compact"
-                hide-details
-                :disabled="consentBusy === item.id"
-                :label="ownerPromptLabel(agentFor(item)!)"
-                :aria-label="`Apply the consent mode to me, the owner of ${item.name}`"
-                class="consent-owner-toggle"
-                @update:model-value="(v) => onPromptOwnerChange(agentFor(item)!, v === true)"
-              />
-              <!-- P6 — multi-user input mode (free-for-all | exclusive). -->
-              <v-select
-                :model-value="agentFor(item)!.access_policy.input_mode ?? 'free'"
-                :items="INPUT_MODE_ITEMS"
-                density="compact"
-                variant="plain"
-                hide-details
-                :disabled="consentBusy === item.id"
-                class="consent-select"
-                :aria-label="`Input mode for ${item.name}`"
-                @update:model-value="(m) => onInputModeChange(agentFor(item)!, m as 'free' | 'exclusive')"
-              />
-              <!-- #1882 — may a session to this device ride the mesh? Off by
-                   default: the agent keeps overlay addresses out of its ICE. -->
-              <v-checkbox
-                :model-value="agentFor(item)!.access_policy.rc_overlay ?? false"
-                density="compact"
-                hide-details
-                :disabled="consentBusy === item.id"
-                label="Remote desktop over the mesh"
-                :title="RC_OVERLAY_HINT"
-                :aria-label="`Let remote desktop to ${item.name} use the mesh (overlay)`"
-                class="consent-owner-toggle"
-                @update:model-value="(v) => onRcOverlayChange(agentFor(item)!, v === true)"
+                @consent="(m: ConsentMode) => onConsentModeChange(agentFor(item)!, m)"
+                @prompt-owner="(v: boolean) => onPromptOwnerChange(agentFor(item)!, v)"
+                @input-mode="(m: 'free' | 'exclusive') => onInputModeChange(agentFor(item)!, m)"
+                @idle-minutes="(m: number) => onIdleMinutesChange(agentFor(item)!, m)"
+                @lock-on-end="(l: LockOnEnd) => onLockOnEndChange(agentFor(item)!, l)"
+                @rc-overlay="(m: RcOverlayMode) => onRcOverlayChange(agentFor(item)!, m)"
               />
             </template>
             <span v-else class="text-caption text-medium-emphasis">—</span>
@@ -519,50 +475,50 @@
           <template #item.codecs="{ item }">
             <template v-if="item.kind === 'agent' && agentFor(item)">
               <div v-if="codecChips(agentFor(item)!).length === 0" class="text-caption text-medium-emphasis">—</div>
-              <div v-else-if="lgAndDown" class="d-flex flex-nowrap gap-1 align-center">
-                <v-chip
+              <div v-else-if="lgAndDown" class="d-flex flex-nowrap ga-1 align-center">
+                <FactChip
                   size="x-small"
                   :color="codecChips(agentFor(item)!)[0].color"
                   variant="tonal"
-                  :title="codecChips(agentFor(item)!).map(c => c.tooltip).join(', ')"
+                  :explain="codecChips(agentFor(item)!).map(c => c.tooltip).join(', ')"
                 >
                   {{ codecChips(agentFor(item)!)[0].label }}
-                </v-chip>
-                <v-chip
+                </FactChip>
+                <FactChip
                   v-if="codecChips(agentFor(item)!).length > 1"
                   size="x-small"
                   variant="tonal"
-                  :title="codecChips(agentFor(item)!).slice(1).map(c => c.tooltip).join(', ')"
+                  :explain="codecChips(agentFor(item)!).slice(1).map(c => c.tooltip).join(', ')"
                 >
                   +{{ codecChips(agentFor(item)!).length - 1 }}
-                </v-chip>
+                </FactChip>
               </div>
-              <div v-else class="d-flex flex-nowrap gap-1">
-                <v-chip
+              <div v-else class="d-flex flex-nowrap ga-1">
+                <FactChip
                   v-for="codec in codecChips(agentFor(item)!)"
                   :key="codec.label"
                   size="x-small"
                   :color="codec.color"
                   variant="tonal"
-                  :title="codec.tooltip"
+                  :explain="codec.tooltip"
                 >
                   {{ codec.label }}
-                </v-chip>
+                </FactChip>
               </div>
               <!-- A device the OS has muzzled looks identical to a healthy one
                    until you connect and get a black screen, because macOS
                    reports success either way. Say it here instead. -->
-              <div v-if="permissionWarnings(agentFor(item)!).length" class="d-flex flex-nowrap gap-1 mt-1">
-                <v-chip
+              <div v-if="permissionWarnings(agentFor(item)!).length" class="d-flex flex-nowrap ga-1 mt-1">
+                <FactChip
                   v-for="w in permissionWarnings(agentFor(item)!)"
                   :key="w.label"
                   size="x-small"
                   color="warning"
                   variant="tonal"
-                  :title="w.tooltip"
+                  :explain="w.tooltip"
                 >
                   {{ w.label }}
-                </v-chip>
+                </FactChip>
               </div>
             </template>
             <span v-else class="text-caption text-medium-emphasis">—</span>
@@ -599,424 +555,490 @@
         </v-data-table-server>
       </template>
 
-      <!-- Mobile: stacked card list. Each card is a tappable target;
-           Connect / Delete actions are full-width buttons at the bottom
-           of the card so the rightmost item is reachable on a narrow
-           viewport (the field bug from the field-test host 2026-05-01: "cannot
-           select the last Laptop in the list, not possible to scroll").
-           Codecs / version / last-seen drop to small lines so the
-           card stays compact at ~120px tall. -->
-      <v-list
-        v-else-if="agentStore.agents.length > 0 && mobile"
-        density="compact"
-        class="pa-0"
-      >
-        <v-card
-          v-for="a in agentStore.agents"
-          :key="a.id"
-          variant="outlined"
-          class="mb-2"
+      <!-- Phone and portrait tablet (< md): the SAME server rows as the grid,
+           as cards — the same search, kind filter, pagination and action menu,
+           so a device is never named or offered differently by width. A card
+           shows what identifies the device and what needs a person; its access
+           policy and its technical details open on demand. (It used to list
+           every device, unpaged, each card ~500 px tall with all six policy
+           controls open, the machine's name where the grid shows the display
+           name, and a separate 7-column tunnel-clients table below.) -->
+      <div v-else data-tour="device-grid" class="device-cards">
+        <div
+          v-if="deviceStore.loading && deviceStore.items.length === 0"
+          class="d-flex justify-center pa-8"
         >
-          <v-card-text class="pa-3">
-            <div class="d-flex align-center mb-1">
-              <v-icon
-                :color="presenceColor(a)"
-                size="small"
-                class="mr-2"
-                :title="presenceTitle(a)"
-              >
-                {{ presenceIcon(a) }}
-              </v-icon>
-              <span class="font-weight-medium">{{ a.name }}</span>
-              <v-btn
-                :icon="copiedAgentId === a.id ? 'mdi-check' : 'mdi-content-copy'"
-                size="x-small"
-                variant="text"
-                :color="copiedAgentId === a.id ? 'success' : undefined"
-                class="ml-1"
-                @click="copyAgentId(a.id)"
-                :aria-label="`Copy agent ID for ${a.name}`"
-                :title="copiedAgentId === a.id ? 'Copied!' : 'Copy agent ID'"
-              />
-              <v-btn
-                icon="mdi-update"
-                size="x-small"
-                variant="text"
-                color="primary"
-                class="ml-1"
-                :disabled="updateBusy === a.id"
-                :loading="updateBusy === a.id"
-                @click="triggerUpdate(a)"
-                :aria-label="`Update agent ${a.name} now`"
-                title="Update agent now"
-              />
-              <v-spacer />
-              <v-chip
-                size="x-small"
-                :color="statusColor(a)"
-                variant="flat"
-                :title="presenceTitle(a)"
-              >
-                {{ statusLabel(a) }}
-              </v-chip>
-              <v-chip
-                v-if="remoteConfigChip(a)"
-                size="x-small"
-                variant="tonal"
-                class="ml-1"
-                :color="remoteConfigChip(a)!.color"
-                :prepend-icon="remoteConfigChip(a)!.icon"
-                :title="remoteConfigChip(a)!.tooltip"
-                @click="openRemoteConfig(a)"
-              >
-                {{ remoteConfigChip(a)!.text }}
-              </v-chip>
-              <v-chip
-                v-if="keyRotationChip(a)"
-                size="x-small"
-                variant="tonal"
-                class="ml-1"
-                :color="keyRotationChip(a)!.color"
-                :prepend-icon="keyRotationChip(a)!.icon"
-                :title="keyRotationChip(a)!.tooltip"
-              >
-                {{ keyRotationChip(a)!.text }}
-              </v-chip>
-            </div>
-            <div class="text-caption text-medium-emphasis mb-2">
-              <span :title="`Agent ID: ${a.id}`">id: {{ shortId(a.id) }}</span>
-              <span class="mx-1">·</span>
-              <span :title="`machine_id: ${a.machine_id}`">{{ shortId(a.machine_id) }}</span>
-            </div>
-            <div class="d-flex flex-wrap gap-1 mb-2">
-              <v-chip
-                size="x-small"
-                :prepend-icon="osIcon(a.os)"
-                variant="tonal"
-              >
-                {{ a.os }}
-              </v-chip>
-              <v-chip
-                v-if="a.agent_version"
-                size="x-small"
-                variant="tonal"
-              >
-                v{{ a.agent_version }}
-              </v-chip>
-              <!-- FR-27 — same rule as the grid caption: only when the
-                   companion disagrees with the daemon. Warning-coloured
-                   because a skew here means the desktop is running code the
-                   daemon has moved past, which is what the operator hit. -->
-              <v-chip
-                v-if="a.companion_version && a.companion_version !== a.agent_version"
-                size="x-small"
-                color="warning"
-                variant="tonal"
-                :title="`roomler-desktop is on v${a.companion_version} while the daemon is on v${a.agent_version} — the companion updates separately`"
-              >
-                desktop v{{ a.companion_version }}
-              </v-chip>
-              <v-chip
-                v-for="codec in codecChips(a)"
-                :key="codec.label"
-                size="x-small"
-                :color="codec.color"
-                variant="tonal"
-                :title="codec.tooltip"
-              >
-                {{ codec.label }}
-              </v-chip>
-            </div>
-            <div class="text-caption text-medium-emphasis mb-2">
-              Last seen: {{ fmtDate(a.last_seen_at) }}
-            </div>
-            <v-select
-              :model-value="a.access_policy.consent_mode ?? 'prompt'"
-              :items="CONSENT_MODE_ITEMS"
-              label="Consent"
-              density="compact"
+          <v-progress-circular indeterminate />
+        </div>
+        <div
+          v-else-if="deviceStore.items.length === 0"
+          class="text-center pa-4 pa-md-6 pa-lg-8 text-medium-emphasis"
+        >
+          <template v-if="gridSearch">
+            No devices match "{{ gridSearch }}".
+          </template>
+          <template v-else>
+            <v-icon size="64" color="grey-lighten-1" class="mb-2">mdi-desktop-classic</v-icon>
+            <p class="mb-2">No devices enrolled yet.</p>
+            <p class="text-body-2">
+              Tap "Enroll" for a one-line installer per platform — the
+              machine appears here as soon as it enrolls.
+            </p>
+            <v-btn
+              size="small"
+              variant="text"
+              color="primary"
+              prepend-icon="mdi-school-outline"
+              :to="{ name: 'tutorial', params: { tenantId }, hash: '#devices' }"
+              class="mt-2"
+            >
+              Walk me through it
+            </v-btn>
+          </template>
+        </div>
+        <v-row v-else dense>
+          <v-col
+            v-for="item in deviceStore.items"
+            :key="`${item.kind}:${item.id}`"
+            cols="12"
+            sm="6"
+          >
+            <v-card
               variant="outlined"
-              hide-details
-              :disabled="consentBusy === a.id"
-              :loading="consentBusy === a.id"
-              class="mb-2"
-              :aria-label="`Consent mode for ${a.name}`"
-              @update:model-value="(m) => onConsentModeChange(a, m as ConsentMode)"
-            />
-            <!-- FR-27 — see the desktop table above: the owner shortcut is
-                 applied before the mode is read, so it has to be visible. -->
-            <v-checkbox
-              v-if="isOwnedByMe(a)"
-              :model-value="a.access_policy.prompt_owner ?? false"
-              density="compact"
-              hide-details
-              :disabled="consentBusy === a.id"
-              :label="ownerPromptLabel(a)"
-              :aria-label="`Apply the consent mode to me, the owner of ${a.name}`"
-              class="mb-2"
-              @update:model-value="(v) => onPromptOwnerChange(a, v === true)"
-            />
-            <!-- P6 — multi-user input mode. -->
-            <v-select
-              :model-value="a.access_policy.input_mode ?? 'free'"
-              :items="INPUT_MODE_ITEMS"
-              label="Input"
-              density="compact"
-              variant="outlined"
-              hide-details
-              :disabled="consentBusy === a.id"
-              class="mb-2"
-              :aria-label="`Input mode for ${a.name}`"
-              @update:model-value="(m) => onInputModeChange(a, m as 'free' | 'exclusive')"
-            />
-            <!-- #1882 — see the desktop table: off by default. -->
-            <v-checkbox
-              :model-value="a.access_policy.rc_overlay ?? false"
-              density="compact"
-              hide-details
-              :disabled="consentBusy === a.id"
-              label="Remote desktop over the mesh"
-              :title="RC_OVERLAY_HINT"
-              :aria-label="`Let remote desktop to ${a.name} use the mesh (overlay)`"
-              class="mb-2"
-              @update:model-value="(v) => onRcOverlayChange(a, v === true)"
-            />
-            <div class="d-flex gap-2">
-              <v-btn
-                size="small"
-                variant="tonal"
-                color="primary"
-                prepend-icon="mdi-remote-desktop"
-                :disabled="!a.is_online"
-                :to="{ name: 'agent-remote', params: { tenantId, agentId: a.id } }"
-                :aria-label="`Connect to agent ${a.name}`"
-                class="flex-grow-1"
+              class="device-card h-100 d-flex flex-column"
+              :data-testid="`device-card-${item.id}`"
+            >
+              <!-- Who it is: the name a person knows it by, then what the
+                   machine calls itself (unless hidden), OS, version, last seen.
+                   FR-120 P4 — on a phone the card starts as this one line (the
+                   name, the OS, the status, one action) and its head opens the
+                   rest: ten open cards were 3.7× the desktop grid. -->
+              <div
+                class="d-flex ga-2 pa-3"
+                :class="xs ? ['align-center', isCardOpen(item) ? 'pb-2' : 'py-1'] : ['align-start', 'pb-2']"
               >
-                Connect
-              </v-btn>
-              <!-- Same grouped menu as the desktop table — the mobile card
-                   used to carry its own DIVERGED subset (no Reassign owner). -->
-              <v-menu>
-                <template #activator="{ props: menuProps }">
-                  <v-btn
-                    v-bind="menuProps"
-                    icon="mdi-dots-vertical"
-                    size="small"
-                    variant="text"
-                    :aria-label="`Actions for ${a.name}`"
-                  />
-                </template>
-                <v-list density="compact" min-width="230">
-                  <v-list-subheader>Maintenance</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-update"
-                    title="Update now"
-                    :disabled="updateBusy === a.id"
-                    @click="triggerUpdate(a)"
-                  />
-                  <v-list-item
-                    v-if="caps.has('network')"
-                    prepend-icon="mdi-key-change"
-                    title="Rotate overlay key…"
-                    :disabled="rotateKeyBusy === a.id"
-                    @click="openRotateKey(a)"
-                  />
-                  <v-list-subheader>Diagnostics</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-alert-circle-outline"
-                    title="Crash reports"
-                    @click="openCrashes(a)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-text-box-search-outline"
-                    title="Agent logs"
-                    @click="openLogs(a)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-console"
-                    title="Device console"
-                    @click="openConsole(a)"
-                  />
-                  <v-list-subheader>Access</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-domain-plus"
-                    title="Add to another organization"
-                    @click="openJoinOrg(a)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-account-switch"
-                    title="Reassign owner"
-                    @click="openReassign(a)"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-shield-key-outline"
-                    title="Execution policy"
-                    @click="openExecPolicy(a)"
-                  />
-                  <v-list-item
-                    v-if="caps.has('network')"
-                    prepend-icon="mdi-console-network-outline"
-                    title="SSH policy"
-                    @click="openSshPolicy(a)"
-                  />
-                  <!-- Writes an INTENT the device may refuse (step 5 of
-                       docs/remote-config.md) — unlike the two policies above,
-                       which take effect the moment they save. The dialog leads
-                       with that difference. -->
-                  <v-list-item
-                    prepend-icon="mdi-cog-transfer-outline"
-                    title="Device configuration"
-                    @click="openRemoteConfig(a)"
-                  />
-                  <v-list-subheader>Network</v-list-subheader>
-                  <v-list-item
-                    prepend-icon="mdi-ip-network-outline"
-                    title="Tunnel mesh routes"
-                    @click="openRoutes(a)"
-                  />
-                  <v-list-item
-                    v-if="nodeForAgent(a.id)"
-                    prepend-icon="mdi-lan-disconnect"
-                    :title="nodeForAgent(a.id)?.will_rejoin ? 'Evict / reassign overlay address' : 'Remove from mesh'"
-                    @click="confirmEvict(nodeForAgent(a.id)!)"
-                  />
-                  <v-list-item
-                    v-if="nodeForAgent(a.id)"
-                    prepend-icon="mdi-lan-connect"
-                    title="Overlay routes"
-                    :to="{ path: `/tenant//network/subnet-routes`, query: { node: nodeForAgent(a.id)!.id } }"
-                  />
-                  <v-list-item
-                    prepend-icon="mdi-shield-lock-outline"
-                    title="Overlay ACL"
-                    :to="{ path: `/tenant//network/acl`, query: { tab: 'overlay' } }"
-                  />
-                  <v-divider />
-                  <v-list-item
-                    prepend-icon="mdi-delete"
-                    title="Delete device"
-                    base-color="error"
-                    @click="confirmDelete(a)"
-                  />
-                </v-list>
-              </v-menu>
-            </div>
-          </v-card-text>
-        </v-card>
-      </v-list>
-
-      <div v-else class="text-center pa-4 pa-md-6 pa-lg-8 text-medium-emphasis">
-        <v-icon size="64" color="grey-lighten-1" class="mb-2">mdi-desktop-classic</v-icon>
-        <p class="mb-2">No devices enrolled yet.</p>
-        <p class="text-body-2">
-          Click "Enroll device" for a one-line installer per platform — the
-          machine appears here as soon as it enrolls.
-        </p>
-      </div>
-    </v-card-text>
-  </v-card>
-
-  <!-- Tunnel clients — MOBILE ONLY since the unified desktop grid absorbed
-       their rows (kind=tunnel). CLI-only endpoints, no remote-desktop/
-       consent/codec cells. -->
-  <v-card v-if="mobile" class="mt-4">
-    <v-card-title class="d-flex align-center">
-      <span>Tunnel clients</span>
-      <v-spacer />
-      <v-btn
-        prepend-icon="mdi-key-plus"
-        variant="tonal"
-        size="small"
-        @click="openTunnelEnrollDialog"
-      >
-        Enroll tunnel client
-      </v-btn>
-    </v-card-title>
-    <v-card-text>
-      <v-table v-if="tunnelClientStore.clients.length > 0" density="compact">
-        <thead>
-          <tr>
-            <th class="agents-actions-col">Actions</th>
-            <th>Name</th>
-            <th>Status</th>
-            <th>OS</th>
-            <th>Overlay</th>
-            <th>Version</th>
-            <th>Last seen</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="c in tunnelClientStore.clients" :key="c.id">
-            <td class="agents-actions-col">
-              <v-menu>
-                <template #activator="{ props: menuProps }">
-                  <v-btn
-                    v-bind="menuProps"
-                    icon="mdi-dots-vertical"
-                    size="small"
-                    variant="text"
-                    :aria-label="`Actions for ${c.name}`"
-                  />
-                </template>
-                <v-list density="compact" min-width="230">
-                  <v-list-subheader>Network</v-list-subheader>
-                  <v-list-item
-                    v-if="nodeForTunnelClient(c.id)"
-                    prepend-icon="mdi-lan-disconnect"
-                    :title="nodeForTunnelClient(c.id)?.will_rejoin ? 'Evict / reassign overlay address' : 'Remove from mesh'"
-                    @click="confirmEvict(nodeForTunnelClient(c.id)!)"
-                  />
-                  <v-divider />
-                  <v-list-item
-                    prepend-icon="mdi-delete"
-                    title="Delete tunnel client"
-                    base-color="error"
-                    @click="confirmTunnelDelete(c)"
-                  />
-                </v-list>
-              </v-menu>
-            </td>
-            <td class="font-weight-medium">{{ c.name }}</td>
-            <td>
-              <v-chip
-                size="small"
-                :color="c.status === 'online' ? 'success' : 'grey'"
-                variant="flat"
-              >
-                {{ c.status }}
-              </v-chip>
-            </td>
-            <td>
-              <v-chip size="x-small" variant="tonal">{{ c.os }}</v-chip>
-            </td>
-            <td>
-              <template v-if="nodeForTunnelClient(c.id)">
-                <div class="text-caption font-mono">
-                  {{ nodeForTunnelClient(c.id)!.overlay_ip }}
-                </div>
-                <div
-                  class="text-caption text-medium-emphasis font-mono"
-                  :title="deriveOverlayV6(nodeForTunnelClient(c.id)!.overlay_ip) ?? undefined"
+                <component
+                  :is="xs ? 'button' : 'div'"
+                  :type="xs ? 'button' : undefined"
+                  :aria-expanded="xs ? isCardOpen(item) : undefined"
+                  :class="xs ? 'stack-toggle device-card__toggle' : 'd-flex align-start ga-2 flex-grow-1 device-card__toggle'"
+                  :data-testid="xs ? `device-card-toggle-${item.id}` : undefined"
+                  @click="xs && toggleCard(item)"
                 >
-                  {{ deriveOverlayV6(nodeForTunnelClient(c.id)!.overlay_ip) }}
-                </div>
-              </template>
-              <span v-else class="text-caption text-medium-emphasis">—</span>
-            </td>
-            <td class="text-caption">{{ c.client_version || '—' }}</td>
-            <td class="text-caption" :title="fmtDate(c.last_seen_at)">
-              {{ fmtRelative(c.last_seen_at) }}
-            </td>
-          </tr>
-        </tbody>
-      </v-table>
-      <div v-else class="text-center pa-4 text-medium-emphasis">
-        <p class="mb-1">No tunnel clients enrolled.</p>
-        <p class="text-body-2">
-          Tunnel clients are CLI-only endpoints (SOCKS5 / port forwards) with
-          no remote-desktop — enroll one with the command from "Enroll tunnel
-          client".
-        </p>
+                  <!-- FR-120 P1 — the dot only repeats the status chip beside
+                       it, whose meaning opens on a tap; its own `title` reached
+                       a mouse only. -->
+                  <v-icon
+                    :color="rowPresenceColor(item)"
+                    size="small"
+                    class="flex-shrink-0"
+                    :class="{ 'mt-1': !xs }"
+                    aria-hidden="true"
+                  >
+                    {{ rowPresenceIcon(item) }}
+                  </v-icon>
+                  <div class="flex-grow-1 device-card__head">
+                    <div class="font-weight-medium text-break">
+                      {{ deviceLabel(item) }}
+                      <v-icon
+                        v-if="xs && !isCardOpen(item)"
+                        size="x-small"
+                        :icon="osIcon(item.os)"
+                        class="ml-1"
+                        role="img"
+                        :aria-label="item.os"
+                      />
+                    </div>
+                    <div v-if="!xs || isCardOpen(item)" class="text-caption text-medium-emphasis text-break">
+                      <span v-if="secondaryDeviceName(item, hideNameWhenDisplay)">{{ item.name }} · </span>
+                      <v-icon size="x-small" :icon="osIcon(item.os)" class="mr-1" />{{ item.os }}
+                      <span :title="versionTitle(item)"> · {{ versionLabel(item.version) }}</span>
+                      <span :title="fmtDate(item.last_seen_at)"> · {{ fmtRelative(item.last_seen_at) }}</span>
+                    </div>
+                  </div>
+                  <v-icon v-if="xs" size="small" class="flex-shrink-0" aria-hidden="true">
+                    {{ isCardOpen(item) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+                  </v-icon>
+                </component>
+                <FactChip
+                  size="small"
+                  :color="rowStatusColor(item)"
+                  variant="flat"
+                  class="flex-shrink-0"
+                  :explain="rowPresenceTitle(item)"
+                >
+                  {{ rowStatusLabel(item) }}
+                </FactChip>
+                <!-- The one action of a closed card: Connect for a device (its
+                     status chip says why when it is disabled), the menu for a
+                     tunnel client. An open card has both, in its actions. -->
+                <template v-if="xs && !isCardOpen(item)">
+                  <v-btn
+                    v-if="item.kind === 'agent'"
+                    icon="mdi-remote-desktop"
+                    size="small"
+                    variant="text"
+                    color="primary"
+                    class="flex-shrink-0"
+                    :disabled="!item.is_online"
+                    :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
+                    :aria-label="`Connect to ${deviceLabel(item)}`"
+                  />
+                  <DeviceActionsMenu
+                    v-else
+                    :tenant-id="tenantId"
+                    :row="item"
+                    :agent="agentFor(item)"
+                    :client="clientFor(item)"
+                    :node="nodeFor(item)"
+                    :network-mounted="caps.has('network')"
+                    :may-read-diagnostics="mayReadDiagnostics"
+                    :update-busy="updateBusy === item.id"
+                    :rotate-key-busy="rotateKeyBusy === item.id"
+                    :update-blocked="updateBlockedText(agentFor(item))"
+                    @action="(a: DeviceAction) => onDeviceAction(item, a)"
+                  />
+                </template>
+              </div>
+              <!-- What needs a person, and the device's own labels: the chips
+                   the grid shows (docs/ui.md "needs a person"), never a chip
+                   that is only a fact. -->
+              <div v-if="cardHasChips(item) && (!xs || isCardOpen(item))" class="d-flex flex-wrap ga-1 px-3 pb-2">
+                <v-chip
+                  v-if="item.kind === 'tunnel_client'"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                >
+                  tunnel
+                </v-chip>
+                <!-- FR-51 — the vanishing must never be a surprise. -->
+                <!-- FR-120 P1 — every chip here opens its meaning on a tap
+                     (FactChip), but Device configuration's, whose tap opens
+                     the dialog that explains it. -->
+                <FactChip
+                  v-if="item.ephemeral"
+                  size="x-small"
+                  color="warning"
+                  variant="tonal"
+                  prepend-icon="mdi-clock-fast"
+                  explain="Ephemeral device — removes itself after inactivity or on clean shutdown; removal is final"
+                >
+                  ephemeral
+                </FactChip>
+                <template v-if="agentFor(item)">
+                  <!-- FR-103 — only when the device's credential needs someone. -->
+                  <FactChip
+                    v-if="credentialChip(agentFor(item)!.token_expires_at)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-key-alert"
+                    :color="credentialChip(agentFor(item)!.token_expires_at)!.color"
+                    :explain="credentialChip(agentFor(item)!.token_expires_at)!.tooltip"
+                  >
+                    {{ credentialChip(agentFor(item)!.token_expires_at)!.text }}
+                  </FactChip>
+                  <!-- FR-106 — the same chip as the table view's. -->
+                  <FactChip
+                    v-if="stallChip(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-update"
+                    :color="stallChip(agentFor(item)!)!.color"
+                    :explain="stallChip(agentFor(item)!)!.tooltip"
+                    data-testid="agent-update-stall-chip"
+                  >
+                    {{ stallChip(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <!-- FR-67 P5 and #3332 — the same two markers as the table view's. -->
+                  <FactChip
+                    v-if="installChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-package-down"
+                    :color="installChipFor(agentFor(item)!)!.color"
+                    :explain="installChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-install-chip"
+                  >
+                    {{ installChipFor(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <!-- FR-156 P2a — the same push marker as the table view's. -->
+                  <FactChip
+                    v-if="pushChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-timer-sand"
+                    :color="pushChipFor(agentFor(item)!)!.color"
+                    :explain="pushChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-push-chip"
+                  >
+                    {{ pushChipFor(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <v-chip
+                    v-if="crashChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-alert-octagon-outline"
+                    :color="crashChipFor(agentFor(item)!)!.color"
+                    :title="crashChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-crash-chip"
+                    @click="openCrashes(agentFor(item)!)"
+                  >
+                    {{ crashChipFor(agentFor(item)!)!.text }}
+                  </v-chip>
+                  <v-chip
+                    v-if="remoteConfigChip(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    :color="remoteConfigChip(agentFor(item)!)!.color"
+                    :prepend-icon="remoteConfigChip(agentFor(item)!)!.icon"
+                    :title="remoteConfigChip(agentFor(item)!)!.tooltip"
+                    @click="openRemoteConfig(agentFor(item)!)"
+                  >
+                    {{ remoteConfigChip(agentFor(item)!)!.text }}
+                  </v-chip>
+                  <FactChip
+                    v-if="keyRotationChip(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    :color="keyRotationChip(agentFor(item)!)!.color"
+                    :prepend-icon="keyRotationChip(agentFor(item)!)!.icon"
+                    :explain="keyRotationChip(agentFor(item)!)!.tooltip"
+                  >
+                    {{ keyRotationChip(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <!-- FR-27 — only when the companion disagrees with the
+                       daemon: the desktop is running code the daemon has
+                       moved past. -->
+                  <FactChip
+                    v-if="companionSkew(item)"
+                    size="x-small"
+                    color="warning"
+                    variant="tonal"
+                    :explain="`roomler-desktop is on v${companionSkew(item)} while the daemon is on v${item.version} — the companion updates separately`"
+                  >
+                    desktop v{{ companionSkew(item) }}
+                  </FactChip>
+                  <!-- FR-92 P5b — keep busy, only while it is ON: the device's
+                       claim, shown as such; off or unknown shows nothing. -->
+                  <FactChip
+                    v-if="agentFor(item)!.keep_busy?.on"
+                    size="x-small"
+                    color="info"
+                    variant="tonal"
+                    prepend-icon="mdi-cursor-default-gesture-outline"
+                    :explain="keepBusyBriefTitle(agentFor(item)!.keep_busy)"
+                    data-testid="agent-keep-busy-chip"
+                  >
+                    keep busy · {{ agentFor(item)!.keep_busy!.phase }}
+                  </FactChip>
+                  <!-- A device the OS has muzzled looks identical to a healthy
+                       one until you connect and get a black screen. -->
+                  <FactChip
+                    v-for="w in permissionWarnings(agentFor(item)!)"
+                    :key="w.label"
+                    size="x-small"
+                    color="warning"
+                    variant="tonal"
+                    :explain="w.tooltip"
+                  >
+                    {{ w.label }}
+                  </FactChip>
+                </template>
+                <v-chip
+                  v-for="t in (item.tags ?? []).slice(0, 3)"
+                  :key="`tag-${t}`"
+                  size="x-small"
+                  variant="outlined"
+                  prepend-icon="mdi-tag-outline"
+                >
+                  {{ t }}
+                </v-chip>
+                <FactChip
+                  v-if="(item.tags?.length ?? 0) > 3"
+                  size="x-small"
+                  variant="outlined"
+                  :explain="(item.tags ?? []).slice(3).join(', ')"
+                >
+                  +{{ (item.tags?.length ?? 0) - 3 }}
+                </FactChip>
+              </div>
+              <!-- On demand: the policy (six controls that used to be open on
+                   every card) and the technical facts. Each title says what is
+                   inside, so a collapsed card still answers "how is this set?". -->
+              <v-expansion-panels
+                v-if="!xs || isCardOpen(item)"
+                variant="accordion"
+                multiple
+                flat
+                tile
+                class="device-card__panels mt-auto"
+              >
+                <v-expansion-panel v-if="agentFor(item)" value="access">
+                  <v-expansion-panel-title>
+                    <div class="device-card__panel-title">
+                      <span class="text-body-2 font-weight-medium flex-shrink-0">
+                        <v-icon size="small" class="mr-1">mdi-shield-account-outline</v-icon>Access
+                      </span>
+                      <span class="text-caption text-medium-emphasis device-card__panel-summary">
+                        {{ policySummary(agentFor(item)!.access_policy, isOwnedByMe(agentFor(item)!)).join(' · ') }}
+                      </span>
+                    </div>
+                  </v-expansion-panel-title>
+                  <v-expansion-panel-text>
+                    <DeviceAccessPolicyFields
+                      :agent="agentFor(item)!"
+                      :busy="consentBusy === item.id"
+                      :owned-by-me="isOwnedByMe(agentFor(item)!)"
+                      variant="outlined"
+                      @consent="(m: ConsentMode) => onConsentModeChange(agentFor(item)!, m)"
+                      @prompt-owner="(v: boolean) => onPromptOwnerChange(agentFor(item)!, v)"
+                      @input-mode="(m: 'free' | 'exclusive') => onInputModeChange(agentFor(item)!, m)"
+                      @idle-minutes="(m: number) => onIdleMinutesChange(agentFor(item)!, m)"
+                      @lock-on-end="(l: LockOnEnd) => onLockOnEndChange(agentFor(item)!, l)"
+                      @rc-overlay="(m: RcOverlayMode) => onRcOverlayChange(agentFor(item)!, m)"
+                    />
+                  </v-expansion-panel-text>
+                </v-expansion-panel>
+                <v-expansion-panel value="details">
+                  <v-expansion-panel-title>
+                    <div class="device-card__panel-title">
+                      <span class="text-body-2 font-weight-medium flex-shrink-0">
+                        <v-icon size="small" class="mr-1">mdi-information-outline</v-icon>Details
+                      </span>
+                      <span class="text-caption text-medium-emphasis device-card__panel-summary">
+                        {{ item.overlay_ip || 'no overlay address' }}
+                      </span>
+                    </div>
+                  </v-expansion-panel-title>
+                  <v-expansion-panel-text>
+                    <dl class="device-card__facts text-caption">
+                      <template v-if="item.overlay_ip">
+                        <dt>Overlay</dt>
+                        <dd class="text-mono">
+                          {{ item.overlay_ip }}<br />{{ deriveOverlayV6(item.overlay_ip) }}
+                        </dd>
+                      </template>
+                      <template v-if="item.magic_dns_fqdn || item.magic_dns_name">
+                        <dt>MagicDNS</dt>
+                        <dd class="text-mono">
+                          {{ item.magic_dns_fqdn || item.magic_dns_name }}
+                          <v-btn
+                            v-if="item.magic_dns_fqdn"
+                            :icon="copiedAgentId === item.magic_dns_fqdn ? 'mdi-check' : 'mdi-content-copy'"
+                            size="x-small"
+                            variant="text"
+                            density="comfortable"
+                            :aria-label="`Copy MagicDNS name for ${deviceLabel(item)}`"
+                            @click="copyAgentId(item.magic_dns_fqdn!)"
+                          />
+                        </dd>
+                      </template>
+                      <!-- FR-40 — the node's public key, so a rotation is
+                           visible as a changed key rather than trusted from a
+                           chip. -->
+                      <template v-if="item.overlay_public_key">
+                        <dt>Overlay key</dt>
+                        <dd class="text-mono">
+                          {{ item.overlay_public_key.slice(0, 10) }}… · epoch {{ item.overlay_key_epoch ?? 0 }}
+                        </dd>
+                      </template>
+                      <dt>Device ID</dt>
+                      <dd class="text-mono">
+                        {{ shortId(item.id) }}
+                        <v-btn
+                          :icon="copiedAgentId === item.id ? 'mdi-check' : 'mdi-content-copy'"
+                          size="x-small"
+                          variant="text"
+                          density="comfortable"
+                          :color="copiedAgentId === item.id ? 'success' : undefined"
+                          :aria-label="`Copy device ID for ${deviceLabel(item)}`"
+                          @click="copyAgentId(item.id)"
+                        />
+                      </dd>
+                      <dt>Machine ID</dt>
+                      <dd class="text-mono">{{ shortId(item.machine_id) }}</dd>
+                      <!-- FR-100 P1a — the device's own key, as a person reads
+                           it, so what a browser pins can be checked here. -->
+                      <template v-if="agentFor(item)?.peer_auth_fingerprint">
+                        <dt>Device key</dt>
+                        <dd class="text-mono">{{ agentFor(item)!.peer_auth_fingerprint }}</dd>
+                      </template>
+                      <!-- FR-67 P5 — the last install's verdict, a verified one
+                           too: the detail behind the marker, and on a touch
+                           screen the only place a verified one is said. -->
+                      <template v-if="agentFor(item) && installSentence(agentFor(item)!.capabilities?.last_install)">
+                        <dt>Update</dt>
+                        <dd data-testid="agent-install-sentence">
+                          {{ installSentence(agentFor(item)!.capabilities?.last_install) }}
+                        </dd>
+                      </template>
+                      <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
+                        <dt>Codecs</dt>
+                        <dd class="d-flex flex-wrap ga-1">
+                          <FactChip
+                            v-for="codec in codecChips(agentFor(item)!)"
+                            :key="codec.label"
+                            size="x-small"
+                            :color="codec.color"
+                            variant="tonal"
+                            :explain="codec.tooltip"
+                          >
+                            {{ codec.label }}
+                          </FactChip>
+                        </dd>
+                      </template>
+                      <dt>Last seen</dt>
+                      <dd>{{ fmtDate(item.last_seen_at) }}</dd>
+                    </dl>
+                  </v-expansion-panel-text>
+                </v-expansion-panel>
+              </v-expansion-panels>
+              <v-card-actions v-if="!xs || isCardOpen(item)" class="px-3 pt-1 pb-2">
+                <v-btn
+                  v-if="item.kind === 'agent'"
+                  size="small"
+                  variant="tonal"
+                  color="primary"
+                  prepend-icon="mdi-remote-desktop"
+                  :disabled="!item.is_online"
+                  :to="{ name: 'agent-remote', params: { tenantId, agentId: item.id } }"
+                  :aria-label="`Connect to ${deviceLabel(item)}`"
+                  class="flex-grow-1"
+                >
+                  Connect
+                </v-btn>
+                <v-spacer v-else />
+                <DeviceActionsMenu
+                  :tenant-id="tenantId"
+                  :row="item"
+                  :agent="agentFor(item)"
+                  :client="clientFor(item)"
+                  :node="nodeFor(item)"
+                  :network-mounted="caps.has('network')"
+                  :may-read-diagnostics="mayReadDiagnostics"
+                  :update-busy="updateBusy === item.id"
+                  :rotate-key-busy="rotateKeyBusy === item.id"
+                  :update-blocked="updateBlockedText(agentFor(item))"
+                  @action="(a: DeviceAction) => onDeviceAction(item, a)"
+                />
+              </v-card-actions>
+            </v-card>
+          </v-col>
+        </v-row>
+        <div
+          v-if="deviceStore.totalPages > 1"
+          class="d-flex flex-column align-center mt-3"
+        >
+          <v-pagination
+            v-model="gridPage"
+            :length="deviceStore.totalPages"
+            :total-visible="xs ? 3 : 5"
+            density="comfortable"
+            size="small"
+          />
+          <span class="text-caption text-medium-emphasis">{{ pageRangeText }}</span>
+        </div>
       </div>
     </v-card-text>
   </v-card>
@@ -1030,7 +1052,9 @@
     :expires-in="enrollToken?.expires_in ?? null"
     :loading="enrollLoading"
     :error="enrollError"
+    :anchor="enrollToken?.anchor === true"
     @update:model-value="(v: boolean) => { if (!v) closeEnrollDialog() }"
+    @update:anchor="reissueEnrollToken"
   />
 
   <!-- Tunnel-client enrollment (folded from /network/tunnel-clients) -->
@@ -1073,12 +1097,20 @@
 
   <!-- Overlay eviction (lifted from MachinesSection; shared by devices and
        tunnel clients — the confirm copy branches on will_rejoin). -->
-  <v-dialog v-model="evictDialogOpen" max-width="540">
+  <!-- FR-120 P3 — this dialog and the four below with real content (update
+       all, delete, another org, routes) are full screen on a phone with their
+       own close; a question that names the device wraps, because the name is
+       the one thing to read before confirming. -->
+  <v-dialog v-model="evictDialogOpen" max-width="540" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>
-        {{ evictTarget?.will_rejoin
-          ? `Force a new overlay address for “${evictTarget?.name}”?`
-          : `Remove “${evictTarget?.name}” from the mesh?` }}
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">
+          {{ evictTarget?.will_rejoin
+            ? `Force a new overlay address for “${nodeLabel(evictTarget)}”?`
+            : `Remove “${nodeLabel(evictTarget)}” from the mesh?` }}
+        </span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="evictDialogOpen = false" />
       </v-card-title>
       <v-card-text>
         <ul class="text-body-2 mb-3 ps-4">
@@ -1093,10 +1125,10 @@
             be assigned to a <strong>different</strong> machine.
           </li>
           <li v-if="evictTarget?.will_rejoin">
-            <strong>{{ evictTarget?.name }}</strong> is still enrolled, so it
+            <strong>{{ nodeLabel(evictTarget) }}</strong> is still enrolled, so it
             rejoins automatically on its next connect — with a
             <strong>different</strong> overlay address. This does not revoke
-            access; to remove the device for good, delete the agent or tunnel
+            access; to remove the device for good, delete the device or tunnel
             client.
           </li>
           <li v-else>
@@ -1124,7 +1156,7 @@
     <v-card>
       <v-card-title>Delete tunnel client?</v-card-title>
       <v-card-text>
-        <p class="font-weight-medium mb-2">{{ tunnelDeleteTarget?.name }}</p>
+        <p class="font-weight-medium mb-2">{{ deviceLabel(tunnelDeleteTarget) }}</p>
         <p class="text-body-2">
           Its access token is revoked and, if it joined the overlay, its node
           is evicted and the overlay address released. The CLI stays installed
@@ -1151,7 +1183,8 @@
     v-model="crashesDialogOpen"
     :tenant-id="tenantId"
     :agent-id="crashesTarget?.id ?? ''"
-    :agent-name="crashesTarget?.name ?? ''"
+    :agent-name="deviceLabel(crashesTarget)"
+    :health="crashSentence(crashesTarget?.capabilities?.crash_health)"
   />
 
   <!-- Logs viewer modal (centralized agent-log upload, rc.58/rc.59) -->
@@ -1159,7 +1192,7 @@
     v-model="logsDialogOpen"
     :tenant-id="tenantId"
     :agent-id="logsTarget?.id ?? ''"
-    :agent-name="logsTarget?.name ?? ''"
+    :agent-name="deviceLabel(logsTarget)"
   />
 
   <!-- Fleet RPC — run a command on the device, and edit the policy that
@@ -1183,18 +1216,26 @@
     :tenant-id="tenantId"
     :agent="sshPolicyTarget"
   />
+  <ExternalAccessDialog
+    v-if="externalAccessTarget"
+    v-model="externalAccessDialogOpen"
+    :tenant-id="tenantId"
+    :agent="externalAccessTarget"
+    @saved="agentStore.fetchAgents(tenantId); fetchGrid()"
+  />
   <RemoteConfigDialog
     v-if="remoteConfigTarget"
     v-model="remoteConfigDialogOpen"
     :tenant-id="tenantId"
     :agent="remoteConfigTarget"
-    @saved="agentStore.fetchAgents(tenantId); fetchGrid()"
+    @saved="onRemoteConfigSaved"
   />
 
   <!-- FR-40 — rotate-overlay-key confirmation -->
   <v-dialog v-model="rotateKeyDialogOpen" max-width="520">
     <v-card>
-      <v-card-title>Rotate the overlay key of {{ rotateKeyTarget?.name }}?</v-card-title>
+      <!-- FR-120 P3 — the question names the device: it wraps, never clips. -->
+      <v-card-title class="text-wrap">Rotate the overlay key of {{ deviceLabel(rotateKeyTarget) }}?</v-card-title>
       <v-card-text>
         The device mints a fresh WireGuard key <strong>on the device</strong>, saves it and
         re-joins the mesh under it. Every peer picks the new key up within seconds and the old
@@ -1223,16 +1264,48 @@
   </v-dialog>
 
   <!-- S1a — Update-all confirmation -->
-  <v-dialog v-model="updateAllDialogOpen" max-width="480">
+  <v-dialog v-model="updateAllDialogOpen" max-width="480" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>Update all agents?</v-card-title>
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">Update all devices?</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateAllDialogOpen = false" />
+      </v-card-title>
       <v-card-text>
-        Pushes an immediate self-update to every agent in this tenant
+        Sends an update to every device in this organization
         ({{ agentStore.agents.length }} total,
         {{ agentStore.agents.filter((a) => a.is_online).length }} online).
-        Each agent downloads the latest release, installs it, and restarts —
-        active remote-control sessions on updating agents will drop for a few
-        seconds. Offline agents update on their next periodic check.
+        Each roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          A roomlerd that waits for live work (a remote-control session, an SSH
+          connection, a tunnel flow, a command or a file transfer) lets it end
+          first, for up to the time below, then installs. One that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          Each installs at once: a remote session on an updating device drops for
+          a few seconds.
+        </template>
+        Offline devices update on their next periodic check.
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-all"
+        />
+        <div v-if="wontUpdateHere.length > 0" class="mt-3">
+          {{ wontUpdateHere.length }} will not take it from here:
+          <ul class="ml-4">
+            <li v-for="x in wontUpdateHere" :key="x.a.id">
+              <strong>{{ deviceLabel(x.a) }}</strong> — {{ refusalShort(x.code) }}
+            </li>
+          </ul>
+        </div>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -1244,12 +1317,62 @@
     </v-card>
   </v-dialog>
 
-  <!-- Delete confirmation -->
-  <v-dialog v-model="deleteDialogOpen" max-width="540">
+  <!-- FR-156 P2a — one device's update, with how long it may wait -->
+  <v-dialog v-model="updateDialogOpen" max-width="480" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>Remove this device from the tenant?</v-card-title>
+      <v-card-title class="d-flex align-center ga-2">
+        <!-- The question names the device: it wraps, never clips. -->
+        <span class="text-wrap" style="min-width: 0">Update {{ deviceLabel(updateTarget) }}?</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateDialogOpen = false" />
+      </v-card-title>
       <v-card-text>
-        <p class="font-weight-medium mb-3">{{ deleteTarget?.name }}</p>
+        Its roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          If it waits for live work (a remote-control session, an SSH connection,
+          a tunnel flow, a command or a file transfer), it lets that end first,
+          for up to the time below, then installs. A roomlerd that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          It installs at once: a remote session on it drops for a few seconds.
+        </template>
+        <template v-if="updateTarget && !updateTarget.is_online">
+          <br /><br />
+          The device is offline: it updates on its next periodic check.
+        </template>
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-one"
+        />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="updateDialogOpen = false">Cancel</v-btn>
+        <v-btn color="primary" variant="flat" :loading="updateBusy !== null" @click="doUpdate">
+          Update
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <!-- Delete confirmation -->
+  <v-dialog v-model="deleteDialogOpen" max-width="540" scrollable :fullscreen="fullscreen">
+    <v-card>
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">Remove this device from the tenant?</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="deleteDialogOpen = false" />
+      </v-card-title>
+      <v-card-text>
+        <p class="font-weight-medium mb-3">{{ deviceLabel(deleteTarget) }}</p>
         <ul class="text-body-2 mb-3 ps-4">
           <li>
             It is evicted from the overlay mesh immediately — peers drop its
@@ -1260,14 +1383,14 @@
             later be assigned to a <strong>different</strong> machine.
           </li>
           <li>
-            The agent stays installed on the host. It can be enrolled again with
+            roomlerd stays installed on the host. It can be enrolled again with
             a new enrollment token, but it comes back with a
             <strong>new overlay address and a new name</strong>.
           </li>
         </ul>
         <v-alert type="warning" variant="tonal" density="compact" class="mb-0">
           Anything pinned to the old identity stops working — scripts using this
-          agent id, tunnel forwards targeting it, firewall rules on its old
+          device id, tunnel forwards targeting it, firewall rules on its old
           overlay address, and any client configured with
           <code>overlay_exit_node = "{{ deleteTarget?.name }}"</code>.
         </v-alert>
@@ -1286,12 +1409,16 @@
   <!-- Multi-org — add an already-enrolled device to a second organization
        without touching the machine. Needs MANAGE_AGENTS in both; the picker
        only lists orgs where the caller actually has it. -->
-  <v-dialog v-model="joinOrgDialogOpen" max-width="520">
+  <v-dialog v-model="joinOrgDialogOpen" max-width="520" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>Add to another organization</v-card-title>
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">Add to another organization</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="joinOrgDialogOpen = false" />
+      </v-card-title>
       <v-card-text>
         <p class="text-body-2 mb-3">
-          <strong>{{ joinOrgTarget?.name }}</strong> keeps its current enrollment and gains a
+          <strong>{{ deviceLabel(joinOrgTarget) }}</strong> keeps its current enrollment and gains a
           second one. The device connects to both organizations at once; each sees only its
           own sessions, and the new org gets its own encryption key.
         </p>
@@ -1301,7 +1428,7 @@
           variant="tonal"
           density="compact"
           class="mb-3"
-          text="This device runs an agent version that predates remote org-join. Update it
+          text="This device runs a roomlerd version that predates remote org-join. Update it
                 first, or enroll it at the keyboard."
         />
         <v-alert
@@ -1350,9 +1477,9 @@
           variant="tonal"
           density="compact"
           class="mt-3"
-          text="This device's agent started with a single organization, so it holds its
+          text="This device's roomlerd started with a single organization, so it holds its
                 network adapter exclusively. The join is applied right away, but mesh
-                access begins after the agent restarts — the next auto-update does that."
+                access begins after roomlerd restarts — the next auto-update does that."
         />
         <v-alert
           v-if="joinOrgError"
@@ -1384,7 +1511,7 @@
       <v-card-title>Reassign device owner</v-card-title>
       <v-card-text>
         <p class="text-body-2 mb-3">
-          Owner of <strong>{{ reassignTarget?.name }}</strong>. The owner self-controls
+          Owner of <strong>{{ deviceLabel(reassignTarget) }}</strong>. The owner self-controls
           without an allowlist entry, and consent (email / push) routes to them.
         </p>
         <v-select
@@ -1413,20 +1540,24 @@
   </v-dialog>
 
   <!-- Subnet routes (mesh subnet-router, Phase 2 — MANAGE_AGENTS) -->
-  <v-dialog v-model="routesDialogOpen" max-width="560">
+  <v-dialog v-model="routesDialogOpen" max-width="560" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>Tunnel mesh routes</v-card-title>
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">Tunnel mesh routes</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="routesDialogOpen = false" />
+      </v-card-title>
       <v-card-text>
         <p class="text-body-2 mb-3">
-          CIDRs that <strong>{{ routesTarget?.name }}</strong> advertises for the
+          CIDRs that <strong>{{ deviceLabel(routesTarget) }}</strong> advertises for the
           mesh (<code>roomler socks5</code>). A LAN target IP matching one of
-          these routes is dialed by this agent, so the mesh can reach non-agent
+          these routes is dialed by this device, so the mesh can reach other
           devices behind it (a NAS, a printer, a database host). Access is still
           gated by your <strong>Tunnel ACL</strong> — a route steers the dial, it
           doesn't authorize it.
         </p>
 
-        <div v-if="routesDraft.length" class="d-flex flex-wrap gap-2 mb-3">
+        <div v-if="routesDraft.length" class="d-flex flex-wrap ga-2 mb-3">
           <v-chip
             v-for="cidr in routesDraft"
             :key="cidr"
@@ -1441,14 +1572,14 @@
           </v-chip>
         </div>
         <p v-else class="text-body-2 text-medium-emphasis mb-3">
-          No routes yet — this agent only reaches its own host.
+          No routes yet — this device reaches only itself.
         </p>
 
         <div v-if="advertisedSuggestions.length" class="mb-3">
           <p class="text-caption text-medium-emphasis mb-1">
-            Advertised by the agent — click to approve into the routes above:
+            Advertised by the device — click to approve into the routes above:
           </p>
-          <div class="d-flex flex-wrap gap-2">
+          <div class="d-flex flex-wrap ga-2">
             <v-chip
               v-for="cidr in advertisedSuggestions"
               :key="cidr"
@@ -1491,7 +1622,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import {
@@ -1499,13 +1630,30 @@ import {
   type Agent,
   type ConsentMode,
   type EnrollmentToken,
+  type LockOnEnd,
+  type RcOverlayMode,
 } from '@/stores/agents'
 import { codecChips, permissionWarnings } from './agentCodecChips'
+import { keepBusyBriefTitle } from '@/composables/keepBusy'
+import { credentialChip } from '@/utils/credentialExpiry'
+import { updateStallChip } from '@/utils/updateStall'
+import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
+import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
+import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
+import {
+  deadlineChoices,
+  defaultDeadline,
+  pushChip,
+  pushFollowed,
+  pushLine,
+  type PushResult,
+} from '@/utils/updateWait'
 import AgentCrashesDialog from './AgentCrashesDialog.vue'
 import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
 import ExecPolicyDialog from './ExecPolicyDialog.vue'
 import SshPolicyDialog from './SshPolicyDialog.vue'
+import ExternalAccessDialog from './ExternalAccessDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import RemoteConfigDialog from './RemoteConfigDialog.vue'
 import EnrollmentDialog from '@/components/enroll/EnrollmentDialog.vue'
@@ -1520,11 +1668,24 @@ import {
   type TunnelEnrollmentToken,
 } from '@/stores/tunnelClients'
 import { useDeviceStore, type DeviceRow } from '@/stores/devices'
+import { presenceColor, presenceIcon, presenceLabel, presenceTitle } from '@/utils/devicePresence'
 import { useAuthStore } from '@/stores/auth'
+import { useTenantStore } from '@/stores/tenant'
+import { canReadDeviceDiagnostics } from '@/utils/permissions'
 import { useGridColumns } from '@/composables/useGridColumns'
-import { secondaryDeviceName, useHideDeviceName } from '@/composables/useHideDeviceName'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { useOpenRows } from '@/composables/useOpenRows'
+import {
+  deviceLabel,
+  secondaryDeviceName,
+  useHideDeviceName,
+} from '@/composables/useHideDeviceName'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
 import DeviceEditDialog, { type EditableDevice } from '@/components/admin/DeviceEditDialog.vue'
+import DeviceActionsMenu, { type DeviceAction } from './DeviceActionsMenu.vue'
+import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
+import { policySummary, rcOverlayFields, rcOverlayMode } from './devicePolicy'
+import FactChip from '@/components/common/FactChip.vue'
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -1537,6 +1698,12 @@ const deviceStore = useDeviceStore()
 // module, and a menu item that leads to a 404 is worse than none.
 const caps = useCapabilitiesStore()
 const auth = useAuthStore()
+// A device's crash reports and uploaded logs are MANAGE_AGENTS on the server;
+// the menu leaves both out for a caller the mask says may not read them.
+const tenantStore = useTenantStore()
+const mayReadDiagnostics = computed(() =>
+  canReadDeviceDiagnostics(tenantStore.myPermissions, tenantStore.isOwner),
+)
 // Declared before the grid state below — gridKind's initializer reads
 // route.query.
 const route = useRoute()
@@ -1664,6 +1831,34 @@ function agentFor(row: DeviceRow): Agent | undefined {
   return row.kind === 'agent' ? agentById.value.get(row.id) : undefined
 }
 
+/** FR-106 — the "not updating" chip for a device, or `null`. Online is the
+ *  reachability truth the presence column renders (`is_online`, patched live
+ *  by `applyPresence`). */
+function stallChip(a: Agent) {
+  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases)
+}
+
+/** FR-67 P5 — the last install's marker for a device, or `null`: the device's
+ *  own word (`capabilities.last_install`), shown beside presence and never
+ *  instead of it. */
+function installChipFor(a: Agent) {
+  return installChip(a.capabilities?.last_install)
+}
+
+/** #3332 — the crash marker for a device, or `null`: the host's crash ladder
+ *  (`capabilities.crash_health`). Its tap opens the crash reports. */
+function crashChipFor(a: Agent) {
+  return crashChip(a.capabilities?.crash_health)
+}
+
+/** FR-156 P2a — the row's marker for an update push, or `null`: the push this
+ *  page sent the device (`sentPushes`) and the device's own word for it
+ *  (`capabilities.update_wait`), shown beside presence and never instead of
+ *  it. "Sent, no answer yet" until a word names the push. */
+function pushChipFor(a: Agent) {
+  return pushChip(a.capabilities?.update_wait, agentStore.sentPushes[a.id], Date.now())
+}
+
 /** FR-27 — the companion version to display, or `''` when there is nothing
  *  worth saying.
  *
@@ -1675,7 +1870,23 @@ function agentFor(row: DeviceRow): Agent | undefined {
  *  in a table cell would be worse than saying nothing. */
 function companionSkew(row: DeviceRow): string {
   const cv = agentFor(row)?.companion_version
-  return cv && cv !== row.version ? cv : ''
+  // #3565: with no version from the daemon there is nothing to disagree with.
+  const daemon = reportedVersion(row.version)
+  return cv && daemon && cv !== daemon ? cv : ''
+}
+
+/** #3565 — the version's tooltip: for a device whose daemon has not reported
+ *  a version yet, which program enrolled it. A row's version is its daemon's
+ *  own, never the enrolling program's. */
+function versionTitle(row: DeviceRow): string | undefined {
+  // FR-67 P5 — a version the daemon reported carries its last install's
+  // verdict, a verified one too, which shows no marker.
+  if (reportedVersion(row.version)) {
+    return installSentence(agentFor(row)?.capabilities?.last_install) || undefined
+  }
+  const p = agentFor(row)?.enrolling_program
+  const by = p ? ` Enrolled by ${p.name}${p.version ? ` ${p.version}` : ''}.` : ''
+  return `Its daemon has not reported its version yet: it does once it connects.${by}`
 }
 const clientById = computed(() => {
   const m = new Map<string, TunnelClient>()
@@ -1685,32 +1896,89 @@ const clientById = computed(() => {
 function clientFor(row: DeviceRow): TunnelClient | undefined {
   return row.kind === 'tunnel_client' ? clientById.value.get(row.id) : undefined
 }
+/** The row's overlay node, joined on the wire's FK (never on the name). */
+function nodeFor(row: DeviceRow): OverlayNode | undefined {
+  return row.kind === 'agent' ? nodeForAgent(row.id) : nodeForTunnelClient(row.id)
+}
+
+/** The one place a menu pick becomes a dialog or a request — the grid and the
+ *  cards render the same `DeviceActionsMenu`, so they cannot offer different
+ *  things for the same device. */
+function onDeviceAction(row: DeviceRow, action: DeviceAction) {
+  const a = agentFor(row)
+  const node = nodeFor(row)
+  switch (action) {
+    case 'edit': return openEdit(row)
+    case 'evict': return node ? confirmEvict(node) : undefined
+    case 'delete-tunnel': {
+      const c = clientFor(row)
+      return c ? confirmTunnelDelete(c) : undefined
+    }
+  }
+  if (!a) return
+  switch (action) {
+    case 'update': return openUpdate(a)
+    case 'rotate-key': return openRotateKey(a)
+    case 'crashes': return openCrashes(a)
+    case 'logs': return openLogs(a)
+    case 'console': return openConsole(a)
+    case 'join-org': return void openJoinOrg(a)
+    case 'reassign': return openReassign(a)
+    case 'exec-policy': return openExecPolicy(a)
+    case 'ssh-policy': return openSshPolicy(a)
+    case 'external-access': return openExternalAccess(a)
+    case 'remote-config': return openRemoteConfig(a)
+    case 'routes': return openRoutes(a)
+    case 'delete': return confirmDelete(a)
+  }
+}
+
+/** Whether a card has any chip to show — an empty chip row would only add
+ *  padding. Mirrors the chip row's own conditions. */
+function cardHasChips(row: DeviceRow): boolean {
+  if (row.kind === 'tunnel_client' || row.ephemeral || (row.tags?.length ?? 0) > 0) return true
+  const a = agentFor(row)
+  if (!a) return false
+  return !!(
+    credentialChip(a.token_expires_at) ||
+    stallChip(a) ||
+    installChipFor(a) ||
+    pushChipFor(a) ||
+    crashChipFor(a) ||
+    remoteConfigChip(a) ||
+    keyRotationChip(a) ||
+    companionSkew(row) ||
+    a.keep_busy?.on ||
+    permissionWarnings(a).length > 0
+  )
+}
+
+/** "11–20 of 22" under the cards' pager. */
+const pageRangeText = computed(() => {
+  const total = deviceStore.total
+  if (total === 0) return ''
+  const first = (gridPage.value - 1) * gridPerPage.value + 1
+  const last = Math.min(gridPage.value * gridPerPage.value, total)
+  return `${first}–${last} of ${total}`
+})
 
 // Row-level presence rendering (DeviceRow carries presence directly).
+// FR-55 P4 — and why an offline agent is offline, when it said it was going
+// to sleep (`utils/devicePresence.ts`).
 function rowPresenceColor(r: DeviceRow): string {
-  return r.presence === 'online' ? 'success' : r.presence === 'stale' ? 'warning' : 'grey'
+  return presenceColor(r)
 }
 function rowPresenceIcon(r: DeviceRow): string {
-  return r.presence === 'online'
-    ? 'mdi-circle'
-    : r.presence === 'stale'
-      ? 'mdi-circle-half-full'
-      : 'mdi-circle-outline'
+  return presenceIcon(r)
 }
 function rowPresenceTitle(r: DeviceRow): string {
-  if (r.kind === 'tunnel_client')
-    return r.is_online ? 'Online (stored status)' : 'Offline (stored status)'
-  return r.presence === 'online'
-    ? 'Online — a control socket is registered'
-    : r.presence === 'stale'
-      ? 'Stale — heartbeat fresh but no socket registered'
-      : 'Offline'
+  return presenceTitle(r, fmtDate)
 }
 function rowStatusColor(r: DeviceRow): string {
   return rowPresenceColor(r)
 }
 function rowStatusLabel(r: DeviceRow): string {
-  return r.presence
+  return presenceLabel(r)
 }
 
 // ── Edit name & tags ─────────────────────────────────────────────
@@ -1763,6 +2031,15 @@ function nodeForAgent(agentId: string): OverlayNode | undefined {
 }
 function nodeForTunnelClient(tcId: string): OverlayNode | undefined {
   return nodesByTunnelClientId.value.get(tcId)
+}
+/** A node by the name a person knows its device by. `node.name` is a lossy
+ *  DNS label, so the device is found on the wire's FK; the label is only the
+ *  fallback (a node whose device is gone). */
+function nodeLabel(n: OverlayNode | null | undefined): string {
+  if (!n) return ''
+  const agent = n.agent_id ? agentById.value.get(n.agent_id) : undefined
+  const client = n.tunnel_client_id ? clientById.value.get(n.tunnel_client_id) : undefined
+  return deviceLabel(agent ?? client ?? n)
 }
 
 // ── Overlay eviction (lifted from MachinesSection) ───────────────
@@ -1837,20 +2114,28 @@ async function performTunnelDelete() {
   }
 }
 
-// Per-device consent mode. Email/Push route the request to the device OWNER
-// (approve-link) for unattended hosts. `prompt_then_email` runs BOTH legs in
-// parallel — first answer wins — with the on-host modal bounded to the attended
-// window while the emailed link keeps the full async one; a host that goes
-// unanswered hands over to the owner rather than ending the session.
-const CONSENT_MODE_ITEMS: { title: string; value: ConsentMode }[] = [
-  { title: 'Prompt on host (attended)', value: 'prompt' },
-  { title: 'Auto-grant (unattended)', value: 'auto' },
-  { title: 'Email the owner', value: 'email' },
-  { title: 'Push to the owner', value: 'push' },
-  { title: 'Prompt host + email owner', value: 'prompt_then_email' },
-]
+// The access-policy writes. The controls and their choices live in
+// `DeviceAccessPolicyFields` / `devicePolicy.ts` (one copy for the grid and
+// the cards); each change lands here as one full-policy PUT.
 // Agent id whose consent mode is mid-update (disables + spins that row's select).
 const consentBusy = ref<string | null>(null)
+// FR-116 D1 — the grid rows whose access controls are open (all closed by
+// default: the row shows the summary). A new Set on each toggle, so the
+// template re-reads it.
+const consentOpen = ref(new Set<string>())
+function toggleConsent(id: string) {
+  const next = new Set(consentOpen.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  consentOpen.value = next
+}
+/** The card's Access line, wrapping only BETWEEN its parts ("Prompt on
+ *  host · skipped for you"), so a long policy grows the row, not the column. */
+function consentSummary(a: Agent): string {
+  return policySummary(a.access_policy, isOwnedByMe(a))
+    .map((p) => p.replace(/ /g, ' '))
+    .join(' · ')
+}
 async function onConsentModeChange(a: Agent, mode: ConsentMode) {
   if ((a.access_policy.consent_mode ?? 'prompt') === mode) return
   consentBusy.value = a.id
@@ -1875,21 +2160,6 @@ function isOwnedByMe(a: Agent): boolean {
   return !!auth.user?.id && a.owner_user_id === auth.user.id
 }
 
-/** The label says what is TRUE right now, not what the checkbox is called —
- *  "you own this device, so consent is currently skipped" is the fact an
- *  operator needs; "Ask me too" alone would leave them guessing what the
- *  unchecked state means. */
-function ownerPromptLabel(a: Agent): string {
-  const mode = a.access_policy.consent_mode ?? 'prompt'
-  return a.access_policy.prompt_owner
-    ? `Ask me too (you own this device; "${consentModeTitle(mode)}" applies to you)`
-    : 'Ask me too (you own this device, so consent is skipped for you)'
-}
-
-function consentModeTitle(mode: ConsentMode): string {
-  return CONSENT_MODE_ITEMS.find((i) => i.value === mode)?.title ?? mode
-}
-
 async function onPromptOwnerChange(a: Agent, prompt_owner: boolean) {
   if ((a.access_policy.prompt_owner ?? false) === prompt_owner) return
   consentBusy.value = a.id
@@ -1905,13 +2175,6 @@ async function onPromptOwnerChange(a: Agent, prompt_owner: boolean) {
   }
 }
 
-// P6 — per-device multi-user input arbitration mode. `free` (default) =
-// every INPUT-granted viewer injects (agent-fenced); `exclusive` = one
-// floor holder with request/grant. Applies to NEW sessions.
-const INPUT_MODE_ITEMS: { title: string; value: 'free' | 'exclusive' }[] = [
-  { title: 'Free-for-all (fenced)', value: 'free' },
-  { title: 'Exclusive (one controller)', value: 'exclusive' },
-]
 async function onInputModeChange(a: Agent, mode: 'free' | 'exclusive') {
   if ((a.access_policy.input_mode ?? 'free') === mode) return
   consentBusy.value = a.id
@@ -1927,21 +2190,16 @@ async function onInputModeChange(a: Agent, mode: 'free' | 'exclusive') {
   }
 }
 
-/** #1882 — what the "Remote desktop over the mesh" switch does, for its
- *  tooltip. */
-const RC_OVERLAY_HINT =
-  'Off (default): remote desktop never rides the WireGuard mesh; it connects ' +
-  'over the LAN, a direct path or a TURN relay. On: it may take the mesh when ' +
-  'that is the best path, and inherits the mesh’s outages. Applies to the ' +
-  'next session.'
-
-async function onRcOverlayChange(a: Agent, rc_overlay: boolean) {
-  if ((a.access_policy.rc_overlay ?? false) === rc_overlay) return
+// FR-101 P4b-2b — `0` from the select is "none of its own" (stored as null),
+// so the organization's limit alone applies.
+async function onIdleMinutesChange(a: Agent, minutes: number) {
+  const next = minutes > 0 ? minutes : null
+  if ((a.access_policy.auto_terminate_idle_minutes ?? null) === next) return
   consentBusy.value = a.id
   try {
     await agentStore.updateAccessPolicy(props.tenantId, a.id, {
       ...a.access_policy,
-      rc_overlay,
+      auto_terminate_idle_minutes: next,
     })
   } catch (e) {
     agentStore.error = (e as Error).message
@@ -1950,10 +2208,61 @@ async function onRcOverlayChange(a: Agent, rc_overlay: boolean) {
   }
 }
 
-// `mobile` flips below sm (~600px) so the table stays usable on tablets
-// and small laptops; `lgAndDown` (≤1280) drives the codec-chip rollup so
-// mid-width viewports don't blow past the Actions column.
-const { smAndDown: mobile, lgAndDown } = useDisplay()
+// FR-99 P3b — `never` from the select asks nothing (stored as null), so the
+// device owner's own setting alone applies.
+async function onLockOnEndChange(a: Agent, lock: LockOnEnd) {
+  const next = lock === 'never' ? null : lock
+  if ((a.access_policy.lock_on_end ?? null) === next) return
+  consentBusy.value = a.id
+  try {
+    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+      ...a.access_policy,
+      lock_on_end: next,
+    })
+  } catch (e) {
+    agentStore.error = (e as Error).message
+  } finally {
+    consentBusy.value = null
+  }
+}
+
+async function onRcOverlayChange(a: Agent, mode: RcOverlayMode) {
+  if (rcOverlayMode(a.access_policy) === mode) return
+  consentBusy.value = a.id
+  try {
+    await agentStore.updateAccessPolicy(props.tenantId, a.id, {
+      ...a.access_policy,
+      // FR-128 — both fields, so the row never says `on` and `auto` at once.
+      ...rcOverlayFields(mode),
+    })
+  } catch (e) {
+    agentStore.error = (e as Error).message
+  } finally {
+    consentBusy.value = null
+  }
+}
+
+// `mobile` is below md (< 960 px): phones and portrait tablets get the cards
+// (one column on a phone, two from sm), wider screens the grid. `lgAndDown`
+// (≤1280) drives the codec-chip rollup so mid-width viewports don't blow past
+// the Actions column.
+const { smAndDown: mobile, xs, lgAndDown } = useDisplay()
+// FR-120 P3 — the page's dialogs of substance cover the screen below 600 px.
+const { fullscreen } = useResponsiveDialog()
+// FR-120 P4 — on a phone a card is one line until its head is tapped: the
+// name, the OS, the status and one action (D2). Keyed by kind as well as id,
+// as the cards are (an agent and a tunnel client never share a key).
+const { isOpen: isCardOpenKey, toggle: toggleCardKey } = useOpenRows<string>()
+const isCardOpen = (item: DeviceRow) => isCardOpenKey(`${item.kind}:${item.id}`)
+const toggleCard = (item: DeviceRow) => toggleCardKey(`${item.kind}:${item.id}`)
+
+// The cards have no v-data-table-server to fire @update:options, so below md a
+// page change fetches here. Guarded by `mobile`: on the grid the table's
+// options event is the one fetch per change, and a second one would
+// double-load.
+watch(gridPage, () => {
+  if (mobile.value) fetchGrid()
+})
 
 const enrollDialogOpen = ref(false)
 const enrollLoading = ref(false)
@@ -1978,6 +2287,20 @@ const updateNotice = ref<string | null>(null)
 const updateAllDialogOpen = ref(false)
 const updatingAll = ref(false)
 
+// FR-156 P2a — an update push's deadline: how long a device that waits for
+// its live work may wait before it installs. `features.update_wait` fails
+// closed: until the server says its switch is on, no deadline is offered, the
+// dialogs say the push installs at once, and the push says 0, which an older
+// server ignores and makes true.
+const deadlineOffered = computed(() => caps.feature('update_wait'))
+const pushDeadlineChoices = computed(() => deadlineChoices(deadlineOffered.value))
+const updateDeadline = ref(defaultDeadline(false))
+const updateDialogOpen = ref(false)
+const updateTarget = ref<Agent | null>(null)
+// The last push's result: a summary, then a line per target.
+const pushSummary = ref('')
+const updateResults = ref<PushResult[]>([])
+
 // FR-40 — overlay-key rotation (docs/fr/FR-40-overlay-key-rotation.md)
 const rotateKeyDialogOpen = ref(false)
 const rotateKeyTarget = ref<Agent | null>(null)
@@ -1995,8 +2318,8 @@ async function doRotateKey() {
   try {
     const res = await agentStore.rotateOverlayKey(props.tenantId, a.id)
     updateNotice.value = res.delivered
-      ? `Key rotation ordered on ${a.name} — it mints a new key, re-joins the mesh and reports back within seconds.`
-      : `${a.name} is offline — the key rotation is queued and runs on its next connect.`
+      ? `Key rotation ordered on ${deviceLabel(a)} — it mints a new key, re-joins the mesh and reports back within seconds.`
+      : `${deviceLabel(a)} is offline — the key rotation is queued and runs on its next connect.`
     rotateKeyDialogOpen.value = false
     await agentStore.fetchAgents(props.tenantId)
     fetchGrid()
@@ -2071,22 +2394,59 @@ function keyRotationChip(
       return {
         color: 'grey',
         icon: 'mdi-update',
-        text: 'agent too old for key rotation',
+        text: 'roomlerd too old for key rotation',
         tooltip:
-          "This device's agent predates key rotation (0.4.25+). Update it — the order stays queued.",
+          "This device's roomlerd predates key rotation (0.4.25+). Update it — the order stays queued.",
       }
     default:
       return null
   }
 }
 
-async function triggerUpdate(a: Agent) {
+/** FR-156 P2a — the deadline a push from here names: the one picked, or 0
+ *  (at once) while no deadline is offered, as the dialogs then say. */
+function pushDeadline(): number {
+  return deadlineOffered.value ? updateDeadline.value : 0
+}
+
+/** FR-156 P2a — one device's update opens its dialog, with the deadline,
+ *  rather than pushing on the click. */
+function openUpdate(a: Agent) {
+  updateTarget.value = a
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateDialogOpen.value = true
+}
+
+function openUpdateAll() {
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateAllDialogOpen.value = true
+}
+
+/** The name a push's result line gives a target: its device's, or its id
+ *  for a device this page has not loaded. */
+function pushTargetName(agentId: string): string {
+  const a = agentById.value.get(agentId)
+  return a ? deviceLabel(a) : agentId
+}
+
+/** FR-156 P2a — a push's result: the summary and each target's line, by
+ *  name. The page then reads the rows again while a push it sent is open. */
+function showPush(summary: string, results: PushResult[]) {
+  pushSummary.value = summary
+  updateResults.value = [...results].sort((x, y) =>
+    pushTargetName(x.agent_id).localeCompare(pushTargetName(y.agent_id)),
+  )
+  followPushes()
+}
+
+async function doUpdate() {
+  const a = updateTarget.value
+  if (!a) return
   updateBusy.value = a.id
   try {
-    const delivered = await agentStore.triggerUpdate(props.tenantId, a.id)
-    updateNotice.value = delivered
-      ? `Update pushed to ${a.name} — it will download, install, and restart shortly.`
-      : `${a.name} is offline — it will update on its next periodic check instead.`
+    const r = await agentStore.triggerUpdate(props.tenantId, a.id, pushDeadline())
+    showPush(r.delivered ? 'Update sent.' : 'Update not sent: the device is offline.', [r])
+    updateDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
   } finally {
@@ -2094,13 +2454,62 @@ async function triggerUpdate(a: Agent) {
   }
 }
 
+/** FR-156 P2a — how often the rows are read again while a push from here is
+ *  open: a device answers in its heartbeats, so a closer look buys nothing. */
+const PUSH_FOLLOW_MS = 30_000
+let pushFollow: ReturnType<typeof setInterval> | null = null
+
+/** Whether a push this page sent to a device on it still asks for a look. */
+function anyPushFollowed(nowMs: number): boolean {
+  return Object.entries(agentStore.sentPushes).some(([id, sent]) => {
+    const a = agentById.value.get(id)
+    return !!a && pushFollowed(a.capabilities?.update_wait, sent, nowMs)
+  })
+}
+
+function followPushes() {
+  if (pushFollow !== null) return
+  pushFollow = setInterval(() => {
+    if (!anyPushFollowed(Date.now())) return stopFollowingPushes()
+    // A hidden tab skips its turn: nobody reads its rows.
+    if (document.visibilityState === 'hidden') return
+    agentStore.fetchAgents(props.tenantId)
+    fetchGrid()
+  }, PUSH_FOLLOW_MS)
+}
+
+function stopFollowingPushes() {
+  if (pushFollow !== null) clearInterval(pushFollow)
+  pushFollow = null
+}
+
+onBeforeUnmount(stopFollowingPushes)
+
+// FR-67 P7 — devices that will not act on an update ordered from here, from
+// their hellos: named in the dialog BEFORE the click, and greyed out on their
+// own "Update…". The server refuses those pushes anyway (the source of
+// truth); this only stops the dashboard promising what will not happen.
+const wontUpdateHere = computed(() =>
+  agentStore.agents
+    .map((a) => ({ a, code: updateRefusal(a.capabilities) }))
+    .filter((x) => x.code !== null),
+)
+
+function updateBlockedText(a: Agent | undefined | null): string | undefined {
+  const code = updateRefusal(a?.capabilities)
+  return code ? refusalShort(code) : undefined
+}
+
 async function doUpdateAll() {
   updatingAll.value = true
   try {
-    const res = await agentStore.triggerUpdateAll(props.tenantId)
-    updateNotice.value =
-      `Update pushed to ${res.delivered} of ${res.requested} agents — ` +
-      `offline agents update on their next periodic check.`
+    const res = await agentStore.triggerUpdateAll(props.tenantId, pushDeadline())
+    // FR-156 P2a — each target's line says what it does with the push: how
+    // long it may wait, that it installs at once, that it is offline (it
+    // updates on its next periodic check), or why it was not pushed.
+    let summary = `Update sent to ${res.delivered} of ${res.requested} devices.`
+    if (res.refused > 0) summary += ` ${res.refused} not updated from here.`
+    showPush(summary, res.results)
     updateAllDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
@@ -2157,12 +2566,34 @@ function openSshPolicy(a: Agent) {
   sshPolicyDialogOpen.value = true
 }
 
+const externalAccessDialogOpen = ref(false)
+const externalAccessTarget = ref<Agent | null>(null)
+
+function openExternalAccess(a: Agent) {
+  externalAccessTarget.value = a
+  externalAccessDialogOpen.value = true
+}
+
 const remoteConfigDialogOpen = ref(false)
 const remoteConfigTarget = ref<Agent | null>(null)
 
 function openRemoteConfig(a: Agent) {
   remoteConfigTarget.value = a
   remoteConfigDialogOpen.value = true
+}
+
+/** How long after a save the row is read again. A connected device answers
+ *  within a second or two, after the read the save itself triggers, so without
+ *  a second read the row would say `pending` until the next page load. */
+const REMOTE_CONFIG_ANSWER_MS = 3000
+
+function onRemoteConfigSaved() {
+  const refresh = () => {
+    agentStore.fetchAgents(props.tenantId)
+    fetchGrid()
+  }
+  refresh()
+  window.setTimeout(refresh, REMOTE_CONFIG_ANSWER_MS)
 }
 
 /** The row badge for a device with a pending / refused / failed config
@@ -2204,18 +2635,18 @@ function remoteConfigChip(
         color: 'info',
         icon: 'mdi-clock-outline',
         text: 'config pending',
-        tooltip: 'Waiting for the device to reconnect and reconcile.',
+        tooltip: 'Waiting for the device: a connected one answers within seconds, an offline one when it next connects.',
       }
     case 'reports_unsupported':
     case 'push_unsupported':
       return {
         color: 'grey',
         icon: 'mdi-update',
-        text: 'agent too old',
+        text: 'roomlerd too old',
         tooltip:
           state === 'push_unsupported'
-            ? 'This agent predates remote configuration; nothing is sent to it.'
-            : 'This agent applies pushed config but cannot report what it did.',
+            ? 'roomlerd on this device predates remote configuration; nothing is sent to it.'
+            : 'roomlerd on this device applies pushed config but cannot report what it did.',
       }
     default:
       return null
@@ -2229,49 +2660,6 @@ function osIcon(os: string) {
     case 'windows': return 'mdi-microsoft-windows'
     default: return 'mdi-desktop-classic'
   }
-}
-
-/** Phase A-1 — tolerate older API responses without `presence`. */
-function presenceOf(a: Agent): 'online' | 'stale' | 'offline' {
-  return a.presence ?? (a.is_online ? 'online' : 'offline')
-}
-
-function presenceColor(a: Agent) {
-  const p = presenceOf(a)
-  if (p === 'online') return 'success'
-  if (p === 'stale') return 'warning'
-  return 'grey'
-}
-
-function presenceIcon(a: Agent) {
-  const p = presenceOf(a)
-  if (p === 'online') return 'mdi-circle'
-  if (p === 'stale') return 'mdi-circle-half-full'
-  return 'mdi-circle-outline'
-}
-
-function presenceTitle(a: Agent): string {
-  if (presenceOf(a) !== 'stale') return ''
-  return (
-    'Socket stale — the agent heartbeats but no server holds its live connection ' +
-    '(half-open network leg or a recent server roll). It should self-heal within ' +
-    'minutes; otherwise restart the Roomler service on the machine.'
-  )
-}
-
-function statusColor(a: Agent) {
-  const p = presenceOf(a)
-  if (p === 'online') return 'success'
-  if (p === 'stale') return 'warning'
-  if (a.status === 'quarantined') return 'error'
-  return 'grey'
-}
-
-function statusLabel(a: Agent): string {
-  const p = presenceOf(a)
-  if (p === 'online') return 'Online'
-  if (p === 'stale') return 'Stale'
-  return a.status
 }
 
 function fmtDate(iso: string): string {
@@ -2316,13 +2704,24 @@ watch(
   { immediate: true },
 )
 
+// Bound as a click handler, so it takes no argument: Vue would pass the event.
 async function openEnrollDialog() {
   enrollDialogOpen.value = true
+  await mintEnrollToken(false)
+}
+
+/** FR-104 — the dialog's "also anchor" box: a new token, with or without the
+ *  anchor claim. The one shown before stays valid until its own expiry. */
+function reissueEnrollToken(anchor: boolean) {
+  void mintEnrollToken(anchor)
+}
+
+async function mintEnrollToken(anchor: boolean) {
   enrollLoading.value = true
   enrollToken.value = null
   enrollError.value = null
   try {
-    enrollToken.value = await agentStore.issueEnrollmentToken(props.tenantId)
+    enrollToken.value = await agentStore.issueEnrollmentToken(props.tenantId, { anchor })
   } catch (e) {
     enrollError.value = (e as Error).message
   } finally {
@@ -2462,11 +2861,11 @@ async function confirmJoinOrg() {
     // The device enrolls itself a beat later; say what actually happened
     // rather than implying the row is already there.
     const base = res.already_enrolled
-      ? `${joinOrgTarget.value.name} was already in that organization — its enrollment was refreshed.`
-      : `${joinOrgTarget.value.name} is joining as "${res.label}". It appears in that organization's device list shortly.`
+      ? `${deviceLabel(joinOrgTarget.value)} was already in that organization — its enrollment was refreshed.`
+      : `${deviceLabel(joinOrgTarget.value)} is joining as "${res.label}". It appears in that organization's device list shortly.`
     // Say the quiet part: the enrollment landed, the MESH did not.
     updateNotice.value = res.restart_required
-      ? `${base} Mesh access is configured but starts after the device's agent restarts — the next auto-update delivers that.`
+      ? `${base} Mesh access is configured but starts after the device's roomlerd restarts — the next auto-update delivers that.`
       : base
   } catch (e) {
     joinOrgError.value = (e as Error).message
@@ -2621,16 +3020,22 @@ function loadNetworkStores(tid: string) {
 }
 
 onMounted(() => {
-  // The GRID's own fetch fires from @update:options on mount — these load
-  // the rich per-device stores the action menus and mobile cards read.
+  // The GRID's own fetch fires from @update:options on mount; the cards have
+  // no such event, so below md the first page is fetched here.
+  if (mobile.value) fetchGrid()
+  // The rich per-device stores the action menus and the cards' agent-only
+  // fields read.
   agentStore.fetchAgents(props.tenantId)
   agentStore.fetchTenantMembers(props.tenantId)
   loadNetworkStores(props.tenantId)
+  // FR-106 — the release list the "not updating" chip reads (cached 30 min).
+  agentStore.fetchReleases()
 })
 
 watch(() => props.tenantId, (tid) => {
   if (tid) {
     agentStore.fetchAgents(tid)
+    agentStore.fetchTenantMembers(tid)
     loadNetworkStores(tid)
     // Reset the grid to a clean first page for the new org.
     gridSearch.value = ''
@@ -2641,6 +3046,27 @@ watch(() => props.tenantId, (tid) => {
 </script>
 
 <style scoped>
+/* FR-116 D1 — the Consent cell's summary is its toggle: text-styled, a focus
+   ring for the keyboard. */
+.consent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 240px;
+  white-space: normal;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.consent-toggle:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+  border-radius: 4px;
+}
 /* Action column: keep it leftmost AND narrow so mid-width viewports never
    push it off-screen. Two icon buttons fit in ~96px. */
 .agents-table :deep(th.agents-actions-col),
@@ -2675,7 +3101,64 @@ watch(() => props.tenantId, (tid) => {
 /* FR-27 — the companion-version skew note. Warning-toned so it reads as
    "something here is behind", not as a second neutral fact next to the
    daemon version. */
+/* The phone/tablet cards. Panel titles are one line — the policy summary
+   truncates rather than pushing every card a line taller. */
+.device-search--full {
+  flex: 1 1 100%;
+}
+.device-card__head {
+  min-width: 0;
+}
+.device-card__panels :deep(.v-expansion-panel-title) {
+  min-height: 44px;
+  padding: 8px 12px;
+}
+.device-card__panels :deep(.v-expansion-panel-title--active) {
+  min-height: 44px;
+}
+.device-card__panels :deep(.v-expansion-panel-text__wrapper) {
+  padding: 4px 12px 12px;
+}
+.device-card__panels :deep(.v-expansion-panel) {
+  border-top: thin solid rgba(var(--v-border-color), var(--v-border-opacity));
+}
+.device-card__panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+.device-card__panel-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-card__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 4px;
+  margin: 0;
+}
+.device-card__facts dt {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+}
+.device-card__facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .companion-skew {
   color: rgb(var(--v-theme-warning));
+}
+
+/* FR-156 P2a — a fleet's push lists every target: it scrolls, never
+   pushes the devices below the fold. */
+.push-results {
+  max-height: 240px;
+  overflow-y: auto;
 }
 </style>

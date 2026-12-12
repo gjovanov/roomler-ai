@@ -30,7 +30,9 @@ use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
 use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode};
-use crate::enrollment::{EnrollInputs, EnrollOutcome, apply_enrollment};
+use crate::enrollment::{
+    Asked, EnrollInputs, EnrollOutcome, EnrollingProgram, EnrollingProgramName, apply_enrollment,
+};
 
 /// What `run_cmd` hands over so a join arriving hours later can write the
 /// config the daemon actually loaded and start a supervisor for the result.
@@ -47,6 +49,9 @@ pub struct JoinRuntime {
     /// The daemon-wide config write lock (P6), shared with the CLI
     /// re-enroll / updater / route-reconciler writers.
     pub write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// FR-155 P3b — the run's one-row gate: a join takes the lock before its
+    /// exchange, so its token is spent only with the lock in hand.
+    pub gate: crate::one_row::write::Gate,
     /// Spawns a supervised signaling loop for a freshly appended org.
     pub spawn_org: Box<dyn Fn(OrgEntry) + Send + Sync>,
 }
@@ -75,6 +80,7 @@ pub async fn join_from_push(
         cfg,
         &rt.config_path,
         rt.write_lock.clone(),
+        &rt.gate,
         enrollment_token,
         label,
         overlay_mode,
@@ -113,17 +119,59 @@ pub async fn join_org(
     cfg: &AgentConfig,
     config_path: &std::path::Path,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    gate: &crate::one_row::write::Gate,
     enrollment_token: &str,
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    let fresh = crate::enrollment::enroll(EnrollInputs {
-        server_url: &cfg.server_url,
-        enrollment_token,
-        machine_id: &cfg.machine_id,
-        machine_name: &cfg.machine_name,
-    })
+    use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE, JOIN_WITHIN};
+    // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
+    // token is single-use: one spent and then not saved would leave a server
+    // row this device does not keep, so the join waits for the lock first,
+    // up to JOIN_WITHIN (the token lives 600 s), and is refused with its token
+    // unused when another run holds the lock that long.
+    let Ok(permit) = gate.take_within(JOIN_WITHIN, JOIN_EVERY, None).await else {
+        warn!(
+            lock = crate::one_row::ONE_ROW_LOCK,
+            waited_secs = JOIN_WITHIN.as_secs(),
+            "rc:agent.join_org refused — another run held the one-row lock for the whole wait; \
+             the pushed token was not used (FR-155 P3b)"
+        );
+        bail!(
+            "another run held {} for {} s: the join is refused, and the pushed token was not used",
+            crate::one_row::ONE_ROW_LOCK,
+            JOIN_WITHIN.as_secs()
+        );
+    };
+    // The exchange runs inside the hold of the one-row lock, so a slow server
+    // must not stretch that hold: while the lock is on, its bound is the
+    // shorter JOIN_EXCHANGE. #4865 — either way the bound is the request's
+    // own, so its words can tell a request that was sent from one that was not.
+    let bound = if gate.is_on() {
+        JOIN_EXCHANGE
+    } else {
+        crate::enrollment::ENROLL
+    };
+    let fresh = crate::enrollment::enroll_within(
+        EnrollInputs {
+            server_url: &cfg.server_url,
+            enrollment_token,
+            machine_id: &cfg.machine_id,
+            machine_name: &cfg.machine_name,
+            // FR-102 P3 — a pushed join is a second org for a device that is
+            // already installed; the binary's own install trace is not known
+            // here, and the new row records `unknown` honestly.
+            install: None,
+            // #3565 — the daemon joins the org itself, so it names itself.
+            program: EnrollingProgram::new(
+                EnrollingProgramName::Roomlerd,
+                env!("CARGO_PKG_VERSION"),
+            ),
+        },
+        bound,
+    )
     .await
+    .map_err(|e| crate::enrollment::explained(e, Asked::PushedJoin))
     .context("exchanging the pushed enrollment token")?;
 
     // Serialize with every other config writer (CLI re-enroll, updater,
@@ -132,7 +180,18 @@ pub async fn join_org(
 
     let existing = crate::config::load(&config_path.to_path_buf()).ok();
     let had_config = existing.is_some();
-    let (mut merged, outcome) = apply_enrollment(existing, fresh, label, false)?;
+    let (mut merged, outcome) = match apply_enrollment(existing, fresh, label, false) {
+        Ok(folded) => folded,
+        Err(e) => {
+            // #4352 — nothing was written. A refusal (an ephemeral answer for
+            // this second org) removes the row the enrollment made, with the
+            // answer's own server and token, off the write lock: the removal
+            // is a network call.
+            drop(_guard);
+            drop(permit);
+            return Err(crate::enrollment::remove_refused_row(e).await);
+        }
+    };
 
     // A REFRESH is not a no-op: the admin may be re-sending the request
     // precisely to change this org's mesh participation on a device that is
@@ -178,9 +237,26 @@ pub async fn join_org(
             "netstack" => OrgOverlayMode::Netstack,
             _ => OrgOverlayMode::Off,
         };
+        let claimed = netstack_ports_claimed(&merged, &joined_label);
         if let Some(entry) = merged.orgs.iter_mut().find(|o| o.label == joined_label) {
             mode_changed = entry.overlay_mode != want;
             entry.overlay_mode = want;
+            // #2493 — a netstack org joins only with a port of its own; a newly
+            // assigned one restarts this org's loop like a mode change would.
+            if want == OrgOverlayMode::Netstack {
+                let port_before = entry.netstack_socks_port;
+                match assign_netstack_port(entry, &claimed) {
+                    Some(port) => {
+                        mode_changed |= port_before.is_none();
+                        info!(org = %joined_label, port, "join_org: netstack, SOCKS5 front on the loopback");
+                    }
+                    None => warn!(
+                        org = %joined_label,
+                        "join_org: netstack, but no free loopback port for its SOCKS front; it joins \
+                         no mesh until `netstack_socks_port` is set on its [[orgs]] entry"
+                    ),
+                }
+            }
         }
         // An admin explicitly asking this device to join a second org's mesh
         // IS the host-level opt-in `overlay_multi_org` exists to represent.
@@ -210,8 +286,8 @@ pub async fn join_org(
             info!(
                 org = %joined_label,
                 "join_org: enabled overlay_multi_org — RESTART REQUIRED before this \
-                 device can carry a second org on the shared TUN (the primary loop \
-                 still owns the adapter un-muxed)"
+                 device can carry a second org on an OS TUN of its own (the running \
+                 primary loop chose its adapter at start)"
             );
         }
     }
@@ -225,6 +301,7 @@ pub async fn join_org(
         .cloned()
         .context("appended org vanished from the merged config")?;
     drop(_guard);
+    drop(permit);
 
     // A NEW org needs a supervisor. An EXISTING one needs a RE-start, and
     // only when something it was spawned with actually changed: a running
@@ -289,6 +366,189 @@ mod tests {
         c.agent_token = format!("tok-{tenant}");
         c.agent_id = format!("aid-{tenant}");
         c
+    }
+
+    /// #4352 (T6 at a caller) — a join the server answers with an EPHEMERAL
+    /// row for another organization, on the device's own server. The file's
+    /// files, as bytes, before and after; every request the server saw; and
+    /// the join's error.
+    async fn join_answered_ephemeral(
+        removal: (&'static str, &'static str),
+    ) -> (
+        Vec<(String, Vec<u8>)>,
+        Vec<(String, Vec<u8>)>,
+        Vec<roomler_node_core::pairing::test_http::Seen>,
+        anyhow::Error,
+    ) {
+        use roomler_node_core::pairing::test_http::scripted_server;
+        let answer = r#"{"agent_id":"aid-new","tenant_id":"tid-acme","agent_token":"ANSWER-TOK","ephemeral":true}"#;
+        let (server, seen) = scripted_server(vec![("200 OK", answer), removal]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = base();
+        cfg.server_url = server;
+        cfg.agent_token = "FILE-TOK".into();
+        crate::config::save(&path, &cfg).unwrap();
+        let files = |dir: &std::path::Path| {
+            let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy().to_string();
+                    (name, std::fs::read(&p).unwrap_or_default())
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let before = files(dir.path());
+        let joined = join_org(
+            &cfg,
+            &path,
+            Arc::new(tokio::sync::Mutex::new(())),
+            &crate::one_row::write::Gate::off(),
+            "a-pushed-token",
+            None,
+            None,
+        )
+        .await;
+        let after = files(dir.path());
+        let seen = seen.lock().unwrap().clone();
+        match joined {
+            Ok(outcome) => panic!(
+                "the join was not refused: {outcome:?}; the server saw {:?}",
+                seen.iter().map(|s| &s.path).collect::<Vec<_>>()
+            ),
+            Err(e) => (before, after, seen, e),
+        }
+    }
+
+    /// M67 — a pushed join waits for the one-row lock before its exchange.
+    /// While another run holds the lock the server is asked nothing and the
+    /// file is not written, and at [`JOIN_WITHIN`] the join is refused with
+    /// its token unused. A join whose wait sees the lock let go exchanges
+    /// its token then, and writes the org.
+    ///
+    /// [`JOIN_WITHIN`]: crate::one_row::write::JOIN_WITHIN
+    #[tokio::test(start_paused = true)]
+    async fn a_join_waits_for_the_lock_before_it_uses_its_token() {
+        use crate::one_row::write::JOIN_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        use roomler_node_core::pairing::test_http::scripted_server;
+        let answer = r#"{"agent_id":"aid-acme","tenant_id":"tid-acme","agent_token":"ACME-TOK"}"#;
+        let (server, seen) = scripted_server(vec![("200 OK", answer)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = base();
+        cfg.server_url = server;
+        crate::config::save(&path, &cfg).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        let l2 = Arc::new(tokio::sync::Mutex::new(()));
+        lock.hold_elsewhere(true);
+
+        let start = tokio::time::Instant::now();
+        let refused = join_org(
+            &cfg,
+            &path,
+            l2.clone(),
+            &gate,
+            "a-pushed-token",
+            Some("acme"),
+            None,
+        )
+        .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the token is not used while another run holds the lock"
+        );
+        assert_eq!(
+            start.elapsed(),
+            JOIN_WITHIN,
+            "refused at the end of its wait"
+        );
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        let joining = join_org(&cfg, &path, l2, &gate, "a-pushed-token", Some("acme"), None);
+        let free_later = async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(seen.lock().unwrap().is_empty(), "still nothing asked");
+            lock.hold_elsewhere(false);
+            // The exchange is real I/O: the clock runs from here.
+            tokio::time::resume();
+        };
+        let (joined, ()) = tokio::join!(joining, free_later);
+        assert_eq!(
+            joined.unwrap(),
+            JoinOutcome::Joined {
+                label: "acme".into(),
+                supervised: false
+            }
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
+        assert_eq!(paths, ["/api/agent/enroll"]);
+        let written = crate::config::load(&path).unwrap();
+        assert!(
+            written
+                .orgs
+                .iter()
+                .any(|o| o.label == "acme" && o.agent_token == "ACME-TOK")
+        );
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after"
+        );
+    }
+
+    /// #4352 (T6 at a caller) — the config is left byte for byte, and the row
+    /// the enrollment made is removed with the ANSWER's token, never the
+    /// file's, although both are on the same server.
+    #[tokio::test]
+    async fn t6_a_refused_ephemeral_join_leaves_the_file_and_removes_the_answers_row() {
+        let (before, after, seen, error) = join_answered_ephemeral(("200 OK", "{}")).await;
+        assert_eq!(before, after, "the config's folder is unchanged");
+        let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/api/agent/enroll", "/api/agent/self/unenroll"]);
+        let bearer = |head: &str, token: &str| {
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {token}")))
+        };
+        assert!(bearer(&seen[1].head, "ANSWER-TOK"), "{}", seen[1].head);
+        assert!(!seen.iter().any(|s| s.head.contains("FILE-TOK")));
+        let refused = error
+            .downcast_ref::<crate::enrollment::EphemeralOrgRefused>()
+            .unwrap_or_else(|| panic!("refused for another reason: {error:#}"));
+        assert_eq!(refused.agent_id, "aid-new");
+        assert_eq!(
+            refused.row,
+            crate::enrollment::RefusedRow::Made {
+                agent_token: "ANSWER-TOK".into(),
+                removed: Some(Ok(()))
+            }
+        );
+    }
+
+    /// #4352 (T6 at a caller) — a removal that fails is said, and the file is
+    /// still not written.
+    #[tokio::test]
+    async fn t6_a_refused_ephemeral_join_whose_removal_fails_says_so() {
+        let (before, after, seen, error) =
+            join_answered_ephemeral(("500 Internal Server Error", "boom")).await;
+        assert_eq!(before, after, "the config's folder is unchanged");
+        assert_eq!(seen.len(), 2, "the enroll, then the removal");
+        let words = format!("{error:#}");
+        assert!(
+            words.contains("could not be removed") && words.contains("Devices page"),
+            "{words}"
+        );
     }
 
     /// The append path: a new tenant becomes a labelled secondary with its
@@ -447,10 +707,155 @@ mod tests {
 
 // ─── FR-49: a second org gets a mesh, or says it has none ───────────────────
 //
-// These two live in the LIB, not in `main.rs`, because CI runs
+// These two live in the LIB, not in the binary, because CI runs
 // `cargo test -p roomlerd --lib` and never `--bins`: a regression lock in the
 // binary compiles (clippy --tests) and never RUNS. `apply_overlay_flag` is
 // exactly the kind of thing that needs a lock that can fire.
+
+/// #2493 — the loopback ports an org's SOCKS5 front is picked from: below
+/// every OS's ephemeral range (Linux starts at 32768, Windows and macOS at
+/// 49152), so no outgoing connection takes the port between the pick and the
+/// daemon's bind.
+pub(crate) const NETSTACK_PORTS: std::ops::RangeInclusive<u16> = 10800..=10899;
+
+/// #2493 — the first port in [`NETSTACK_PORTS`] that no other enrollment
+/// claims and that is free on the loopback right now. `None` when every one
+/// is taken.
+pub(crate) fn pick_netstack_port(claimed: &[u16]) -> Option<u16> {
+    NETSTACK_PORTS
+        .filter(|p| !claimed.contains(p))
+        .find(|p| loopback_port_free(*p))
+}
+
+/// Nothing answers on `127.0.0.1:port`, and it binds there. The bind alone is
+/// not enough on Windows and macOS, which let a loopback bind shadow another
+/// program's listener on the wildcard address. The connect sees that listener
+/// without opening a listening socket of its own, so it raises no firewall
+/// prompt. Windows can take about two seconds to report a refused loopback
+/// connect, so the connect gives up after 200 ms: a listener accepts long
+/// before that.
+fn loopback_port_free(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_err()
+        && std::net::TcpListener::bind(addr).is_ok()
+}
+
+/// The ports other enrollments' fronts claim: every other org's entry, and
+/// the primary's process-wide key.
+fn netstack_ports_claimed(cfg: &AgentConfig, except: &str) -> Vec<u16> {
+    cfg.orgs
+        .iter()
+        .filter(|o| o.label != except)
+        .filter_map(|o| o.netstack_socks_port)
+        .chain(
+            tunnel_core::env::node_env("OVERLAY_NETSTACK_SOCKS")
+                .and_then(|v| v.trim().parse::<u16>().ok()),
+        )
+        .collect()
+}
+
+/// #2493 — a `netstack` org without a port of its own gets the first free
+/// one: without one it joins nothing (one TCP listener cannot serve two orgs,
+/// so `AgentConfig::for_org` withholds), and before #2493 nothing said so.
+/// Returns the port it has now, newly picked or not; `None` = it has none and
+/// none was free.
+fn assign_netstack_port(org: &mut OrgEntry, claimed: &[u16]) -> Option<u16> {
+    if org.overlay_mode == OrgOverlayMode::Netstack && org.netstack_socks_port.is_none() {
+        org.netstack_socks_port = pick_netstack_port(claimed);
+    }
+    org.netstack_socks_port
+}
+
+/// FR-129 B1 — a loopback port for the PRIMARY enrollment's netstack front
+/// (`netstack_socks_port`), picked as the secondary orgs' are: the first port
+/// of the band that no org claims and nothing on this host listens on. The
+/// wizard writes it for a per-user Linux daemon that joins the overlay, which
+/// has no CAP_NET_ADMIN under its unit and reaches the mesh only through the
+/// userspace stack. `None` when the band is exhausted; the caller says so.
+pub fn pick_primary_netstack_port(cfg: &AgentConfig) -> Option<u16> {
+    if let Some(port) = cfg.netstack_socks_port {
+        return Some(port);
+    }
+    let claimed: Vec<u16> = cfg
+        .orgs
+        .iter()
+        .filter_map(|o| o.netstack_socks_port)
+        .collect();
+    pick_netstack_port(&claimed)
+}
+
+/// The line a CLI verb prints about a netstack org's front.
+fn say_netstack_front(label: &str, port: Option<u16>) {
+    match port {
+        Some(port) => {
+            println!("Org {label:?} reaches its mesh through the SOCKS5 front at 127.0.0.1:{port}.")
+        }
+        None => println!(
+            "warning: no free loopback port in {}–{} for org {label:?}'s SOCKS5 front, so \
+             it joins no mesh until it has one: set `netstack_socks_port` on its [[orgs]] entry.",
+            NETSTACK_PORTS.start(),
+            NETSTACK_PORTS.end()
+        ),
+    }
+}
+
+/// #2493 — at daemon start, every `netstack` org without a port gets one, so a
+/// config written before the fix joins its mesh too. `true` = the config
+/// changed and must be saved.
+pub fn heal_netstack_ports(cfg: &mut AgentConfig) -> bool {
+    let mut changed = false;
+    for i in 0..cfg.orgs.len() {
+        if cfg.orgs[i].overlay_mode != OrgOverlayMode::Netstack
+            || cfg.orgs[i].netstack_socks_port.is_some()
+        {
+            continue;
+        }
+        let label = cfg.orgs[i].label.clone();
+        let claimed = netstack_ports_claimed(cfg, &label);
+        match assign_netstack_port(&mut cfg.orgs[i], &claimed) {
+            Some(port) => {
+                info!(org = %label, port, "overlay: a netstack org had no SOCKS port; it has its own now (#2493)");
+                changed = true;
+            }
+            None => warn!(
+                org = %label,
+                "overlay: no free loopback port for this netstack org's SOCKS front; it joins no \
+                 mesh until `netstack_socks_port` is set on its [[orgs]] entry"
+            ),
+        }
+    }
+    changed
+}
+
+/// FR-129 B1 — at daemon start, every org whose overlay is on (`netstack` or
+/// `tun`) and that has no WireGuard key gets one of its own, so it joins its
+/// mesh: [`AgentConfig::for_org`] reads a keyless org as overlay OFF,
+/// whatever its mode says. The primary has always had its key minted at its
+/// first overlay-enabled start (`run_cmd`); a secondary's was minted only when
+/// it was appended (`apply_enrollment`), and only by a build with an overlay
+/// surface. So an org appended by a build without one — the setup wizard's
+/// in-process fold, the tray's enroll — or one whose key a new device row
+/// retired (`enrollment::retire_key_of_previous_row`) had none, and never
+/// joined. Each key is freshly minted, never a copy of another org's (a shared
+/// pubkey would let two orgs correlate the device). An org whose overlay is
+/// off is left alone: it gets its key at the first start after its mode is
+/// turned on. `true` = the config changed and must be saved.
+pub fn heal_org_keys(cfg: &mut AgentConfig) -> bool {
+    let mut changed = false;
+    for org in cfg.orgs.iter_mut() {
+        if org.overlay_mode == OrgOverlayMode::Off || org.overlay_wg_secret_key.is_some() {
+            continue;
+        }
+        let Some((secret, _public)) = crate::key_rotation::mint_wg_identity() else {
+            // A build with no overlay surface: there is no mesh to join.
+            continue;
+        };
+        org.overlay_wg_secret_key = Some(secret);
+        info!(org = %org.label, "overlay: an org on the mesh had no WireGuard key; it has its own now");
+        changed = true;
+    }
+    changed
+}
 
 /// FR-49 — apply `enroll --overlay` to the identity that was ACTUALLY enrolled.
 ///
@@ -459,12 +864,12 @@ mod tests {
 /// B with `overlay_mode = off` and turned the mesh on for **A**. The flag read
 /// as granted and landed on the wrong org, and nothing reported it.
 ///
-/// ⚠️ A secondary gets `netstack`, not `tun`. `tun` shares the primary's adapter
-/// and needs `overlay_multi_org` plus the same control plane (and is impossible
-/// on macOS), so a bare flag that installed OS routes could wedge a host — the
-/// thing "never self-wedge" exists to prevent. `netstack` is a userspace stack
-/// behind a loopback SOCKS5 front: no TUN, no routes, no privilege. Anything
-/// else is the explicit `org overlay` verb.
+/// ⚠️ A secondary gets `netstack`, not `tun`. `tun` gives the org an OS adapter
+/// of its own and needs `overlay_multi_org` plus the same control plane (macOS
+/// included, FR-97 P1d), so a bare flag that installed OS routes could wedge a
+/// host — the thing "never self-wedge" exists to prevent. `netstack` is a
+/// userspace stack behind a loopback SOCKS5 front: no TUN, no routes, no
+/// privilege. Anything else is the explicit `org overlay` verb.
 ///
 /// ⚠️ One-way, like the primary flag it replaces: an enrollment refresh must
 /// never drop a host out of a mesh it had already joined.
@@ -476,6 +881,7 @@ pub fn apply_overlay_flag(
     match outcome {
         EnrollOutcome::RefreshedOrg { label } | EnrollOutcome::AppendedOrg { label } => {
             let label = label.clone();
+            let claimed = netstack_ports_claimed(cfg, &label);
             let Some(org) = cfg.orgs.iter_mut().find(|o| o.label == label) else {
                 return;
             };
@@ -490,6 +896,10 @@ pub fn apply_overlay_flag(
                     org = %label, mode = org.overlay_mode.wire(),
                     "--overlay: org already participates, left unchanged"
                 );
+            }
+            // #2493 — and the port without which netstack joins nothing.
+            if org.overlay_mode == crate::config::OrgOverlayMode::Netstack {
+                say_netstack_front(&label, assign_netstack_port(org, &claimed));
             }
         }
         _ => {
@@ -522,20 +932,42 @@ pub fn set_org_overlay(
     // Read what we need for the advisories BEFORE taking the mutable borrow.
     let multi_org = cfg.overlay_multi_org;
     let primary_server = cfg.server_url.clone();
+    let claimed = netstack_ports_claimed(cfg, label);
     let Some(entry) = cfg.orgs.iter_mut().find(|o| o.label == label) else {
         bail!("no org labelled {label:?} — see `roomlerd org ls`");
     };
     let before = entry.overlay_mode;
     entry.overlay_mode = parsed;
+    // #2493 — netstack joins only with a port of its own. An org set to
+    // netstack before the fix has none, and gets one here even when its mode
+    // does not change.
+    let port_before = entry.netstack_socks_port;
+    let front = (parsed == crate::config::OrgOverlayMode::Netstack)
+        .then(|| assign_netstack_port(entry, &claimed));
+    let port_added = port_before.is_none() && entry.netstack_socks_port.is_some();
     if before == parsed {
-        println!("Org {label:?} overlay is already {}.", parsed.wire());
+        if port_added {
+            println!(
+                "Org {label:?} overlay is already {}, and now has a SOCKS5 port of its own. \
+                 Restart the daemon to apply.",
+                parsed.wire()
+            );
+        } else {
+            println!("Org {label:?} overlay is already {}.", parsed.wire());
+        }
+    } else {
+        println!(
+            "Org {label:?} overlay {} → {}. Restart the daemon to apply.",
+            before.wire(),
+            parsed.wire()
+        );
+    }
+    if let Some(port) = front {
+        say_netstack_front(label, port);
+    }
+    if before == parsed {
         return Ok(());
     }
-    println!(
-        "Org {label:?} overlay {} → {}. Restart the daemon to apply.",
-        before.wire(),
-        parsed.wire()
-    );
 
     // Warn about the two preconditions `tun` has that `netstack` does not,
     // HERE rather than at the next daemon start — a refusal buried in a log an
@@ -558,12 +990,9 @@ pub fn set_org_overlay(
                 entry.server_url, primary_server
             );
         }
-        if cfg!(target_os = "macos") {
-            println!(
-                "warning: macOS has no multi-address TUN, so a secondary cannot join \
-                 over the shared adapter. Use `netstack`."
-            );
-        }
+        // No macOS caveat: that one was about the shared adapter W7c deleted.
+        // Every org has its own utun now, and a secondary's carries its mesh
+        // on a Mac (FR-97 P1d, measured on macOS 15).
     }
     Ok(())
 }
@@ -572,7 +1001,7 @@ pub fn set_org_overlay(
 mod fr49_tests {
     //! FR-49 — these locks live in the LIB because CI runs
     //! `cargo test -p roomlerd --lib` and never `--bins`: the same tests in
-    //! `main.rs` would compile (clippy --tests) and never RUN.
+    //! the binary would compile (clippy --tests) and never RUN.
     use super::*;
 
     fn two_org_cfg() -> crate::config::AgentConfig {
@@ -620,9 +1049,9 @@ mod fr49_tests {
         );
     }
 
-    /// A secondary gets `netstack`, never `tun`: `tun` needs the shared
-    /// adapter, `overlay_multi_org` and the same control plane, and is
-    /// impossible on macOS. A bare flag must not install OS routes.
+    /// A secondary gets `netstack`, never `tun`: `tun` needs an OS adapter
+    /// of its own, `overlay_multi_org` and the same control plane, on macOS
+    /// too. A bare flag must not install OS routes.
     #[test]
     fn overlay_flag_never_picks_tun_for_a_secondary() {
         let mut cfg = two_org_cfg();
@@ -711,5 +1140,173 @@ mod fr49_tests {
             crate::config::OrgOverlayMode::Off,
             "no refusal may have written anything"
         );
+    }
+
+    /// #2493 — `--overlay` on a second org picks it a free loopback port in
+    /// the netstack range, never one another org claims. Without a port
+    /// `for_org` withholds, so before the fix such an org joined nothing (the
+    /// field red on 0.4.143).
+    #[test]
+    fn overlay_flag_gives_a_netstack_org_its_own_port() {
+        let mut cfg = two_org_cfg();
+        let mut beta = cfg.orgs[0].clone();
+        beta.label = "beta".into();
+        beta.tenant_id = "t3id".into();
+        beta.overlay_mode = crate::config::OrgOverlayMode::Netstack;
+        beta.netstack_socks_port = Some(*NETSTACK_PORTS.start());
+        cfg.orgs.push(beta);
+        apply_overlay_flag(
+            &mut cfg,
+            &crate::enrollment::EnrollOutcome::AppendedOrg {
+                label: "acme".into(),
+            },
+        );
+        let mut acme = cfg.find_org("acme").unwrap().clone();
+        let port = acme.netstack_socks_port.expect("a port of its own");
+        assert!(NETSTACK_PORTS.contains(&port), "{port}");
+        assert_ne!(
+            Some(port),
+            cfg.find_org("beta").unwrap().netstack_socks_port,
+            "never another org's"
+        );
+        // And with its port (and its own key), the org joins.
+        acme.overlay_wg_secret_key = Some("ACME-KEY".into());
+        assert!(cfg.for_org(&acme).overlay_enabled);
+    }
+
+    /// #2493 — the verb gives a netstack org a port too; one set to netstack
+    /// before the fix (mode unchanged, no port) gets its port all the same;
+    /// an explicit port is kept; `tun` never gets one.
+    #[test]
+    fn org_overlay_verb_gives_netstack_a_port_and_heals_one_without() {
+        let mut cfg = two_org_cfg();
+        set_org_overlay(&mut cfg, "acme", "netstack").unwrap();
+        let first = cfg.find_org("acme").unwrap().netstack_socks_port;
+        assert!(
+            first.is_some_and(|p| NETSTACK_PORTS.contains(&p)),
+            "{first:?}"
+        );
+        cfg.orgs[0].netstack_socks_port = None;
+        set_org_overlay(&mut cfg, "acme", "netstack").unwrap();
+        assert!(
+            cfg.find_org("acme").unwrap().netstack_socks_port.is_some(),
+            "healed although the mode did not change"
+        );
+        cfg.orgs[0].netstack_socks_port = Some(1090);
+        set_org_overlay(&mut cfg, "acme", "netstack").unwrap();
+        assert_eq!(
+            cfg.find_org("acme").unwrap().netstack_socks_port,
+            Some(1090)
+        );
+        let mut cfg = two_org_cfg();
+        set_org_overlay(&mut cfg, "acme", "tun").unwrap();
+        assert!(cfg.find_org("acme").unwrap().netstack_socks_port.is_none());
+    }
+
+    /// #2493 — the pick never tries a claimed port and skips a bound one. It
+    /// works at the TOP of the range, because the other tests pick from its
+    /// bottom.
+    #[test]
+    fn the_netstack_port_pick_skips_claimed_and_busy_ports() {
+        let bind = |p: u16| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).ok();
+        let (lo, hi) = NETSTACK_PORTS
+            .rev()
+            .skip(1)
+            .zip(NETSTACK_PORTS.rev())
+            .find(|(lo, hi)| bind(*lo).is_some() && bind(*hi).is_some())
+            .expect("two free ports at the top of the range");
+        let claimed: Vec<u16> = NETSTACK_PORTS.filter(|p| *p != lo && *p != hi).collect();
+        let held = bind(lo).expect("hold the lower one");
+        assert_eq!(
+            pick_netstack_port(&claimed),
+            Some(hi),
+            "a bound port is skipped"
+        );
+        drop(held);
+        assert_eq!(
+            pick_netstack_port(&claimed),
+            Some(lo),
+            "the lowest free one first"
+        );
+        let all: Vec<u16> = NETSTACK_PORTS.collect();
+        assert_eq!(pick_netstack_port(&all), None, "every port claimed: none");
+        assert!(
+            *NETSTACK_PORTS.end() < 32768,
+            "below every OS's ephemeral range"
+        );
+    }
+
+    /// #2493 — at daemon start every netstack org without a port gets one;
+    /// `tun` and `off` orgs, and a port already set, are left alone; `true`
+    /// only when something changed.
+    #[test]
+    fn heal_gives_portless_netstack_orgs_a_port_and_nothing_else() {
+        let mut cfg = two_org_cfg();
+        assert!(!heal_netstack_ports(&mut cfg), "an off org: nothing to do");
+        cfg.orgs[0].overlay_mode = crate::config::OrgOverlayMode::Netstack;
+        assert!(
+            heal_netstack_ports(&mut cfg),
+            "a portless netstack org is healed"
+        );
+        let port = cfg.orgs[0].netstack_socks_port.expect("its port");
+        assert!(NETSTACK_PORTS.contains(&port));
+        assert!(!heal_netstack_ports(&mut cfg), "it has one: nothing to do");
+        assert_eq!(cfg.orgs[0].netstack_socks_port, Some(port));
+        cfg.orgs[0].overlay_mode = crate::config::OrgOverlayMode::Tun;
+        cfg.orgs[0].netstack_socks_port = None;
+        assert!(!heal_netstack_ports(&mut cfg), "a tun org never gets one");
+    }
+
+    /// FR-129 B1 — at daemon start every org on the mesh with no WireGuard key
+    /// gets one of its own: an org the setup wizard appended (its build mints
+    /// none) or one whose key a new device row retired would otherwise join
+    /// nothing, since `for_org` reads a keyless org as off the mesh. An org off
+    /// the mesh, and a key already set, are left alone; a key is never a copy
+    /// of the primary's or another org's; `true` only when something changed.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    #[test]
+    fn heal_gives_keyless_orgs_on_the_mesh_a_key_of_their_own() {
+        let mut cfg = two_org_cfg();
+        cfg.overlay_wg_secret_key = crate::key_rotation::mint_wg_identity().map(|(s, _)| s);
+        assert!(!heal_org_keys(&mut cfg), "an off org: nothing to do");
+        assert_eq!(cfg.orgs[0].overlay_wg_secret_key, None);
+
+        cfg.orgs[0].overlay_mode = crate::config::OrgOverlayMode::Netstack;
+        cfg.orgs[0].netstack_socks_port = Some(10800);
+        assert!(
+            !cfg.for_org(&cfg.orgs[0]).overlay_enabled,
+            "keyless: off the mesh, whatever its mode says"
+        );
+        assert!(
+            heal_org_keys(&mut cfg),
+            "a keyless org on the mesh is healed"
+        );
+        let key = cfg.orgs[0]
+            .overlay_wg_secret_key
+            .clone()
+            .expect("a key of its own");
+        assert_ne!(
+            Some(&key),
+            cfg.overlay_wg_secret_key.as_ref(),
+            "never the primary's"
+        );
+        assert!(cfg.for_org(&cfg.orgs[0]).overlay_enabled, "and it joins");
+        assert!(!heal_org_keys(&mut cfg), "it has one: nothing to do");
+        assert_eq!(
+            cfg.orgs[0].overlay_wg_secret_key.as_deref(),
+            Some(key.as_str())
+        );
+
+        // A second keyless org gets ANOTHER fresh key, not a copy.
+        let mut second = cfg.orgs[0].clone();
+        second.label = "beta".into();
+        second.tenant_id = "t3id".into();
+        second.agent_id = "a3".into();
+        second.overlay_wg_secret_key = None;
+        second.netstack_socks_port = Some(10801);
+        cfg.orgs.push(second);
+        assert!(heal_org_keys(&mut cfg));
+        let other = cfg.orgs[1].overlay_wg_secret_key.as_deref();
+        assert!(other.is_some() && other != Some(key.as_str()));
     }
 }

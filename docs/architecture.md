@@ -25,7 +25,7 @@ flowchart TB
     subgraph data["Data & infra"]
         MONGO[("MongoDB")]
         REDIS[("Redis<br/>pub/sub fan-out")]
-        S3[("MinIO / S3<br/>files · recordings")]
+        S3[("MinIO / S3<br/>files")]
         TURN["coturn<br/>TURN/STUN"]
         POP["derp-relay PoPs<br/>(standalone, DB-free)"]
     end
@@ -123,6 +123,7 @@ flowchart BT
     roomlerd["agents/roomlerd → roomlerd<br/>the daemon"]
     tunnel["agents/roomler-cli → roomler<br/>tunnel CLI (surface lives in its lib)"]
     shim["agents/roomler-cli-shim<br/>roomler.exe on daemon hosts → re-execs roomlerd cli"]
+    launcher["agents/roomlerdw<br/>roomlerdw.exe on per-user Windows hosts → starts roomlerd with no window"]
     tray["agents/roomler-desktop → roomler-desktop"]
     setup["agents/roomler-setup<br/>install wizard (Tauri)"]
 
@@ -159,9 +160,11 @@ is documented at the top of the root `Cargo.toml`):
 | Fork | Reason |
 |---|---|
 | `crates/vendored/rtp` | H.265 payloader fix — upstream drops NALs after VPS/SPS/PPS aggregation, PLI-storming Chrome |
-| `crates/vendored/webrtc-ice` | TURNS-over-TLS-over-TCP relay candidates (upstream closed NOT_PLANNED) — corp networks that block all UDP |
-| `crates/vendored/webrtc` | exposes SCTP `a_rwnd` so native⇄native DataChannels advertise 8 MiB and stay link-bound at high BDP |
+| `crates/vendored/webrtc-ice` | upstream 0.12.0 plus one patch, `crates/vendored/webrtc-ice.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. TURNS-over-TLS-over-TCP relay candidates (upstream closed NOT_PLANNED), for corp networks that block all UDP; an mDNS resolution that ends with its agent, and a candidate gathered after close() closed (#1740); each candidate closed on a task of its own, off the agent's lock (#3716); a host candidate on the overlay signalled below server-reflexive and above relay, so media dodges the overlay; a controlled agent that follows a renomination onto a real-path pair and keeps its standby pairs warm; FR-148's carrier rank and route rank (P4) and what carries a relay candidate's allocation (P0) |
+| `crates/vendored/webrtc` | exposes SCTP `a_rwnd` so native⇄native DataChannels advertise 8 MiB and stay link-bound at high BDP; `TrackLocalStaticSample::write_sample_after_gap` (#2284), which advances the RTP clock by the gap before a sample and stamps it with its own time, where upstream advances after it; an SCTP transport stop that the data-channel accept task sees whenever it came (#4103), where upstream's one `notify_waiters()` missed a task busy in its loop body, which then held the closed session's DTLS conn for good; a channel's writes that no longer hold its slot across the SCTP write (#3716); for FR-148, the SCTP acknowledgement clock and congestion gauges, the ICE carrier rank's setting and its reads (a pair's route, a relay candidate's transport), and `mark_deadline_stream`, which marks a stream deadline-limited (P4b-1; the agent's lane calls it under `video_deadline` `on`, P4b-3) and since P4b says why it could not (`DeadlineMarkRefusal`: the slot held, no association, no such stream), beside `deadline_streams`, a read of the marks; and a channel the remote end opened that carries its SCTP stream as its id from the moment the accept path builds it (FR-148 P4b), where upstream left the placeholder 0, which the deadline mark then asked for. Each delta is listed with its reason at the top of the fork's `Cargo.toml` |
 | `crates/vendored/wintun-bindings` | keeps the Windows NetworkList registry entry on drop |
+| `crates/vendored/scrap` | macOS: binds `IOSurfaceGetBytesPerRow` and exposes `Frame::bytes_per_row()`. Upstream gave no row pitch, and a frame's length is the page-rounded allocation, so a consumer had to guess the stride and every captured frame sheared |
+| `crates/vendored/webrtc-sctp` | upstream 0.11.0 plus one patch, `crates/vendored/webrtc-sctp.patch`, drift-checked in CI; each delta is listed with its reason at the top of the fork's `Cargo.toml`. A FORWARD-TSN parse that no longer drops the SACK bundled after it; a failed send retransmitted instead of the association closed (#1856); a close that lets go the writers parked in flow control (#3716); a write cut short that leaves its stream whole (#3755); the acknowledgement clock and congestion gauges FR-148 reads; a delayed-SACK timer that arms again after it fires (#4033); a read that sees its stream's shutdown whenever it came (#4116), where upstream's one `notify_waiters()` missed a read between its check and its wait; a stream marked deadline-limited (FR-148 P4b-1): once one is marked, messages leave in the order they were written, ordered or not; that stream's `maxRetransmits: 0` chunk is abandoned when it is lost, not at its first send, and never retransmitted; a FORWARD TSN goes again only when it is new or was lost; and a gauge counts the FORWARD TSNs sent. A read names the streams marked (FR-148 P4b). A pacer (FR-148 P0, D43), off unless the agent's open-time train turns it on while it runs: new data then leaves at a share of the congestion window per least round trip in slow start, at the whole window above the threshold, and waits while in flight is at or above the train's cap; it never changes the window or a retransmission, and off it keeps no state and arms no timer |
 
 ## Modular monolith — the shipped shape (FR-69)
 
@@ -195,8 +198,8 @@ The rules that keep it a monolith rather than a pile of crates:
   namespaces, index specs, jobs, lifecycle hooks, capabilities — and the host composes the
   concrete types under `#[cfg(feature)]`. No dynamic loading, no runtime registry.
 - **A DAG, not peers.** Any module may call core; `conference → chat`, `remote → fleet`,
-  `network → fleet`, `hive → fleet`, `hive → chat`. Core never calls a module: the inverse flows (tenant
-  archive, agent removal, member removal) are hooks that core invokes in a fixed order.
+  `network → fleet`. Core never calls a module: the inverse flows (tenant archive, agent removal)
+  are hooks that core invokes in a fixed order.
 - **Core membership.** Something lives in core only if at least two modules need it **and** it is
   identity, tenancy or infrastructure. Everything else belongs to a module.
 - **Profiles, not switches.** Cargo features select the pillars a build links (`full`, `collab`,
@@ -226,6 +229,18 @@ FR-21 until FR-69. Its pre-FR-21 name is retired (FR-21); do not bring it back.
 The **LocalAPI** (named pipe `\\.\pipe\roomler` on Windows, `$XDG_RUNTIME_DIR/roomler.sock`
 elsewhere) is the on-host control surface all three clients share — status, peers,
 flows, routes, consent decisions. Protocol reference: [tunnels.md](tunnels.md).
+
+A **system** daemon listens at `/var/run/roomler/roomler.sock` alone (#3736; before it,
+also at a per-user path, for CLIs that predate the split). A per-user endpoint lives only
+in a directory private to its account: `$XDG_RUNTIME_DIR` off macOS, the per-user temp
+folder on macOS. A client keeps an endpoint only when its own account or the system
+serves it, and otherwise goes on to the next candidate
+([security-baseline.md](security-baseline.md), the LocalAPI paragraph). On macOS a
+per-user half answers a socket of its own. So two existing paths are not two daemons.
+When both exist, the CLI asks each for its peer's PID, and adds "a second roomler daemon
+is running" only when two processes answer (#2511). One process behind both is an older
+system daemon's per-user bind, which every root `roomler status` used to report as a
+second daemon.
 
 ## Request flow & auth
 
@@ -260,7 +275,7 @@ usage, relay stats) renders with d3. i18n is wired but ships English only today.
 
 ## Deployment shape
 
-- **One Docker image** — `rust:1.88-bookworm` builds the API, `oven/bun` builds the
+- **One Docker image** — `rust:1.95-bookworm` builds the API, `oven/bun` builds the
   SPA, `debian:trixie-slim` runs nginx + the binary ([deployment.md](deployment.md)).
 - **Dev stack** — `docker compose up -d`: MongoDB (:27019), Redis, MinIO, coturn.
 - **Native artifacts** — MSI / `.deb` / `.pkg` / tarballs built by tag-triggered

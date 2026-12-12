@@ -137,7 +137,7 @@ impl AppState {
         let pod = crate::cluster::identity::PodIdentity::resolve(settings.app.pod_id.clone());
         tracing::info!(pod_id = %pod.pod_id, epoch = %pod.epoch, "cluster identity resolved");
 
-        let redis_pubsub = match RedisPubSub::new(&settings.redis.url, pod.origin()).await {
+        let redis_pubsub = match RedisPubSub::from_settings(&settings.redis, pod.origin()).await {
             Ok(ps) => Some(Arc::new(ps)),
             Err(e) => {
                 tracing::warn!(
@@ -153,6 +153,9 @@ impl AppState {
         // cluster layer ⇒ every consumer fails soft to pod-local
         // behavior (the standing degradation rule). Constructed HERE
         // (not main.rs) so two-pod TestApps exercise them.
+        // #3952 — how often each subscriber probes its own connection, read
+        // once for the fan-out and the bus (TURN usage reads its own).
+        let sub_probe = roomler_core::ws::sub_probe::ProbeSettings::from_settings(&settings.redis);
         let (cluster_directory, cluster_bus) = match &redis_pubsub {
             Some(ps) => (
                 Some(crate::cluster::directory::OwnershipDirectory::new(
@@ -163,10 +166,16 @@ impl AppState {
                     pod.clone(),
                     ps.connection(),
                     settings.redis.url.clone(),
+                    sub_probe,
                 )),
             ),
             None => (None, None),
         };
+        // FR-115 P3b — remote-session slots, on the same connection manager
+        // and the same fail-soft rule; scoped to this database.
+        let session_slots = redis_pubsub.as_ref().map(|ps| {
+            roomler_core::cluster::session_slots::SessionSlots::new(ps.connection(), db.name())
+        });
 
         // Remote-control subsystem
         let used_tokens = Arc::new(roomler_ai_services::dao::used_token::UsedTokenDao::new(&db));
@@ -210,23 +219,67 @@ impl AppState {
         // one carries a derp_url (the stats host). The stats sink makes each
         // poll tick durable (`stats_relay` buckets) when stats are enabled.
         let relay_load: roomler_ai_remote_control::turn_creds::RelayLoadMap = Default::default();
+        // FR-155 P1e — the generation floors the regional relays hold for a
+        // rotated device: built only while the token rotation is on and a
+        // ticket key is configured. Without Redis, a pod pushes what it
+        // committed itself.
+        let relay_floors = roomler_core::relay_floors::RelayFloors::new(
+            &settings,
+            redis_pubsub.clone(),
+            db.name(),
+        )
+        .map(Arc::new);
         crate::relay_load::spawn_poller(
             turn_map.clone(),
             relay_load.clone(),
             &settings.relay,
             settings.stats.enabled.then(|| stats.clone()),
-            // FR-20 B — the network → tenant resolver. Gated on the same flag:
-            // stats off ⇒ no metering, and the load poller is unaffected.
+            // FR-20 B — a PoP's relayed bytes, booked to the network's tenant
+            // once across pods by a baseline in Redis (#2763). Gated on the
+            // same flag: stats off ⇒ no metering, and the load poller is
+            // unaffected. Without Redis they are not booked at all, rather
+            // than once per pod.
             //
             // A plain DAO rather than the configured `overlay_networks` below:
             // that one is constructed later in this function AND carries the
             // block-prefix allocator config, which only the ALLOCATION paths
             // need. The poller does exactly one read — `_id` → `tenant_id` —
             // so a read-only instance is both sufficient and honest about it.
-            settings
-                .stats
-                .enabled
-                .then(|| Arc::new(OverlayNetworkDao::new(&db))),
+            redis_pubsub
+                .clone()
+                .filter(|_| settings.stats.enabled)
+                .map(|redis| {
+                    crate::relay_load::PopNetworkBytes::new(
+                        Arc::new(OverlayNetworkDao::new(&db)),
+                        redis,
+                        db.name(),
+                    )
+                }),
+            // FR-115 P4a-2 — the over-allowance set, pushed to the PoPs on
+            // the same poll. Not gated on stats (it is a throttle, not
+            // metering); without Redis or a ticket key, no push, and no PoP
+            // throttles.
+            redis_pubsub.clone().and_then(|redis| {
+                crate::relay_load::AllowancePush::new(&settings.relay, redis, db.name())
+            }),
+            // FR-115 P4b-2 — the PoPs' coturn totals, pulled on the same poll
+            // and booked once across pods. Behind the switch the cluster's
+            // collector reads (`relay_allowance.turn_attribution`), and only
+            // with stats (it books into the usage ledger) and Redis (the
+            // once-only claim).
+            redis_pubsub
+                .clone()
+                .filter(|_| settings.relay_allowance.turn_attribution && settings.stats.enabled)
+                .and_then(|redis| {
+                    crate::relay_load::TurnUsagePull::new(
+                        &settings.relay,
+                        redis,
+                        stats.clone(),
+                        db.name(),
+                    )
+                }),
+            // FR-155 P1e — the live floors, pushed on the same poll.
+            relay_floors.clone(),
         );
 
         // C-1 — the directory heartbeat: every 30 s, re-assert this pod's
@@ -275,11 +328,20 @@ impl AppState {
             geoip: geoip.clone(),
             pod: pod.clone(),
             cluster_directory: cluster_directory.clone(),
+            session_slots: session_slots.clone(),
             cluster_bus: cluster_bus.clone(),
             turn_map: turn_map.clone(),
             relay_load: relay_load.clone(),
+            relay_floors: relay_floors.clone(),
             hooks: roomler_core::HookRegistry::default(),
             agent_socket: roomler_core::AgentSocketRegistry::default(),
+            socket_budget: socket_budget(&settings.ws.socket_budget),
+            // FR-115 — plans bind only where they are sold (`saas` compiled
+            // in and switched on); self-hosting stays free and unlimited.
+            plans_sold: cfg!(feature = "saas") && settings.modules.saas,
+            // FR-129 A1 — filled by `Modules::init` from its own `mounted()`
+            // once every module is composed.
+            mounted: roomler_core::state::MountedModules::default(),
         };
         // FR-69 P2 — the module crates, after the core and before the host
         // state that mounts them.
@@ -309,6 +371,8 @@ impl AppState {
                 settings.redis.url.clone(),
                 redis_tx,
                 redis_sub_alive.clone(),
+                pubsub.connection(),
+                sub_probe,
             );
             tokio::spawn(async move {
                 loop {
@@ -417,6 +481,28 @@ impl AppState {
         // singleton per cycle via the same DB-name-scoped claim pattern.
         // No-op task when `stats.enabled=false`.
         crate::stats_rollup::spawn_stats_rollup(state.clone());
+        // FR-162 — this pod's socket hours, taken as the clock's hours end
+        // and written to `stats_sockets`. Nothing at `ws.socket_budget=off`;
+        // counted and not written at `stats.enabled=false`.
+        roomler_core::ws::budget_record::spawn_recorder(&state);
+        // FR-102 P1d — the daily growth digest: once the clock passes
+        // `growth.digest_hour_utc`, yesterday's digest is computed, stored
+        // and mailed once (the `growth_digests._id` insert decides which pod).
+        // No-op unless `growth.digest_enabled` (default OFF).
+        crate::growth::digest::spawn_digest_loop(state.clone());
+        // FR-102 P2 — the nightly `growth_org_daily` fold: once per UTC day
+        // per cluster (a Redis claim keyed by the day), the last three
+        // closed days are recomputed; an empty collection is first filled
+        // over the sources' horizon. No-op unless `growth.enabled`.
+        crate::growth::org_daily::spawn_org_daily_loop(state.clone());
+        // FR-102 P10 — the weekly roll-up (once the clock passes Monday
+        // `digest_hour_utc`, the past ISO week is computed, stored in
+        // `growth_weekly` and mailed once through the digest's claim) and
+        // the alert evaluator (hourly; a rule opens one `growth_alerts` row,
+        // mails once a day, clears itself). No-ops unless
+        // `growth.weekly_enabled` / `growth.alerts` (both default OFF).
+        crate::growth::weekly::spawn_weekly_loop(state.clone());
+        crate::growth::alerts::spawn_alert_loop(state.clone());
 
         // FR-69 P5a — the inverse edges (D6). Each mounted module registers
         // its hooks (since P7a that includes the network steps of the agent
@@ -427,6 +513,19 @@ impl AppState {
 
         Ok(state)
     }
+}
+
+/// FR-162 — the pod's socket table, at the level its setting asks, `act`
+/// included. P1: a device's waiting socket hears its end and closes. P2: a
+/// person's seat that carries a call or a remote-control session is never
+/// the one ended at the ceiling, as the modules that own them mark its
+/// connection (the conference module's `call_marks`, the remote module's
+/// `seat`).
+fn socket_budget(setting: &str) -> roomler_core::ws::budget::SocketBudget {
+    roomler_core::ws::budget::SocketBudget::from_setting(
+        setting,
+        roomler_core::ws::budget::Level::Act,
+    )
 }
 
 /// Phase A-1 graceful shutdown (SIGTERM/CTRL-C): make this pod's death
@@ -450,6 +549,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // them Offline, compare-DEL their presence claims), then conference its
     // media claims. The host holds nothing of its own to release any more.
     state.modules.shutdown().await;
+    // FR-162 — the pod's last socket hour, a short one, goes on record: a
+    // roll would otherwise leave a gap in every pod's count. Bounded.
+    roomler_core::ws::budget_record::record_now(state).await;
 }
 
 #[cfg(test)]
@@ -502,5 +604,38 @@ mod notify_semantics_tests {
             woke.is_err(),
             "notify_waiters stores no permit — this is the bug"
         );
+    }
+}
+
+#[cfg(test)]
+mod socket_budget_tests {
+    use bson::oid::ObjectId;
+    use roomler_core::ws::budget::{Admit, Level, PersonPolicy};
+
+    /// FR-162 P2 — at `act` the pod's table ends a person's idle seat at the
+    /// ceiling, as it ends a device's waiting socket: a person's seats go as
+    /// far as the setting asks. At `shadow` the seat stays.
+    #[test]
+    fn at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling() {
+        for (setting, ends) in [("act", true), ("shadow", false)] {
+            let budget = super::socket_budget(setting);
+            let who = ObjectId::new();
+            let policy = || PersonPolicy {
+                seats_at_most: Some(1),
+            };
+            let Admit::In(Some(first)) = budget.admit_person(who, Some("a"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            let Admit::In(Some(second)) = budget.admit_person(who, Some("b"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            assert_eq!(
+                first.is_ended(),
+                ends,
+                "{setting}: the idle seat open longest"
+            );
+            assert!(!second.is_ended(), "{setting}: the newest page is let in");
+        }
+        assert_eq!(super::socket_budget("act").level(), Level::Act);
     }
 }

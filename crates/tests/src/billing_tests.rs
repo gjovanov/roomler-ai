@@ -45,18 +45,36 @@ async fn get_plans_free_plan_has_correct_data() {
 
     assert_eq!(free["name"], "Free");
     assert_eq!(free["price_cents"], 0);
+    // FR-115 — commercial use allowed, said by the plan itself.
+    assert_eq!(free["commercial_use"], true);
+    assert_eq!(free["per_seat"], false);
+    assert_eq!(free["features"][0], "Free for commercial use");
     assert_eq!(free["limits"]["max_members"], 10);
-    assert_eq!(free["limits"]["max_channels"], 5);
-    assert_eq!(free["limits"]["video_max_participants"], 4);
+    assert_eq!(free["limits"]["max_channels"], u64::from(u32::MAX));
+    assert_eq!(free["limits"]["max_message_history"], -1);
+    assert_eq!(free["limits"]["video_max_participants"], 10);
+    assert_eq!(free["limits"]["meeting_max_minutes"], 60);
     assert_eq!(free["limits"]["cloud_integrations"], false);
     assert_eq!(free["limits"]["recordings"], false);
-    // S5 pivot — fleet limits lead the matrix.
-    assert_eq!(free["limits"]["max_devices"], 3);
-    assert_eq!(free["limits"]["max_tunnel_clients"], 3);
+    assert_eq!(free["limits"]["storage_bytes"], 1024_u64 * 1024 * 1024);
+    // FR-115 — the network is given away: 100 devices, MagicDNS, and exit
+    // nodes once the relay allowance holds what they relay (P4d).
+    assert_eq!(free["limits"]["max_devices"], 100);
+    assert_eq!(free["limits"]["max_tunnel_clients"], 100);
     assert_eq!(free["limits"]["overlay_mesh"], true);
-    assert_eq!(free["limits"]["exit_nodes"], false);
-    assert_eq!(free["limits"]["magic_dns"], false);
+    assert_eq!(free["limits"]["exit_nodes"], true);
+    assert_eq!(free["limits"]["magic_dns"], true);
     assert_eq!(free["limits"]["max_concurrent_sessions"], 1);
+    assert_eq!(free["limits"]["relay_bytes_per_month"], 10_000_000_000_u64);
+    // Monthly only (no annual Prices configured on a test server), in the
+    // currencies on sale, zero.
+    let prices = free["prices"].as_array().unwrap();
+    assert!(prices.iter().all(|p| p["unit_amount"] == 0));
+    // Free's `year` entry alone put an Annual toggle on the billing page.
+    assert!(
+        prices.iter().all(|p| p["interval"] == "month"),
+        "Free lists a year while nothing is sold annually: {prices:?}"
+    );
 }
 
 #[tokio::test]
@@ -78,14 +96,38 @@ async fn get_plans_pro_plan_has_correct_data() {
 
     assert_eq!(pro["name"], "Pro");
     assert_eq!(pro["price_cents"], 800);
-    assert_eq!(pro["limits"]["video_max_participants"], 10);
+    // FR-115 — per seat; one seat's numbers are what the plan publishes.
+    assert_eq!(pro["per_seat"], true);
+    assert_eq!(pro["limits"]["per_seat"], true);
+    assert_eq!(pro["limits"]["video_max_participants"], 50);
+    assert_eq!(pro["limits"]["meeting_max_minutes"], u64::from(u32::MAX));
     assert_eq!(pro["limits"]["cloud_integrations"], true);
     assert_eq!(pro["limits"]["recordings"], false);
-    assert_eq!(pro["limits"]["max_devices"], 30);
-    assert_eq!(pro["limits"]["max_tunnel_clients"], 30);
+    assert_eq!(pro["limits"]["max_devices"], 1000);
+    assert_eq!(pro["limits"]["max_tunnel_clients"], 1000);
     assert_eq!(pro["limits"]["exit_nodes"], true);
     assert_eq!(pro["limits"]["magic_dns"], true);
-    assert_eq!(pro["limits"]["max_concurrent_sessions"], 5);
+    assert_eq!(pro["limits"]["max_concurrent_sessions"], 1);
+    assert_eq!(pro["limits"]["relay_bytes_per_month"], 25_000_000_000_u64);
+    assert_eq!(pro["limits"]["storage_bytes"], 10 * 1024_u64 * 1024 * 1024);
+    let prices = pro["prices"].as_array().unwrap();
+    assert!(
+        prices
+            .iter()
+            .any(|p| p["interval"] == "month" && p["currency"] == "usd" && p["unit_amount"] == 800),
+        "usd monthly price missing: {prices:?}"
+    );
+    // The deployed default sells USD alone (`stripe.currencies`): EUR waits
+    // until the live Prices carry it. The fake-Stripe tests below put both on
+    // sale, as the operator will after O1.
+    assert!(
+        prices.iter().all(|p| p["currency"] == "usd"),
+        "EUR is not on sale by default: {prices:?}"
+    );
+    assert!(
+        prices.iter().all(|p| p["interval"] == "month"),
+        "annual is offered only once its Prices are configured: {prices:?}"
+    );
 }
 
 #[tokio::test]
@@ -107,13 +149,27 @@ async fn get_plans_business_plan_has_correct_data() {
 
     assert_eq!(biz["name"], "Business");
     assert_eq!(biz["price_cents"], 1600);
+    assert_eq!(biz["per_seat"], true);
     assert_eq!(biz["limits"]["video_max_participants"], 100);
     assert_eq!(biz["limits"]["cloud_integrations"], true);
     assert_eq!(biz["limits"]["recordings"], true);
-    assert_eq!(biz["limits"]["max_devices"], 300);
-    assert_eq!(biz["limits"]["max_tunnel_clients"], 300);
+    assert_eq!(biz["limits"]["max_devices"], 5000);
+    assert_eq!(biz["limits"]["max_tunnel_clients"], 5000);
     assert_eq!(biz["limits"]["exit_nodes"], true);
     assert_eq!(biz["limits"]["magic_dns"], true);
+    assert_eq!(
+        biz["limits"]["max_concurrent_sessions"],
+        u64::from(u32::MAX)
+    );
+    assert_eq!(biz["limits"]["relay_bytes_per_month"], 100_000_000_000_u64);
+    // AI recognition was deleted in FR-32 and must not be sold.
+    assert!(
+        biz["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| !f.as_str().unwrap_or_default().contains("AI"))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +298,62 @@ async fn checkout_rejects_non_owner() {
     assert_eq!(resp.status().as_u16(), 403);
 }
 
+/// #4254: a pin, green before #4254's change and after it. The
+/// billing writes are on the gate guard's by-design list: their gate asks
+/// about the org their body names, and their routes carry no org in their
+/// path. What this pins is the rest of the order: a member of the org
+/// without MANAGE_TENANT, sending a body that parses and names their own
+/// org, is answered the gate's 403 before a field the handler judges itself,
+/// a bad `interval`, is judged.
+#[tokio::test]
+async fn the_checkout_gate_is_decided_before_a_bad_interval() {
+    use crate::tunnel_policy_permission_tests::{Gate, call};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("checkout-gate-first").await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/stripe/checkout",
+        &seeded.member.access_token,
+        Some(serde_json::json!({
+            "tenant_id": seeded.tenant_id,
+            "plan": "pro",
+            "interval": "fortnight",
+            "success_url": "http://localhost/success",
+            "cancel_url": "http://localhost/cancel",
+        })),
+    )
+    .await;
+    let problem = Gate::Bit("MANAGE_TENANT").problem(status, &body.to_string());
+    assert!(problem.is_none(), "{problem:?}");
+}
+
+/// #4254: the same pin for the plan change. A member of the org
+/// without MANAGE_TENANT, sending a body that parses and names their own
+/// org, is answered the gate's 403 before a bad `interval` is judged.
+#[tokio::test]
+async fn the_change_plan_gate_is_decided_before_a_bad_interval() {
+    use crate::tunnel_policy_permission_tests::{Gate, call};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("change-plan-gate-first").await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/stripe/change-plan",
+        &seeded.member.access_token,
+        Some(serde_json::json!({
+            "tenant_id": seeded.tenant_id,
+            "plan": "pro",
+            "interval": "fortnight",
+        })),
+    )
+    .await;
+    let problem = Gate::Bit("MANAGE_TENANT").problem(status, &body.to_string());
+    assert!(problem.is_none(), "{problem:?}");
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/stripe/portal — authentication & authorization
 // ---------------------------------------------------------------------------
@@ -286,6 +398,31 @@ async fn portal_fails_without_billing_account() {
         .unwrap();
 
     assert_eq!(resp.status().as_u16(), 400);
+}
+
+/// #4254: the portal's pin. Its gate asks about the org the body
+/// names, and the route carries no org in its path. A member of the org
+/// without MANAGE_TENANT, sending a body that parses and names their own
+/// org, is answered the gate's 403.
+#[tokio::test]
+async fn the_portal_gate_refuses_a_member_without_manage_tenant() {
+    use crate::tunnel_policy_permission_tests::{Gate, call};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("portal-gate-first").await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/stripe/portal",
+        &seeded.member.access_token,
+        Some(serde_json::json!({
+            "tenant_id": seeded.tenant_id,
+            "return_url": "http://localhost/billing",
+        })),
+    )
+    .await;
+    let problem = Gate::Bit("MANAGE_TENANT").problem(status, &body.to_string());
+    assert!(problem.is_none(), "{problem:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -830,15 +967,19 @@ async fn agent_enroll_enforces_free_plan_device_cap() {
         }
     };
 
-    // Free plan allows 3 devices.
-    for i in 1..=3 {
-        let resp = enroll(format!("cap-mach-{i}")).await;
-        assert_eq!(resp.status().as_u16(), 200, "device {i} should enroll");
-    }
+    // FR-115 — Free allows 100 devices. One real enrollment, then the tenant
+    // is seeded to 99 directly (enrolling 100 for real would make this the
+    // slowest test in the suite for no extra coverage), then the 100th
+    // enrolls and the 101st is refused.
+    let resp = enroll("cap-mach-1".to_string()).await;
+    assert_eq!(resp.status().as_u16(), 200, "device 1 should enroll");
+    seed_rows(&app, "agents", &seeded.tenant_id, "cap-seed", 98).await;
+    let resp = enroll("cap-mach-100".to_string()).await;
+    assert_eq!(resp.status().as_u16(), 200, "device 100 should enroll");
 
-    // The 4th NEW machine is over the cap.
-    let resp = enroll("cap-mach-4".to_string()).await;
-    assert_eq!(resp.status().as_u16(), 403, "4th device must hit the cap");
+    // The 101st NEW machine is over the cap.
+    let resp = enroll("cap-mach-101".to_string()).await;
+    assert_eq!(resp.status().as_u16(), 403, "101st device must hit the cap");
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("Device limit"),
@@ -892,7 +1033,9 @@ async fn tunnel_enroll_enforces_free_plan_cap() {
         }
     };
 
-    for i in 1..=3 {
+    // FR-115 — Free allows 100 tunnel clients: two real, 98 seeded, then the
+    // 101st is refused.
+    for i in 1..=2 {
         let resp = enroll(format!("tcap-mach-{i}")).await;
         assert_eq!(
             resp.status().as_u16(),
@@ -900,11 +1043,12 @@ async fn tunnel_enroll_enforces_free_plan_cap() {
             "tunnel client {i} should enroll"
         );
     }
-    let resp = enroll("tcap-mach-4".to_string()).await;
+    seed_rows(&app, "tunnel_clients", &seeded.tenant_id, "tcap-seed", 98).await;
+    let resp = enroll("tcap-mach-101".to_string()).await;
     assert_eq!(
         resp.status().as_u16(),
         403,
-        "4th tunnel client must hit the cap"
+        "101st tunnel client must hit the cap"
     );
     let resp = enroll("tcap-mach-2".to_string()).await;
     assert_eq!(
@@ -912,4 +1056,2048 @@ async fn tunnel_enroll_enforces_free_plan_cap() {
         200,
         "re-enroll rehydrates, never capped"
     );
+}
+
+/// Insert `n` live device-shaped rows (`agents` or `tunnel_clients`) for a
+/// tenant — what a count gate reads — without enrolling each one.
+async fn seed_rows(app: &TestApp, collection: &str, tenant_id: &str, prefix: &str, n: usize) {
+    use bson::{Bson, doc, oid::ObjectId};
+    let tid = ObjectId::parse_str(tenant_id).unwrap();
+    let now = bson::DateTime::now();
+    let docs: Vec<bson::Document> = (0..n)
+        .map(|i| {
+            doc! {
+                "tenant_id": tid,
+                "machine_id": format!("{prefix}-{i}"),
+                "name": format!("{prefix}-{i}"),
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": Bson::Null,
+            }
+        })
+        .collect();
+    app.db
+        .collection::<bson::Document>(collection)
+        .insert_many(docs)
+        .await
+        .expect("seeding rows failed");
+}
+
+// ---------------------------------------------------------------------------
+// FR-115 — per-seat billing, against a fake Stripe that records every call
+// ---------------------------------------------------------------------------
+
+mod fr115 {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Router,
+        extract::{Form, Path, State},
+        routing::{get, post},
+    };
+    use bson::{Bson, doc, oid::ObjectId};
+    use roomler_ai_services::stripe::StripeService;
+
+    const SECRET: &str = "whsec_test_secret_for_billing_tests";
+    pub(super) const PRICE_PRO: &str = "price_fr115_pro_month";
+    const PRICE_BIZ: &str = "price_fr115_biz_month";
+    const PRICE_PRO_YEAR: &str = "price_fr115_pro_year";
+    const PRICE_BIZ_YEAR: &str = "price_fr115_biz_year";
+
+    /// One request the fake received: method, path, form fields.
+    #[derive(Debug, Clone)]
+    struct Call {
+        method: &'static str,
+        path: String,
+        form: Vec<(String, String)>,
+    }
+
+    impl Call {
+        fn field(&self, k: &str) -> Option<&str> {
+            self.form
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct Fake {
+        calls: Arc<Mutex<Vec<Call>>>,
+        /// The subscription's item: (price, quantity).
+        item: Arc<Mutex<(String, u32)>>,
+        /// FR-115 — the currencies every Price is sold in; `None` = USD and
+        /// EUR, the shape the live Prices take once their EUR option exists.
+        currencies: Arc<Mutex<Option<Vec<String>>>>,
+    }
+
+    impl Fake {
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn record(&self, method: &'static str, path: String, form: Vec<(String, String)>) {
+            self.calls.lock().unwrap().push(Call { method, path, form });
+        }
+        fn subscription(&self, id: &str) -> serde_json::Value {
+            let (price, quantity) = self.item.lock().unwrap().clone();
+            serde_json::json!({
+                "id": id, "object": "subscription", "status": "active",
+                "customer": "cus_fake", "currency": "eur",
+                "cancel_at_period_end": false,
+                "items": { "data": [ {
+                    "id": "si_fake", "quantity": quantity,
+                    "price": { "id": price, "recurring": { "interval": "month" } },
+                    "current_period_end": 1_900_000_000,
+                } ] },
+            })
+        }
+    }
+
+    /// A Stripe that answers the calls FR-115 makes and records each one.
+    pub(super) async fn fake_stripe(fake: Fake) -> String {
+        let app = Router::new()
+            .route(
+                "/v1/prices/{id}",
+                get(|State(f): State<Fake>, Path(id): Path<String>| async move {
+                    f.record("GET", format!("/v1/prices/{id}"), vec![]);
+                    let currencies = f
+                        .currencies
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| vec!["usd".into(), "eur".into()]);
+                    let options: serde_json::Map<String, serde_json::Value> = currencies
+                        .iter()
+                        .map(|c| (c.clone(), serde_json::json!({ "unit_amount": 800 })))
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "id": id, "object": "price", "currency": currencies[0],
+                        "currency_options": options,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/customers",
+                post(|State(f): State<Fake>, Form(form): Form<Vec<(String, String)>>| async move {
+                    f.record("POST", "/v1/customers".into(), form);
+                    axum::Json(serde_json::json!({ "id": "cus_fake" }))
+                }),
+            )
+            .route(
+                "/v1/checkout/sessions",
+                post(|State(f): State<Fake>, Form(form): Form<Vec<(String, String)>>| async move {
+                    f.record("POST", "/v1/checkout/sessions".into(), form);
+                    axum::Json(serde_json::json!({ "id": "cs_fake", "url": "https://checkout.example/cs_fake" }))
+                }),
+            )
+            .route(
+                "/v1/subscriptions/{id}",
+                get(|State(f): State<Fake>, Path(id): Path<String>| async move {
+                    f.record("GET", format!("/v1/subscriptions/{id}"), vec![]);
+                    axum::Json(f.subscription(&id))
+                })
+                .post(
+                    |State(f): State<Fake>,
+                     Path(id): Path<String>,
+                     Form(form): Form<Vec<(String, String)>>| async move {
+                        if let Some(p) = form.iter().find(|(k, _)| k == "items[0][price]") {
+                            f.item.lock().unwrap().0 = p.1.clone();
+                        }
+                        f.record("POST", format!("/v1/subscriptions/{id}"), form);
+                        axum::Json(f.subscription(&id))
+                    },
+                ),
+            )
+            .route(
+                "/v1/subscription_items/{id}",
+                post(
+                    |State(f): State<Fake>,
+                     Path(id): Path<String>,
+                     Form(form): Form<Vec<(String, String)>>| async move {
+                        if let Some(q) = form.iter().find(|(k, _)| k == "quantity") {
+                            f.item.lock().unwrap().1 = q.1.parse().unwrap_or(1);
+                        }
+                        f.record("POST", format!("/v1/subscription_items/{id}"), form);
+                        axum::Json(serde_json::json!({ "id": id }))
+                    },
+                ),
+            )
+            .with_state(fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    pub(super) fn configure(s: &mut roomler_ai_config::Settings, base: &str, annual: bool) {
+        s.stripe.secret_key = "sk_test_fr115_fake".into();
+        s.stripe.webhook_secret = SECRET.into();
+        s.stripe.price_pro = PRICE_PRO.into();
+        s.stripe.price_business = PRICE_BIZ.into();
+        if annual {
+            s.stripe.price_pro_annual = PRICE_PRO_YEAR.into();
+            s.stripe.price_business_annual = PRICE_BIZ_YEAR.into();
+        }
+        s.stripe.api_base = base.into();
+        // Both currencies on sale, as after O1; the default is USD alone.
+        s.stripe.currencies = "usd,eur".into();
+    }
+
+    /// Bring the tenant to exactly `seats` accepted members, plus one
+    /// PENDING invite that must never count as a seat.
+    pub(super) async fn set_seats(app: &TestApp, tenant_id: &str, seats: u64) {
+        let tid = ObjectId::parse_str(tenant_id).unwrap();
+        let members = app.db.collection::<bson::Document>("tenant_members");
+        let now = bson::DateTime::now();
+        let have = members
+            .count_documents(doc! { "tenant_id": tid, "is_pending": { "$ne": true } })
+            .await
+            .unwrap();
+        for i in have..seats {
+            members
+                .insert_one(doc! {
+                    "tenant_id": tid, "user_id": ObjectId::new(), "role_ids": [],
+                    "joined_at": now, "is_pending": false, "is_muted": false,
+                    "created_at": now, "updated_at": now, "nickname": Bson::Null,
+                    "notification_override": Bson::Null, "invited_by": Bson::Null,
+                    "last_seen_at": Bson::Null, "_fr115": i as i64,
+                })
+                .await
+                .unwrap();
+        }
+        members
+            .insert_one(doc! {
+                "tenant_id": tid, "user_id": ObjectId::new(), "role_ids": [],
+                "joined_at": now, "is_pending": true, "is_muted": false,
+                "created_at": now, "updated_at": now, "nickname": Bson::Null,
+                "notification_override": Bson::Null, "invited_by": Bson::Null,
+                "last_seen_at": Bson::Null,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Give the tenant a live subscription on `price`, as the webhook would.
+    async fn subscribe(app: &TestApp, tenant_id: &str, plan: &str) {
+        let tid = ObjectId::parse_str(tenant_id).unwrap();
+        app.db
+            .collection::<bson::Document>("tenants")
+            .update_one(
+                doc! { "_id": tid },
+                doc! { "$set": {
+                    "plan": plan,
+                    "billing": {
+                        "customer_id": "cus_fake", "subscription_id": "sub_fake",
+                        "current_period_end": Bson::Null, "status": "active",
+                        "cancel_at_period_end": false, "seats": 1_i64,
+                        "interval": "month", "currency": "eur",
+                    },
+                } },
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn billing_of(app: &TestApp, tenant_id: &str) -> bson::Document {
+        let tid = ObjectId::parse_str(tenant_id).unwrap();
+        app.db
+            .collection::<bson::Document>("tenants")
+            .find_one(doc! { "_id": tid })
+            .await
+            .unwrap()
+            .expect("tenant")
+    }
+
+    pub(super) async fn checkout(
+        app: &TestApp,
+        t: &crate::fixtures::seed::SeededTenant,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut b = serde_json::json!({
+            "tenant_id": t.tenant_id,
+            "success_url": "http://localhost/ok",
+            "cancel_url": "http://localhost/cancel",
+        });
+        for (k, v) in body.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        app.auth_post("/api/stripe/checkout", &t.admin.access_token)
+            .json(&b)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub(super) async fn send_webhook(app: &TestApp, payload: serde_json::Value) {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let ts = now_ts();
+        let sig = compute_hmac_sha256(SECRET, &format!("{ts}.{}", String::from_utf8_lossy(&bytes)));
+        let resp = app
+            .client
+            .post(app.url("/api/stripe/webhook"))
+            .header("Content-Type", "application/json")
+            .header("stripe-signature", format!("t={ts},v1={sig}"))
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "webhook refused");
+    }
+
+    /// AC3 — one unit per seat, in the currency and interval asked for; a
+    /// pending invite is not a seat. Before FR-115 the quantity was always 1.
+    #[tokio::test]
+    async fn checkout_bills_one_unit_per_seat_in_the_chosen_currency() {
+        let fake = Fake::default();
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, true)).await;
+        let t = app.seed_tenant("fr115-checkout").await;
+        set_seats(&app, &t.tenant_id, 3).await;
+
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "interval": "year", "currency": "eur" }),
+        )
+        .await;
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "{}",
+            resp.text().await.unwrap_or_default()
+        );
+
+        let calls = fake.calls();
+        let session = calls
+            .iter()
+            .find(|c| c.path == "/v1/checkout/sessions")
+            .expect("no checkout session was created");
+        assert_eq!(
+            session.field("line_items[0][quantity]"),
+            Some("3"),
+            "{session:?}"
+        );
+        assert_eq!(session.field("line_items[0][price]"), Some(PRICE_PRO_YEAR));
+        assert_eq!(session.field("currency"), Some("eur"));
+        assert_eq!(session.field("metadata[seats]"), Some("3"));
+        assert_eq!(session.field("metadata[interval]"), Some("year"));
+        assert_eq!(
+            session.field("subscription_data[metadata][tenant_id]"),
+            Some(t.tenant_id.as_str())
+        );
+    }
+
+    /// Annual is offered only once its Prices are configured: refused with
+    /// a 503 naming it, before any Stripe call.
+    #[tokio::test]
+    async fn annual_checkout_is_refused_when_not_configured() {
+        let fake = Fake::default();
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("fr115-noannual").await;
+
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "interval": "year" }),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 503);
+        assert!(resp.text().await.unwrap().contains("annual"));
+        assert!(fake.calls().is_empty(), "nothing may reach Stripe");
+    }
+
+    /// The live Prices of 2026-07-27 are USD only: until their EUR option
+    /// is added, an EUR checkout is refused in words a person can act on,
+    /// before any customer or session is created.
+    #[tokio::test]
+    async fn a_currency_the_price_does_not_carry_is_refused_plainly() {
+        let fake = Fake::default();
+        *fake.currencies.lock().unwrap() = Some(vec!["usd".into()]);
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("fr115-usd-only").await;
+
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "currency": "eur" }),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400);
+        let body = resp.text().await.unwrap_or_default();
+        assert!(body.contains("not sold in EUR"), "got: {body}");
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|c| c.path != "/v1/checkout/sessions" && c.path != "/v1/customers"),
+            "nothing may be created for a currency the Price does not carry"
+        );
+
+        // USD still works.
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "currency": "usd" }),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    /// `stripe.currencies` puts a currency on sale. One left out is absent
+    /// from the plans the billing page reads, so a European browser is not
+    /// started on it, and a checkout asking for it anyway is refused before
+    /// any Stripe call: not even the Price is read.
+    #[tokio::test]
+    async fn a_currency_not_on_sale_is_neither_shown_nor_sold() {
+        let fake = Fake::default();
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| {
+            configure(s, &base, false);
+            s.stripe.currencies = "usd".into();
+        })
+        .await;
+        let t = app.seed_tenant("fr115-eur-off").await;
+
+        let plans: serde_json::Value = app
+            .client
+            .get(app.url("/api/stripe/plans"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for plan in plans.as_array().unwrap() {
+            for price in plan["prices"].as_array().unwrap() {
+                assert_eq!(price["currency"], "usd", "{}: {price}", plan["id"]);
+            }
+        }
+
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "currency": "eur" }),
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 400);
+        let body = resp.text().await.unwrap_or_default();
+        assert!(body.contains("not sold in EUR"), "got: {body}");
+        assert!(
+            fake.calls().is_empty(),
+            "a currency not on sale never reaches Stripe: {:?}",
+            fake.calls()
+        );
+    }
+
+    /// The double-billing bug: "Switch to Business" used to run a second
+    /// checkout and start a second subscription. A live subscription now
+    /// refuses checkout with a 409; the change goes through change-plan.
+    #[tokio::test]
+    async fn a_second_checkout_is_refused_for_a_live_subscription() {
+        let fake = Fake::default();
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("fr115-twice").await;
+        subscribe(&app, &t.tenant_id, "pro").await;
+
+        let resp = checkout(&app, &t, serde_json::json!({ "plan": "business" })).await;
+        assert_eq!(resp.status().as_u16(), 409);
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|c| c.path != "/v1/checkout/sessions"),
+            "no second subscription may be started"
+        );
+    }
+
+    /// A plan change moves the ONE item to the new price, keeps its
+    /// quantity, prorates, and the org's plan follows.
+    #[tokio::test]
+    async fn change_plan_moves_the_item_price_with_proration() {
+        let fake = Fake::default();
+        *fake.item.lock().unwrap() = (PRICE_PRO.into(), 2);
+        let base = fake_stripe(fake.clone()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("fr115-change").await;
+        subscribe(&app, &t.tenant_id, "pro").await;
+
+        let resp = app
+            .auth_post("/api/stripe/change-plan", &t.admin.access_token)
+            .json(&serde_json::json!({ "tenant_id": t.tenant_id, "plan": "business", "interval": "month" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "{}",
+            resp.text().await.unwrap_or_default()
+        );
+
+        let calls = fake.calls();
+        let update = calls
+            .iter()
+            .find(|c| c.method == "POST" && c.path == "/v1/subscriptions/sub_fake")
+            .expect("the subscription was not updated");
+        assert_eq!(update.field("items[0][id]"), Some("si_fake"));
+        assert_eq!(update.field("items[0][price]"), Some(PRICE_BIZ));
+        assert_eq!(
+            update.field("items[0][quantity]"),
+            Some("2"),
+            "quantity kept"
+        );
+        assert_eq!(
+            update.field("proration_behavior"),
+            Some("create_prorations")
+        );
+        assert_eq!(
+            billing_of(&app, &t.tenant_id)
+                .await
+                .get_str("plan")
+                .unwrap(),
+            "business"
+        );
+    }
+
+    /// AC4 — the seat reconcile moves Stripe's quantity to the member count
+    /// with a proration, and does nothing when they already agree.
+    #[tokio::test]
+    async fn seat_sync_moves_the_quantity_to_the_member_count() {
+        let fake = Fake::default();
+        *fake.item.lock().unwrap() = (PRICE_PRO.into(), 1);
+        let base = fake_stripe(fake.clone()).await;
+        let mut settings = None;
+        let app = TestApp::spawn_with_settings(|s| {
+            configure(s, &base, false);
+            settings = Some(s.stripe.clone());
+        })
+        .await;
+        let t = app.seed_tenant("fr115-seats").await;
+        subscribe(&app, &t.tenant_id, "pro").await;
+        set_seats(&app, &t.tenant_id, 4).await;
+
+        let stripe = StripeService::new(settings.as_ref().unwrap());
+        let r = stripe.reconcile_seats(&app.db).await.unwrap();
+        assert_eq!((r.orgs, r.changed, r.failed), (1, 1, 0));
+        let calls = fake.calls();
+        let set = calls
+            .iter()
+            .find(|c| c.path == "/v1/subscription_items/si_fake")
+            .expect("the quantity was not moved");
+        assert_eq!(set.field("quantity"), Some("4"));
+        assert_eq!(set.field("proration_behavior"), Some("create_prorations"));
+        let tenant = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(
+            tenant
+                .get_document("billing")
+                .unwrap()
+                .get_i64("seats")
+                .unwrap(),
+            4
+        );
+
+        // Again: they agree, so Stripe is read and not written.
+        let r = stripe.reconcile_seats(&app.db).await.unwrap();
+        assert_eq!((r.orgs, r.changed), (1, 0));
+        let writes = fake
+            .calls()
+            .iter()
+            .filter(|c| c.path == "/v1/subscription_items/si_fake")
+            .count();
+        assert_eq!(writes, 1, "an agreeing quantity must not be rewritten");
+    }
+
+    /// The webhook records seats, interval, currency and the plan a price
+    /// names — a plan changed in Stripe's portal reaches the org, which the
+    /// status-only handler never did. `created` may arrive before
+    /// `checkout.session.completed`: the org is found by the metadata.
+    #[tokio::test]
+    async fn the_webhook_records_seats_interval_currency_and_plan() {
+        let base = fake_stripe(Fake::default()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, true)).await;
+        let t = app.seed_tenant("fr115-webhook").await;
+
+        // `created` first, before the checkout event: found by metadata.
+        send_webhook(
+            &app,
+            serde_json::json!({
+                "id": "evt_fr115_1", "type": "customer.subscription.created",
+                "data": { "object": {
+                    "id": "sub_hook", "object": "subscription", "status": "active",
+                    "customer": "cus_hook", "currency": "eur",
+                    "metadata": { "tenant_id": t.tenant_id },
+                    "items": { "data": [ { "id": "si_hook", "quantity": 3,
+                        "price": { "id": PRICE_PRO, "recurring": { "interval": "month" } } } ] },
+                } },
+            }),
+        )
+        .await;
+        let doc = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(doc.get_str("plan").unwrap(), "pro");
+        let b = doc.get_document("billing").unwrap();
+        assert_eq!(b.get_str("subscription_id").unwrap(), "sub_hook");
+        assert_eq!(b.get_i64("seats").unwrap(), 3);
+        assert_eq!(b.get_str("interval").unwrap(), "month");
+        assert_eq!(b.get_str("currency").unwrap(), "eur");
+
+        // The portal moves it to annual Business with 5 seats.
+        send_webhook(
+            &app,
+            serde_json::json!({
+                "id": "evt_fr115_2", "type": "customer.subscription.updated",
+                "data": { "object": {
+                    "id": "sub_hook", "object": "subscription", "status": "active",
+                    "customer": "cus_hook", "currency": "eur",
+                    "items": { "data": [ { "id": "si_hook", "quantity": 5,
+                        "price": { "id": PRICE_BIZ_YEAR, "recurring": { "interval": "year" } } } ] },
+                } },
+            }),
+        )
+        .await;
+        let doc = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(doc.get_str("plan").unwrap(), "business");
+        let b = doc.get_document("billing").unwrap();
+        assert_eq!(b.get_i64("seats").unwrap(), 5);
+        assert_eq!(b.get_str("interval").unwrap(), "year");
+
+        // A price this server does not sell leaves the plan where it is.
+        send_webhook(
+            &app,
+            serde_json::json!({
+                "id": "evt_fr115_3", "type": "customer.subscription.updated",
+                "data": { "object": {
+                    "id": "sub_hook", "object": "subscription", "status": "active",
+                    "items": { "data": [ { "id": "si_hook", "quantity": 5,
+                        "price": { "id": "price_someone_else" } } ] },
+                } },
+            }),
+        )
+        .await;
+        assert_eq!(
+            billing_of(&app, &t.tenant_id)
+                .await
+                .get_str("plan")
+                .unwrap(),
+            "business"
+        );
+    }
+
+    /// The summary the billing page reads: seats now (pending invites
+    /// excluded), billed seats, subscribed.
+    #[tokio::test]
+    async fn the_summary_counts_accepted_members_only() {
+        let base = fake_stripe(Fake::default()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("fr115-summary").await;
+        set_seats(&app, &t.tenant_id, 6).await;
+
+        let s: Value = app
+            .auth_get(
+                &format!("/api/stripe/summary?tenant_id={}", t.tenant_id),
+                &t.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s["plan"], "free");
+        assert_eq!(s["seats_now"], 6, "the pending invite is not a seat");
+        assert_eq!(s["subscribed"], false);
+
+        subscribe(&app, &t.tenant_id, "pro").await;
+        let s: Value = app
+            .auth_get(
+                &format!("/api/stripe/summary?tenant_id={}", t.tenant_id),
+                &t.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s["subscribed"], true);
+        assert_eq!(s["seats_billed"], 1);
+        assert_eq!(s["currency"], "eur");
+    }
+
+    /// The summary as the browser receives it: the body as sent, and as JSON.
+    pub(super) async fn summary_of(
+        app: &TestApp,
+        t: &crate::fixtures::seed::SeededTenant,
+    ) -> (String, Value) {
+        let resp = app
+            .auth_get(
+                &format!("/api/stripe/summary?tenant_id={}", t.tenant_id),
+                &t.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "the summary was refused");
+        let text = resp.text().await.unwrap();
+        let json = serde_json::from_str(&text).unwrap();
+        (text, json)
+    }
+
+    /// The org's billing as the start of a checkout records it: a Stripe
+    /// customer, no subscription yet.
+    async fn set_customer(app: &TestApp, tenant_id: &str, customer: &str) {
+        let tid = ObjectId::parse_str(tenant_id).unwrap();
+        app.db
+            .collection::<bson::Document>("tenants")
+            .update_one(
+                doc! { "_id": tid },
+                doc! { "$set": { "billing": {
+                    "customer_id": customer, "subscription_id": Bson::Null,
+                    "current_period_end": Bson::Null, "status": "active",
+                    "cancel_at_period_end": false, "seats": Bson::Null,
+                    "interval": Bson::Null, "currency": Bson::Null,
+                } } },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// #4431 — the billing page's current-plan card reads the summary alone:
+    /// the status, the period end, "Cancels at period end", and "Manage
+    /// Subscription" from `has_billing_account`, which is true once the org
+    /// has a Stripe customer (subscribed or not) and false for an empty id.
+    /// The page lost all four for a paying org while it read them from
+    /// `GET /api/tenant`, which never carried them. The ids themselves never
+    /// reach the browser.
+    #[tokio::test]
+    async fn the_summary_says_a_billing_account_exists_without_naming_it() {
+        let base = fake_stripe(Fake::default()).await;
+        let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+        let t = app.seed_tenant("billing-account").await;
+
+        let (_, s) = summary_of(&app, &t).await;
+        assert_eq!(s["has_billing_account"], false, "a fresh org has none");
+
+        const CUSTOMER: &str = "cus_summary_never_names_it";
+        set_customer(&app, &t.tenant_id, CUSTOMER).await;
+        let (text, s) = summary_of(&app, &t).await;
+        assert_eq!(s["has_billing_account"], true, "{text}");
+        assert_eq!(s["subscribed"], false, "{text}");
+        assert!(
+            !text.contains(CUSTOMER),
+            "the summary names the customer: {text}"
+        );
+
+        set_customer(&app, &t.tenant_id, "").await;
+        let (text, s) = summary_of(&app, &t).await;
+        assert_eq!(s["has_billing_account"], false, "an empty id: {text}");
+
+        // The org the page failed: Pro, cancelled at the period's end.
+        subscribe(&app, &t.tenant_id, "pro").await;
+        app.db
+            .collection::<bson::Document>("tenants")
+            .update_one(
+                doc! { "_id": ObjectId::parse_str(&t.tenant_id).unwrap() },
+                doc! { "$set": {
+                    "billing.cancel_at_period_end": true,
+                    "billing.current_period_end": bson::DateTime::from_millis(1_900_000_000_000),
+                } },
+            )
+            .await
+            .unwrap();
+        let (text, s) = summary_of(&app, &t).await;
+        assert_eq!(s["plan"], "pro", "{text}");
+        assert_eq!(s["status"], "active", "{text}");
+        assert_eq!(s["subscribed"], true, "{text}");
+        assert_eq!(s["cancel_at_period_end"], true, "{text}");
+        assert!(s["current_period_end"].is_string(), "{text}");
+        assert_eq!(s["has_billing_account"], true, "{text}");
+        for id in ["cus_fake", "sub_fake"] {
+            assert!(!text.contains(id), "the summary names {id}: {text}");
+        }
+    }
+
+    /// #4431 — the summary is the only place the page reads an org's billing
+    /// from, so its gate is what keeps that billing from a member without
+    /// MANAGE_TENANT: such a member gets the gate's 403, and the page shows
+    /// none of it.
+    #[tokio::test]
+    async fn the_summary_gate_refuses_a_member_without_manage_tenant() {
+        use crate::tunnel_policy_permission_tests::{Gate, call};
+
+        let app = TestApp::spawn().await;
+        let t = app.seed_tenant("summary-gate").await;
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/stripe/summary?tenant_id={}", t.tenant_id),
+            &t.member.access_token,
+            None,
+        )
+        .await;
+        let problem = Gate::Bit("MANAGE_TENANT").problem(status, &body.to_string());
+        assert!(problem.is_none(), "{problem:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // #4433 — a checkout never lowers a plan set outside billing
+    // -----------------------------------------------------------------------
+
+    /// #4433 — three orgs held `enterprise`, granted by hand with no
+    /// subscription, and their billing page offered "Upgrade to Pro". Paying
+    /// writes the plan the session sold (`checkout.session.completed`), so an
+    /// Enterprise org that bought Pro would have ended up on Pro. A checkout
+    /// that ranks below a plan the org holds without a live subscription is
+    /// refused 409 `plan_managed`, before anything reaches Stripe or the
+    /// org's billing.
+    mod granted_plan {
+        use super::*;
+
+        const PLAN_MANAGED: &str = "plan_managed";
+
+        /// The org on `plan`, written straight into its row as the operator
+        /// grants one by hand: no subscription, its billing left as it was.
+        async fn grant_plan(app: &TestApp, tenant_id: &str, plan: &str) {
+            let tid = ObjectId::parse_str(tenant_id).unwrap();
+            app.db
+                .collection::<bson::Document>("tenants")
+                .update_one(doc! { "_id": tid }, doc! { "$set": { "plan": plan } })
+                .await
+                .unwrap();
+        }
+
+        /// A checkout's status and body, the body as JSON when it is JSON.
+        async fn answer(resp: reqwest::Response) -> (u16, String, Value) {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+            (status, text, json)
+        }
+
+        /// The org's plan and billing as stored, read back after a refusal.
+        async fn plan_and_billing(app: &TestApp, tenant_id: &str) -> (String, Option<Bson>) {
+            let row = billing_of(app, tenant_id).await;
+            (
+                row.get_str("plan").unwrap().to_string(),
+                row.get("billing").cloned(),
+            )
+        }
+
+        /// (a) An Enterprise org with no billing: Pro and Business are both
+        /// below it. Each is refused with the code the page reads, nothing
+        /// reaches Stripe (not a customer, not a session, not even the
+        /// Price's currencies), and the org's billing is still null.
+        #[tokio::test]
+        async fn an_enterprise_org_without_billing_is_refused_a_lower_checkout() {
+            let fake = Fake::default();
+            let base = fake_stripe(fake.clone()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-enterprise").await;
+            grant_plan(&app, &t.tenant_id, "enterprise").await;
+
+            for plan in ["pro", "business"] {
+                let (status, text, body) =
+                    answer(checkout(&app, &t, serde_json::json!({ "plan": plan })).await).await;
+                assert_eq!(status, 409, "{plan}: {text}");
+                assert_eq!(body["error"], PLAN_MANAGED, "{plan}: {text}");
+                assert!(
+                    body["message"].as_str().is_some_and(|m| !m.is_empty()),
+                    "{plan}: the refusal says why in words: {text}"
+                );
+            }
+            assert!(
+                fake.calls().is_empty(),
+                "a refused checkout reached Stripe: {:?}",
+                fake.calls()
+            );
+            let (plan, billing) = plan_and_billing(&app, &t.tenant_id).await;
+            assert_eq!(plan, "enterprise");
+            assert!(
+                matches!(billing, None | Some(Bson::Null)),
+                "a refused checkout wrote the org's billing: {billing:?}"
+            );
+        }
+
+        /// (b) A hand-granted Business org: Pro would lower it and is
+        /// refused; Business itself is its own plan and checks out (the org
+        /// starts paying for what it has).
+        #[tokio::test]
+        async fn a_granted_business_org_is_refused_pro_and_may_check_out_business() {
+            let fake = Fake::default();
+            let base = fake_stripe(fake.clone()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-business").await;
+            grant_plan(&app, &t.tenant_id, "business").await;
+
+            let (status, text, body) =
+                answer(checkout(&app, &t, serde_json::json!({ "plan": "pro" })).await).await;
+            assert_eq!(status, 409, "{text}");
+            assert_eq!(body["error"], PLAN_MANAGED, "{text}");
+            assert!(
+                fake.calls().is_empty(),
+                "a refused checkout reached Stripe: {:?}",
+                fake.calls()
+            );
+            let (plan, billing) = plan_and_billing(&app, &t.tenant_id).await;
+            assert_eq!(plan, "business");
+            assert!(matches!(billing, None | Some(Bson::Null)), "{billing:?}");
+
+            let (status, text, _) =
+                answer(checkout(&app, &t, serde_json::json!({ "plan": "business" })).await).await;
+            assert_eq!(status, 200, "the org's own plan checks out: {text}");
+            let calls = fake.calls();
+            let session = calls
+                .iter()
+                .find(|c| c.path == "/v1/checkout/sessions")
+                .expect("no checkout session was created");
+            assert_eq!(session.field("metadata[plan]"), Some("business"));
+        }
+
+        /// (c) A hand-granted Pro org may buy Business: a higher plan is
+        /// never refused.
+        #[tokio::test]
+        async fn a_granted_pro_org_may_check_out_business() {
+            let fake = Fake::default();
+            let base = fake_stripe(fake.clone()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-pro").await;
+            grant_plan(&app, &t.tenant_id, "pro").await;
+
+            let (status, text, _) =
+                answer(checkout(&app, &t, serde_json::json!({ "plan": "business" })).await).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(
+                fake.calls()
+                    .iter()
+                    .any(|c| c.path == "/v1/checkout/sessions"),
+                "no checkout session was created: {:?}",
+                fake.calls()
+            );
+        }
+
+        /// (d) A Free org buys Pro exactly as before.
+        #[tokio::test]
+        async fn a_free_org_still_checks_out_pro() {
+            let fake = Fake::default();
+            let base = fake_stripe(fake.clone()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-free").await;
+
+            let (status, text, _) =
+                answer(checkout(&app, &t, serde_json::json!({ "plan": "pro" })).await).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(
+                fake.calls()
+                    .iter()
+                    .any(|c| c.path == "/v1/checkout/sessions"),
+                "no checkout session was created: {:?}",
+                fake.calls()
+            );
+        }
+
+        /// (e) A subscribed org is told it already has a subscription, as
+        /// before, even for a plan below its own: its plan changes through
+        /// change-plan, and the plan was bought, not granted.
+        #[tokio::test]
+        async fn a_subscribed_org_is_still_told_it_already_has_a_subscription() {
+            let fake = Fake::default();
+            let base = fake_stripe(fake.clone()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-subscribed").await;
+            subscribe(&app, &t.tenant_id, "business").await;
+
+            let (status, text, body) =
+                answer(checkout(&app, &t, serde_json::json!({ "plan": "pro" })).await).await;
+            assert_eq!(status, 409, "{text}");
+            assert_eq!(body["error"], "conflict", "{text}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("already has a subscription")),
+                "{text}"
+            );
+            assert!(
+                fake.calls()
+                    .iter()
+                    .all(|c| c.path != "/v1/checkout/sessions"),
+                "no second subscription may be started"
+            );
+        }
+
+        /// (f) The summary says whether the plan was set outside billing:
+        /// true for the Enterprise org without a subscription, false on Free
+        /// and false once a subscription bills the plan.
+        #[tokio::test]
+        async fn the_summary_says_whether_the_plan_was_set_outside_billing() {
+            let base = fake_stripe(Fake::default()).await;
+            let app = TestApp::spawn_with_settings(|s| configure(s, &base, false)).await;
+            let t = app.seed_tenant("granted-summary").await;
+
+            let (text, s) = summary_of(&app, &t).await;
+            assert_eq!(s["plan"], "free", "{text}");
+            assert_eq!(s["plan_managed"], false, "Free: {text}");
+
+            grant_plan(&app, &t.tenant_id, "enterprise").await;
+            let (text, s) = summary_of(&app, &t).await;
+            assert_eq!(s["plan"], "enterprise", "{text}");
+            assert_eq!(s["plan_managed"], true, "Enterprise by hand: {text}");
+
+            subscribe(&app, &t.tenant_id, "pro").await;
+            let (text, s) = summary_of(&app, &t).await;
+            assert_eq!(s["subscribed"], true, "{text}");
+            assert_eq!(s["plan_managed"], false, "a subscribed Pro org: {text}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-115 AC3 + AC4 — the same paths, against Stripe's TEST mode
+// ---------------------------------------------------------------------------
+
+/// What [`fr115`] proves against a recording fake, proven against Stripe's
+/// real API in test mode. This catches what a fake cannot: a parameter
+/// Stripe reads differently, a currency option it refuses, or a proration it
+/// never creates.
+///
+/// The tests are `#[ignore]`d because they need a test-mode secret key and
+/// four test Prices. Both come from the environment, never from the repo:
+///
+/// ```text
+/// FR115_STRIPE_TEST_KEY        a TEST-mode secret key; a live one is refused
+/// FR115_PRICE_PRO              USD Prices with an EUR currency option, at
+/// FR115_PRICE_PRO_ANNUAL       $8 / $80 / $16 / $160 per seat
+/// FR115_PRICE_BUSINESS
+/// FR115_PRICE_BUSINESS_ANNUAL
+/// cargo test -p roomler-ai-tests fr115_testmode -- --ignored --nocapture
+/// ```
+///
+/// The names are this module's own. Every TestApp reads `ROOMLER__STRIPE__*`,
+/// so a key exported under those names would reach every test in the process.
+/// Whatever a test creates in Stripe, it removes again.
+mod fr115_testmode {
+    use super::fr115::{billing_of, checkout, set_seats};
+    use super::*;
+    use bson::{doc, oid::ObjectId};
+    use reqwest::Method;
+    use roomler_ai_services::stripe::StripeService;
+    use std::time::Duration;
+
+    const API: &str = "https://api.stripe.com";
+
+    struct Env {
+        key: String,
+        pro: String,
+        pro_year: String,
+        biz: String,
+        biz_year: String,
+    }
+
+    fn env() -> Env {
+        let get = |k: &str| {
+            std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: see the module docs"))
+        };
+        let key = get("FR115_STRIPE_TEST_KEY");
+        assert!(
+            key.starts_with("sk_test_") || key.starts_with("rk_test_"),
+            "FR115_STRIPE_TEST_KEY must be a TEST-mode key"
+        );
+        Env {
+            key,
+            pro: get("FR115_PRICE_PRO"),
+            pro_year: get("FR115_PRICE_PRO_ANNUAL"),
+            biz: get("FR115_PRICE_BUSINESS"),
+            biz_year: get("FR115_PRICE_BUSINESS_ANNUAL"),
+        }
+    }
+
+    fn configure(s: &mut roomler_ai_config::Settings, e: &Env, webhook_secret: &str) {
+        s.stripe.secret_key = e.key.clone();
+        s.stripe.webhook_secret = webhook_secret.into();
+        s.stripe.price_pro = e.pro.clone();
+        s.stripe.price_business = e.biz.clone();
+        s.stripe.price_pro_annual = e.pro_year.clone();
+        s.stripe.price_business_annual = e.biz_year.clone();
+        s.stripe.api_base = API.into();
+        s.stripe.currencies = "usd,eur".into();
+        // The test runs the reconcile itself; the background loop must not race it.
+        s.stripe.seat_sync = false;
+    }
+
+    /// One Stripe API call. A non-2xx answer fails the test with Stripe's message.
+    async fn stripe(
+        app: &TestApp,
+        e: &Env,
+        method: Method,
+        path: &str,
+        form: &[(&str, &str)],
+    ) -> Value {
+        let mut req = app
+            .client
+            .request(method, format!("{API}{path}"))
+            .basic_auth(&e.key, Some(""));
+        if !form.is_empty() {
+            req = req.form(form);
+        }
+        let resp = req.send().await.expect("Stripe is unreachable");
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        assert!(
+            status.is_success(),
+            "Stripe {path}: {status} {}",
+            v["error"]["message"]
+        );
+        v
+    }
+
+    /// Deliver `event`, Stripe's own JSON, to the webhook, signed the way
+    /// Stripe signs.
+    async fn deliver(app: &TestApp, secret: &str, event: &Value) {
+        let body = serde_json::to_string(event).unwrap();
+        let ts = now_ts();
+        let sig = compute_hmac_sha256(secret, &format!("{ts}.{body}"));
+        let resp = app
+            .client
+            .post(app.url("/api/stripe/webhook"))
+            .header("Content-Type", "application/json")
+            .header("stripe-signature", format!("t={ts},v1={sig}"))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "webhook refused {}",
+            event["type"]
+        );
+    }
+
+    /// The newest event of `kind` whose object matches, as Stripe recorded it.
+    async fn event_where(
+        app: &TestApp,
+        e: &Env,
+        kind: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Value {
+        for _ in 0..40 {
+            let page = stripe(
+                app,
+                e,
+                Method::GET,
+                &format!("/v1/events?type={kind}&limit=25"),
+                &[],
+            )
+            .await;
+            if let Some(ev) = page["data"]
+                .as_array()
+                .and_then(|evs| evs.iter().find(|ev| matches(&ev["data"]["object"])))
+            {
+                return ev.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        panic!("Stripe recorded no matching {kind} within 20 s");
+    }
+
+    /// `cs_test_…` from a Checkout URL (`…/c/pay/cs_test_…#…`).
+    fn session_id(url: &str) -> String {
+        let start = url
+            .find("cs_test_")
+            .unwrap_or_else(|| panic!("not a test-mode Checkout URL: {url}"));
+        url[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    }
+
+    /// The sum of the customer's pending proration items, in minor units.
+    async fn proration_total(app: &TestApp, e: &Env, customer: &str) -> i64 {
+        let page = stripe(
+            app,
+            e,
+            Method::GET,
+            &format!("/v1/invoiceitems?customer={customer}&pending=true&limit=100"),
+            &[],
+        )
+        .await;
+        let items = page["data"].as_array().cloned().unwrap_or_default();
+        assert!(
+            items.iter().any(|i| i["proration"] == true),
+            "no proration item: {page}"
+        );
+        items
+            .iter()
+            .filter(|i| i["proration"] == true)
+            .filter_map(|i| i["amount"].as_i64())
+            .sum()
+    }
+
+    /// AC3: in every interval and currency, Stripe's own Checkout Session
+    /// holds one unit per seat, the Price and currency asked for, and an
+    /// amount of seats × the unit price. A pending invite is not a seat.
+    #[tokio::test]
+    #[ignore = "needs a Stripe test-mode key and Prices (see the module docs)"]
+    async fn checkout_bills_one_unit_per_seat_in_every_interval_and_currency() {
+        let e = env();
+        let secret = format!("fr115-testmode-{}", ObjectId::new());
+        let app = TestApp::spawn_with_settings(|s| configure(s, &e, &secret)).await;
+        let t = app.seed_tenant("fr115-tm-checkout").await;
+        set_seats(&app, &t.tenant_id, 3).await;
+
+        let mut customer = String::new();
+        for (plan, interval, currency, price, unit) in [
+            ("pro", "month", "usd", &e.pro, 800),
+            ("pro", "year", "eur", &e.pro_year, 8_000),
+            ("business", "month", "eur", &e.biz, 1_600),
+            ("business", "year", "usd", &e.biz_year, 16_000),
+        ] {
+            let what = format!("{plan}/{interval}/{currency}");
+            let resp = checkout(
+                &app,
+                &t,
+                serde_json::json!({ "plan": plan, "interval": interval, "currency": currency }),
+            )
+            .await;
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            assert_eq!(status, 200, "{what}: {body}");
+            let id = session_id(body["url"].as_str().expect("a Checkout URL"));
+            let s = stripe(
+                &app,
+                &e,
+                Method::GET,
+                &format!("/v1/checkout/sessions/{id}?expand%5B%5D=line_items"),
+                &[],
+            )
+            .await;
+            assert_eq!(s["mode"], "subscription", "{what}");
+            assert_eq!(s["currency"], currency, "{what}");
+            let item = &s["line_items"]["data"][0];
+            assert_eq!(item["quantity"], 3, "{what}: one unit per seat");
+            assert_eq!(item["price"]["id"], price.as_str(), "{what}");
+            assert_eq!(
+                s["amount_total"],
+                3 * unit,
+                "{what}: seats × the unit price"
+            );
+            assert_eq!(s["metadata"]["seats"], "3", "{what}");
+            assert_eq!(s["metadata"]["interval"], interval, "{what}");
+            assert_eq!(s["metadata"]["tenant_id"], t.tenant_id.as_str(), "{what}");
+            customer = s["customer"].as_str().unwrap_or_default().to_string();
+            stripe(
+                &app,
+                &e,
+                Method::POST,
+                &format!("/v1/checkout/sessions/{id}/expire"),
+                &[],
+            )
+            .await;
+        }
+        assert!(
+            !customer.is_empty(),
+            "the server created no Stripe customer"
+        );
+        stripe(
+            &app,
+            &e,
+            Method::DELETE,
+            &format!("/v1/customers/{customer}"),
+            &[],
+        )
+        .await;
+    }
+
+    /// AC3, end to end: our checkout opens a real test-mode Checkout page, a
+    /// browser pays it with Stripe's published test card, and Stripe's own
+    /// `checkout.session.completed`, delivered as Stripe signs it, leaves the
+    /// org on Pro with its seats, monthly, in EUR. The card was charged
+    /// seats × the unit price.
+    ///
+    /// Interactive: the test writes the Checkout URL to the file named by
+    /// `FR115_CHECKOUT_URL_FILE` and waits up to 15 minutes for someone to
+    /// pay it with Stripe's published Visa test card (4242…), any future
+    /// expiry and any CVC.
+    #[tokio::test]
+    #[ignore = "interactive: a browser pays the Checkout URL with Stripe's test card"]
+    async fn a_test_card_checkout_puts_the_org_on_pro_with_its_seats() {
+        let e = env();
+        let handoff = std::env::var("FR115_CHECKOUT_URL_FILE")
+            .expect("FR115_CHECKOUT_URL_FILE is not set: see the test's docs");
+        let secret = format!("fr115-testmode-{}", ObjectId::new());
+        let app = TestApp::spawn_with_settings(|s| configure(s, &e, &secret)).await;
+        let t = app.seed_tenant("fr115-tm-e2e").await;
+        set_seats(&app, &t.tenant_id, 3).await;
+
+        let resp = checkout(
+            &app,
+            &t,
+            serde_json::json!({ "plan": "pro", "interval": "month", "currency": "eur" }),
+        )
+        .await;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert_eq!(status, 200, "{body}");
+        let url = body["url"].as_str().expect("a Checkout URL").to_string();
+        let id = session_id(&url);
+        std::fs::write(&handoff, &url).unwrap();
+        eprintln!("fr115 e2e: pay the Checkout URL in {handoff} with Stripe's test card");
+
+        // Stripe reports the session complete once the card is charged.
+        let mut session = Value::Null;
+        for _ in 0..300 {
+            session = stripe(
+                &app,
+                &e,
+                Method::GET,
+                &format!("/v1/checkout/sessions/{id}"),
+                &[],
+            )
+            .await;
+            if session["status"] == "complete" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        assert_eq!(
+            session["status"], "complete",
+            "nobody paid the Checkout page within 15 minutes"
+        );
+        assert_eq!(session["payment_status"], "paid");
+        let sub_id = session["subscription"]
+            .as_str()
+            .expect("a subscription")
+            .to_string();
+        let customer = session["customer"].as_str().unwrap_or_default().to_string();
+
+        // Stripe's own event, delivered as Stripe signs it.
+        let completed = event_where(&app, &e, "checkout.session.completed", |o| {
+            o["id"] == id.as_str()
+        })
+        .await;
+        deliver(&app, &secret, &completed).await;
+        let doc = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(doc.get_str("plan").unwrap(), "pro");
+        let b = doc.get_document("billing").unwrap();
+        assert_eq!(b.get_str("subscription_id").unwrap(), sub_id);
+        assert_eq!(b.get_str("customer_id").unwrap(), customer);
+        assert_eq!(b.get_i64("seats").unwrap(), 3);
+        assert_eq!(b.get_str("interval").unwrap(), "month");
+        assert_eq!(b.get_str("currency").unwrap(), "eur");
+
+        // What the card paid: 3 seats × €8.
+        let sub = stripe(
+            &app,
+            &e,
+            Method::GET,
+            &format!("/v1/subscriptions/{sub_id}?expand%5B%5D=latest_invoice"),
+            &[],
+        )
+        .await;
+        assert_eq!(sub["items"]["data"][0]["quantity"], 3);
+        assert_eq!(sub["latest_invoice"]["amount_paid"], 2_400);
+        assert_eq!(sub["latest_invoice"]["currency"], "eur");
+
+        stripe(
+            &app,
+            &e,
+            Method::DELETE,
+            &format!("/v1/subscriptions/{sub_id}"),
+            &[],
+        )
+        .await;
+        stripe(
+            &app,
+            &e,
+            Method::DELETE,
+            &format!("/v1/customers/{customer}"),
+            &[],
+        )
+        .await;
+    }
+
+    /// AC4: on a real subscription, whose first invoice Stripe's test card
+    /// pays, a third member moves Stripe's quantity to 3 and charges for the
+    /// rest of the period; the member leaving moves it back and credits it.
+    /// On the way, AC3's webhook half: Stripe's own subscription events,
+    /// delivered as Stripe signs them, leave plan, seats, interval and
+    /// currency on the org.
+    #[tokio::test]
+    #[ignore = "needs a Stripe test-mode key and Prices (see the module docs)"]
+    async fn seats_move_the_quantity_with_a_proration_and_the_webhook_records_them() {
+        let e = env();
+        let secret = format!("fr115-testmode-{}", ObjectId::new());
+        let mut settings = None;
+        let app = TestApp::spawn_with_settings(|s| {
+            configure(s, &e, &secret);
+            settings = Some(s.stripe.clone());
+        })
+        .await;
+        let t = app.seed_tenant("fr115-tm-seats").await;
+        set_seats(&app, &t.tenant_id, 2).await;
+
+        let cus = stripe(
+            &app,
+            &e,
+            Method::POST,
+            "/v1/customers",
+            &[
+                ("payment_method", "pm_card_visa"),
+                ("invoice_settings[default_payment_method]", "pm_card_visa"),
+                ("description", "FR-115 test-mode seat sync"),
+            ],
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sub = stripe(
+            &app,
+            &e,
+            Method::POST,
+            "/v1/subscriptions",
+            &[
+                ("customer", cus.as_str()),
+                ("items[0][price]", e.pro.as_str()),
+                ("items[0][quantity]", "2"),
+                ("currency", "eur"),
+                ("metadata[tenant_id]", t.tenant_id.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(
+            sub["status"], "active",
+            "the test card did not pay the first invoice"
+        );
+        let sub_id = sub["id"].as_str().unwrap().to_string();
+
+        // Stripe's own `created` event leaves plan, seats, interval and
+        // currency on the org.
+        let created = event_where(&app, &e, "customer.subscription.created", |o| {
+            o["id"] == sub_id.as_str()
+        })
+        .await;
+        deliver(&app, &secret, &created).await;
+        let doc = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(doc.get_str("plan").unwrap(), "pro");
+        let b = doc.get_document("billing").unwrap();
+        assert_eq!(b.get_str("subscription_id").unwrap(), sub_id);
+        assert_eq!(b.get_i64("seats").unwrap(), 2);
+        assert_eq!(b.get_str("interval").unwrap(), "month");
+        assert_eq!(b.get_str("currency").unwrap(), "eur");
+
+        // A third member: the reconcile moves Stripe's quantity, with a charge.
+        set_seats(&app, &t.tenant_id, 3).await;
+        let sync = StripeService::new(settings.as_ref().unwrap());
+        let r = sync.reconcile_seats(&app.db).await.unwrap();
+        assert_eq!((r.orgs, r.changed, r.failed), (1, 1, 0));
+        let s = stripe(
+            &app,
+            &e,
+            Method::GET,
+            &format!("/v1/subscriptions/{sub_id}"),
+            &[],
+        )
+        .await;
+        assert_eq!(s["items"]["data"][0]["quantity"], 3);
+        let charged = proration_total(&app, &e, &cus).await;
+        assert!(
+            charged > 0,
+            "the added seat is charged for the rest of the period: {charged}"
+        );
+
+        // Stripe's `updated` event for the move agrees with the org.
+        let updated = event_where(&app, &e, "customer.subscription.updated", |o| {
+            o["id"] == sub_id.as_str() && o["items"]["data"][0]["quantity"] == 3
+        })
+        .await;
+        deliver(&app, &secret, &updated).await;
+        let doc = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(
+            doc.get_document("billing")
+                .unwrap()
+                .get_i64("seats")
+                .unwrap(),
+            3
+        );
+
+        // The member leaves: back to 2, with a credit.
+        let tid = ObjectId::parse_str(&t.tenant_id).unwrap();
+        app.db
+            .collection::<bson::Document>("tenant_members")
+            .delete_one(doc! { "tenant_id": tid, "_fr115": { "$exists": true } })
+            .await
+            .unwrap();
+        let r = sync.reconcile_seats(&app.db).await.unwrap();
+        assert_eq!((r.orgs, r.changed, r.failed), (1, 1, 0));
+        let s = stripe(
+            &app,
+            &e,
+            Method::GET,
+            &format!("/v1/subscriptions/{sub_id}"),
+            &[],
+        )
+        .await;
+        assert_eq!(s["items"]["data"][0]["quantity"], 2);
+        let after = proration_total(&app, &e, &cus).await;
+        assert!(
+            after < charged,
+            "leaving credits the rest of the period: {charged} -> {after}"
+        );
+
+        stripe(
+            &app,
+            &e,
+            Method::DELETE,
+            &format!("/v1/subscriptions/{sub_id}"),
+            &[],
+        )
+        .await;
+        stripe(
+            &app,
+            &e,
+            Method::DELETE,
+            &format!("/v1/customers/{cus}"),
+            &[],
+        )
+        .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #4432 — a card that needs 3-D Secure, replayed event by event
+// ---------------------------------------------------------------------------
+
+/// #4432 — the first real purchase on prod (2026-11-25) paid with a card that
+/// needed 3-D Secure, as most EU cards do. Stripe created the subscription
+/// `incomplete`, sent one `invoice.payment_failed` per authentication attempt
+/// on its FIRST invoice (`billing_reason: subscription_create`), and only then
+/// the completed checkout, `active` and the payment. The org read `past_due`
+/// for 16 minutes, Growth counted three failed payments beside the one paid
+/// invoice, and a buyer who abandoned the authentication would have left the
+/// org "subscribed" and been refused a new checkout for about a day.
+///
+/// No deployment runs Stripe's test mode, so these replays of Stripe's exact
+/// sequences are the verification. Each reads the org back after EVERY event:
+/// an org that ends right can still have been wrong in between.
+mod sca {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_services::dao::billing_event::BILLING_EVENTS;
+    use serde_json::{Value, json};
+
+    use super::fr115::{
+        Fake, PRICE_PRO, billing_of, checkout, configure, fake_stripe, send_webhook, summary_of,
+    };
+    use crate::fixtures::test_app::TestApp;
+
+    const DAY: i64 = 86_400;
+    /// Every event gets a fresh id: Stripe's retries are deduplicated by it.
+    static NEXT_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+    /// The org as the webhook left it.
+    struct Org {
+        /// The event just delivered: its type and its object's id.
+        after: String,
+        plan: String,
+        status: String,
+        subscription: String,
+    }
+
+    impl Org {
+        /// Plan, `billing.status`, `billing.subscription_id`.
+        fn on(&self) -> (&str, &str, &str) {
+            (&self.plan, &self.status, &self.subscription)
+        }
+    }
+
+    impl std::fmt::Display for Org {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "after {}: plan {}, billing.status {}, billing.subscription_id {}",
+                self.after, self.plan, self.status, self.subscription
+            )
+        }
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    /// 10:00 UTC yesterday (Unix seconds), and that day: a closed day, so the
+    /// growth digest can be previewed for it.
+    fn yesterday_at_ten() -> (i64, chrono::NaiveDate) {
+        let day = chrono::Utc::now().date_naive() - chrono::Duration::days(1);
+        let at = day.and_hms_opt(10, 0, 0).unwrap().and_utc().timestamp();
+        (at, day)
+    }
+
+    /// A server on the fake Stripe, and a platform admin's token for the
+    /// growth views.
+    async fn spawn() -> (TestApp, String) {
+        let base = fake_stripe(Fake::default()).await;
+        let admin = ObjectId::new();
+        let app = TestApp::spawn_with_settings(|s| {
+            configure(s, &base, false);
+            s.stats.platform_admins = Some(admin.to_hex());
+        })
+        .await;
+        let token = app
+            .state
+            .auth
+            .generate_tokens(admin, "padmin@test.io", "padmin")
+            .unwrap()
+            .access_token;
+        (app, token)
+    }
+
+    /// Stripe, for one org: the events it sends about the org's subscriptions
+    /// and invoices, each dated `at` (Unix seconds).
+    struct Stripe<'a> {
+        app: &'a TestApp,
+        tenant: &'a str,
+        at: i64,
+    }
+
+    impl Stripe<'_> {
+        fn event(&self, kind: &str, object: Value) -> Value {
+            json!({
+                "id": format!("evt_4432_{}", NEXT_EVENT.fetch_add(1, Ordering::Relaxed)),
+                "object": "event", "type": kind, "created": self.at,
+                "data": { "object": object },
+            })
+        }
+
+        fn customer(&self) -> String {
+            format!("cus_{}", self.tenant)
+        }
+
+        /// `customer.subscription.*` for `sub`: one Pro seat a month in EUR,
+        /// with the `tenant_id` the checkout stamps on its metadata.
+        fn subscription(&self, kind: &str, sub: &str, status: &str) -> Value {
+            self.event(
+                kind,
+                json!({
+                    "id": sub, "object": "subscription", "status": status,
+                    "customer": self.customer(), "currency": "eur",
+                    "cancel_at_period_end": false,
+                    "metadata": { "tenant_id": self.tenant, "plan": "pro" },
+                    "items": { "data": [ {
+                        "id": format!("si_{sub}"), "quantity": 1,
+                        "price": { "id": PRICE_PRO, "recurring": { "interval": "month" } },
+                        "current_period_start": self.at,
+                        "current_period_end": self.at + 30 * DAY,
+                    } ] },
+                }),
+            )
+        }
+
+        /// `invoice.paid` or `invoice.payment_failed` for `invoice` of `sub`:
+        /// one Pro seat, 8.00 EUR, billed for `reason`.
+        fn invoice(&self, kind: &str, invoice: &str, sub: &str, reason: &str) -> Value {
+            let paid = kind == "invoice.paid";
+            self.event(
+                kind,
+                json!({
+                    "id": invoice, "object": "invoice", "customer": self.customer(),
+                    "subscription": sub, "billing_reason": reason,
+                    "status": if paid { "paid" } else { "open" },
+                    "currency": "eur", "amount_due": 800,
+                    "amount_paid": if paid { 800 } else { 0 },
+                    "status_transitions": {
+                        "paid_at": if paid { json!(self.at) } else { Value::Null },
+                    },
+                    "subscription_details": { "metadata": { "tenant_id": self.tenant } },
+                    "lines": { "data": [ {
+                        "object": "line_item", "type": "subscription", "amount": 800,
+                        "discount_amounts": [], "quantity": 1, "proration": false,
+                        "period": { "start": self.at, "end": self.at + 30 * DAY },
+                        "price": {
+                            "id": PRICE_PRO,
+                            "recurring": { "interval": "month", "interval_count": 1 },
+                        },
+                    } ] },
+                }),
+            )
+        }
+
+        /// The first invoice's payment failing: 3-D Secure not (yet) approved.
+        fn first_failed(&self, invoice: &str, sub: &str) -> Value {
+            self.invoice(
+                "invoice.payment_failed",
+                invoice,
+                sub,
+                "subscription_create",
+            )
+        }
+
+        /// `checkout.session.completed` for the checkout that started `sub`.
+        fn completed(&self, sub: &str) -> Value {
+            self.event(
+                "checkout.session.completed",
+                json!({
+                    "id": format!("cs_{sub}"), "object": "checkout.session",
+                    "customer": self.customer(), "subscription": sub, "currency": "eur",
+                    "metadata": {
+                        "tenant_id": self.tenant, "plan": "pro",
+                        "interval": "month", "currency": "eur", "seats": "1",
+                    },
+                }),
+            )
+        }
+
+        /// Deliver one event, signed, and read the org back.
+        async fn send(&self, e: Value) -> Org {
+            let after = format!(
+                "{} {}",
+                e["type"].as_str().unwrap_or_default(),
+                e["data"]["object"]["id"].as_str().unwrap_or_default()
+            );
+            send_webhook(self.app, e).await;
+            let doc = billing_of(self.app, self.tenant).await;
+            let billing = doc.get_document("billing").ok();
+            let field = |k: &str| {
+                billing
+                    .and_then(|b| b.get_str(k).ok())
+                    .unwrap_or("-")
+                    .to_string()
+            };
+            Org {
+                plan: doc.get_str("plan").unwrap_or("-").to_string(),
+                status: field("status"),
+                subscription: field("subscription_id"),
+                after,
+            }
+        }
+
+        /// A checkout abandoned at 3-D Secure: Stripe creates the
+        /// subscription `incomplete` and fails its first invoice's payment,
+        /// and the buyer never approves.
+        async fn abandon(&self, sub: &str, invoice: &str) -> Vec<Org> {
+            let created = self.subscription("customer.subscription.created", sub, "incomplete");
+            vec![
+                self.send(created).await,
+                self.send(self.first_failed(invoice, sub)).await,
+            ]
+        }
+    }
+
+    async fn get(app: &TestApp, path: &str, token: &str) -> Value {
+        let resp = app.auth_get(path, token).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, 200, "{path}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The Growth revenue view's totals over `day`'s month.
+    async fn revenue_totals(app: &TestApp, token: &str, day: chrono::NaiveDate) -> Value {
+        let month = day.format("%Y-%m");
+        let path = format!("/api/admin/growth/revenue?since={month}&until={month}");
+        get(app, &path, token).await["billed"]["totals"].clone()
+    }
+
+    /// The Growth digest's billed figures of `day` (a closed day).
+    async fn digest_billed(app: &TestApp, token: &str, day: chrono::NaiveDate) -> Value {
+        let path = format!(
+            "/api/admin/growth/digest/preview?day={}",
+            day.format("%Y-%m-%d")
+        );
+        get(app, &path, token).await["sections"]["revenue"]["billed"].clone()
+    }
+
+    /// (a) The sequence prod saw, approved: never past due, Pro and active at
+    /// the end, every failed attempt still on record, and Growth counting the
+    /// one paid invoice and no failed payment, in the revenue view's month and
+    /// in the digest's day. Before #4432: past due from the first failure,
+    /// and three failed payments counted.
+    #[tokio::test]
+    async fn an_approved_3ds_checkout_is_never_past_due_and_counts_no_failure() {
+        let (app, token) = spawn().await;
+        let t = app.seed_tenant("sca-approved").await;
+        let (at, day) = yesterday_at_ten();
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at,
+        };
+
+        let mut seen = Vec::new();
+        let created = stripe.subscription("customer.subscription.created", "sub_a", "incomplete");
+        seen.push(stripe.send(created).await);
+        for _ in 0..3 {
+            seen.push(stripe.send(stripe.first_failed("in_a", "sub_a")).await);
+        }
+        seen.push(stripe.send(stripe.completed("sub_a")).await);
+        let active = stripe.subscription("customer.subscription.updated", "sub_a", "active");
+        seen.push(stripe.send(active).await);
+        let paid = stripe.invoice("invoice.paid", "in_a", "sub_a", "subscription_create");
+        seen.push(stripe.send(paid).await);
+        for o in &seen {
+            assert_ne!(o.status, "past_due", "{o}");
+        }
+        let last = seen.last().unwrap();
+        assert_eq!(last.on(), ("pro", "active", "sub_a"), "{last}");
+
+        let failures = app
+            .db
+            .collection::<bson::Document>(BILLING_EVENTS)
+            .count_documents(doc! {
+                "tenant_id": ObjectId::parse_str(&t.tenant_id).unwrap(),
+                "kind": "invoice_payment_failed",
+            })
+            .await
+            .unwrap();
+        assert_eq!(failures, 3, "every failed attempt stays on record");
+
+        let totals = revenue_totals(&app, &token, day).await;
+        assert_eq!(totals["invoices_paid"], 1, "{totals}");
+        assert_eq!(totals["payment_failures"], 0, "{totals}");
+        let billed = digest_billed(&app, &token, day).await;
+        assert_eq!(billed["invoices_paid"]["day"], 1, "{billed}");
+        assert_eq!(billed["payment_failures"]["day"], 0, "{billed}");
+    }
+
+    /// (b) Abandoned: the buyer never approves. The org stays on Free with
+    /// its subscription `incomplete`, never past due and not subscribed, and
+    /// a new checkout is accepted at once. Before #4432 the first failure
+    /// marked it past due, which counts as subscribed: a new checkout was a
+    /// 409 until Stripe expired the subscription, about a day later.
+    #[tokio::test]
+    async fn an_abandoned_3ds_checkout_leaves_the_org_free_to_check_out_again() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("sca-abandoned").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+
+        for o in stripe.abandon("sub_a", "in_a").await {
+            assert_eq!(o.on(), ("free", "incomplete", "sub_a"), "{o}");
+        }
+        let (text, s) = summary_of(&app, &t).await;
+        assert_eq!(s["subscribed"], false, "{text}");
+
+        let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        assert_eq!(status, 200, "a new checkout was refused: {body}");
+        assert!(body.contains("https://checkout.example/"), "{body}");
+    }
+
+    /// (c) The buyer abandons A, checks out again, and B is paid; Stripe
+    /// expires A about 23 h after creating it. A's last events must never
+    /// land on the org that now pays for B: they would write A's id and
+    /// `canceled` over B, the page would offer a checkout again (a second
+    /// payment), and B's own deletion would no longer find the org.
+    #[tokio::test]
+    async fn a_stale_subscription_expiring_after_the_retry_is_paid_changes_nothing() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("sca-retry-paid").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+
+        stripe.abandon("sub_a", "in_a").await;
+        let steps = [
+            (
+                stripe.subscription("customer.subscription.created", "sub_b", "incomplete"),
+                ("free", "incomplete", "sub_b"),
+            ),
+            (stripe.completed("sub_b"), ("pro", "active", "sub_b")),
+            (
+                stripe.subscription("customer.subscription.updated", "sub_b", "active"),
+                ("pro", "active", "sub_b"),
+            ),
+            (
+                stripe.invoice("invoice.paid", "in_b", "sub_b", "subscription_create"),
+                ("pro", "active", "sub_b"),
+            ),
+            // A expires.
+            (
+                stripe.subscription(
+                    "customer.subscription.updated",
+                    "sub_a",
+                    "incomplete_expired",
+                ),
+                ("pro", "active", "sub_b"),
+            ),
+            (
+                stripe.subscription(
+                    "customer.subscription.deleted",
+                    "sub_a",
+                    "incomplete_expired",
+                ),
+                ("pro", "active", "sub_b"),
+            ),
+            // B's own end still finds the org.
+            (
+                stripe.subscription("customer.subscription.deleted", "sub_b", "canceled"),
+                ("free", "canceled", "sub_b"),
+            ),
+        ];
+        for (e, want) in steps {
+            let o = stripe.send(e).await;
+            assert_eq!(o.on(), want, "{o}");
+        }
+    }
+
+    /// (c) The same, with A expiring before B is paid: the org holds B, still
+    /// `incomplete` and so not billing, and A's end is still no news for it.
+    /// It ends on B, active.
+    #[tokio::test]
+    async fn a_stale_subscription_expiring_before_the_retry_is_paid_changes_nothing() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("sca-retry-unpaid").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+
+        stripe.abandon("sub_a", "in_a").await;
+        let steps = [
+            (
+                stripe.subscription("customer.subscription.created", "sub_b", "incomplete"),
+                ("free", "incomplete", "sub_b"),
+            ),
+            // A expires.
+            (
+                stripe.subscription(
+                    "customer.subscription.updated",
+                    "sub_a",
+                    "incomplete_expired",
+                ),
+                ("free", "incomplete", "sub_b"),
+            ),
+            (
+                stripe.subscription(
+                    "customer.subscription.deleted",
+                    "sub_a",
+                    "incomplete_expired",
+                ),
+                ("free", "incomplete", "sub_b"),
+            ),
+            // B is paid.
+            (stripe.completed("sub_b"), ("pro", "active", "sub_b")),
+            (
+                stripe.subscription("customer.subscription.updated", "sub_b", "active"),
+                ("pro", "active", "sub_b"),
+            ),
+            (
+                stripe.invoice("invoice.paid", "in_b", "sub_b", "subscription_create"),
+                ("pro", "active", "sub_b"),
+            ),
+        ];
+        for (e, want) in steps {
+            let o = stripe.send(e).await;
+            assert_eq!(o.on(), want, "{o}");
+        }
+    }
+
+    /// (d) A renewal that really fails still marks the org past due at once,
+    /// whether or not the subscription's own `past_due` update follows. The
+    /// subscription's `active` brings it back; the paid invoice alone does
+    /// not move the status, the subscription's own events do.
+    #[tokio::test]
+    async fn a_failed_renewal_still_marks_the_org_past_due() {
+        let (app, _) = spawn().await;
+        for (slug, with_update) in [("sca-renewal-update", true), ("sca-renewal-alone", false)] {
+            let t = app.seed_tenant(slug).await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            let sub = format!("sub_{slug}");
+            let (first, renewal) = (format!("in_{slug}_1"), format!("in_{slug}_2"));
+            let paying = ("pro", "active", sub.as_str());
+            let past_due = ("pro", "past_due", sub.as_str());
+
+            // An org paying for its subscription: a checkout approved at once.
+            let mut steps = vec![
+                (
+                    stripe.subscription("customer.subscription.created", &sub, "active"),
+                    paying,
+                ),
+                (stripe.completed(&sub), paying),
+                (
+                    stripe.invoice("invoice.paid", &first, &sub, "subscription_create"),
+                    paying,
+                ),
+                // The renewal fails.
+                (
+                    stripe.invoice(
+                        "invoice.payment_failed",
+                        &renewal,
+                        &sub,
+                        "subscription_cycle",
+                    ),
+                    past_due,
+                ),
+            ];
+            if with_update {
+                steps.push((
+                    stripe.subscription("customer.subscription.updated", &sub, "past_due"),
+                    past_due,
+                ));
+            }
+            steps.extend([
+                (
+                    stripe.invoice("invoice.paid", &renewal, &sub, "subscription_cycle"),
+                    past_due,
+                ),
+                (
+                    stripe.subscription("customer.subscription.updated", &sub, "active"),
+                    paying,
+                ),
+            ]);
+            for (e, want) in steps {
+                let o = stripe.send(e).await;
+                assert_eq!(o.on(), want, "{slug}: {o}");
+            }
+        }
+    }
+
+    /// (e) A failure of an invoice that was never paid is still a failed
+    /// payment: the org's first invoice paid, its renewal failed and never
+    /// paid. One invoice paid and one failure, in the month and in the day.
+    #[tokio::test]
+    async fn a_failure_of_an_invoice_never_paid_is_still_counted() {
+        let (app, token) = spawn().await;
+        let t = app.seed_tenant("sca-unpaid-renewal").await;
+        let (at, day) = yesterday_at_ten();
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at,
+        };
+        for e in [
+            stripe.subscription("customer.subscription.created", "sub_e", "active"),
+            stripe.completed("sub_e"),
+            stripe.invoice("invoice.paid", "in_e_1", "sub_e", "subscription_create"),
+            stripe.invoice(
+                "invoice.payment_failed",
+                "in_e_2",
+                "sub_e",
+                "subscription_cycle",
+            ),
+        ] {
+            stripe.send(e).await;
+        }
+
+        let totals = revenue_totals(&app, &token, day).await;
+        assert_eq!(totals["invoices_paid"], 1, "{totals}");
+        assert_eq!(totals["payment_failures"], 1, "{totals}");
+        let billed = digest_billed(&app, &token, day).await;
+        assert_eq!(billed["invoices_paid"]["day"], 1, "{billed}");
+        assert_eq!(billed["payment_failures"]["day"], 1, "{billed}");
+    }
 }

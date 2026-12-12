@@ -18,10 +18,21 @@ use roomler_ai_db::models::{Plan, PlanEnforcement, PlanLimits};
 
 /// Which advertised limit a check is about.
 ///
-/// The `match` in [`Limit::describe`] is exhaustive, so adding a field to
-/// [`PlanLimits`] fails to compile until someone decides whether it is a gate.
-/// Same structural trick as `RpcCap::wire()` — the compiler asks the question
-/// that review would otherwise have to remember to ask.
+/// The compiler asks both directions of "is this field a gate?", the question
+/// review would otherwise have to remember to ask:
+///
+/// - **Field → limit.** [`field_classes`] destructures [`PlanLimits`]
+///   exhaustively, with no `..`, and binds every field either to the `Limit`
+///   that gates it or to [`FieldClass::NotAGate`] with its reason. A new field
+///   therefore fails to compile there ("pattern does not mention field …")
+///   until someone classifies it.
+/// - **Limit → field.** The `match` in [`Limit::describe`] is exhaustive over
+///   `Limit`'s variants and reads a `PlanLimits` field in each arm, so a new
+///   variant does not compile until it names the field it caps.
+///
+/// Same structural trick as `RpcCap::wire()`. ⚠ It holds only while
+/// `PlanLimits` stays a plain struct: `#[non_exhaustive]` would force a `..`
+/// into the destructure, and the check would silently switch off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
     // ── Established before FR-32: always enforced ───────────────────
@@ -37,9 +48,32 @@ pub enum Limit {
     MagicDns,
     Recordings,
     CloudIntegrations,
+    // ── Wired by FR-115 ──────────────────────────────────────────────
+    /// How long one meeting may run, in minutes — "may it run one more
+    /// minute?", so `used` is the minutes it has already run.
+    MeetingMinutes,
 }
 
 impl Limit {
+    /// The wire spelling (FR-102 P4: the `limit` dimension of a counted
+    /// collision). Exhaustive, so a new limit is named before it compiles.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Limit::MaxDevices => "max_devices",
+            Limit::MaxTunnelClients => "max_tunnel_clients",
+            Limit::MaxMembers => "max_members",
+            Limit::MaxChannels => "max_channels",
+            Limit::StorageBytes => "storage_bytes",
+            Limit::VideoMaxParticipants => "video_max_participants",
+            Limit::MaxConcurrentSessions => "max_concurrent_sessions",
+            Limit::ExitNodes => "exit_nodes",
+            Limit::MagicDns => "magic_dns",
+            Limit::Recordings => "recordings",
+            Limit::CloudIntegrations => "cloud_integrations",
+            Limit::MeetingMinutes => "meeting_max_minutes",
+        }
+    }
+
     /// Was this limit already enforced before FR-32?
     ///
     /// ⚠ **Load-bearing.** `PlanEnforcement` exists to stage *new* enforcement
@@ -50,8 +84,33 @@ impl Limit {
     /// [`check`] would silently downgrade them to warnings the moment this
     /// lands, because the mode defaults to [`PlanEnforcement::Warn`] — a
     /// billing regression introduced by a refactor that reads as a cleanup.
+    ///
+    /// FR-115 D2 added `MaxMembers`: with per-seat pricing, Free's ten users
+    /// is the line a team crosses into a paid plan, so the operator made it
+    /// a cap rather than an observation. Grandfathering does not arise —
+    /// paid plans have no member cap, and no Free org was over ten when it
+    /// landed (the FR-115 census).
+    ///
+    /// FR-115 P3 added `MaxConcurrentSessions`, the fence on Free that
+    /// replaces "personal use" detection. The hub enforces it at session
+    /// start (`Hub::create_session_full`); listing it here keeps any future
+    /// check through this function from softening it under `warn`.
+    ///
+    /// FR-115 P5 added the two meeting fences, `VideoMaxParticipants` and
+    /// `MeetingMinutes`: "10 people, 60 minutes" is what the Free ladder
+    /// sells, and a fence that `warn` (every new org's default) lets through
+    /// is not one. The participant count can only under-count (it reads the
+    /// owner pod's room), so the cap fails open, never on a seat that exists.
     pub fn is_established(self) -> bool {
-        matches!(self, Limit::MaxDevices | Limit::MaxTunnelClients)
+        matches!(
+            self,
+            Limit::MaxDevices
+                | Limit::MaxTunnelClients
+                | Limit::MaxMembers
+                | Limit::MaxConcurrentSessions
+                | Limit::VideoMaxParticipants
+                | Limit::MeetingMinutes
+        )
     }
 
     /// The limit's value for a plan, plus the noun used in the refusal message.
@@ -78,8 +137,101 @@ impl Limit {
             Limit::MagicDns => (bool_cap(limits.magic_dns), "MagicDNS"),
             Limit::Recordings => (bool_cap(limits.recordings), "recordings"),
             Limit::CloudIntegrations => (bool_cap(limits.cloud_integrations), "cloud integrations"),
+            Limit::MeetingMinutes => (
+                count_cap(limits.meeting_max_minutes),
+                "minutes of meeting time",
+            ),
         }
     }
+}
+
+/// What one [`PlanLimits`] field is to the quota module (#3336).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldClass {
+    /// Gated through [`check`] by this limit. Its [`Limit::as_str`] is the
+    /// field's name.
+    Gate(Limit),
+    /// Published, but not a gate here, for the reason given.
+    NotAGate(&'static str),
+}
+
+/// Every [`PlanLimits`] field, classified: the field-to-limit half of the
+/// check described on [`Limit`].
+///
+/// ⚠ The destructure names every field and has no `..`, so a field added to
+/// `PlanLimits` fails to compile here ("pattern does not mention field …")
+/// until it is classified. Never add the `..` that error suggests: it switches
+/// the check off. Making the field a [`FieldClass::Gate`] means adding its
+/// `Limit` variant (and the `describe` arm) too; making it
+/// [`FieldClass::NotAGate`] means writing down why. Whether a non-gate should
+/// become a gate is a product decision, not a cleanup.
+///
+/// The list below repeats each name as a string; the unit test
+/// `every_plan_limits_field_is_classified` holds it to the serialized keys.
+///
+/// Every build compiles this (that is the check); only the unit test calls it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn field_classes(limits: &PlanLimits) -> Vec<(&'static str, FieldClass)> {
+    use FieldClass::{Gate, NotAGate};
+    let PlanLimits {
+        max_devices: _,
+        max_tunnel_clients: _,
+        overlay_mesh: _,
+        exit_nodes: _,
+        magic_dns: _,
+        max_concurrent_sessions: _,
+        relay_bytes_per_month: _,
+        max_members: _,
+        max_channels: _,
+        max_message_history: _,
+        storage_bytes: _,
+        video_max_participants: _,
+        meeting_max_minutes: _,
+        cloud_integrations: _,
+        recordings: _,
+        per_seat: _,
+    } = limits;
+    vec![
+        // ── Fleet ────────────────────────────────────────────────────
+        ("max_devices", Gate(Limit::MaxDevices)),
+        ("max_tunnel_clients", Gate(Limit::MaxTunnelClients)),
+        (
+            "overlay_mesh",
+            NotAGate(
+                "on for every plan: the mesh is the product's spine, not something a plan withholds",
+            ),
+        ),
+        ("exit_nodes", Gate(Limit::ExitNodes)),
+        ("magic_dns", Gate(Limit::MagicDns)),
+        (
+            "max_concurrent_sessions",
+            Gate(Limit::MaxConcurrentSessions),
+        ),
+        (
+            "relay_bytes_per_month",
+            NotAGate(
+                "a throttle, never a refusal (FR-115 D4): the relay allowance enforces it, not `check`",
+            ),
+        ),
+        // ── Collaboration ────────────────────────────────────────────
+        ("max_members", Gate(Limit::MaxMembers)),
+        ("max_channels", Gate(Limit::MaxChannels)),
+        (
+            "max_message_history",
+            NotAGate(
+                "a retention bound FR-32 chose not to gate; the plan-compliance report shows it reported-only",
+            ),
+        ),
+        ("storage_bytes", Gate(Limit::StorageBytes)),
+        ("video_max_participants", Gate(Limit::VideoMaxParticipants)),
+        ("meeting_max_minutes", Gate(Limit::MeetingMinutes)),
+        ("cloud_integrations", Gate(Limit::CloudIntegrations)),
+        ("recordings", Gate(Limit::Recordings)),
+        (
+            "per_seat",
+            NotAGate("not a limit: it says which values scale with billed seats"),
+        ),
+    ]
 }
 
 /// A boolean feature as a cap: off means zero allowed, on means uncapped.
@@ -203,20 +355,71 @@ fn check_inner(
     used: u64,
     delta: u64,
 ) -> Result<(), QuotaDenial> {
+    evaluate(plan, mode, limit, used, delta).into_result()
+}
+
+/// FR-102 P4 — the whole verdict of one check: the collision, when the
+/// limit was hit (whether or not it refuses — `warn` mode lets it through),
+/// and whether it refuses. `roomler_core::quota` counts the collision per
+/// org; [`check`] and its siblings keep answering only the refusal.
+#[derive(Debug, Clone)]
+pub struct Verdict {
+    /// The limit was exceeded (the warn line was written for it).
+    pub collision: Option<QuotaDenial>,
+    /// The collision refuses the operation.
+    pub enforced: bool,
+}
+
+impl Verdict {
+    fn pass() -> Self {
+        Self {
+            collision: None,
+            enforced: false,
+        }
+    }
+
+    /// `Err` only when the collision refuses.
+    pub fn into_result(self) -> Result<(), QuotaDenial> {
+        match (self.collision, self.enforced) {
+            (Some(denial), true) => Err(denial),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// [`check_delta`]'s decision, with the collision visible even when it does
+/// not refuse. The warn line is written here, once per collision. One seat —
+/// an org's own check goes through [`evaluate_for`] with its billed seats.
+pub fn evaluate(plan: Plan, mode: PlanEnforcement, limit: Limit, used: u64, delta: u64) -> Verdict {
+    evaluate_for(plan, 1, mode, limit, used, delta)
+}
+
+/// FR-115 — [`evaluate`] for an org billed for `seats` seats: the per-seat
+/// limits (`storage_bytes`, `max_concurrent_sessions`) are scaled by
+/// [`Plan::limits_for`] before the comparison. `roomler_core::quota` passes
+/// `Tenant::billed_seats`.
+pub fn evaluate_for(
+    plan: Plan,
+    seats: u32,
+    mode: PlanEnforcement,
+    limit: Limit,
+    used: u64,
+    delta: u64,
+) -> Verdict {
     // `Off` means no check runs — but never for a limit that was already
     // enforced before FR-32, which the mode was never meant to reach.
     if matches!(mode, PlanEnforcement::Off) && !limit.is_established() {
-        return Ok(());
+        return Verdict::pass();
     }
 
-    let limits = plan.limits();
+    let limits = plan.limits_for(seats);
     let (Some(max), noun) = limit.describe(&limits) else {
-        return Ok(()); // uncapped for this plan
+        return Verdict::pass(); // uncapped for this plan
     };
 
     // Saturating, so a pathological delta cannot wrap into "fits".
     if used.saturating_add(delta) <= max {
-        return Ok(());
+        return Verdict::pass();
     }
 
     // An established limit ignores the mode entirely — see `is_established`.
@@ -242,7 +445,10 @@ fn check_inner(
         "plan limit exceeded"
     );
 
-    if enforcing { Err(denial) } else { Ok(()) }
+    Verdict {
+        collision: Some(denial),
+        enforced: enforcing,
+    }
 }
 
 /// Gate a boolean plan feature.
@@ -259,7 +465,12 @@ pub fn require_feature(plan: Plan, mode: PlanEnforcement, limit: Limit) -> Resul
 mod tests {
     use super::*;
 
-    // Free: max_members = 10, max_devices = 3, recordings = false.
+    // Free (FR-115): storage 1 GiB (wired by FR-32, subject to the mode);
+    // max_members = 10, video_max_participants = 10 and meetings of 60
+    // minutes (ESTABLISHED since FR-115); max_devices = 100; recordings and
+    // exit nodes off, MagicDNS on.
+
+    const GIB: u64 = roomler_ai_db::models::tenant::GIB;
 
     #[test]
     fn under_the_cap_always_passes() {
@@ -268,28 +479,89 @@ mod tests {
             PlanEnforcement::Warn,
             PlanEnforcement::Enforce,
         ] {
+            assert!(check_delta(Plan::Free, mode, Limit::StorageBytes, GIB - 10, 10).is_ok());
             assert!(check(Plan::Free, mode, Limit::MaxMembers, 9).is_ok());
+            assert!(check(Plan::Free, mode, Limit::VideoMaxParticipants, 9).is_ok());
         }
     }
 
     #[test]
     fn warn_records_but_does_not_refuse() {
-        // At the cap: the observe phase must let this through.
-        assert!(check(Plan::Free, PlanEnforcement::Warn, Limit::MaxMembers, 10).is_ok());
+        // Over the cap: the observe phase must let this through.
+        assert!(
+            check_delta(
+                Plan::Free,
+                PlanEnforcement::Warn,
+                Limit::StorageBytes,
+                GIB,
+                1
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn enforce_refuses_at_the_cap() {
-        let d = check(Plan::Free, PlanEnforcement::Enforce, Limit::MaxMembers, 10)
-            .expect_err("a Free tenant at 10 members must be refused under Enforce");
-        assert_eq!(d.used, 10);
-        assert_eq!(d.max, 10);
-        assert_eq!(d.limit, Limit::MaxMembers);
+        let d = check_delta(
+            Plan::Free,
+            PlanEnforcement::Enforce,
+            Limit::StorageBytes,
+            GIB,
+            1,
+        )
+        .expect_err("a full Free org's next byte must be refused under Enforce");
+        assert_eq!(d.used, GIB);
+        assert_eq!(d.max, GIB);
+        assert_eq!(d.limit, Limit::StorageBytes);
     }
 
     #[test]
     fn off_disables_a_newly_wired_limit() {
-        assert!(check(Plan::Free, PlanEnforcement::Off, Limit::MaxMembers, 999).is_ok());
+        assert!(
+            check_delta(
+                Plan::Free,
+                PlanEnforcement::Off,
+                Limit::StorageBytes,
+                999 * GIB,
+                1
+            )
+            .is_ok()
+        );
+    }
+
+    /// FR-115 P5 — "10 people, 60 minutes" is what Free sells, so neither
+    /// fence may soften under `warn`, every new org's default. A meeting
+    /// asks "may I run one more minute?", so `used` is the minutes it has
+    /// run: 59 passes, 60 is the end.
+    #[test]
+    fn the_free_meeting_fences_ignore_the_mode() {
+        for mode in [
+            PlanEnforcement::Off,
+            PlanEnforcement::Warn,
+            PlanEnforcement::Enforce,
+        ] {
+            let d = check(Plan::Free, mode, Limit::VideoMaxParticipants, 10)
+                .expect_err("an eleventh person in a Free meeting must be refused");
+            assert_eq!((d.used, d.max), (10, 10));
+
+            assert!(check(Plan::Free, mode, Limit::MeetingMinutes, 59).is_ok());
+            let d = check(Plan::Free, mode, Limit::MeetingMinutes, 60)
+                .expect_err("a Free meeting ends at 60 minutes");
+            assert_eq!((d.used, d.max), (60, 60));
+        }
+        // Paid meetings have no length cap at all (the unlimited sentinel).
+        for plan in [Plan::Pro, Plan::Business, Plan::Enterprise] {
+            assert!(
+                check(
+                    plan.clone(),
+                    PlanEnforcement::Enforce,
+                    Limit::MeetingMinutes,
+                    100_000
+                )
+                .is_ok(),
+                "{plan:?} meetings must not end on a clock"
+            );
+        }
     }
 
     /// The regression this whole `is_established` distinction exists to stop:
@@ -304,14 +576,45 @@ mod tests {
             PlanEnforcement::Enforce,
         ] {
             assert!(
-                check(Plan::Free, mode, Limit::MaxDevices, 3).is_err(),
+                check(Plan::Free, mode, Limit::MaxDevices, 100).is_err(),
                 "max_devices must refuse under {mode:?} — it was enforced before FR-32"
             );
             assert!(
-                check(Plan::Free, mode, Limit::MaxTunnelClients, 3).is_err(),
+                check(Plan::Free, mode, Limit::MaxTunnelClients, 100).is_err(),
                 "max_tunnel_clients must refuse under {mode:?} — it was enforced before FR-32"
             );
+            assert!(
+                check(Plan::Free, mode, Limit::MaxConcurrentSessions, 1).is_err(),
+                "FR-115 P3 — Free's one session at a time holds under {mode:?}"
+            );
         }
+    }
+
+    /// FR-115 D2 — Free's ten users is a cap in every mode: per-seat pricing
+    /// makes it the line a team crosses into a paid plan, so `warn` and `off`
+    /// must not soften it the way they soften the FR-32 gates.
+    #[test]
+    fn the_free_member_cap_ignores_the_mode() {
+        for mode in [
+            PlanEnforcement::Off,
+            PlanEnforcement::Warn,
+            PlanEnforcement::Enforce,
+        ] {
+            let d = check(Plan::Free, mode, Limit::MaxMembers, 10)
+                .expect_err("an eleventh member of a Free org must be refused");
+            assert_eq!((d.used, d.max), (10, 10));
+            assert!(check(Plan::Free, mode, Limit::MaxMembers, 9).is_ok());
+        }
+        // A paid plan has no member cap at all: every user is a billed seat.
+        assert!(
+            check(
+                Plan::Pro,
+                PlanEnforcement::Enforce,
+                Limit::MaxMembers,
+                5_000
+            )
+            .is_ok()
+        );
     }
 
     /// A disabled feature must not be described with counting words. "0 of 0
@@ -332,9 +635,15 @@ mod tests {
             "feature gates must not use counting words: {m}"
         );
 
-        // Singular noun agreement — "MagicDNS is", not "MagicDNS are".
-        let d = require_feature(Plan::Free, PlanEnforcement::Enforce, Limit::MagicDns)
-            .expect_err("Free does not include MagicDNS");
+        // Singular noun agreement — "MagicDNS is", not "MagicDNS are". Every
+        // plan has MagicDNS since FR-115, so the denial is built by hand.
+        let d = QuotaDenial {
+            limit: Limit::MagicDns,
+            plan: Plan::Free,
+            used: 0,
+            max: 0,
+            noun: "MagicDNS",
+        };
         assert_eq!(
             d.message(),
             "MagicDNS is not available on the Free plan. Upgrade to enable."
@@ -361,6 +670,11 @@ mod tests {
         assert!(
             require_feature(Plan::Business, PlanEnforcement::Enforce, Limit::Recordings).is_ok()
         );
+        // FR-115 — MagicDNS is on Free, and exit nodes since the relay throttle
+        // holds what they relay (P4d); recordings are not.
+        assert!(require_feature(Plan::Free, PlanEnforcement::Enforce, Limit::MagicDns).is_ok());
+        assert!(require_feature(Plan::Free, PlanEnforcement::Enforce, Limit::ExitNodes).is_ok());
+        assert!(require_feature(Plan::Free, PlanEnforcement::Enforce, Limit::Recordings).is_err());
         // ...and Warn never refuses, even for a feature the plan lacks.
         assert!(require_feature(Plan::Free, PlanEnforcement::Warn, Limit::Recordings).is_ok());
     }
@@ -371,8 +685,8 @@ mod tests {
     #[test]
     fn storage_is_judged_on_the_incoming_size() {
         const MB: u64 = 1024 * 1024;
-        // Free.storage_bytes is 100 MB; sit the tenant 1 MB under it.
-        let used = 99 * MB;
+        // Free.storage_bytes is 1 GiB; sit the tenant 1 MB under it.
+        let used = roomler_ai_db::models::tenant::GIB - MB;
 
         // A 100 KB file still fits...
         assert!(
@@ -499,6 +813,16 @@ mod tests {
             )
             .is_ok()
         );
+        // FR-115 — chat has no cap on Free either.
+        assert!(
+            check(
+                Plan::Free,
+                PlanEnforcement::Enforce,
+                Limit::MaxChannels,
+                1_000_000
+            )
+            .is_ok()
+        );
         assert!(
             check(
                 Plan::Business,
@@ -510,5 +834,158 @@ mod tests {
         );
         // ...but a real cap on the same field still bites.
         assert!(check(Plan::Free, PlanEnforcement::Enforce, Limit::MaxMembers, 10).is_err());
+    }
+
+    /// FR-115 — an org's check is against its BILLED seats: Pro's one
+    /// session per seat lets a three-seat org run three, not four; storage
+    /// scales the same way; a count that is per org (devices) does not.
+    #[test]
+    fn per_seat_limits_are_checked_against_the_billed_seats() {
+        let e = PlanEnforcement::Enforce;
+        assert!(
+            evaluate_for(Plan::Pro, 3, e, Limit::MaxConcurrentSessions, 2, 1)
+                .collision
+                .is_none()
+        );
+        let v = evaluate_for(Plan::Pro, 3, e, Limit::MaxConcurrentSessions, 3, 1);
+        assert_eq!(v.collision.as_ref().map(|d| d.max), Some(3));
+
+        let gib = roomler_ai_db::models::tenant::GIB;
+        assert!(
+            evaluate_for(Plan::Pro, 4, e, Limit::StorageBytes, 35 * gib, gib)
+                .collision
+                .is_none(),
+            "4 seats hold 40 GiB"
+        );
+        assert!(
+            evaluate_for(Plan::Pro, 4, e, Limit::StorageBytes, 40 * gib, 1)
+                .collision
+                .is_some()
+        );
+        assert_eq!(
+            evaluate_for(Plan::Pro, 4, e, Limit::MaxDevices, 1_000, 1)
+                .collision
+                .map(|d| d.max),
+            Some(1_000),
+            "devices are per org, not per seat"
+        );
+        // `evaluate` is one seat.
+        assert_eq!(
+            evaluate(Plan::Pro, e, Limit::MaxConcurrentSessions, 1, 1)
+                .collision
+                .map(|d| d.max),
+            Some(1)
+        );
+    }
+
+    /// FR-102 P4 — the verdict shows a collision in `warn` mode too (the
+    /// upgrade-intent signal must not depend on enforcement), refuses only
+    /// when enforcing, and is empty under the cap or with checks `off`.
+    #[test]
+    fn a_collision_is_visible_whether_or_not_it_refuses() {
+        let storage = Limit::StorageBytes;
+        let warn = evaluate(Plan::Free, PlanEnforcement::Warn, storage, GIB, 1);
+        assert!(warn.collision.is_some());
+        assert!(!warn.enforced);
+        assert!(warn.into_result().is_ok(), "warn lets it through");
+
+        let enforce = evaluate(Plan::Free, PlanEnforcement::Enforce, storage, GIB, 1);
+        assert!(enforce.collision.is_some() && enforce.enforced);
+        assert!(enforce.into_result().is_err());
+
+        let under = evaluate(Plan::Free, PlanEnforcement::Enforce, storage, GIB - 1, 1);
+        assert!(under.collision.is_none());
+
+        let off = evaluate(Plan::Free, PlanEnforcement::Off, storage, 99 * GIB, 1);
+        assert!(off.collision.is_none(), "off runs no check, counts nothing");
+
+        // An established limit ignores the mode: off still collides, and refuses.
+        for (limit, at) in [
+            (Limit::MaxDevices, 100),
+            (Limit::MaxMembers, 10),
+            (Limit::VideoMaxParticipants, 10),
+            (Limit::MeetingMinutes, 60),
+        ] {
+            let v = evaluate(Plan::Free, PlanEnforcement::Off, limit, at, 1);
+            assert!(v.collision.is_some() && v.enforced, "{limit:?} at {at}");
+        }
+    }
+
+    /// The `limit` dimension's spellings are stored keys.
+    #[test]
+    fn limit_spellings_are_locked() {
+        assert_eq!(Limit::MaxMembers.as_str(), "max_members");
+        assert_eq!(Limit::MaxDevices.as_str(), "max_devices");
+        assert_eq!(Limit::StorageBytes.as_str(), "storage_bytes");
+        assert_eq!(Limit::MagicDns.as_str(), "magic_dns");
+        assert_eq!(Limit::CloudIntegrations.as_str(), "cloud_integrations");
+        assert_eq!(
+            Limit::VideoMaxParticipants.as_str(),
+            "video_max_participants"
+        );
+        assert_eq!(Limit::MeetingMinutes.as_str(), "meeting_max_minutes");
+    }
+
+    /// #3336 — the classification is the plan matrix's own field list: the
+    /// keys `/api/stripe/plans` serializes are exactly the gated fields'
+    /// `Limit::as_str()` spellings plus the non-gates. No key goes
+    /// unclassified, and no `Limit` spelling names a field that is not there.
+    #[test]
+    fn every_plan_limits_field_is_classified() {
+        use std::collections::BTreeSet;
+        for plan in [Plan::Free, Plan::Pro, Plan::Business, Plan::Enterprise] {
+            let limits = plan.limits();
+            let classes = field_classes(&limits);
+
+            let serialized = serde_json::to_value(&limits).expect("PlanLimits serializes");
+            let keys: BTreeSet<&str> = serialized
+                .as_object()
+                .expect("PlanLimits serializes as an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+
+            let mut gated = BTreeSet::new();
+            let mut not_gates = BTreeSet::new();
+            for (field, class) in &classes {
+                match class {
+                    FieldClass::Gate(limit) => {
+                        assert_eq!(
+                            limit.as_str(),
+                            *field,
+                            "{field} is gated by {limit:?}, whose wire name must be the field's"
+                        );
+                        assert!(gated.insert(limit.as_str()), "{limit:?} gates two fields");
+                    }
+                    FieldClass::NotAGate(why) => {
+                        assert!(!why.trim().is_empty(), "{field} needs its reason");
+                        not_gates.insert(*field);
+                    }
+                }
+            }
+
+            let classified: BTreeSet<&str> = gated.union(&not_gates).copied().collect();
+            assert_eq!(
+                classified.len(),
+                classes.len(),
+                "a field is classified twice"
+            );
+            assert_eq!(
+                classified, keys,
+                "{plan:?}: the serialized keys and the classified fields differ"
+            );
+            assert_eq!(
+                not_gates,
+                BTreeSet::from([
+                    "max_message_history",
+                    "overlay_mesh",
+                    "per_seat",
+                    "relay_bytes_per_month",
+                ]),
+                "a field changed sides: that is a product decision, not a cleanup"
+            );
+            // Every `Limit` variant gates exactly one field.
+            assert_eq!(gated.len(), 12, "{gated:?}");
+        }
     }
 }

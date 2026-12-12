@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use redis::aio::ConnectionManager;
+use super::redis_conn::{RedisBounds, RedisConnection, bound_ms};
+use super::sub_probe::{Lifetime, ProbeSettings, Prober, Subscriber};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -27,7 +28,7 @@ const ONLINE_TTL_SECS: u64 = 90;
 /// `dispatcher::broadcast_with_redis`) — the "double notification" bug.
 #[derive(Clone)]
 pub struct RedisPubSub {
-    publisher: ConnectionManager,
+    publisher: RedisConnection,
     channel: String,
     instance_id: String,
 }
@@ -40,8 +41,8 @@ impl RedisPubSub {
     /// old random id.
     pub async fn new(redis_url: &str, origin: String) -> Result<Self, redis::RedisError> {
         let client = redis::Client::open(redis_url)?;
-        let publisher = ConnectionManager::new(client).await?;
-        info!("Redis Pub/Sub publisher connected to {}", redis_url);
+        let publisher = RedisConnection::connect(client.clone(), RedisBounds::default()).await?;
+        info!(addr = %client.get_connection_info().addr, "Redis Pub/Sub publisher connected");
         Ok(Self {
             publisher,
             channel: CHANNEL_NAME.to_string(),
@@ -56,7 +57,7 @@ impl RedisPubSub {
 
     /// A clone of the multiplexed command connection — the cluster
     /// directory + bus publisher ride the same manager.
-    pub fn connection(&self) -> ConnectionManager {
+    pub fn connection(&self) -> RedisConnection {
         self.publisher.clone()
     }
 
@@ -256,6 +257,169 @@ impl RedisPubSub {
         Ok(res.is_some())
     }
 
+    /// FR-115 P4a — a value every pod reads and one pod writes (`SET key
+    /// value EX ttl`). The TTL is the fail-open backstop: a writer that
+    /// stops lets the value lapse rather than leave it in force.
+    pub async fn kv_set_ex(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_secs: u64,
+    ) -> Result<(), redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("EX")
+            .arg(ttl_secs.max(1))
+            .query_async::<()>(&mut conn)
+            .await
+    }
+
+    /// FR-115 P4a — the value at `key`; `None` when absent.
+    pub async fn kv_get(&self, key: &str) -> Result<Option<String>, redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("GET").arg(key).query_async(&mut conn).await
+    }
+
+    /// FR-115 P4b — publish `message` on any `channel` (coturn's statistics
+    /// channels are someone else's; the tests play coturn through this).
+    pub async fn publish_to(&self, channel: &str, message: &str) -> Result<(), redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("PUBLISH")
+            .arg(channel)
+            .arg(message)
+            .query_async::<()>(&mut conn)
+            .await
+    }
+
+    /// FR-115 P4a — remove `key` (absent is fine).
+    pub async fn kv_del(&self, key: &str) -> Result<(), redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("DEL")
+            .arg(key)
+            .query_async::<()>(&mut conn)
+            .await
+    }
+
+    /// #2763 — advance a cumulative counter's baseline that every pod
+    /// shares, and say how much of it is NEW: the bytes this caller, and no
+    /// other, should book. The baseline is `boot|value`, `boot` naming the
+    /// counter's process. Only a higher value from the same process books
+    /// anything (the difference). An equal or lower one (another pod's
+    /// newer sample already advanced it) books nothing. A sample from
+    /// another process, or with no baseline yet, starts one and books
+    /// nothing: the bytes since a restart are lost, never counted twice, and
+    /// a late sample from an old process cannot be read as a new one's.
+    pub async fn advance_baseline(
+        &self,
+        key: &str,
+        boot: &str,
+        value: u64,
+        ttl_secs: u64,
+    ) -> Result<u64, redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        let n: i64 = redis::Script::new(Self::ADVANCE_BASELINE)
+            .key(key)
+            .arg(boot)
+            .arg(value)
+            .arg(ttl_secs.max(1))
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// FR-155 P1e — raise one generation floor in the hash `key` that every
+    /// pod shares (`crate::relay_floors`). The field `field` holds
+    /// `gen|until`, merged by the higher generation and the later until, so a
+    /// write never lowers a floor or ends one sooner. Fields past their until
+    /// are removed, and the hash lives as long as its farthest floor.
+    pub async fn floor_raise(
+        &self,
+        key: &str,
+        field: &str,
+        generation: u32,
+        until: u64,
+        now: u64,
+    ) -> Result<(), redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        let _: i64 = redis::Script::new(Self::FLOOR_RAISE)
+            .key(key)
+            .arg(field)
+            .arg(generation)
+            .arg(until)
+            .arg(now)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    /// FR-155 P1e — every field of the hash `key` (empty when it is absent).
+    pub async fn hash_all(
+        &self,
+        key: &str,
+    ) -> Result<std::collections::HashMap<String, String>, redis::RedisError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("HGETALL").arg(key).query_async(&mut conn).await
+    }
+
+    /// `KEYS[1]` the hash, `ARGV` field, generation, until, now. Lua numbers
+    /// are doubles, exact for a generation and a unix second.
+    const FLOOR_RAISE: &'static str = r#"
+local now = tonumber(ARGV[4])
+local all = redis.call('HGETALL', KEYS[1])
+for i = 1, #all, 2 do
+  local sep = string.find(all[i + 1], '|', 1, true)
+  local u = sep and tonumber(string.sub(all[i + 1], sep + 1))
+  if not u or u < now then
+    redis.call('HDEL', KEYS[1], all[i])
+  end
+end
+local gen = tonumber(ARGV[2])
+local untl = tonumber(ARGV[3])
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if cur then
+  local sep = string.find(cur, '|', 1, true)
+  if sep then
+    local g = tonumber(string.sub(cur, 1, sep - 1))
+    local u = tonumber(string.sub(cur, sep + 1))
+    if g and g > gen then gen = g end
+    if u and u > untl then untl = u end
+  end
+end
+redis.call('HSET', KEYS[1], ARGV[1], string.format('%d|%d', gen, untl))
+local left = untl - now
+if left > 0 and redis.call('TTL', KEYS[1]) < left then
+  redis.call('EXPIRE', KEYS[1], left)
+end
+return 1
+"#;
+
+    /// `KEYS[1]` the baseline, `ARGV` boot, value, ttl. Returns the bytes to
+    /// book. Lua numbers are doubles, exact to 2^53 bytes (9 PB). A stored
+    /// value that does not parse starts a new baseline, like another boot.
+    const ADVANCE_BASELINE: &'static str = r#"
+local cur = redis.call('GET', KEYS[1])
+local new = ARGV[1] .. '|' .. ARGV[2]
+local now = tonumber(ARGV[2])
+if cur then
+  local sep = string.find(cur, '|', 1, true)
+  if sep and string.sub(cur, 1, sep - 1) == ARGV[1] then
+    local was = tonumber(string.sub(cur, sep + 1))
+    if was then
+      if now > was then
+        redis.call('SET', KEYS[1], new, 'EX', ARGV[3])
+        return now - was
+      end
+      redis.call('EXPIRE', KEYS[1], ARGV[3])
+      return 0
+    end
+  end
+end
+redis.call('SET', KEYS[1], new, 'EX', ARGV[3])
+return 0
+"#;
+
     /// Batched presence read for the agent listing: one MGET over all
     /// ids, `Some(owner_token)` per present (⇒ fresh, TTL-enforced) key.
     pub async fn agent_presence_get_many(
@@ -292,21 +456,33 @@ impl RedisPubSub {
     /// error log, then silent local-only delivery forever). `alive` mirrors
     /// whether a subscription is currently established — read by
     /// `/health/ready`.
+    ///
+    /// #3952 — the subscription probes its own connection over `publisher`,
+    /// the shared command connection, every `probe`
+    /// (`crate::ws::sub_probe`). A deaf one is dropped and subscribed again,
+    /// and `alive` reads false from the verdict to the new subscription. The
+    /// connect and each subscribe are bounded by `publisher`'s bounds.
     pub fn subscribe_with_reconnect(
         redis_url: String,
         tx: broadcast::Sender<String>,
         alive: Arc<AtomicBool>,
+        publisher: RedisConnection,
+        probe: ProbeSettings,
     ) {
         tokio::spawn(async move {
+            let mut prober = Prober::new(Subscriber::Fanout, publisher, probe);
             let mut backoff_secs = 1u64;
             loop {
-                match Self::run_subscription(&redis_url, &tx, &alive).await {
-                    Ok(()) => {
+                match Self::run_subscription(&redis_url, &tx, &alive, &mut prober).await {
+                    Ok(Lifetime::Ended) => {
                         // A live subscription ended (Redis restart / network
                         // blip) — retry promptly.
                         backoff_secs = 1;
                         warn!("Redis Pub/Sub subscription stream ended; reconnecting");
                     }
+                    // Deaf: the verdict wrote its own line. Retry promptly,
+                    // as for any subscription that was established.
+                    Ok(Lifetime::Deaf) => backoff_secs = 1,
                     Err(e) => {
                         warn!("Redis Pub/Sub subscribe failed: {e}; retrying in {backoff_secs}s");
                     }
@@ -319,23 +495,24 @@ impl RedisPubSub {
     }
 
     /// One subscription lifetime: connect, subscribe, pump messages until the
-    /// stream ends. `Ok(())` = the subscription was established and later
-    /// ended; `Err` = it never got established.
+    /// stream ends or the probe finds the connection deaf. `Ok` = the
+    /// subscription was established, and how it ended; `Err` = it never got
+    /// established.
     async fn run_subscription(
         redis_url: &str,
         tx: &broadcast::Sender<String>,
         alive: &AtomicBool,
-    ) -> Result<(), redis::RedisError> {
+        prober: &mut Prober,
+    ) -> Result<Lifetime, redis::RedisError> {
         let client = redis::Client::open(redis_url)?;
-        let mut pubsub = client.get_async_pubsub().await?;
-        pubsub.subscribe(CHANNEL_NAME).await?;
+        let subscription = prober.subscribe(&client, &[CHANNEL_NAME], &[]).await?;
         alive.store(true, Ordering::Relaxed);
-        info!("Redis Pub/Sub subscribed to channel: {}", CHANNEL_NAME);
-
-        use futures::StreamExt;
-        let mut stream = pubsub.on_message();
-        while let Some(msg) = stream.next().await {
-            match msg.get_payload::<String>() {
+        info!(
+            probe_ms = prober.interval_ms(),
+            "Redis Pub/Sub subscribed to channel: {}", CHANNEL_NAME
+        );
+        Ok(prober
+            .run(subscription, |msg| match msg.get_payload::<String>() {
                 Ok(payload) => {
                     // broadcast::send only fails if there are no receivers,
                     // which is fine — it means no one is listening yet.
@@ -344,8 +521,32 @@ impl RedisPubSub {
                 Err(e) => {
                     error!("Failed to decode Redis Pub/Sub payload: {}", e);
                 }
-            }
-        }
-        Ok(())
+            })
+            .await)
+    }
+
+    /// #3840 — [`RedisPubSub::new`] with the URL and the bounds of the
+    /// settings (`ROOMLER__REDIS__RESPONSE_TIMEOUT_MS`,
+    /// `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS`); `new` uses the defaults.
+    pub async fn from_settings(
+        settings: &roomler_ai_config::RedisSettings,
+        origin: String,
+    ) -> Result<Self, redis::RedisError> {
+        let bounds = RedisBounds::from_settings(settings);
+        let client = redis::Client::open(settings.url.as_str())?;
+        // Host and port: the line names where Redis is, nothing else of the URL.
+        let addr = client.get_connection_info().addr.to_string();
+        let publisher = RedisConnection::connect(client, bounds).await?;
+        info!(
+            addr = %addr,
+            response_timeout_ms = bound_ms(bounds.response_timeout),
+            connection_timeout_ms = bound_ms(bounds.connection_timeout),
+            "Redis Pub/Sub publisher connected"
+        );
+        Ok(Self {
+            publisher,
+            channel: CHANNEL_NAME.to_string(),
+            instance_id: origin,
+        })
     }
 }

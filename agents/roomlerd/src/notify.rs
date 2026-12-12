@@ -13,6 +13,7 @@
 pub use roomler_node_core::notify::*;
 
 use anyhow::{Context, Result};
+use roomler_ai_remote_control::signaling::AgentCloseReason;
 use std::path::PathBuf;
 
 // RETIRED-NAME-ANCHOR(4): names the PRE-RENAME appdirs segment a host installed before
@@ -85,6 +86,38 @@ pub fn raise_attention_machine_aware_with_reason(reason: &str, message: &str) ->
         "raised needs-attention sentinel"
     );
     Ok(written)
+}
+
+/// #3289 — `rollback_failed` by the same route, with the accused build. A worker
+/// in SystemContext used to write this one to its own profile, where nobody looks.
+/// The machine path is read by an administrator or a fleet scanner (#3373); the
+/// file itself is sealed for Users to read (FR-145 P3a), while its folder lets
+/// no one but SYSTEM and Administrators list it.
+/// `failed_version` is what lets a later build's healthy connect clear it (FR-53).
+pub fn raise_rollback_attention(message: &str, failed_version: &str) -> Result<PathBuf> {
+    let (path, machine_global) =
+        attention_path_for_worker().context("no attention path resolvable")?;
+    let parent = path.parent().context("attention path has no parent")?;
+    let written = raise_attention_at_full(parent, REASON_ROLLBACK, message, Some(failed_version))?;
+    tracing::warn!(
+        path = %written.display(),
+        machine_global,
+        failed_version,
+        "raised rollback_failed sentinel"
+    );
+    Ok(written)
+}
+
+/// FR-133 — why the server closed this connection for good, as a goodbye notice
+/// says it. The reason's own names (`AgentDeleted`) are wire values, not words a
+/// person reads. `AgentDeleted` also stands for a quarantined row
+/// (`auth_agent::refusal_reason`), which an admin can lift, so it says both.
+pub fn goodbye_words(reason: AgentCloseReason) -> &'static str {
+    match reason {
+        AgentCloseReason::AgentDeleted => "the server removed or quarantined this device",
+        AgentCloseReason::PolicyRejected => "the server's policy refuses this device",
+        AgentCloseReason::ReplacedByNewerConnection => "a newer connection replaced this one",
+    }
 }
 
 #[cfg(test)]

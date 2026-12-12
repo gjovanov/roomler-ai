@@ -23,19 +23,23 @@
 //!   to whatever window is underneath, and activation focus isn't
 //!   stolen from e.g. the game or terminal the user was working in.
 //!
-//! Non-Windows builds stub the whole module to a no-op so the call
-//! sites in signalling don't need `#[cfg]`. A future PR can add an
-//! X11 / Wayland / Cocoa implementation.
+//! Outside Windows there is no border or badge. The module still keeps
+//! the LocalAPI session registry that the desktop companion draws its
+//! "being viewed" banner and Disconnect from, asks consent questions on a
+//! native panel where the build has one (`x11` on Linux, `mac` on macOS),
+//! and on Linux falls back to the desktop's notifications (`notify`),
+//! which also say "This screen is being viewed", with Disconnect, where
+//! the companion cannot. The call sites in signalling carry no `#[cfg]`.
 
 use anyhow::Result;
 
 /// Channel the overlay's "Disconnect" control uses to ask the signaling
-/// loop to tear down a session, identified by its `ObjectId`. Created
+/// loop to tear down a session: its `ObjectId`, and what asked (#4001). Created
 /// once in `run()` and handed to [`ViewerIndicator::new`]; the receiver
 /// is polled by `connect_once`'s `select!`. `run()` retains its own
 /// clone so the channel never fully closes (which would busy-spin the
 /// select!) even when the overlay is disabled.
-pub type KillSender = tokio::sync::mpsc::Sender<bson::oid::ObjectId>;
+pub type KillSender = crate::rc_sessions::KillSender;
 
 /// FR-27 — where an operator's Approve/Deny click on a NATIVE prompt comes
 /// back: `(session hex, allowed)`.
@@ -70,6 +74,44 @@ pub struct PromptView {
     /// When the prompt stops mattering — so the panel can count down against
     /// the real deadline rather than one it started itself.
     pub expires_at: std::time::Instant,
+}
+
+/// #3857 — FR-93 P6f's notification prompt on its way up
+/// ([`ViewerIndicator::start_notification_prompt`]): whether it came up, once
+/// its show has ended ([`Self::outcome`]).
+pub struct NotificationPrompt(Showing);
+
+/// Where a notification prompt's show is.
+enum Showing {
+    /// Over before it began, or never begun: its outcome.
+    Settled(Result<(), String>),
+    /// Running on a thread of the blocking pool.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+    Running(tokio::task::JoinHandle<Result<(), String>>),
+}
+
+impl NotificationPrompt {
+    /// A show already over: `outcome`.
+    pub(crate) fn settled(outcome: Result<(), String>) -> Self {
+        Self(Showing::Settled(outcome))
+    }
+
+    /// Whether the notification came up, or why not, once its show has
+    /// ended. Never "up" for a show that did not see it up.
+    pub async fn outcome(self) -> Result<(), String> {
+        match self.0 {
+            Showing::Settled(outcome) => outcome,
+            #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+            Showing::Running(show) => show
+                .await
+                .unwrap_or_else(|e| Err(format!("its show ended with no answer: {e}"))),
+        }
+    }
+
+    /// Whether the notification came up ([`Self::outcome`]).
+    pub async fn shown(self) -> bool {
+        self.outcome().await.is_ok()
+    }
 }
 
 /// FR-85 P3 — where a recording in progress is shown on this device.
@@ -107,22 +149,29 @@ pub struct ViewerIndicator {
     /// the registry or the native badge, because either may lack the entry.
     recordings:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<bson::oid::ObjectId, bool>>>,
+    /// FR-93 P6f — the consent questions on screen as desktop notifications.
+    /// `None` on a handle built by [`Self::disabled`]: it has no
+    /// `ConsentSender` for an answer to go to.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+    notify: Option<notify::Prompts>,
 }
 
 impl ViewerIndicator {
-    /// Spin up the worker. On Windows with the `viewer-indicator`
-    /// feature this creates a background thread that owns a layered,
-    /// click-through overlay window (a thin always-on border) plus a
-    /// reveal-on-hover badge carrying the viewer's initials + a
-    /// "Disconnect" control that fires through `kill_tx`. Everywhere
-    /// else this is a no-op constructor — the returned handle accepts
-    /// `show_session` / `hide_session` calls and drops them.
+    /// Spin up the worker. Only the overlay is Windows-only (`indicator::win`,
+    /// with the `viewer-indicator` feature): the border, the badge with the
+    /// viewer's initials and a Disconnect through `kill_tx`, the recording
+    /// mark, the privacy curtain and the consent panel. On every platform the
+    /// handle keeps the session registry the companion's banner and Disconnect
+    /// read. Elsewhere it holds the native consent panel where the build has
+    /// one (`x11`, `mac`), and on Linux the desktop's notifications (`notify`).
     pub fn new(
         kill_tx: KillSender,
         registry: crate::rc_sessions::RcSessionRegistry,
         consent_tx: ConsentSender,
     ) -> Result<Self> {
         Ok(Self {
+            #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+            notify: Some(notify::Prompts::new(consent_tx.clone())),
             inner: Inner::new(kill_tx.clone(), consent_tx)?,
             registry,
             kill_tx: Some(kill_tx),
@@ -130,19 +179,21 @@ impl ViewerIndicator {
         })
     }
 
-    /// Explicitly-disabled handle. Callers that can't bring the overlay
-    /// up (init failed, headless CI, etc.) can use this so the rest of
-    /// the code stays oblivious. Equivalent to `new()` on non-Windows.
+    /// Explicitly-disabled handle, for a caller that can't bring the overlay
+    /// up (init failed, headless CI). Unlike any `new()`: no panel, no `notify`,
+    /// no kill channel, and a private registry until [`Self::with_registry`].
     pub fn disabled() -> Self {
         Self {
             inner: Inner::disabled(),
-            // A disabled OVERLAY is not a disabled session list. Everything
-            // outside Windows lands here today, and those are exactly the
-            // hosts whose only banner is the companion's — reading an empty
-            // registry there would be the bug, not the safe default.
+            // A disabled OVERLAY is not a disabled session list. A Windows host
+            // whose overlay failed to start lands here, and its only banner is
+            // then the companion's: reading an empty registry there would be
+            // the bug, not the safe default (signalling attaches the real one).
             registry: crate::rc_sessions::RcSessionRegistry::new(),
             kill_tx: None,
             recordings: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+            notify: None,
         }
     }
 
@@ -160,6 +211,13 @@ impl ViewerIndicator {
         self.registry = registry;
         self.kill_tx = Some(kill_tx);
         self
+    }
+
+    /// FR-93 P6c — the session registry this handle keeps, so a media pump
+    /// can end a session the way its Disconnect does: a session's entry
+    /// carries its own loop's kill channel.
+    pub fn sessions(&self) -> &crate::rc_sessions::RcSessionRegistry {
+        &self.registry
     }
 
     /// Announce that a session has started. The overlay redraws to
@@ -187,27 +245,111 @@ impl ViewerIndicator {
             self.registry
                 .insert(session_id, controller_name, permissions, org, kill.clone());
         }
+        // FR-99 P3 — the same lifecycle point decides whether this session's
+        // end locks the computer (what `auto` needs is read now).
+        crate::lock_on_end::session_started(session_id);
     }
 
     /// FR-27 — put a consent question on this device's screen, natively.
     ///
-    /// Returns `false` when this build/platform/session has no native surface
-    /// — which is the ordinary answer on a headless host, on Wayland under
-    /// GNOME or KDE (neither exposes `wlr-layer-shell` to arbitrary clients),
-    /// and in a build without the per-OS feature. The caller then falls back
-    /// to the desktop companion, and only reports `no_prompt_surface` when
-    /// that fails too.
+    /// `native` is `false` when this build/platform/session has no native
+    /// surface — the ordinary answer on a headless host, under a root daemon
+    /// with no `DISPLAY` (a Wayland desktop's per-user daemon shows the X11
+    /// panel through Xwayland, `x11.rs`), and in a build without the per-OS
+    /// feature — or when its panel shows another question (#4164, `busy`).
+    /// The caller then falls back to the desktop companion, and only reports
+    /// `no_prompt_surface` when that fails too.
     ///
     /// Answers arrive on the `ConsentSender` given at construction, never by
     /// resolving consent here: the broker stays the single decision point.
-    pub fn show_prompt(&self, view: PromptView) -> bool {
-        self.inner.prompt(view)
+    ///
+    /// FR-149 P1 — on a one-row Mac's root daemon the screen worker's panel
+    /// is asked first ([`session_panel::chain`]), for [`session_panel::PANEL_WITHIN`]
+    /// at most, and this daemon's own panel only when the worker was not
+    /// asked. Everywhere else this is the daemon's own panel, at once, as
+    /// before. The answer carries `native` and the fields of the caller's
+    /// per-prompt line ([`session_panel::Prompted`]).
+    pub async fn show_prompt(&self, view: PromptView) -> session_panel::Prompted {
+        let own = view.clone();
+        session_panel::chain(&session_panel::TheRoad, &view, || self.own_panel(own)).await
+    }
+
+    /// FR-93 P6f — the last on-screen surface: the question as a desktop
+    /// notification with Approve and Deny, for a host where neither the native
+    /// panel nor the desktop companion could show it (a system daemon under
+    /// GNOME or KDE Wayland with no companion package). `false` where there is
+    /// none: no graphical session, a notification server without buttons,
+    /// another OS, `ROOMLERD_NOTIFY_CONSENT=0`.
+    ///
+    /// Answers arrive on the same `ConsentSender` as the native panel's, and
+    /// [`Self::hide_prompt`] takes it down.
+    pub async fn show_notification_prompt(&self, view: PromptView) -> bool {
+        self.start_notification_prompt(view).shown().await
+    }
+
+    /// #3857 — [`Self::show_notification_prompt`], started now and waited for
+    /// later ([`NotificationPrompt::outcome`]). Nothing here waits: the show
+    /// runs on a thread of the blocking pool, as it always did, so the WS loop
+    /// that starts one reads its next frame while the session helper starts
+    /// (logind, the account database, the person's session bus).
+    pub fn start_notification_prompt(&self, view: PromptView) -> NotificationPrompt {
+        #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+        {
+            let Some(n) = self.notify.clone() else {
+                return NotificationPrompt::settled(Err(
+                    "this handle has no notification prompts".into()
+                ));
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return NotificationPrompt::settled(Err(
+                    "no runtime to put the notification up from".into(),
+                ));
+            };
+            // On the books before the show starts: a `hide_prompt` from here
+            // on (the question answered elsewhere, its session ended, its
+            // socket closed) stops the show, however far it has got.
+            let generation = n.coming(&view.session_hex);
+            // A test stands the session walk in for its own task or thread;
+            // the show runs on the blocking pool, so the stand-in goes with it.
+            #[cfg(test)]
+            let stood = crate::companion::session_walk_stand_in::now();
+            let show = move || n.show(&view, generation);
+            #[cfg(test)]
+            let show = move || match stood {
+                Some(stood) => crate::companion::session_walk_stand_in::blocking(&stood, show),
+                None => show(),
+            };
+            NotificationPrompt(Showing::Running(runtime.spawn_blocking(show)))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "portal-capture")))]
+        {
+            let _ = view;
+            NotificationPrompt::settled(Err(
+                "no notification prompts on this platform or in this build".into(),
+            ))
+        }
+    }
+
+    /// #3857 — whether a notification prompt is up for `session_hex`: what a
+    /// test reads to know nothing was left on the screen.
+    #[cfg(all(test, target_os = "linux", feature = "portal-capture"))]
+    pub(crate) fn notification_is_up(&self, session_hex: &str) -> bool {
+        self.notify.as_ref().is_some_and(|n| n.is_up(session_hex))
     }
 
     /// Take a consent prompt down — it was answered, timed out, or resolved
     /// somewhere else (the CLI, the companion, an emailed link). Idempotent.
+    /// FR-149 P1 — on the screen worker's panel too (`PanelHide`), when it
+    /// shows the question there.
     pub fn hide_prompt(&self, session_hex: &str) {
+        if let Some(host) = crate::consent_relay::one_row_host() {
+            host.hide_panel(session_hex);
+        }
         self.inner.dismiss(session_hex);
+        #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+        if let Some(n) = &self.notify {
+            n.dismiss(session_hex);
+        }
     }
 
     /// FR-85 P3 — mark `session_id` as recording (or not) on every surface
@@ -232,6 +374,31 @@ impl ViewerIndicator {
         }
     }
 
+    /// FR-85 P3d — when a client first read `session_id` as recording.
+    pub fn recording_read_at(
+        &self,
+        session_id: &bson::oid::ObjectId,
+    ) -> Option<std::time::Instant> {
+        self.registry.recording_read_at(session_id)
+    }
+
+    /// FR-99 — put `session_id`'s privacy curtain up (`on`) or take it down.
+    /// `true` only when the curtain is UP and out of every capture path; the
+    /// overlay checks the affinity after setting it rather than trusting the
+    /// call. Blocks until the overlay has answered (at most about two
+    /// seconds), so callers stay off the runtime's threads. A session the
+    /// overlay does not carry gets no curtain, and its end
+    /// ([`Self::hide_session`]) always takes the curtain down.
+    pub fn set_privacy(
+        &self,
+        session_id: bson::oid::ObjectId,
+        on: bool,
+        controller_name: &str,
+    ) -> bool {
+        self.inner
+            .set_privacy(&session_id.to_hex(), on, controller_name)
+    }
+
     /// Announce that a session has ended. When the last session drops,
     /// the overlay is hidden.
     ///
@@ -240,7 +407,16 @@ impl ViewerIndicator {
     /// "recording" while a recording runs: the banner (native and listed)
     /// stays, marked reconnecting, until [`Self::end_recording`].
     pub fn hide_session(&self, session_id: String) {
+        // FR-93 P6g — a being-viewed notification comes down with its session,
+        // a recording's grace or not: nobody is viewing any more.
+        #[cfg(all(target_os = "linux", feature = "portal-capture"))]
         if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
+            notify::viewing_ended(&oid);
+        }
+        if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
+            // FR-99 P3 — the session is over whether or not a recording keeps
+            // its banner: the last end locks, when the decisions say so.
+            crate::lock_on_end::session_ended(oid);
             let recording = self
                 .recordings
                 .lock()
@@ -274,12 +450,122 @@ impl ViewerIndicator {
             self.inner.hide(session_id.to_hex());
         }
     }
+
+    /// #4164 — this daemon's own panel's answer for `view`: up, or why not.
+    /// A test stands it in for its own task (`own_panel_stand_in`): no
+    /// lane can hold a platform panel busy where the callers' tests run.
+    fn own_panel(&self, view: PromptView) -> Result<(), NotShown> {
+        #[cfg(test)]
+        if let Some(answer) = own_panel_stand_in::now() {
+            return answer;
+        }
+        self.inner.prompt(view)
+    }
+}
+
+/// #4164 — why this daemon's own consent panel did not take a question. The
+/// caller's words differ: a panel showing another question is on someone's
+/// screen, and no panel here may mean nobody is at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotShown {
+    /// The panel shows another question: at most one on screen.
+    Busy,
+    /// No panel here can show a question now: none in this build, no
+    /// display, a pump that never came up or has ended, or (macOS) a window
+    /// server that does not serve this process now.
+    NoPanel,
+}
+
+/// #4164 — a native panel's one slot: the question it shows, if any. Each
+/// backend's shared state is one, so [`panel_takes`] is one rule for all three.
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "viewer-indicator"),
+        all(target_os = "linux", feature = "viewer-indicator-x11"),
+        all(target_os = "macos", feature = "viewer-indicator-macos"),
+    )),
+    allow(dead_code)
+)]
+pub(crate) trait Slot {
+    /// Whether a question is up.
+    fn holds(&self) -> bool;
+    /// Put `view` up: the backend's fields, and its redraw flag where it has one.
+    fn fill(&mut self, view: PromptView);
+}
+
+/// #4164 — how a native panel takes a question, the same on every platform.
+/// No panel first: `reaches`, read with no lock held, since on macOS it
+/// waits for the main thread, whose pump takes the slot's lock. Then busy,
+/// then the slot takes it. A panel that cannot reach the screen is no panel,
+/// whatever its slot holds: a question kept by a panel that is gone is shown
+/// to nobody, and its caller must not read it as a panel someone could see.
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "viewer-indicator"),
+        all(target_os = "linux", feature = "viewer-indicator-x11"),
+        all(target_os = "macos", feature = "viewer-indicator-macos"),
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn panel_takes<S: Slot>(
+    reaches: impl FnOnce() -> bool,
+    slot: &std::sync::Mutex<S>,
+    view: PromptView,
+) -> Result<(), NotShown> {
+    if !reaches() {
+        return Err(NotShown::NoPanel);
+    }
+    let mut s = slot.lock().unwrap();
+    // At most one on screen: two overlapping Approve/Deny panels is how
+    // someone approves the wrong thing.
+    if s.holds() {
+        return Err(NotShown::Busy);
+    }
+    s.fill(view);
+    Ok(())
+}
+
+/// #4164 — a test's own panel: what [`ViewerIndicator::show_prompt`] reads as
+/// this daemon's own panel's answer, for the task a test runs it in. Tasks
+/// outside [`answering`](own_panel_stand_in::answering) ask the platform's.
+#[cfg(test)]
+pub(crate) mod own_panel_stand_in {
+    use super::NotShown;
+
+    tokio::task_local! {
+        static ANSWER: Result<(), NotShown>;
+    }
+
+    /// Run `fut` with this daemon's own panel answering `answer` to every
+    /// question it asks.
+    pub(crate) async fn answering<F: std::future::Future>(
+        answer: Result<(), NotShown>,
+        fut: F,
+    ) -> F::Output {
+        ANSWER.scope(answer, fut).await
+    }
+
+    /// The answer stood in for this task, if there is one.
+    pub(super) fn now() -> Option<Result<(), NotShown>> {
+        ANSWER.try_with(|answer| *answer).ok()
+    }
+}
+
+/// #4164 — a slot for a test: the question it holds.
+#[cfg(test)]
+impl Slot for Option<PromptView> {
+    fn holds(&self) -> bool {
+        self.is_some()
+    }
+    fn fill(&mut self, view: PromptView) {
+        *self = Some(view);
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Platform-specific inner. The stub is used on non-Windows and when the
-// `viewer-indicator` feature is disabled; the real impl is in
-// `indicator::win`.
+// Platform-specific inner: the overlay (`indicator::win`) on Windows with the
+// `viewer-indicator` feature, else the stub below, which holds the native consent
+// panel where the build has one. The registry and `notify` are the handle's own.
 
 #[cfg(all(target_os = "windows", feature = "viewer-indicator"))]
 mod win;
@@ -294,11 +580,43 @@ mod x11;
 
 /// FR-27 — the macOS consent panel. Prompt only, same split as X11.
 ///
-/// `pub` because `main.rs` calls [`mac::run_main_loop`]: the main thread has
+/// `pub` because `app.rs` calls [`mac::run_main_loop`]: the main thread has
 /// to be handed to AppKit before the daemon starts, and that decision belongs
 /// at the process entry point, not buried in an overlay module.
 #[cfg(all(target_os = "macos", feature = "viewer-indicator-macos"))]
 pub mod mac;
+
+/// #4053 — whether the macOS panel can show a question now: the window
+/// server serves this process, and a root one in the console session it
+/// served when the pump started. [`mac`] asks it; its cells run on every lane.
+#[cfg(any(test, all(target_os = "macos", feature = "viewer-indicator-macos")))]
+pub(crate) mod panel_gate;
+
+/// FR-149 P1 — a one-row Mac's root daemon asks its screen worker to show its
+/// consent questions on the person's own panel, and the chain that decides
+/// which panel shows one. Its cells run on every lane.
+pub(crate) mod session_panel;
+
+/// #4053 — whether another console session has started since a root process's
+/// panel came up, from the window server's notify(3) names, for [`panel_gate`].
+#[cfg(all(target_os = "macos", any(test, feature = "viewer-indicator-macos")))]
+pub(crate) mod console_watch;
+
+/// #4119 — the net under the macOS panel: an exit that AppKit begins inside
+/// one of the panel's window calls, on the thread making it, and that the
+/// daemon did not choose, leaves with `watchdog::APPKIT_ENDED_EXIT_CODE`.
+/// [`mac`] arms it in a root process; its cells run on every Unix lane.
+#[cfg(any(
+    all(test, unix),
+    all(target_os = "macos", feature = "viewer-indicator-macos")
+))]
+pub(crate) mod exit_net;
+
+/// FR-93 P6f — the desktop's notifications as the last consent surface, where
+/// neither the native panel nor the companion can show a question. `pub`
+/// because `app.rs` runs its session helper (`portal-helper --notify`).
+#[cfg(all(target_os = "linux", feature = "portal-capture"))]
+pub mod notify;
 
 /// Non-Windows fallback. Delegates the PROMPT to a per-OS backend where one is
 /// built in and can start; everything else is a no-op, because the banner on
@@ -347,8 +665,8 @@ impl NoPanel {
             "this build has no native consent panel for the current platform"
         ))
     }
-    fn prompt(&self, _view: PromptView) -> bool {
-        false
+    fn prompt(&self, _view: PromptView) -> Result<(), NotShown> {
+        Err(NotShown::NoPanel)
     }
     fn dismiss(&self, _session_hex: &str) {}
 }
@@ -394,10 +712,17 @@ impl Inner {
     fn set_recording(&self, _session_id: &str, _recording: bool) -> bool {
         false
     }
-    /// `false` here is what routes the caller to the companion — never a
-    /// swallowed prompt.
-    fn prompt(&self, view: PromptView) -> bool {
-        self.native.as_ref().is_some_and(|n| n.prompt(view))
+    /// FR-99 — no curtain outside Windows: macOS has no public way to keep
+    /// a window out of capture, and X11 / Wayland are out of scope.
+    fn set_privacy(&self, _session_id: &str, _on: bool, _controller_name: &str) -> bool {
+        false
+    }
+    /// A refusal here is what routes the caller to the companion — never a
+    /// swallowed prompt. No panel on this host is [`NotShown::NoPanel`].
+    fn prompt(&self, view: PromptView) -> Result<(), NotShown> {
+        self.native
+            .as_ref()
+            .map_or(Err(NotShown::NoPanel), |n| n.prompt(view))
     }
     fn dismiss(&self, session_hex: &str) {
         if let Some(n) = self.native.as_ref() {
@@ -407,8 +732,8 @@ impl Inner {
 }
 
 /// Compute a 1–2 character initials label from a controller's display
-/// name for the overlay badge. "Goran Jovanov" → "GJ", "gjovanov" →
-/// "GJ", "alice" → "AL", "" → "?". Splits on whitespace + common
+/// name for the overlay badge. "Casey Jackson" → "CJ", "cjackson" →
+/// "CJ", "alice" → "AL", "" → "?". Splits on whitespace + common
 /// separators, takes the first letter of the first two tokens (or the
 /// The consent countdown, human-readable. `"30s"` under a minute, `"4:47"`
 /// above it — because the plain-`prompt` window is now 5 min (a locked host,
@@ -481,20 +806,20 @@ mod tests {
 
     #[test]
     fn initials_two_tokens() {
-        assert_eq!(initials_of("Goran Jovanov"), "GJ");
-        assert_eq!(initials_of("goran jovanov"), "GJ");
+        assert_eq!(initials_of("Casey Jackson"), "CJ");
+        assert_eq!(initials_of("casey jackson"), "CJ");
     }
 
     #[test]
     fn initials_separators() {
-        assert_eq!(initials_of("goran.jovanov"), "GJ");
-        assert_eq!(initials_of("goran_jovanov"), "GJ");
-        assert_eq!(initials_of("goran-jovanov"), "GJ");
+        assert_eq!(initials_of("casey.jackson"), "CJ");
+        assert_eq!(initials_of("casey_jackson"), "CJ");
+        assert_eq!(initials_of("casey-jackson"), "CJ");
     }
 
     #[test]
     fn initials_single_token() {
-        assert_eq!(initials_of("gjovanov"), "GJ");
+        assert_eq!(initials_of("cjackson"), "CJ");
         assert_eq!(initials_of("alice"), "AL");
         assert_eq!(initials_of("x"), "X");
     }
@@ -564,5 +889,113 @@ mod tests {
         assert!(!listed[0].recording && !listed[0].reconnecting);
         ind.hide_session(a.to_hex());
         assert!(reg.list().is_empty());
+    }
+
+    fn question(id: &str) -> super::PromptView {
+        super::PromptView {
+            session_hex: id.into(),
+            title: "Command execution request".into(),
+            lead: "Alice wants to run a command on this device.".into(),
+            detail: "uptime".into(),
+            permissions: String::new(),
+            org: String::new(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        }
+    }
+
+    /// #4164 — the rule every native panel takes a question by
+    /// ([`super::panel_takes`]): a free panel takes it; a second question
+    /// while one is up is refused as busy, and the first stays; a panel that
+    /// cannot reach the screen is no panel, whatever its slot holds; and the
+    /// screen is read with the slot unlocked.
+    ///
+    /// Red before #4164: a panel had one refusal, `false`, for both.
+    #[test]
+    fn a_panel_refuses_a_second_question_as_busy_and_a_gone_one_as_no_panel() {
+        use super::{NotShown, panel_takes};
+        let slot = std::sync::Mutex::new(None);
+        let reaching = |reaches: bool| {
+            let slot = &slot;
+            move || {
+                assert!(
+                    slot.try_lock().is_ok(),
+                    "the screen read under the slot's lock"
+                );
+                reaches
+            }
+        };
+        assert_eq!(panel_takes(reaching(true), &slot, question("a")), Ok(()));
+        assert_eq!(
+            panel_takes(reaching(true), &slot, question("b")),
+            Err(NotShown::Busy),
+            "a second question while one is up"
+        );
+        let held = |slot: &std::sync::Mutex<Option<super::PromptView>>| {
+            slot.lock().unwrap().as_ref().map(|v| v.session_hex.clone())
+        };
+        assert_eq!(
+            held(&slot).as_deref(),
+            Some("a"),
+            "the first question stays"
+        );
+        assert_eq!(
+            panel_takes(reaching(false), &slot, question("c")),
+            Err(NotShown::NoPanel),
+            "a panel that is gone, holding a question"
+        );
+        let empty = std::sync::Mutex::new(None);
+        assert_eq!(
+            panel_takes(reaching(false), &empty, question("d")),
+            Err(NotShown::NoPanel),
+            "no panel, nothing held"
+        );
+        assert_eq!(held(&empty), None, "no panel takes nothing");
+        *slot.lock().unwrap() = None;
+        assert_eq!(
+            panel_takes(reaching(true), &slot, question("e")),
+            Ok(()),
+            "the panel free again"
+        );
+    }
+
+    /// #4164 — what a caller reads from [`super::ViewerIndicator::show_prompt`]
+    /// off a one-row Mac's root daemon: this daemon's own panel busy with
+    /// another question makes the cause a busy panel, over either cause the
+    /// app's side finds; a handle with no panel keeps the app's cause; one
+    /// whose panel shows it is native. The platform panel is stood in for
+    /// the task ([`super::own_panel_stand_in`]).
+    ///
+    /// Red before #4164: a busy panel read as no panel at all.
+    #[tokio::test]
+    async fn a_busy_own_panel_is_the_callers_cause() {
+        use super::NotShown;
+        use super::own_panel_stand_in::answering;
+        use crate::consent::NoSurface;
+        let ind = super::ViewerIndicator::disabled();
+
+        let p = ind.show_prompt(question("a")).await;
+        assert!(!p.native, "{p:?}");
+        assert_eq!(p.panel_busy(), None, "no panel here: {p:?}");
+        for app in [NoSurface::NothingUp, NoSurface::RoadClosed] {
+            assert_eq!(p.why_not_shown(app), app, "no panel keeps the app's cause");
+        }
+
+        let p = answering(Err(NotShown::Busy), ind.show_prompt(question("b"))).await;
+        assert!(!p.native, "{p:?}");
+        assert_eq!(p.panel_busy(), Some(true), "{p:?}");
+        for app in [NoSurface::NothingUp, NoSurface::RoadClosed] {
+            assert_eq!(
+                p.why_not_shown(app),
+                NoSurface::PanelBusy,
+                "a busy panel over {app:?}"
+            );
+        }
+
+        let p = answering(Err(NotShown::NoPanel), ind.show_prompt(question("c"))).await;
+        assert!(!p.native && p.panel_busy().is_none(), "{p:?}");
+        assert_eq!(p.why_not_shown(NoSurface::NothingUp), NoSurface::NothingUp);
+
+        let p = answering(Ok(()), ind.show_prompt(question("d"))).await;
+        assert!(p.native && p.panel_busy().is_none(), "{p:?}");
     }
 }

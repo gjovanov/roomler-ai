@@ -792,6 +792,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,19 +960,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "061f1a09225e328e1ffbb378d2d49923c0ca5fee19fb5ac1cc9c1e9d52b93690"
 dependencies = [
  "digest 0.11.3",
-]
-
-[[package]]
-name = "blake3"
-version = "1.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
-dependencies = [
- "arrayvec",
- "cc",
- "cfg-if 1.0.4",
- "constant_time_eq",
- "cpufeatures 0.3.0",
 ]
 
 [[package]]
@@ -1393,9 +1386,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.44"
+version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c673075a2e0e5f4a1dde27ce9dee1ea4558c7ffe648f576438a20ca1d2acc4b0"
+checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -1641,12 +1634,6 @@ name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
-
-[[package]]
-name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "convert_case"
@@ -1912,7 +1899,7 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
- "serdect",
+ "serdect 0.4.3",
  "subtle",
  "zeroize",
 ]
@@ -2052,8 +2039,11 @@ dependencies = [
  "cfg-if 1.0.4",
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
+ "digest 0.10.7",
  "fiat-crypto 0.2.9",
+ "rand_core 0.6.4",
  "rustc_version 0.4.1",
+ "serde",
  "subtle",
  "zeroize",
 ]
@@ -2108,12 +2098,12 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
+checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
 dependencies = [
- "darling_core 0.23.0",
- "darling_macro 0.23.0",
+ "darling_core 0.24.1",
+ "darling_macro 0.24.1",
 ]
 
 [[package]]
@@ -2146,15 +2136,15 @@ dependencies = [
 
 [[package]]
 name = "darling_core"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9865a50f7c335f53564bb694ef660825eb8610e0a53d3e11bf1b0d3df31e03b0"
+checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
 dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
  "strsim 0.11.1",
- "syn 2.0.117",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -2181,13 +2171,13 @@ dependencies = [
 
 [[package]]
 name = "darling_macro"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
+checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
- "darling_core 0.23.0",
+ "darling_core 0.24.1",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -2235,15 +2225,6 @@ checksum = "07ad62edfed069700a5b33af6babd29c498d7e33eb01d96ffa8841ee1841634c"
 dependencies = [
  "paste 1.0.15",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "defmt"
-version = "0.3.100"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0963443817029b2024136fc4dd07a5107eb8f977eaf18fcd1fdeb11306b64ad"
-dependencies = [
- "defmt 1.1.1",
 ]
 
 [[package]]
@@ -2438,14 +2419,16 @@ dependencies = [
 
 [[package]]
 name = "derp-relay"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "dashmap",
  "futures",
+ "redis",
  "ring",
  "roomler-ai-remote-control",
+ "roomler-log-capture",
  "serde",
  "serde_json",
  "tokio",
@@ -2737,6 +2720,7 @@ dependencies = [
  "digest 0.10.7",
  "elliptic-curve 0.13.8",
  "rfc6979 0.4.0",
+ "serdect 0.2.0",
  "signature 2.2.0",
  "spki 0.7.3",
 ]
@@ -2776,6 +2760,16 @@ dependencies = [
 
 [[package]]
 name = "ed25519"
+version = "2.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+dependencies = [
+ "serde",
+ "signature 2.2.0",
+]
+
+[[package]]
+name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
@@ -2796,12 +2790,26 @@ dependencies = [
 
 [[package]]
 name = "ed25519-dalek"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "ed25519 2.2.3",
+ "serde",
+ "sha2 0.10.9",
+ "signature 2.2.0",
+ "subtle",
+]
+
+[[package]]
+name = "ed25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek 5.0.0",
- "ed25519",
+ "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
  "sha2 0.11.0",
@@ -2833,6 +2841,7 @@ dependencies = [
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1 0.7.3",
+ "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -3133,18 +3142,6 @@ dependencies = [
  "indenter",
  "once_cell",
 ]
-
-[[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastrand"
@@ -3597,6 +3594,7 @@ version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
+ "serde",
  "typenum",
  "version_check",
  "zeroize",
@@ -4018,21 +4016,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "foldhash 0.2.0",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-dependencies = [
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "hashlink"
@@ -4041,15 +4027,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8094feaf31ff591f651a2664fb9cfd92bba7a60ce3197265e9482ebe753c8f7"
 dependencies = [
  "hashbrown 0.14.5",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
-dependencies = [
- "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4875,6 +4852,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff"
+version = "0.2.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
+dependencies = [
+ "defmt",
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e52fe76043ccecc9005d2305ebaadf7d7fc0cc89ca6baa10a94d6bc68c7128c"
+dependencies = [
+ "defmt",
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "0.2.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+dependencies = [
+ "jiff-tzdb",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5103,7 +5134,7 @@ dependencies = [
  "petgraph",
  "pico-args",
  "regex",
- "regex-syntax 0.8.10",
+ "regex-syntax 0.8.11",
  "string_cache 0.8.9",
  "term",
  "tiny-keccak",
@@ -5258,17 +5289,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e02f3bb43d335493c96bf3fd3a321600bf6bd07ed34bc64118e9293bdffea46c"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "libsqlite3-sys"
-version = "0.38.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
 ]
 
 [[package]]
@@ -5636,9 +5656,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.0"
+version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50b7e5b27aa02a74bac8c3f23f448f8d87ff11f92d3aac1a6ed369ee08cc56c1"
+checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
@@ -5735,7 +5755,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_bytes",
- "serde_with 3.20.0",
+ "serde_with 3.24.0",
  "sha1 0.10.6",
  "sha2 0.10.9",
  "socket2 0.6.3",
@@ -6186,6 +6206,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
+dependencies = [
+ "dispatch2",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
+dependencies = [
+ "bitflags 2.13.1",
+ "objc2",
+]
+
+[[package]]
 name = "objc2-core-data"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6238,6 +6280,21 @@ checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
 dependencies = [
  "objc2",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-media"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05ec576860167a15dd9fce7fbee7512beb4e31f532159d3482d1f9c6caedf31d"
+dependencies = [
+ "bitflags 2.13.1",
+ "dispatch2",
+ "objc2",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-video",
 ]
 
 [[package]]
@@ -6313,6 +6370,19 @@ dependencies = [
  "bitflags 2.13.1",
  "objc2",
  "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-screen-capture-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74b7c5390f477482f001bc354d6571a70db7e4f8d5288e860c45521fbce11394"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-core-media",
  "objc2-foundation",
 ]
 
@@ -6459,6 +6529,31 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opaque-ke"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a"
+dependencies = [
+ "argon2 0.5.3",
+ "curve25519-dalek 4.1.3",
+ "derive-where",
+ "digest 0.10.7",
+ "displaydoc",
+ "ecdsa 0.16.9",
+ "ed25519-dalek 2.2.0",
+ "elliptic-curve 0.13.8",
+ "generic-array 0.14.7",
+ "getrandom 0.2.17",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "rand 0.8.6",
+ "serde",
+ "subtle",
+ "voprf",
+ "zeroize",
+]
 
 [[package]]
 name = "open"
@@ -7310,6 +7405,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
 
 [[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7392,7 +7496,7 @@ dependencies = [
  "elliptic-curve 0.14.1",
  "once_cell",
  "primefield",
- "serdect",
+ "serdect 0.4.3",
  "wnaf",
 ]
 
@@ -7927,25 +8031,25 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.12.3"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e10754a14b9137dd7b1e3e5b0493cc9171fdd105e0ab477f51b72e7f3ac0e276"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
 dependencies = [
  "aho-corasick",
  "memchr",
  "regex-automata",
- "regex-syntax 0.8.10",
+ "regex-syntax 0.8.11",
 ]
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
 dependencies = [
  "aho-corasick",
  "memchr",
- "regex-syntax 0.8.10",
+ "regex-syntax 0.8.11",
 ]
 
 [[package]]
@@ -7956,9 +8060,9 @@ checksum = "f162c6dd7b008981e4d40210aca20b4bd0f9b60ca9271061b07f78537722f2e1"
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.10"
+version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
+checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reqwest"
@@ -8122,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-api"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8149,17 +8253,18 @@ dependencies = [
  "roomler-ai-mod-chat",
  "roomler-ai-mod-conference",
  "roomler-ai-mod-fleet",
- "roomler-ai-mod-hive",
  "roomler-ai-mod-network",
  "roomler-ai-mod-remote",
  "roomler-ai-mod-saas",
  "roomler-ai-remote-control",
  "roomler-ai-services",
  "roomler-core",
+ "roomler-log-capture",
  "serde",
  "serde_json",
  "sha1 0.10.6",
  "sha2 0.10.9",
+ "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -8175,7 +8280,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-config"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "config",
  "serde",
@@ -8185,7 +8290,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-db"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "bson",
  "chrono",
@@ -8200,7 +8305,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-chat"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8221,7 +8326,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-conference"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8232,6 +8337,8 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "mediasoup",
+ "mongodb",
+ "rand 0.9.4",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-mod-chat",
@@ -8243,16 +8350,18 @@ dependencies = [
  "sha1 0.10.6",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
 [[package]]
 name = "roomler-ai-mod-fleet"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bson",
  "chrono",
  "dashmap",
@@ -8261,6 +8370,7 @@ dependencies = [
  "ipnet",
  "mongodb",
  "parking_lot 0.12.5",
+ "rand 0.9.4",
  "reqwest 0.12.28",
  "roomler-ai-config",
  "roomler-ai-db",
@@ -8272,46 +8382,25 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tracing",
- "uuid",
-]
-
-[[package]]
-name = "roomler-ai-mod-hive"
-version = "0.4.124"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bson",
- "dashmap",
- "mongodb",
- "roomler-ai-config",
- "roomler-ai-db",
- "roomler-ai-mod-chat",
- "roomler-ai-mod-fleet",
- "roomler-ai-remote-control",
- "roomler-ai-services",
- "roomler-core",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
+ "tungstenite 0.29.0",
  "uuid",
 ]
 
 [[package]]
 name = "roomler-ai-mod-network"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bson",
+ "chrono",
  "dashmap",
  "futures",
  "ipnet",
  "rand 0.9.4",
+ "redis",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-mod-fleet",
@@ -8319,6 +8408,7 @@ dependencies = [
  "roomler-ai-services",
  "roomler-ai-tunnel-core",
  "roomler-core",
+ "roomler-log-capture",
  "serde",
  "serde_json",
  "tokio",
@@ -8328,13 +8418,14 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-remote"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "bson",
  "dashmap",
+ "redis",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-mod-fleet",
@@ -8349,26 +8440,30 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-mod-saas"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "axum",
  "bson",
+ "chrono",
  "futures",
+ "jsonwebtoken",
  "reqwest 0.12.28",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-services",
  "roomler-core",
+ "rsa",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "roomler-ai-remote-control"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -8387,11 +8482,12 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "roomler-ai-services"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -8413,6 +8509,7 @@ dependencies = [
  "rand 0.9.4",
  "redis",
  "reqwest 0.12.28",
+ "ring",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-remote-control",
@@ -8424,6 +8521,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
  "urlencoding",
  "uuid",
  "validator",
@@ -8432,29 +8530,38 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tests"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bson",
- "bytes",
  "chrono",
  "futures",
  "hex",
  "hmac 0.12.1",
  "jsonwebtoken",
  "mongodb",
+ "opaque-ke",
+ "rand 0.8.6",
+ "redis",
  "reqwest 0.12.28",
+ "ring",
  "roomler-ai-api",
  "roomler-ai-config",
  "roomler-ai-db",
  "roomler-ai-mod-conference",
  "roomler-ai-mod-fleet",
  "roomler-ai-mod-network",
+ "roomler-ai-mod-remote",
+ "roomler-ai-mod-saas",
  "roomler-ai-remote-control",
  "roomler-ai-services",
+ "roomler-ai-tunnel-core",
+ "roomler-cli",
  "roomler-core",
+ "roomler-log-capture",
  "roomlerd",
  "serde",
  "serde_json",
@@ -8472,7 +8579,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-ai-tunnel-core"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8481,16 +8588,20 @@ dependencies = [
  "boringtun",
  "bson",
  "bytes",
+ "core-foundation 0.9.4",
  "futures",
  "hex",
  "hmac 0.12.1",
  "if-addrs",
  "ipnet",
+ "libc",
  "quinn",
  "rand 0.9.4",
  "rcgen",
+ "ring",
  "roomler-ai-remote-control",
  "roomler-localapi",
+ "roomler-log-capture",
  "rustls",
  "serde",
  "serde_json",
@@ -8499,11 +8610,14 @@ dependencies = [
  "smoltcp",
  "socket2 0.5.10",
  "subtle",
+ "system-configuration",
+ "system-configuration-sys",
  "tcp-turn-conn",
  "thiserror 2.0.18",
  "tokio",
  "tokio-test",
  "tracing",
+ "tracing-subscriber",
  "tun",
  "turn",
  "webrtc",
@@ -8513,7 +8627,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-cli"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8522,20 +8636,24 @@ dependencies = [
  "clap",
  "directories",
  "embed-resource",
+ "flate2",
  "futures",
  "hex",
- "indexmap 2.14.0",
  "ipnet",
  "libc",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
+ "roomler-log-capture",
+ "roomler-node-core",
+ "rpassword",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2 0.5.10",
  "ssh-key",
+ "tar",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -8550,7 +8668,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-cli-shim"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "embed-resource",
  "libc",
@@ -8559,7 +8677,7 @@ dependencies = [
 
 [[package]]
 name = "roomler-core"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8568,6 +8686,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
+ "ipnet",
  "maxminddb",
  "mongodb",
  "object_store",
@@ -8589,14 +8708,17 @@ dependencies = [
 
 [[package]]
 name = "roomler-desktop"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "gethostname 0.5.0",
+ "gio",
+ "gtk",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "roomler-localapi",
+ "roomler-log-capture",
  "roomler-node-core",
  "serde",
  "serde_json",
@@ -8613,24 +8735,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "roomler-hive-node"
-version = "0.4.124"
-dependencies = [
- "blake3",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "uuid",
-]
-
-[[package]]
 name = "roomler-localapi"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "async-trait",
  "libc",
+ "roomler-log-capture",
  "serde",
  "serde_json",
  "tokio",
@@ -8639,21 +8749,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-log-capture"
+version = "0.4.246"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "roomler-msi-ca"
+version = "0.4.246"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "roomler-node-core"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "bson",
  "directories",
  "hex",
  "libc",
+ "proc-macro2",
  "reqwest 0.12.28",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
  "roomler-localapi",
+ "roomler-log-capture",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -8666,17 +8796,27 @@ dependencies = [
 
 [[package]]
 name = "roomler-setup"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "directories",
  "gethostname 0.5.0",
+ "httpdate",
+ "native-tls",
+ "quote",
+ "rcgen",
+ "reqwest 0.12.28",
+ "roomler-ai-remote-control",
  "roomler-cli",
+ "roomler-localapi",
+ "roomler-log-capture",
  "roomler-node-core",
  "roomler-setup-core",
  "roomlerd",
  "serde",
  "serde_json",
+ "syn 2.0.117",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -8685,14 +8825,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "roomler-setup-core"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8715,7 +8858,7 @@ dependencies = [
 
 [[package]]
 name = "roomlerd"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8723,15 +8866,18 @@ dependencies = [
  "async_zip",
  "audiopus",
  "base64 0.22.1",
+ "block2",
  "bson",
  "bytes",
  "chrono",
  "clap",
  "clipboard-win",
+ "core-foundation 0.10.1",
  "cpal",
  "dashmap",
  "dcv-color-primitives",
  "directories",
+ "dispatch2",
  "drm",
  "embed-resource",
  "enigo",
@@ -8739,9 +8885,9 @@ dependencies = [
  "ffmpeg-next",
  "futures",
  "hex",
- "http-body-util",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "hyper",
- "hyper-util",
  "if-addrs",
  "ipnet",
  "libc",
@@ -8749,17 +8895,23 @@ dependencies = [
  "mp4-atom",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-audio-types",
+ "objc2-core-media",
  "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "opaque-ke",
  "openh264",
  "openh264-sys2",
  "png 0.18.1",
+ "rand 0.8.6",
  "rand 0.9.4",
+ "rayon",
  "reqwest 0.12.28",
  "ring",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
  "roomler-cli",
- "roomler-hive-node",
+ "roomler-log-capture",
  "roomler-node-core",
  "russh",
  "scrap",
@@ -8790,6 +8942,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomlerdw"
+version = "0.4.246"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "rpassword"
+version = "7.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da316a15f47e3d053de9cb2c439650bd8fa4aaeb9365f2e5f27f492ff73c196"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsa"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8811,16 +8982,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsqlite-vfs"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
-dependencies = [
- "hashbrown 0.16.1",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "rtcp"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8829,6 +8990,16 @@ dependencies = [
  "bytes",
  "thiserror 1.0.69",
  "webrtc-util",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8842,21 +9013,6 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
  "webrtc-util",
-]
-
-[[package]]
-name = "rusqlite"
-version = "0.40.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23f2a97da3e3873c73cb2a2e71b35c40ff95e0b1eefa8d72d8499a6928c3b5b3"
-dependencies = [
- "bitflags 2.13.1",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink 0.12.2",
- "libsqlite3-sys",
- "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -8880,7 +9036,7 @@ dependencies = [
  "der 0.8.1",
  "digest 0.11.3",
  "ecdsa 0.17.0",
- "ed25519-dalek",
+ "ed25519-dalek 3.0.0",
  "elliptic-curve 0.14.1",
  "enum_dispatch",
  "futures",
@@ -9261,6 +9417,7 @@ dependencies = [
  "der 0.7.10",
  "generic-array 0.14.7",
  "pkcs8 0.10.2",
+ "serdect 0.2.0",
  "subtle",
  "zeroize",
 ]
@@ -9421,11 +9578,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_json"
-version = "1.0.150"
+name = "serde_ignored"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
 dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa 1.0.18",
  "memchr",
@@ -9498,21 +9666,22 @@ dependencies = [
 
 [[package]]
 name = "serde_with"
-version = "3.20.0"
+version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72c1c2cb7b223fafb600a619537a871c2818583d619401b785e7c0b746ccde2"
+checksum = "df9adc193c780ef8f159aee8b61e2d5801aaa555e6eb0947fe45530ec506296f"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bs58",
  "chrono",
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.0",
+ "jiff",
  "schemars 0.9.0",
  "schemars 1.2.1",
  "serde_core",
  "serde_json",
- "serde_with_macros 3.20.0",
+ "serde_with_macros 3.24.0",
  "time 0.3.47",
 ]
 
@@ -9530,14 +9699,24 @@ dependencies = [
 
 [[package]]
 name = "serde_with_macros"
-version = "3.20.0"
+version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90c488738ecb4fb0262f41f43bc40efc5868d9fb744319ddf5f5317f417bfac"
+checksum = "3e17bbc68e28663bbbb90df47e058aa7eda4fb445b89fe70457bb94fbccf6e49"
 dependencies = [
- "darling 0.23.0",
+ "darling 0.24.1",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.4",
+]
+
+[[package]]
+name = "serdect"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
+dependencies = [
+ "base16ct 0.2.0",
+ "serde",
 ]
 
 [[package]]
@@ -9828,14 +10007,14 @@ dependencies = [
 
 [[package]]
 name = "smoltcp"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f73d40463bba65efc9adc6370b56df76d563cc46e2482bba58351b4afb7535e"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",
  "cfg-if 1.0.4",
- "defmt 0.3.100",
+ "defmt",
  "heapless",
  "managed",
 ]
@@ -9960,18 +10139,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
-name = "sqlite-wasm-rs"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
-dependencies = [
- "cc",
- "js-sys",
- "rsqlite-vfs",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "ssh-cipher"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10012,7 +10179,7 @@ dependencies = [
  "argon2 0.6.0-rc.8",
  "bcrypt-pbkdf",
  "ctutils",
- "ed25519-dalek",
+ "ed25519-dalek 3.0.0",
  "hex",
  "hmac 0.13.0",
  "p256 0.14.0",
@@ -10855,7 +11022,7 @@ dependencies = [
  "serde",
  "serde-untagged",
  "serde_json",
- "serde_with 3.20.0",
+ "serde_with 3.24.0",
  "swift-rs",
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
@@ -10878,7 +11045,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-turn-conn"
-version = "0.4.124"
+version = "0.4.246"
 dependencies = [
  "async-trait",
  "log",
@@ -11927,6 +12094,25 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "voprf"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28f59c30c76e2fea54cdece6a054e2662feffa7ab19658a7887524265ee39470"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "derive-where",
+ "digest 0.10.7",
+ "displaydoc",
+ "elliptic-curve 0.13.8",
+ "generic-array 0.14.7",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "vswhom"
@@ -13445,7 +13631,7 @@ checksum = "8902160c4e6f2fb145dbe9d6760a75e3c9522d8bf796ed7047c85919ac7115f8"
 dependencies = [
  "arraydeque",
  "encoding_rs",
- "hashlink 0.8.4",
+ "hashlink",
 ]
 
 [[package]]
@@ -13589,6 +13775,7 @@ version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

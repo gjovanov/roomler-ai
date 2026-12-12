@@ -32,58 +32,92 @@
         use; devices it already minted die by their own deadline.
       </p>
 
-      <v-table v-if="keys.length" density="compact">
-        <thead>
-          <tr>
-            <th>Label</th>
-            <th>Uses</th>
-            <th>Expires</th>
-            <th>Device TTL</th>
-            <th>State</th>
-            <th class="text-right">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="k in keys" :key="k.id">
-            <td>
-              <span class="font-weight-medium">{{ k.label || '(unnamed)' }}</span>
-              <div class="text-caption text-medium-emphasis">
-                minted {{ fmtDate(k.created_at) }}
-              </div>
-            </td>
-            <td>{{ k.uses }} / {{ k.max_uses }}</td>
-            <td :title="k.expires_at">{{ fmtDate(k.expires_at) }}</td>
-            <td>{{ k.ephemeral_ttl_secs ? `${k.ephemeral_ttl_secs}s` : 'default' }}</td>
-            <td>
-              <v-chip v-if="k.revoked_at" size="x-small" color="error" variant="tonal">
-                revoked
-              </v-chip>
-              <v-chip v-else-if="expired(k)" size="x-small" variant="tonal">expired</v-chip>
-              <v-chip
-                v-else-if="k.uses >= k.max_uses"
-                size="x-small"
-                color="warning"
-                variant="tonal"
-              >
-                exhausted
-              </v-chip>
-              <v-chip v-else size="x-small" color="success" variant="tonal">active</v-chip>
-            </td>
-            <td class="text-right">
-              <v-btn
-                v-if="!k.revoked_at"
-                size="x-small"
-                variant="text"
-                color="error"
-                :aria-label="`Revoke key ${k.label || k.id}`"
-                @click="revoke(k)"
-              >
-                Revoke
-              </v-btn>
-            </td>
-          </tr>
-        </tbody>
-      </v-table>
+      <!-- FR-116: `table-stack-xs` — on a phone each key is a block, with its
+           state and Revoke on screen (both sat past the edge). FR-120 P4: the
+           block is one line, the key's label, its state and Revoke, and opens
+           on a tap for its uses, expiry, device deadline and mint date; 20 at
+           a time. Six labelled blocks a key made the Devices page 2.5× its
+           desktop height even with every device folded. One <template v-if>
+           holds the table and its Show more, so the v-else below stays paired
+           with it. -->
+      <template v-if="keys.length">
+        <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
+          <thead>
+            <tr>
+              <th>Label</th>
+              <th>Uses</th>
+              <th>Expires</th>
+              <th>Device TTL</th>
+              <th>State</th>
+              <th class="text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="k in visible" :key="k.id" :class="{ 'stack-open': isOpen(k.id) }">
+              <td v-if="xs">
+                <div class="d-flex align-center ga-2">
+                  <button
+                    type="button"
+                    class="stack-toggle"
+                    :aria-expanded="isOpen(k.id)"
+                    data-testid="key-row-toggle"
+                    @click="toggle(k.id)"
+                  >
+                    <span class="stack-toggle__text font-weight-medium">{{ k.label || '(unnamed)' }}</span>
+                    <v-chip size="x-small" :color="keyState(k).color" variant="tonal" class="flex-shrink-0">
+                      {{ keyState(k).text }}
+                    </v-chip>
+                    <v-icon size="small" class="flex-shrink-0" aria-hidden="true">
+                      {{ isOpen(k.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+                    </v-icon>
+                  </button>
+                  <v-btn
+                    v-if="!k.revoked_at"
+                    size="x-small"
+                    variant="text"
+                    color="error"
+                    class="flex-shrink-0"
+                    :aria-label="`Revoke key ${k.label || k.id}`"
+                    @click="revoke(k)"
+                  >
+                    Revoke
+                  </v-btn>
+                </div>
+              </td>
+              <td v-else>
+                <span class="font-weight-medium">{{ k.label || '(unnamed)' }}</span>
+                <div class="text-caption text-medium-emphasis">
+                  minted {{ fmtDate(k.created_at) }}
+                </div>
+              </td>
+              <td v-if="xs" data-label="Minted" class="stack-detail">{{ fmtDate(k.created_at) }}</td>
+              <td data-label="Uses" class="stack-detail">{{ k.uses }} / {{ k.max_uses }}</td>
+              <td data-label="Expires" class="stack-detail" :title="k.expires_at">{{ fmtDate(k.expires_at) }}</td>
+              <td data-label="Device TTL" class="stack-detail">{{ k.ephemeral_ttl_secs ? `${k.ephemeral_ttl_secs}s` : 'default' }}</td>
+              <td v-if="!xs" data-label="State">
+                <v-chip size="x-small" :color="keyState(k).color" variant="tonal">{{ keyState(k).text }}</v-chip>
+              </td>
+              <td v-if="!xs" class="text-right">
+                <v-btn
+                  v-if="!k.revoked_at"
+                  size="x-small"
+                  variant="text"
+                  color="error"
+                  :aria-label="`Revoke key ${k.label || k.id}`"
+                  @click="revoke(k)"
+                >
+                  Revoke
+                </v-btn>
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+        <div v-if="remaining" class="text-center mt-2">
+          <v-btn variant="tonal" size="small" data-testid="keys-show-more" @click="showMore">
+            Show {{ nextCount }} more
+          </v-btn>
+        </div>
+      </template>
       <div v-else class="text-center pa-4 text-medium-emphasis">
         No keys minted yet.
       </div>
@@ -97,7 +131,7 @@
   <!-- Mint dialog. Two phases in one dialog: the form, then the one-time
        key reveal — deliberately not dismissible by a misclick once the key
        is showing (persistent), because there is no second look. -->
-  <v-dialog v-model="mintOpen" max-width="560" :persistent="!!mintedKey">
+  <v-dialog v-model="mintOpen" max-width="560" :persistent="!!mintedKey" :fullscreen="fullscreen">
     <v-card>
       <v-card-title>
         {{ mintedKey ? 'Ephemeral key — shown once' : 'Mint ephemeral enrollment key' }}
@@ -142,7 +176,8 @@
           {{ mintError }}
         </v-alert>
       </v-card-text>
-      <v-card-text v-else>
+      <v-card-text v-else data-unsaved>
+        <!-- `data-unsaved`: a reload for a new build waits while the key shows, however long the tab sits hidden (#3582). -->
         <v-alert type="warning" variant="tonal" density="compact" class="mb-3">
           Copy it now — the key is <strong>not stored</strong> and cannot be
           shown again. Losing it means minting a new key.
@@ -179,13 +214,22 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 import { useAgentStore, type EnrollmentKeyRow } from '@/stores/agents'
+import { useOpenRows } from '@/composables/useOpenRows'
+import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 
 const props = defineProps<{ tenantId: string }>()
 const agentStore = useAgentStore()
+const { fullscreen } = useResponsiveDialog()
 
 const keys = ref<EnrollmentKeyRow[]>([])
+// FR-120 P4 — on a phone a key is one line until tapped, 20 at a time.
+const { xs } = useDisplay()
+const { visible, remaining, nextCount, showMore } = usePhoneSlice(keys)
+const { isOpen, toggle } = useOpenRows<string>()
 const error = ref<string | null>(null)
 const origin = window.location.origin
 
@@ -209,17 +253,38 @@ function expired(k: EnrollmentKeyRow): boolean {
   const d = new Date(k.expires_at)
   return !isNaN(d.getTime()) && d.getTime() < Date.now()
 }
+/** A key's one state, in the order that decides it: revoked, expired,
+ *  exhausted, else active. One chip for the desktop column and the phone line. */
+function keyState(k: EnrollmentKeyRow): { text: string; color?: string } {
+  if (k.revoked_at) return { text: 'revoked', color: 'error' }
+  if (expired(k)) return { text: 'expired' }
+  if (k.uses >= k.max_uses) return { text: 'exhausted', color: 'warning' }
+  return { text: 'active', color: 'success' }
+}
+
+// #4257 — only the latest list request writes, and only while the page still
+// shows the org it asked for: an answer for an org the page has left is dropped.
+let keysSeq = 0
 
 async function refresh() {
+  const tenantId = props.tenantId
+  const mine = ++keysSeq
   error.value = null
   try {
-    keys.value = await agentStore.listEnrollKeys(props.tenantId)
+    const rows = await agentStore.listEnrollKeys(tenantId)
+    if (mine === keysSeq && tenantId === props.tenantId) keys.value = rows
   } catch (e) {
-    error.value = (e as Error).message
+    if (mine === keysSeq && tenantId === props.tenantId) error.value = (e as Error).message
   }
 }
 
+// #4257 — each opening of the mint dialog; closing it ends that opening. A
+// mint answered after its dialog closed (a change of org and back, or Cancel)
+// writes no secret: the key is in the list, to revoke.
+let mintOpening = 0
+
 function openMint() {
+  mintOpening++
   mintedKey.value = null
   mintError.value = null
   copied.value = false
@@ -227,19 +292,24 @@ function openMint() {
 }
 
 async function mint() {
+  const tenantId = props.tenantId
+  const opening = mintOpening
   minting.value = true
   mintError.value = null
   try {
-    const resp = await agentStore.mintEnrollKey(props.tenantId, {
+    const resp = await agentStore.mintEnrollKey(tenantId, {
       label: form.label || undefined,
       max_uses: form.max_uses || undefined,
       expires_in_secs: form.expires_in_days ? form.expires_in_days * 86_400 : undefined,
       ephemeral_ttl_secs: form.ephemeral_ttl_secs || undefined,
     })
-    mintedKey.value = resp.key
+    // #4257 — minted for an org the page has left: its secret never shows
+    // under this one (the key is in that org's list, to revoke).
+    if (tenantId !== props.tenantId) return
+    if (opening === mintOpening && mintOpen.value) mintedKey.value = resp.key
     void refresh()
   } catch (e) {
-    mintError.value = (e as Error).message
+    if (tenantId === props.tenantId) mintError.value = (e as Error).message
   } finally {
     minting.value = false
   }
@@ -257,6 +327,7 @@ async function copyKey() {
 }
 
 function closeMint() {
+  mintOpening++
   mintOpen.value = false
   // The reveal is over: never keep the secret in component state.
   mintedKey.value = null
@@ -272,11 +343,26 @@ async function revoke(k: EnrollmentKeyRow) {
   }
 }
 
-onMounted(async () => {
-  // The switch answer decides whether this card exists at all.
-  await agentStore.fetchOrgEphemeralKeysEnabled(props.tenantId)
-  if (agentStore.orgEphemeralKeysEnabled === true) void refresh()
-})
+// #4257 — the keys follow the page's org: a watch that runs at once, not a
+// one-shot mount (a routed section gets only a new prop when the org changes).
+// A change closes the mint dialog through closeMint(), so a secret minted
+// under the previous org goes with it, and empties the list until this org's
+// lands.
+watch(
+  () => props.tenantId,
+  async (tenantId, previous) => {
+    if (previous !== undefined) {
+      closeMint()
+      keys.value = []
+      error.value = null
+    }
+    // The switch answer decides whether this card exists at all.
+    await agentStore.fetchOrgEphemeralKeysEnabled(tenantId)
+    if (tenantId !== props.tenantId) return
+    if (agentStore.orgEphemeralKeysEnabled === true) void refresh()
+  },
+  { immediate: true },
+)
 
 // The org switch can flip while this page is open (SettingsSection).
 watch(

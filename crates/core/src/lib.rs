@@ -31,8 +31,8 @@
 //!   belongs to a module.
 //! * **A DAG, not peers.** Any module may call core; `conference → chat`,
 //!   `remote → fleet`, `network → fleet`. Core never calls a module: the inverse
-//!   flows (tenant archive, agent removal) are [`hooks`] that core invokes in a
-//!   fixed order ([`hooks::HOOK_ORDER`]).
+//!   flows (tenant archive, agent removal, a lost membership) are [`hooks`] that
+//!   core invokes in a fixed order ([`hooks::HOOK_ORDER`]).
 //! * **Static composition.** The host composes concrete module types under
 //!   feature cfgs — no `Vec<Box<dyn Module>>`, no link-time registry. A module
 //!   that forgets its indexes, jobs or hooks does not compile.
@@ -50,13 +50,16 @@
 
 pub mod agent_socket;
 pub mod attribution;
+pub mod campaign;
 pub mod capabilities;
+pub mod client_ip;
 pub mod cluster;
 pub mod composition;
 pub mod cookies;
 pub mod error;
 pub mod extractors;
 pub mod graph;
+pub mod growth;
 pub mod guards;
 pub mod hooks;
 pub mod job;
@@ -64,23 +67,28 @@ pub mod module;
 pub mod net;
 pub mod notify;
 pub mod origin;
+pub mod quota;
 pub mod rate_limit;
+pub mod relay_floors;
 pub mod relay_load;
 pub mod state;
 pub mod storage;
 pub mod turn;
+pub mod turn_bytes;
 pub mod user_analytics;
 pub mod ws;
 
 pub use agent_socket::{
-    AgentCtx, AgentMsgHandler, AgentSocketHooks, AgentSocketLifecycle, AgentSocketRegistry,
+    AgentCtx, AgentMsgHandler, AgentResume, AgentSocketHooks, AgentSocketLifecycle,
+    AgentSocketRegistry, ServerEnded, SocketQueue, TunnelResume, TunnelWindow,
 };
 pub use capabilities::{Capabilities, TenantCtx};
 pub use error::ApiError;
 pub use hooks::{
-    FleetLifecycle, HookRegistry, Hooks, ReleasedLease, RenamePropagation, TenantLifecycle,
+    FleetLifecycle, HookRegistry, Hooks, MembershipLifecycle, ReleasedLease, RenamePropagation,
+    TenantLifecycle,
 };
-pub use job::{Cadence, Job, JobFuture};
+pub use job::{Cadence, Job, JobFuture, PeriodicJobs};
 pub use module::Module;
 pub use roomler_ai_db::indexes::{IndexOp, IndexPlan, IndexSet};
 pub use state::Core;

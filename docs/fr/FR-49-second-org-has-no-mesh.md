@@ -1,5 +1,7 @@
 # FR-49: A second org gets no mesh, and every surface reports normally
 
+**Anchors:** master `9bcb6ed4e` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
+
 **Issue:** [#1084](https://github.com/gjovanov/roomler-ai/issues/1084) ·
 Status: **P1–P3 implemented, field-verified** (2026-08-31) · Found while enrolling four demo devices for
 [FR-41](FR-41-product-demo-recording.md) (#965).
@@ -13,7 +15,7 @@ to `Off` at enrolment with no way to change it short of hand-editing
 
 ## Root cause, with anchors
 
-`crates/agent-core/src/enrollment.rs:328` — every appended org, unconditionally:
+`crates/agent-core/src/enrollment.rs:351` — every appended org, unconditionally: (2026-11-04)
 
 ```rust
 let mut entry = crate::config::OrgEntry {
@@ -23,7 +25,7 @@ let mut entry = crate::config::OrgEntry {
     overlay_mode: crate::config::OrgOverlayMode::Off,
 ```
 
-`agents/roomlerd/src/main.rs:1653-1661` — `--overlay` exists, and sets the
+`agents/roomlerd/src/app.rs:2840-2842` — `--overlay` exists, and sets the (2026-11-05)
 **primary's** flag regardless of which identity was just enrolled:
 
 ```rust
@@ -44,8 +46,8 @@ device is genuinely, silently absent from the second org's mesh, and:
 
 | Surface | What it shows | What it omits |
 |---|---|---|
-| `roomlerd enroll` output (`main.rs:1704`) | "Enrolled into an ADDITIONAL org as …" + "manage them with `roomlerd org ls`" | any mention of the mesh |
-| `roomlerd org ls` (`main.rs:1883`) | LABEL · PRIMARY · ENABLED · ORG · SERVER | **no overlay column** |
+| `roomlerd enroll` output (`app.rs:3089`) | "Enrolled in an ADDITIONAL org as …" + "manage them with `roomlerd org ls`" | any mention of the mesh (2026-11-24) |
+| `roomlerd org ls` (`app.rs:3264`) | LABEL · PRIMARY · ENABLED · ORG · SERVER | **no overlay column** (2026-11-05) |
 | `roomler status` (`localapi::OrgStatus`) | label · agent id · enabled · connected · stopped · update-ignored | **no overlay field** — the org's WS *is* connected, so it reads healthy |
 | `roomler peers` (`localclient.rs:1398`) | one `── org: <label> ──` section per org **that has peers** | an overlay-off org produces **no section at all** — identical to an org whose peers are simply offline |
 | the dashboard | the device row, online | it is the server's view; the server was never told |
@@ -62,7 +64,7 @@ must not render identically.
 ## And there is no supported way to turn it on
 
 `roomlerd org` offers `ls · rm · enable · disable · set-primary`
-(`main.rs:542-563`). None of them touches `overlay_mode`. The only path is to
+(`app.rs:945-992`). None of them touches `overlay_mode`. The only path is to (2026-11-05)
 open `config.toml` — the file that also holds the agent token and the SSH host
 private key, is written atomically with a `.prev` sibling, and on Windows lives
 under a machine-global ACL-restricted directory. Hand-editing it is not a
@@ -119,19 +121,31 @@ five-minute fix and the two days this cost in the field.
 
 ## Acceptance criteria
 
-- [ ] on a device in two orgs, `roomlerd org ls` shows each org's overlay mode
-- [ ] `roomler status` shows it per org
-- [ ] `roomler peers` renders an overlay-off org **differently** from an org with
+- [x] on a device in two orgs, `roomlerd org ls` shows each org's overlay mode
+- [x] `roomler status` shows it per org
+- [x] `roomler peers` renders an overlay-off org **differently** from an org with
       an overlay and no peers — verified by producing both states on one device
-- [ ] `roomlerd org overlay <label> tun` puts the device on that org's mesh after
-      a restart, verified by a ping across it
-- [ ] `enroll --overlay` into a second org enables **that** org, and leaves the
+- [x] `roomlerd org overlay <label> tun` puts the device on that org's mesh after
+      a restart, verified by a ping across it *(FR-97 P1d, 2026-10-18 on
+      0.4.143: a Mac's secondary on a utun of its own, the org's anchor 5/5;
+      FR-97 §8)*
+- [x] `enroll --overlay` into a second org enables **that** org, and leaves the
       primary's flag untouched
-- [ ] `enroll` without `--overlay` on an org that already had one does not turn
+- [x] `enroll` without `--overlay` on an org that already had one does not turn
       it off (regression lock on the one-way invariant)
-- [ ] `roomler peers --org <label>` prints only that org
-- [ ] an older daemon reporting no `overlay_mode` renders as it does today, not
+- [x] `roomler peers --org <label>` prints only that org
+- [x] an older daemon reporting no `overlay_mode` renders as it does today, not
       as "off" (absent ≠ off — the same trap as an absent age reading 0 ms)
+
+Evidence for all eight: field-verified on `agent-v0.4.41`, 2026-09-01, with the
+live output for each — including the older daemon rendering `overlay ?` and the
+round trip back to the mesh at 0 % loss
+([#1084 — Result](https://github.com/gjovanov/roomler-ai/issues/1084#issuecomment-5490117524)).
+The Result prints the output for every criterion but the two `enroll` ones, which it
+lists as checked; those two are also locked by
+`overlay_flag_enables_the_org_that_was_actually_enrolled` and
+`overlay_flag_never_downgrades_an_org_that_already_participates` in `org_join.rs`,
+which `--lib` CI runs. *Ticked 2026-11-02: verified on 09-01, never ticked in the spec.*
 
 ## Out of scope
 
@@ -215,4 +229,39 @@ adjacent properties, and only that one catches the defect.
   exclusions. Real proof needs a release.
 - **`org overlay … tun` actually joining a mesh**, which needs a daemon restart
   on a two-org host.
+
+### After close: a netstack secondary joined nothing (#2493)
+
+FR-97 P1d ran this FR's own flow on 0.4.143 and found the gap. `enroll
+--overlay` into a second org picks `netstack`, and that org joined **no** mesh:
+`AgentConfig::for_org` turned a secondary's overlay on for `tun` only. The
+check dates from #340, and #381 kept it when it made netstack per-org.
+Meanwhile `status` read `overlay netstack`, the very "reports normally" this FR
+set out to end.
+
+`org overlay … tun` was verified on a Mac in the same run: a utun of its own,
+and the anchor answered 5/5 through it.
+
+The fix, with the operator's two decisions:
+1. A netstack secondary joins with its own port and key alone, so the
+   same-control-plane rule is dropped for it, since it opens no adapter.
+2. A missing port is picked free, at enroll, at `org overlay … netstack`, at
+   a pushed join, and at daemon start for an entry written before the fix.
+
+Detail: `docs/multi-org.md`, the netstack paragraph.
+
+Field red → green on Linux, 2026-10-19. The host was a throwaway `ubuntu:24.04` container on mars with one root
+daemon. Its primary was in an org with no overlay, and its secondary was enrolled into the anchor's org with
+`--overlay`. Both rows were standard enrollments, deleted afterwards.
+
+| build | the secondary's front, 45 s after start | `peers --org a` | through the front |
+|---|---|---|---|
+| 🔴 released 0.4.143 | the enroll left no port, so 10800 was set by hand; **nothing listened on it**, and `status` still said `overlay netstack` | no peers | `connect: Connection refused`, at the front itself |
+| 🟢 this fix (a release-profile build with `overlay-l3,overlay-netstack,ssh-server`) | the enroll picked 10800 and printed it; it listened | 9 peers, the anchor `direct` | a CONNECT to the anchor's `:22` was refused in 0 ms, a reset over the mesh, while an unassigned address in the block timed out after 15 s; the anchor's MagicDNS answered an A query for its own name with its overlay address (2026-10-19) |
+
+The front answers REP 4 for every failed connect, so the TIME is what tells a refusal from no path: the netstack
+fails at once only on a reset, and waits out its 15 s connect timeout otherwise.
+
+Shipped in 0.4.145. The same container check passed on its candidate (release run 39248610025) and on the
+published release, which carries the candidate's binary, and #2493 was closed (2026-10-19).
 

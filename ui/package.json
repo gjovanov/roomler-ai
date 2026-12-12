@@ -13,11 +13,14 @@
     "test:unit:watch": "vitest",
     "test:unit:coverage": "vitest run --coverage",
     "e2e": "playwright test --config=playwright.config.cjs",
-    "e2e:ui": "playwright test --config=playwright.config.cjs --ui"
+    "e2e:ui": "playwright test --config=playwright.config.cjs --ui",
+    "test:phone": "vite build && playwright test -c playwright.phone.config.ts",
+    "test:harness": "playwright test -c playwright.harness.config.ts"
   },
   "dependencies": {
     "@emoji-mart/data": "^1.2.1",
     "@mdi/font": "^7.4.47",
+    "@serenity-kit/opaque": "1.1.0",
     "@tiptap/extension-image": "^3.29.2",
     "@tiptap/extension-link": "^3.29.2",
     "@tiptap/extension-mention": "^3.29.2",

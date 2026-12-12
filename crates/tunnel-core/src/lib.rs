@@ -29,10 +29,23 @@
 //! locks this; do not relax it.
 
 pub mod auth;
+/// #3080 — child processes on Unix: a short command read until it EXITS, never
+/// until EOF, and a long-lived child that keeps only its own stdio. macOS has
+/// no `pipe2`, so a new pipe there is briefly inheritable by any child spawned
+/// on another thread.
+#[cfg(unix)]
+pub mod child;
+/// Node env-var reads: `ROOMLERD_*`, then the older `ROOMLER_NODE_*`.
+/// #2187 — the daemon's own control-plane names, resolved so that no caller
+/// ever waits on a resolver that has stopped answering for a name it has
+/// resolved before.
+pub mod ctl_dns;
+/// #3932 — the options every `.deb` install of ours hands dpkg (the daemon's
+/// own package, the companion's, the CLI's `self-update`), defined once.
+pub mod dpkg;
 /// Tunnel-client session driver — the shared flow vocabulary (P3b-1); the session
 /// orchestration + the `TunnelSignaling` seam fold in at P3b-2.
 pub mod driver;
-/// Node env-var reads: `ROOMLERD_*`, then the older `ROOMLER_NODE_*`.
 pub mod env;
 pub mod evidence;
 /// FR-86 P1 — the flow-owned listener: one loopback port bound for the life of
@@ -40,6 +53,9 @@ pub mod evidence;
 /// connections (bounded) while none is.
 pub mod flow_listener;
 pub mod forward;
+/// #3530 — whether a carrier's silence is this agent's own pause (a freeze, a
+/// host sleep): wording for the lines that convict a carrier, never a verdict.
+pub mod frozen;
 /// LocalAPI — the daemon's local control surface (P1: read-only protocol).
 ///
 /// P3e lever E moved the module OUT to the leaf crate `roomler-localapi` and
@@ -49,6 +65,13 @@ pub mod forward;
 /// compiling this crate's data plane — webrtc, quinn, turn and rustls are
 /// non-optional here, 285 crates in the default graph.
 pub use roomler_localapi as localapi;
+/// FR-163 P2 — the tunnel flows this process carries, each with its own end,
+/// so the server can end one flow while its session goes on.
+pub mod live_flows;
+/// FR-156 P1 — proven liveness: when an SSH connection's client or a tunnel
+/// flow was last heard, on a clock that counts the host's sleep, and the
+/// lists the update gate counts from.
+pub mod liveness;
 pub mod mux;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
@@ -58,7 +81,14 @@ pub mod overlay;
 /// address is reached through the mesh (remote desktop's ICE). Ungated: the
 /// overlay WRITES it, but a build without one still asks.
 pub mod overlay_footprint;
+/// The pinned-key check of a release artifact's `.asc` sidecar. Here, not in
+/// the agent, so the CLI's `self-update` shares it (FR-97 P6b).
+pub mod pgp_verify;
 pub mod policy;
+/// #4639 — a tunnel session's refusal that cannot heal, read by its typed code:
+/// the one classifier `roomler forward` / `roomler socks5` and `roomlerd`'s
+/// flow supervisor share.
+pub mod refusal;
 pub mod signaling;
 /// The tunnel-session driver's signaling seam — the cloneable sink + single-
 /// consumer source `run_tunnel_session` rides instead of owning a WebSocket.

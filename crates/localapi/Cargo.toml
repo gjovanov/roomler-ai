@@ -28,6 +28,11 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+# #3403 — the one way a test reads its own log lines. A dev-dependency only, so
+# the crate stays a leaf for everything that links it.
+roomler-log-capture = { path = "../log-capture" }
+
 [target.'cfg(unix)'.dependencies]
 # FR-85 — `geteuid`, for the console-user check on the recording verbs (the
 # peer's uid itself comes from tokio's `peer_cred`).
@@ -45,4 +50,10 @@ features = [
     # session, compared with the active console session.
     "Win32_System_Pipes",           # GetNamedPipeClientProcessId
     "Win32_System_RemoteDesktop",   # ProcessIdToSessionId, WTSGetActiveConsoleSessionId
+    # FR-92 P10b — and which account it runs as: its token's user, so a
+    # SYSTEM / LocalService / NetworkService client can be told from a person.
+    "Win32_System_Threading",       # OpenProcess, OpenProcessToken
+    # FR-97 P4c — the adopt pipe's client: opened with an exact access mask,
+    # then kept only when its server is SYSTEM or the caller's own account.
+    "Win32_Storage_FileSystem",     # CreateFileW, SECURITY_IDENTIFICATION
 ]

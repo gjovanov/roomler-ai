@@ -9,6 +9,13 @@ use roomler_ai_config::JwtSettings;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod single_use;
+
+pub use single_use::{
+    AgentEnrollment, ClaimedKeyUse, EnrollmentCredential, SingleUse, SpendPurpose, SpendRefusal,
+    Spent, Unspent,
+};
+
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("Invalid credentials")]
@@ -54,6 +61,18 @@ pub enum TokenType {
     /// on its WebSocket connection (`role=tunnel-client`). Audience
     /// distinct from `Agent` — agents serve forwards, clients open them.
     TunnelClient,
+    /// FR-94 — the long-lived credential of a Windows device's SYSTEM
+    /// service, minted by `POST /api/agent/anchor` for a device an
+    /// administrator anchored, and kept in a SYSTEM + Administrators-only
+    /// file. It authorises exactly two things, claiming a pending Fleet RPC
+    /// for its own device and posting that command's result. Its own audience
+    /// because the agent token sits in the signed-in user's writable config
+    /// on an attended install: a user who could swap one for the other could
+    /// tell SYSTEM what to run (FR-94 §4).
+    AgentService,
+    // FR-137 — FR-90's `net_grant` and `ssh_ticket` audiences are retired with
+    // the vault that minted them. A token of either kind no longer decodes, so
+    // every verifier refuses it. Never reuse either spelling for a new kind.
 }
 
 /// Claims carried by a remote-control enrollment token (aud = enroll).
@@ -65,7 +84,15 @@ pub struct EnrollmentClaims {
     pub exp: i64,
     pub iss: String,
     pub token_type: TokenType,
-    pub jti: String, // unique id — caller may persist for single-use checks
+    /// Unique id: the used-token ledger keys the token's one use on it
+    /// ([`single_use`]). For an ephemeral key it names the key's row instead.
+    pub jti: String,
+    /// FR-104 — the admin minted this token to also ANCHOR the device it
+    /// enrolls: `POST /api/agent/anchor` accepts it a second time, for that
+    /// one device, once. Absent from every older token (and from every token
+    /// minted without it), which parses as `false`: one use, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor: bool,
 }
 
 /// Claims carried by a remote-control agent token (aud = agent).
@@ -73,6 +100,37 @@ pub struct EnrollmentClaims {
 pub struct AgentClaims {
     pub sub: String, // agent_id hex
     pub tenant_id: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub iss: String,
+    pub token_type: TokenType,
+    /// FR-103: the device row's token generation when this token was minted.
+    /// Removing a device bumps the row's generation, so every token minted
+    /// before the removal is refused, even after the same machine re-enrolls
+    /// and revives the row. Every token minted before FR-103 has none: 0,
+    /// which matches every row that was never removed.
+    #[serde(default, rename = "gen")]
+    pub generation: u32,
+}
+
+/// FR-103: how long past its `exp` an agent or tunnel-client token may still
+/// buy a fresh one, on the renew routes ONLY. A device that slept through its
+/// anniversary updates (the release routes are unauthenticated), renews and
+/// reconnects without hands on the machine. Long enough for a laptop left in
+/// a drawer over a holiday quarter, short enough that a year-old stolen token
+/// stays dead. Every other route enforces `exp` as before.
+pub const RENEWAL_GRACE_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// FR-94 — claims carried by a Windows device's SYSTEM-service credential.
+/// The agent token's shape plus `anchor_id`, which names the anchor that
+/// minted it: the credential is accepted only while that is still the
+/// device's anchor, so re-anchoring revokes it. Required, not optional, so a
+/// token without the binding does not even parse as one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentServiceClaims {
+    pub sub: String, // agent_id hex
+    pub tenant_id: String,
+    pub anchor_id: String,
     pub iat: i64,
     pub exp: i64,
     pub iss: String,
@@ -95,6 +153,9 @@ pub struct TunnelClientClaims {
     pub exp: i64,
     pub iss: String,
     pub token_type: TokenType,
+    /// FR-103: the client row's token generation, as for [`AgentClaims::generation`].
+    #[serde(default, rename = "gen")]
+    pub generation: u32,
 }
 
 /// Claims carried by a tunnel-enrollment token. Mirrors
@@ -103,14 +164,17 @@ pub struct TunnelClientClaims {
 /// tunnel client and vice-versa.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelEnrollmentClaims {
-    /// Admin user id (issuer) as hex.
+    /// The user who minted the token, hex: the person the enrollment acts
+    /// for, the owner of a new tunnel client and the one whose right to
+    /// re-enroll a known machine id the enroll route checks (#3328).
     pub sub: String,
     pub tenant_id: String,
     pub iat: i64,
     pub exp: i64,
     pub iss: String,
     pub token_type: TokenType,
-    /// Unique id — caller may persist for single-use checks.
+    /// Unique id: the used-token ledger keys the token's one use on it
+    /// ([`single_use`]).
     pub jti: String,
 }
 
@@ -356,13 +420,26 @@ impl AuthService {
 
     // ─── Remote-control tokens ────────────────────────────────────────
 
-    /// Mint a single-use enrollment token. The returned `jti` is unique and
-    /// may be persisted by the caller for replay protection.
+    /// Mint a single-use enrollment token. The returned `jti` is unique; the
+    /// door that redeems the token spends it on the used-token ledger
+    /// ([`single_use`]).
     pub fn issue_enrollment_token(
         &self,
         admin_user_id: ObjectId,
         tenant_id: ObjectId,
         ttl_secs: u64,
+    ) -> Result<(String, String), AuthError> {
+        self.issue_enrollment_token_with(admin_user_id, tenant_id, ttl_secs, false)
+    }
+
+    /// [`Self::issue_enrollment_token`], with FR-104's `anchor` claim: the
+    /// token may also anchor the device it enrolls ([`EnrollmentClaims::anchor`]).
+    pub fn issue_enrollment_token_with(
+        &self,
+        admin_user_id: ObjectId,
+        tenant_id: ObjectId,
+        ttl_secs: u64,
+        anchor: bool,
     ) -> Result<(String, String), AuthError> {
         let now = Utc::now();
         let jti = uuid_v4_hex();
@@ -374,20 +451,26 @@ impl AuthService {
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::Enrollment,
             jti: jti.clone(),
+            anchor,
         };
         let token = encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))?;
         Ok((token, jti))
     }
 
-    pub fn verify_enrollment_token(&self, token: &str) -> Result<EnrollmentClaims, AuthError> {
+    /// Verify a single-use enrollment token. It comes back [`Unspent`]: the
+    /// caller reads its claims, and spends it before it mints anything.
+    pub fn verify_enrollment_token(
+        &self,
+        token: &str,
+    ) -> Result<Unspent<EnrollmentClaims>, AuthError> {
         let claims = self.decode_any::<EnrollmentClaims>(token, &self.validation())?;
         if claims.token_type != TokenType::Enrollment {
             return Err(AuthError::InvalidToken(
                 "Not an enrollment token".to_string(),
             ));
         }
-        Ok(claims)
+        Ok(Unspent::new(claims))
     }
 
     /// FR-51 P2 — mint the JWT half of an ephemeral enrollment key. `exp` is
@@ -409,35 +492,70 @@ impl AuthService {
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::EphemeralEnrollment,
             jti: jti.to_string(),
+            // A reusable key never anchors: anchoring is a deliberate act.
+            anchor: false,
         };
         encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))
     }
 
     /// Accept EITHER enrollment credential on the public enroll route and say
-    /// which arrived (`true` = the FR-51 ephemeral key). Everything else —
-    /// agent, user, tunnel audiences — is refused exactly as before; the two
-    /// enrollment kinds stay separate audiences everywhere else.
+    /// which arrived. Everything else — agent, user, tunnel audiences — is
+    /// refused exactly as before; the two enrollment kinds stay separate
+    /// audiences everywhere else. Only the single-use kind comes back
+    /// [`Unspent`]: an FR-51 ephemeral key is reusable, and its row decides
+    /// each use (`EnrollmentKeyDao::claim_use`).
     pub fn verify_enrollment_token_any(
         &self,
         token: &str,
-    ) -> Result<(EnrollmentClaims, bool), AuthError> {
+    ) -> Result<EnrollmentCredential, AuthError> {
         let claims = self.decode_any::<EnrollmentClaims>(token, &self.validation())?;
         match claims.token_type {
-            TokenType::Enrollment => Ok((claims, false)),
-            TokenType::EphemeralEnrollment => Ok((claims, true)),
+            TokenType::Enrollment => Ok(EnrollmentCredential::SingleUse(Unspent::new(claims))),
+            TokenType::EphemeralEnrollment => Ok(EnrollmentCredential::EphemeralKey(claims)),
             _ => Err(AuthError::InvalidToken(
                 "Not an enrollment token".to_string(),
             )),
         }
     }
 
-    /// Mint a long-lived agent token (default TTL from settings.refresh_token_ttl_secs
-    /// unless `override_ttl_secs` is provided).
+    /// Mint the long-lived agent token an ENROLLMENT earns, at the device
+    /// row's token generation `generation` (FR-103), for the org the
+    /// enrollment was minted for. It takes the redemption itself — a
+    /// single-use token already spent on the ledger, or an ephemeral key's
+    /// claimed use — so a door that skips the spend cannot mint (#3328). The
+    /// TTL is one year unless `override_ttl_secs` is given; the server passes
+    /// `rc.agent_token_ttl_secs`.
     pub fn issue_agent_token(
+        &self,
+        enrollment: AgentEnrollment,
+        agent_id: ObjectId,
+        generation: u32,
+        override_ttl_secs: Option<u64>,
+    ) -> Result<String, AuthError> {
+        let tenant_id = enrollment.tenant()?;
+        self.mint_agent_token(agent_id, tenant_id, generation, override_ttl_secs)
+    }
+
+    /// FR-103 — a fresh agent token at the row's generation, for a renewal
+    /// (`POST /api/agent/self/renew`) and a token rotation (FR-155, `/rotate`).
+    /// An enrollment mints through [`Self::issue_agent_token`].
+    pub fn renew_agent_token(
         &self,
         agent_id: ObjectId,
         tenant_id: ObjectId,
+        generation: u32,
+        override_ttl_secs: Option<u64>,
+    ) -> Result<String, AuthError> {
+        self.mint_agent_token(agent_id, tenant_id, generation, override_ttl_secs)
+    }
+
+    /// The agent token itself, for the two entries above.
+    fn mint_agent_token(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        generation: u32,
         override_ttl_secs: Option<u64>,
     ) -> Result<String, AuthError> {
         let now = Utc::now();
@@ -449,6 +567,7 @@ impl AuthService {
             exp: (now + Duration::seconds(ttl as i64)).timestamp(),
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::Agent,
+            generation,
         };
         encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))
@@ -457,7 +576,104 @@ impl AuthService {
     pub fn verify_agent_token(&self, token: &str) -> Result<AgentClaims, AuthError> {
         let claims = self.decode_any::<AgentClaims>(token, &self.validation())?;
         if claims.token_type != TokenType::Agent {
-            return Err(AuthError::InvalidToken("Not an agent token".to_string()));
+            return Err(AuthError::InvalidToken("Not a device credential".into()));
+        }
+        Ok(claims)
+    }
+
+    /// FR-103: verify an agent token for the renew route ONLY. The signature,
+    /// issuer and audience are checked as everywhere, but `exp` may lie up to
+    /// [`RENEWAL_GRACE_SECS`] in the past, so a device that slept through its
+    /// anniversary can still buy a fresh token. Every other route uses
+    /// [`Self::verify_agent_token`], which enforces `exp`.
+    pub fn verify_agent_token_for_renewal(&self, token: &str) -> Result<AgentClaims, AuthError> {
+        let claims = self.decode_any::<AgentClaims>(token, &self.renewal_validation())?;
+        if claims.token_type != TokenType::Agent {
+            return Err(AuthError::InvalidToken("Not a device credential".into()));
+        }
+        Self::within_renewal_grace(claims.exp, Utc::now().timestamp())?;
+        Ok(claims)
+    }
+
+    /// The validation for the renew routes: [`Self::validation`] without the
+    /// `exp` check, which [`Self::within_renewal_grace`] replaces with a
+    /// bounded one.
+    fn renewal_validation(&self) -> Validation {
+        let mut validation = self.validation();
+        validation.validate_exp = false;
+        validation
+    }
+
+    /// A token renews while `exp` is in the future or at most
+    /// [`RENEWAL_GRACE_SECS`] in the past. Split out for the tests.
+    fn within_renewal_grace(exp: i64, now: i64) -> Result<(), AuthError> {
+        if exp + RENEWAL_GRACE_SECS < now {
+            return Err(AuthError::TokenExpired);
+        }
+        Ok(())
+    }
+
+    /// FR-94 — mint the credential of a device's SYSTEM service when it is
+    /// ANCHORED: `sub` = the agent id, `anchor_id` = the anchor it belongs to,
+    /// its own audience, and the agent token's one-year lifetime, for the org
+    /// the enrollment token was minted for. It takes that token spent on the
+    /// ledger (#3328). The service renews it (`POST /api/agent/service/renew`)
+    /// under the same anchor, so the year is a renewal interval, not the
+    /// anchor's life; the anchor binding is what revokes it.
+    pub fn issue_agent_service_token(
+        &self,
+        enrollment: Spent<EnrollmentClaims>,
+        agent_id: ObjectId,
+        anchor_id: &str,
+    ) -> Result<String, AuthError> {
+        let tenant_id = enrollment.tenant()?;
+        self.mint_agent_service_token(agent_id, tenant_id, anchor_id)
+    }
+
+    /// FR-94 — a fresh service credential under the SAME anchor, for a
+    /// service whose credential is still live (`POST /api/agent/service/renew`).
+    /// Renewal only: an anchor mints through [`Self::issue_agent_service_token`].
+    pub fn renew_agent_service_token(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        anchor_id: &str,
+    ) -> Result<String, AuthError> {
+        self.mint_agent_service_token(agent_id, tenant_id, anchor_id)
+    }
+
+    /// The service credential itself, for the two entries above.
+    fn mint_agent_service_token(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        anchor_id: &str,
+    ) -> Result<String, AuthError> {
+        let now = Utc::now();
+        let claims = AgentServiceClaims {
+            sub: agent_id.to_hex(),
+            tenant_id: tenant_id.to_hex(),
+            anchor_id: anchor_id.to_string(),
+            iat: now.timestamp(),
+            exp: (now + Duration::seconds(365 * 24 * 60 * 60)).timestamp(),
+            iss: self.jwt_settings.issuer.clone(),
+            token_type: TokenType::AgentService,
+        };
+        encode(&self.header(), &claims, &self.signing.encoding)
+            .map_err(|e| AuthError::InvalidToken(e.to_string()))
+    }
+
+    /// FR-94 — verify a device service's credential. Refuses every other
+    /// audience, the agent token included, and [`Self::verify_agent_token`]
+    /// refuses this one: the two never stand in for each other. Whether its
+    /// `anchor_id` is still the device's anchor is the caller's check, against
+    /// the row.
+    pub fn verify_agent_service_token(&self, token: &str) -> Result<AgentServiceClaims, AuthError> {
+        let claims = self.decode_any::<AgentServiceClaims>(token, &self.validation())?;
+        if claims.token_type != TokenType::AgentService {
+            return Err(AuthError::InvalidToken(
+                "Not a device service credential".to_string(),
+            ));
         }
         Ok(claims)
     }
@@ -465,8 +681,9 @@ impl AuthService {
     // ─── tunnel client tokens ─────────────────────────────────
 
     /// Mint a single-use tunnel-enrollment token. Returned `jti` is
-    /// unique; caller may persist for replay protection. Mirrors
-    /// [`issue_enrollment_token`] but with a distinct audience.
+    /// unique; `POST /api/tunnel-client/enroll` spends it on the used-token
+    /// ledger ([`single_use`]). Mirrors [`Self::issue_enrollment_token`] but
+    /// with a distinct audience.
     pub fn issue_tunnel_enrollment_token(
         &self,
         admin_user_id: ObjectId,
@@ -489,26 +706,72 @@ impl AuthService {
         Ok((token, jti))
     }
 
+    /// Verify a tunnel-enrollment token. It comes back [`Unspent`]: the enroll
+    /// route reads its claims, and spends it before it writes anything.
     pub fn verify_tunnel_enrollment_token(
         &self,
         token: &str,
-    ) -> Result<TunnelEnrollmentClaims, AuthError> {
+    ) -> Result<Unspent<TunnelEnrollmentClaims>, AuthError> {
         let claims = self.decode_any::<TunnelEnrollmentClaims>(token, &self.validation())?;
         if claims.token_type != TokenType::TunnelEnrollment {
             return Err(AuthError::InvalidToken(
                 "Not a tunnel-enrollment token".to_string(),
             ));
         }
-        Ok(claims)
+        Ok(Unspent::new(claims))
     }
 
-    /// Mint a long-lived tunnel-client token (default TTL 1 year, override
-    /// via `override_ttl_secs`). Mirrors [`issue_agent_token`].
+    /// Mint the long-lived tunnel-client token an ENROLLMENT earns, at the
+    /// client row's token generation `generation` (FR-103). It takes the
+    /// enrollment token spent on the ledger (#3328), and the credential is
+    /// for the org that token was minted for and owned by the person it was
+    /// minted for. Default TTL one year, override via `override_ttl_secs`.
     pub fn issue_tunnel_client_token(
+        &self,
+        enrollment: Spent<TunnelEnrollmentClaims>,
+        tunnel_client_id: ObjectId,
+        generation: u32,
+        override_ttl_secs: Option<u64>,
+    ) -> Result<String, AuthError> {
+        let tenant_id = enrollment.tenant()?;
+        let owner_user_id = enrollment.subject()?;
+        self.mint_tunnel_client_token(
+            tunnel_client_id,
+            tenant_id,
+            owner_user_id,
+            generation,
+            override_ttl_secs,
+        )
+    }
+
+    /// FR-103 — a fresh tunnel-client token for a client that renews the one
+    /// it holds (`POST /api/tunnel-client/renew`), with the same owner.
+    /// Renewal only: an enrollment mints through
+    /// [`Self::issue_tunnel_client_token`].
+    pub fn renew_tunnel_client_token(
         &self,
         tunnel_client_id: ObjectId,
         tenant_id: ObjectId,
         owner_user_id: ObjectId,
+        generation: u32,
+        override_ttl_secs: Option<u64>,
+    ) -> Result<String, AuthError> {
+        self.mint_tunnel_client_token(
+            tunnel_client_id,
+            tenant_id,
+            owner_user_id,
+            generation,
+            override_ttl_secs,
+        )
+    }
+
+    /// The tunnel-client token itself, for the two entries above.
+    fn mint_tunnel_client_token(
+        &self,
+        tunnel_client_id: ObjectId,
+        tenant_id: ObjectId,
+        owner_user_id: ObjectId,
+        generation: u32,
         override_ttl_secs: Option<u64>,
     ) -> Result<String, AuthError> {
         let now = Utc::now();
@@ -521,9 +784,27 @@ impl AuthService {
             exp: (now + Duration::seconds(ttl as i64)).timestamp(),
             iss: self.jwt_settings.issuer.clone(),
             token_type: TokenType::TunnelClient,
+            generation,
         };
         encode(&self.header(), &claims, &self.signing.encoding)
             .map_err(|e| AuthError::InvalidToken(e.to_string()))
+    }
+
+    /// FR-103: [`Self::verify_tunnel_client_token`] for the renew route ONLY,
+    /// with the same bounded grace past `exp` as
+    /// [`Self::verify_agent_token_for_renewal`].
+    pub fn verify_tunnel_client_token_for_renewal(
+        &self,
+        token: &str,
+    ) -> Result<TunnelClientClaims, AuthError> {
+        let claims = self.decode_any::<TunnelClientClaims>(token, &self.renewal_validation())?;
+        if claims.token_type != TokenType::TunnelClient {
+            return Err(AuthError::InvalidToken(
+                "Not a tunnel-client token".to_string(),
+            ));
+        }
+        Self::within_renewal_grace(claims.exp, Utc::now().timestamp())?;
+        Ok(claims)
     }
 
     pub fn verify_tunnel_client_token(&self, token: &str) -> Result<TunnelClientClaims, AuthError> {
@@ -571,7 +852,9 @@ mod tests {
         let s = svc();
         let agent_id = ObjectId::new();
         let tenant_id = ObjectId::new();
-        let token = s.issue_agent_token(agent_id, tenant_id, Some(60)).unwrap();
+        let token = s
+            .mint_agent_token(agent_id, tenant_id, 0, Some(60))
+            .unwrap();
         let claims = s.verify_agent_token(&token).unwrap();
         assert_eq!(claims.sub, agent_id.to_hex());
         assert_eq!(claims.tenant_id, tenant_id.to_hex());
@@ -584,7 +867,8 @@ mod tests {
         let admin = ObjectId::new();
         let tenant = ObjectId::new();
         let (token, jti) = s.issue_enrollment_token(admin, tenant, 600).unwrap();
-        let claims = s.verify_enrollment_token(&token).unwrap();
+        let unspent = s.verify_enrollment_token(&token).unwrap();
+        let claims = unspent.claims();
         assert_eq!(claims.sub, admin.to_hex());
         assert_eq!(claims.tenant_id, tenant.to_hex());
         assert_eq!(claims.jti, jti);
@@ -605,7 +889,7 @@ mod tests {
         let s = svc();
         let agent_id = ObjectId::new();
         let tenant = ObjectId::new();
-        let token = s.issue_agent_token(agent_id, tenant, Some(60)).unwrap();
+        let token = s.mint_agent_token(agent_id, tenant, 0, Some(60)).unwrap();
         let err = s.verify_enrollment_token(&token).unwrap_err();
         matches!(err, AuthError::InvalidToken(_));
     }
@@ -625,25 +909,95 @@ mod tests {
             .unwrap();
 
         // _any accepts it and says which kind arrived.
-        let (claims, is_ephemeral) = s.verify_enrollment_token_any(&token).unwrap();
-        assert!(is_ephemeral);
+        let EnrollmentCredential::EphemeralKey(claims) =
+            s.verify_enrollment_token_any(&token).unwrap()
+        else {
+            panic!("an ephemeral key must read as one");
+        };
         assert_eq!(claims.jti, "jti-eph-1");
         assert_eq!(claims.token_type, TokenType::EphemeralEnrollment);
 
         // The single-use verifier refuses it (it is not that kind).
         assert!(s.verify_enrollment_token(&token).is_err());
 
-        // A standard enrollment token through _any reads as NOT ephemeral.
+        // A standard enrollment token through _any reads as the single-use
+        // kind, unspent (#3328).
         let (std_token, _) = s.issue_enrollment_token(admin, tenant, 600).unwrap();
-        let (_, is_ephemeral) = s.verify_enrollment_token_any(&std_token).unwrap();
-        assert!(!is_ephemeral);
+        assert!(matches!(
+            s.verify_enrollment_token_any(&std_token).unwrap(),
+            EnrollmentCredential::SingleUse(_)
+        ));
 
         // And _any refuses every other audience — an agent token here would
         // mean any enrolled device could mint sibling devices.
         let agent_token = s
-            .issue_agent_token(ObjectId::new(), tenant, Some(60))
+            .mint_agent_token(ObjectId::new(), tenant, 0, Some(60))
             .unwrap();
         assert!(s.verify_enrollment_token_any(&agent_token).is_err());
+    }
+
+    /// FR-94 §4 — the SYSTEM service's credential and the agent token never
+    /// stand in for each other, in either direction, and no other verifier
+    /// accepts the service credential. On an attended install the agent token
+    /// sits in the user's writable config, so a crossing either way would let
+    /// FR-104 — the `anchor` claim is carried only when asked for, and a
+    /// token without it (every older one) reads as `false`.
+    #[test]
+    fn an_enrollment_token_carries_anchor_only_when_asked() {
+        use base64::Engine as _;
+        let s = svc();
+        let (admin, tenant) = (ObjectId::new(), ObjectId::new());
+
+        let (anchoring, jti) = s
+            .issue_enrollment_token_with(admin, tenant, 600, true)
+            .unwrap();
+        let unspent = s.verify_enrollment_token(&anchoring).unwrap();
+        assert!(unspent.claims().anchor);
+        assert_eq!(unspent.claims().jti, jti);
+
+        let (plain, _) = s.issue_enrollment_token(admin, tenant, 600).unwrap();
+        assert!(!s.verify_enrollment_token(&plain).unwrap().claims().anchor);
+        // Not even written into a plain token's payload: byte-for-byte the
+        // tokens minted before FR-104.
+        let payload = plain.split('.').nth(1).unwrap();
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("anchor"));
+    }
+
+    /// that user tell SYSTEM what to run.
+    #[test]
+    fn agent_service_token_audiences() {
+        let s = svc();
+        let agent = ObjectId::new();
+        let tenant = ObjectId::new();
+        let service = s
+            .mint_agent_service_token(agent, tenant, "anchor-1")
+            .unwrap();
+
+        let claims = s.verify_agent_service_token(&service).unwrap();
+        assert_eq!(claims.sub, agent.to_hex());
+        assert_eq!(claims.tenant_id, tenant.to_hex());
+        assert_eq!(claims.anchor_id, "anchor-1");
+        assert_eq!(claims.token_type, TokenType::AgentService);
+
+        // Not an agent token, an access token, or an enrollment of any kind.
+        assert!(s.verify_agent_token(&service).is_err());
+        assert!(s.verify_access_token(&service).is_err());
+        assert!(s.verify_refresh_token(&service).is_err());
+        assert!(s.verify_enrollment_token(&service).is_err());
+        assert!(s.verify_enrollment_token_any(&service).is_err());
+        assert!(s.verify_tunnel_client_token(&service).is_err());
+
+        // And the agent token, the one the user can read, is not a service
+        // credential.
+        let agent_token = s.mint_agent_token(agent, tenant, 0, Some(60)).unwrap();
+        assert!(s.verify_agent_service_token(&agent_token).is_err());
+        let (enroll, _) = s
+            .issue_enrollment_token(ObjectId::new(), tenant, 600)
+            .unwrap();
+        assert!(s.verify_agent_service_token(&enroll).is_err());
     }
 
     #[test]
@@ -672,7 +1026,7 @@ mod tests {
         let tid = ObjectId::new();
         let uid = ObjectId::new();
         let token = s
-            .issue_tunnel_client_token(cid, tid, uid, Some(60))
+            .mint_tunnel_client_token(cid, tid, uid, 0, Some(60))
             .unwrap();
         let claims = s.verify_tunnel_client_token(&token).unwrap();
         assert_eq!(claims.sub, cid.to_hex());
@@ -687,7 +1041,8 @@ mod tests {
         let admin = ObjectId::new();
         let tenant = ObjectId::new();
         let (token, jti) = s.issue_tunnel_enrollment_token(admin, tenant, 600).unwrap();
-        let claims = s.verify_tunnel_enrollment_token(&token).unwrap();
+        let unspent = s.verify_tunnel_enrollment_token(&token).unwrap();
+        let claims = unspent.claims();
         assert_eq!(claims.sub, admin.to_hex());
         assert_eq!(claims.tenant_id, tenant.to_hex());
         assert_eq!(claims.jti, jti);
@@ -702,6 +1057,87 @@ mod tests {
         let (_, jti1) = s.issue_tunnel_enrollment_token(admin, tenant, 600).unwrap();
         let (_, jti2) = s.issue_tunnel_enrollment_token(admin, tenant, 600).unwrap();
         assert_ne!(jti1, jti2);
+    }
+
+    /// #3328 — an enrollment mint takes the redemption itself, and reads the
+    /// org from it: the credential is for the org the token (or the
+    /// ephemeral key) was minted for, and a tunnel client's is owned by the
+    /// person the token was minted for. Nothing a door passes can point it
+    /// anywhere else.
+    #[test]
+    fn an_enrollment_mints_for_the_org_and_the_person_its_token_names() {
+        let s = svc();
+        let (admin, tenant) = (ObjectId::new(), ObjectId::new());
+        // What `UsedTokenDao::spend` hands back once the ledger took the use.
+        let spend = |unspent: Unspent<EnrollmentClaims>| Spent::new(unspent.into_claims());
+
+        let (token, _) = s.issue_tunnel_enrollment_token(admin, tenant, 600).unwrap();
+        let spent = Spent::new(
+            s.verify_tunnel_enrollment_token(&token)
+                .unwrap()
+                .into_claims(),
+        );
+        let client = ObjectId::new();
+        let minted = s
+            .issue_tunnel_client_token(spent, client, 3, Some(60))
+            .unwrap();
+        let claims = s.verify_tunnel_client_token(&minted).unwrap();
+        assert_eq!(claims.sub, client.to_hex());
+        assert_eq!(claims.tenant_id, tenant.to_hex());
+        assert_eq!(claims.owner_user_id, admin.to_hex());
+        assert_eq!(claims.generation, 3);
+
+        let agent = ObjectId::new();
+        let (token, _) = s.issue_enrollment_token(admin, tenant, 600).unwrap();
+        let spent = spend(s.verify_enrollment_token(&token).unwrap());
+        let minted = s
+            .issue_agent_token(AgentEnrollment::Token(spent), agent, 1, Some(60))
+            .unwrap();
+        let claims = s.verify_agent_token(&minted).unwrap();
+        assert_eq!(claims.sub, agent.to_hex());
+        assert_eq!(claims.tenant_id, tenant.to_hex());
+        assert_eq!(claims.generation, 1);
+
+        let now = bson::DateTime::now();
+        let key = roomler_ai_remote_control::models::EnrollmentKey {
+            id: Some(ObjectId::new()),
+            tenant_id: tenant,
+            jti: "jti-eph-2".to_string(),
+            label: "ci".to_string(),
+            created_by: admin,
+            max_uses: 5,
+            uses: 1,
+            expires_at: now,
+            revoked_at: None,
+            ephemeral_ttl_secs: None,
+            last_used_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        };
+        let minted = s
+            .issue_agent_token(
+                AgentEnrollment::EphemeralKey(ClaimedKeyUse::new(key)),
+                agent,
+                0,
+                Some(60),
+            )
+            .unwrap();
+        assert_eq!(
+            s.verify_agent_token(&minted).unwrap().tenant_id,
+            tenant.to_hex()
+        );
+
+        let (token, _) = s
+            .issue_enrollment_token_with(admin, tenant, 600, true)
+            .unwrap();
+        let spent = spend(s.verify_enrollment_token(&token).unwrap());
+        let minted = s
+            .issue_agent_service_token(spent, agent, "anchor-9")
+            .unwrap();
+        let claims = s.verify_agent_service_token(&minted).unwrap();
+        assert_eq!(claims.sub, agent.to_hex());
+        assert_eq!(claims.tenant_id, tenant.to_hex());
+        assert_eq!(claims.anchor_id, "anchor-9");
     }
 
     // verify_tunnel_client_token rejects every other audience
@@ -729,7 +1165,7 @@ mod tests {
     fn tunnel_client_verify_rejects_agent_token() {
         let s = svc();
         let t = s
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
         let err = s.verify_tunnel_client_token(&t).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
@@ -780,7 +1216,7 @@ mod tests {
     fn tunnel_enrollment_verify_rejects_agent_token() {
         let s = svc();
         let t = s
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
         let err = s.verify_tunnel_enrollment_token(&t).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
@@ -800,7 +1236,13 @@ mod tests {
     fn tunnel_enrollment_verify_rejects_tunnel_client_token() {
         let s = svc();
         let t = s
-            .issue_tunnel_client_token(ObjectId::new(), ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_tunnel_client_token(
+                ObjectId::new(),
+                ObjectId::new(),
+                ObjectId::new(),
+                0,
+                Some(60),
+            )
             .unwrap();
         let err = s.verify_tunnel_enrollment_token(&t).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
@@ -812,7 +1254,13 @@ mod tests {
     fn agent_verify_rejects_tunnel_client_token() {
         let s = svc();
         let t = s
-            .issue_tunnel_client_token(ObjectId::new(), ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_tunnel_client_token(
+                ObjectId::new(),
+                ObjectId::new(),
+                ObjectId::new(),
+                0,
+                Some(60),
+            )
             .unwrap();
         let err = s.verify_agent_token(&t).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
@@ -832,7 +1280,13 @@ mod tests {
     fn access_verify_rejects_tunnel_client_token() {
         let s = svc();
         let t = s
-            .issue_tunnel_client_token(ObjectId::new(), ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_tunnel_client_token(
+                ObjectId::new(),
+                ObjectId::new(),
+                ObjectId::new(),
+                0,
+                Some(60),
+            )
             .unwrap();
         let err = s.verify_access_token(&t).unwrap_err();
         assert!(matches!(err, AuthError::InvalidToken(_)));
@@ -854,6 +1308,7 @@ mod tests {
             exp: (Utc::now() + Duration::seconds(60)).timestamp(),
             iss: "roomler-ai-test".to_string(),
             token_type: TokenType::Agent,
+            generation: 0,
         };
         // `Header::default()` is exactly what every pre-rotation mint used.
         let legacy = encode(&Header::default(), &claims, &a.signing.encoding).unwrap();
@@ -887,7 +1342,7 @@ mod tests {
         let a = svc_with(SECRET_A, "");
         let b = svc_with(SECRET_B, "");
         let t = a
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
         let kid = jsonwebtoken::decode_header(&t).unwrap().kid.expect("kid");
 
@@ -912,7 +1367,7 @@ mod tests {
     fn rotation_keeps_tokens_minted_under_the_previous_secret() {
         let old = svc_with(SECRET_A, "");
         let old_token = old
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
 
         // The flag day, for contrast: swap the secret and carry nothing over.
@@ -929,7 +1384,7 @@ mod tests {
 
         // …and it signs with the NEW key, not the retired one.
         let fresh = rotated
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
         assert_eq!(
             jsonwebtoken::decode_header(&fresh).unwrap().kid.unwrap(),
@@ -949,7 +1404,7 @@ mod tests {
     fn a_forged_kid_buys_nothing() {
         let s = svc_with(SECRET_A, "");
         let foreign = svc_with(SECRET_B, "")
-            .issue_agent_token(ObjectId::new(), ObjectId::new(), Some(60))
+            .mint_agent_token(ObjectId::new(), ObjectId::new(), 0, Some(60))
             .unwrap();
 
         // Signed with B, but re-labelled to name A's key.
@@ -1011,12 +1466,99 @@ mod tests {
             exp: (Utc::now() - Duration::seconds(3600)).timestamp(),
             iss: "roomler-ai-test".to_string(),
             token_type: TokenType::Agent,
+            generation: 0,
         };
         let expired = encode(&s.header(), &claims, &s.signing.encoding).unwrap();
         assert!(matches!(
             s.verify_agent_token(&expired),
             Err(AuthError::TokenExpired)
         ));
+    }
+
+    /// FR-103: the renew route's verifier takes a token up to
+    /// `RENEWAL_GRACE_SECS` past its `exp`, and nothing older. Every other
+    /// route keeps refusing an expired token outright.
+    #[test]
+    fn an_expired_token_renews_within_the_grace_and_not_after() {
+        let s = svc_with(SECRET_A, SECRET_B);
+        let mint = |exp_offset: i64| {
+            let claims = AgentClaims {
+                sub: ObjectId::new().to_hex(),
+                tenant_id: ObjectId::new().to_hex(),
+                iat: Utc::now().timestamp() - 400 * 24 * 3600,
+                exp: Utc::now().timestamp() + exp_offset,
+                iss: "roomler-ai-test".to_string(),
+                token_type: TokenType::Agent,
+                generation: 3,
+            };
+            encode(&s.header(), &claims, &s.signing.encoding).unwrap()
+        };
+        let day = 24 * 3600;
+
+        let lapsed = mint(-30 * day);
+        assert!(
+            matches!(s.verify_agent_token(&lapsed), Err(AuthError::TokenExpired)),
+            "an ordinary route still refuses it"
+        );
+        let renewed = s.verify_agent_token_for_renewal(&lapsed).unwrap();
+        assert_eq!(
+            renewed.generation, 3,
+            "the generation survives the round trip"
+        );
+
+        let fresh = mint(30 * day);
+        assert!(s.verify_agent_token_for_renewal(&fresh).is_ok());
+
+        let too_old = mint(-RENEWAL_GRACE_SECS - day);
+        assert!(matches!(
+            s.verify_agent_token_for_renewal(&too_old),
+            Err(AuthError::TokenExpired)
+        ));
+
+        // The renewal verifier is still an AGENT verifier: no other audience.
+        let tunnel = s
+            .mint_tunnel_client_token(
+                ObjectId::new(),
+                ObjectId::new(),
+                ObjectId::new(),
+                0,
+                Some(60),
+            )
+            .unwrap();
+        assert!(s.verify_agent_token_for_renewal(&tunnel).is_err());
+        assert!(s.verify_tunnel_client_token_for_renewal(&tunnel).is_ok());
+    }
+
+    /// FR-103: every agent and tunnel-client token minted before FR-103 has
+    /// no `gen` claim. It must parse as generation 0, which equals every row
+    /// that was never removed, or deploying FR-103 would refuse the whole
+    /// fleet.
+    #[test]
+    fn a_token_minted_before_fr103_has_generation_zero() {
+        #[derive(Serialize)]
+        struct PreFr103 {
+            sub: String,
+            tenant_id: String,
+            iat: i64,
+            exp: i64,
+            iss: String,
+            token_type: TokenType,
+        }
+        let s = svc_with(SECRET_A, SECRET_B);
+        let legacy = encode(
+            &s.header(),
+            &PreFr103 {
+                sub: ObjectId::new().to_hex(),
+                tenant_id: ObjectId::new().to_hex(),
+                iat: Utc::now().timestamp(),
+                exp: Utc::now().timestamp() + 60,
+                iss: "roomler-ai-test".to_string(),
+                token_type: TokenType::Agent,
+            },
+            &s.signing.encoding,
+        )
+        .unwrap();
+        assert_eq!(s.verify_agent_token(&legacy).unwrap().generation, 0);
     }
 
     /// `alg: none` is the oldest JWT forgery there is. `jsonwebtoken` refuses
@@ -1045,5 +1587,48 @@ mod tests {
             b64(claims.to_string()),
         );
         assert!(s.verify_agent_token(&forged).is_err());
+    }
+
+    /// FR-133 P2e: a device-authed route answers a credential of the wrong
+    /// kind with these words in its 401 body, so they name the device, never
+    /// an "agent". `TokenType::Agent` and the audiences are wire identities
+    /// and stay. A service credential parses as an agent token's claims (it
+    /// only adds `anchor_id`), so it reaches the type check; the reverse needs
+    /// a token with an `anchor_id` and another type, built here.
+    #[test]
+    fn a_wrong_kind_of_device_credential_is_named_as_such() {
+        let s = svc();
+        let (agent, tenant) = (ObjectId::new(), ObjectId::new());
+        let service = s
+            .mint_agent_service_token(agent, tenant, "anchor-1")
+            .unwrap();
+        for err in [
+            s.verify_agent_token(&service).unwrap_err(),
+            s.verify_agent_token_for_renewal(&service).unwrap_err(),
+        ] {
+            match err {
+                AuthError::InvalidToken(m) => assert_eq!(m, "Not a device credential"),
+                other => panic!("{other:?}"),
+            }
+        }
+        let now = Utc::now().timestamp();
+        let not_a_service = encode(
+            &s.header(),
+            &AgentServiceClaims {
+                sub: agent.to_hex(),
+                tenant_id: tenant.to_hex(),
+                anchor_id: "anchor-1".to_string(),
+                iat: now,
+                exp: now + 60,
+                iss: "roomler-ai-test".to_string(),
+                token_type: TokenType::Agent,
+            },
+            &s.signing.encoding,
+        )
+        .unwrap();
+        match s.verify_agent_service_token(&not_a_service).unwrap_err() {
+            AuthError::InvalidToken(m) => assert_eq!(m, "Not a device service credential"),
+            other => panic!("{other:?}"),
+        }
     }
 }

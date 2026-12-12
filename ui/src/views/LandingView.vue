@@ -4,21 +4,47 @@
   <v-theme-provider theme="light">
   <div class="landing-page">
     <!-- Navbar -->
+    <!-- FR-116: below 960 px the section links live in a ☰ menu (with Log In,
+         on a phone) — they were hidden there with no other way to reach them,
+         and the bar still squeezed the wordmark to "Roo". From 960 px up the
+         bar is unchanged. -->
     <v-app-bar flat color="transparent" class="landing-nav">
-      <v-toolbar-title class="font-weight-bold text-h5">
-        <span class="text-primary">Roomler</span>
+      <v-toolbar-title class="font-weight-bold text-h5 flex-0-0">
+        <img :src="BRAND_LOGO_LIGHT" alt="Roomler" width="127" height="36" class="landing-brand-logo" />
       </v-toolbar-title>
       <v-spacer />
-      <v-btn variant="text" href="#features" class="d-none d-sm-inline-flex">Features</v-btn>
-      <v-btn variant="text" href="#download" class="d-none d-sm-inline-flex">Download</v-btn>
-      <v-btn variant="text" href="#pricing" class="d-none d-sm-inline-flex">Pricing</v-btn>
+      <v-btn variant="text" href="#features" class="d-none d-md-inline-flex">Features</v-btn>
+      <v-btn variant="text" href="#download" class="d-none d-md-inline-flex">Download</v-btn>
+      <v-btn variant="text" href="#pricing" class="d-none d-md-inline-flex">Pricing</v-btn>
       <!-- FR-60: `href`, not `:to` — /docs is statically generated HTML served
            by nginx, not a route in this SPA's router. A router-link would
            resolve to the 404 view. -->
       <v-btn variant="text" href="/docs/" class="d-none d-md-inline-flex">Docs</v-btn>
-      <v-btn variant="outlined" color="primary" :to="{ name: 'login' }" class="mx-2">Log In</v-btn>
+      <v-btn variant="outlined" color="primary" :to="{ name: 'login' }" class="mx-2 d-none d-sm-inline-flex">Log In</v-btn>
       <v-btn color="primary" :to="{ name: 'register' }" class="d-none d-sm-inline-flex">Get Started Free</v-btn>
       <v-btn color="primary" :to="{ name: 'register' }" class="d-sm-none" size="small">Sign Up</v-btn>
+      <v-menu location="bottom end">
+        <template #activator="{ props: menuProps }">
+          <v-btn
+            v-bind="menuProps"
+            icon="mdi-menu"
+            variant="text"
+            class="d-md-none ml-1"
+            aria-label="Menu"
+            data-testid="landing-menu"
+          />
+        </template>
+        <v-list density="comfortable" min-width="200">
+          <v-list-item href="#features" title="Features" />
+          <v-list-item href="#download" title="Download" />
+          <v-list-item href="#pricing" title="Pricing" />
+          <v-list-item href="/docs/" title="Docs" />
+          <template v-if="xs">
+            <v-divider class="my-1" />
+            <v-list-item :to="{ name: 'login' }" title="Log In" prepend-icon="mdi-login" />
+          </template>
+        </v-list>
+      </v-menu>
     </v-app-bar>
 
     <!-- Hero -->
@@ -49,6 +75,15 @@
       </v-container>
     </section>
 
+    <!-- FR-88 P3: the video tour, as on the static homepage. -->
+    <section id="video" class="py-8 py-md-12">
+      <v-container style="max-width: 920px">
+        <h2 class="text-h4 text-md-h3 text-center font-weight-bold mb-2">{{ VIDEO_TOUR.title }}</h2>
+        <p class="text-center text-body-1 landing-muted mb-6">{{ VIDEO_TOUR.lead }}</p>
+        <VideoFacade :video-id="FEATURED_VIDEO_ID" :poster="videoTourPoster" />
+      </v-container>
+    </section>
+
     <!-- Pillars -->
     <section id="features" class="features-section py-8 py-md-16">
       <v-container>
@@ -72,7 +107,7 @@
     <section id="download" class="download-section py-8 py-md-16">
       <v-container>
         <h2 class="text-h4 text-md-h3 text-center font-weight-bold mb-2">{{ DOWNLOAD.title }}</h2>
-        <p class="text-center text-body-1 landing-muted mb-6 mb-md-12">{{ DOWNLOAD.lead }}</p>
+        <p class="text-center text-body-1 landing-muted mb-6 mb-md-12">{{ installLead }}</p>
         <v-row justify="center">
           <v-col v-for="os in downloads" :key="os.os" cols="12" md="4">
             <v-card variant="outlined" class="pa-4 pa-md-6 h-100 d-flex flex-column" rounded="lg">
@@ -81,6 +116,7 @@
                 <h3 class="text-h6 font-weight-bold">{{ os.title }}</h3>
               </div>
               <v-btn
+                v-if="os.wizardUrl"
                 :href="os.wizardUrl"
                 color="primary"
                 variant="tonal"
@@ -89,7 +125,17 @@
               >
                 Roomler Setup
               </v-btn>
-              <p class="text-body-2 landing-muted mb-1">Or from a terminal:</p>
+              <!-- #3202: what the wizard needs before it can run. -->
+              <p v-if="os.wizardUrl && os.wizardHint" class="text-caption landing-muted mt-n2 mb-4">
+                {{ os.wizardHint }}
+              </p>
+              <!-- #3247 item 13: the same wizard for another CPU. -->
+              <p v-if="os.wizardUrl && os.wizardAlt" class="text-caption mt-n2 mb-4">
+                <a :href="os.wizardAlt.url">{{ os.wizardAlt.label }}</a>
+              </p>
+              <p class="text-body-2 landing-muted mb-1">
+                {{ os.wizardUrl ? 'Or from a terminal:' : 'From a terminal:' }}
+              </p>
               <pre class="install-cmd text-caption pa-2 rounded flex-grow-1">{{ os.command }}</pre>
             </v-card>
           </v-col>
@@ -113,10 +159,24 @@
             >
               <v-chip v-if="plan.id === 'pro'" color="primary" size="small" class="mb-4 align-self-start">Most Popular</v-chip>
               <h3 class="text-h5 font-weight-bold">{{ plan.name }}</h3>
+              <v-chip
+                v-if="plan.id === 'free' && plan.commercial_use !== false"
+                color="success"
+                size="small"
+                variant="tonal"
+                class="mt-2 align-self-start"
+                data-testid="landing-commercial-use"
+              >
+                Free for commercial use
+              </v-chip>
               <div class="my-4">
                 <span class="text-h3 font-weight-bold">${{ plan.price_cents / 100 }}</span>
-                <span v-if="plan.price_cents > 0" class="text-body-2 landing-muted">/user/mo</span>
+                <span v-if="plan.price_cents > 0" class="text-body-2 landing-muted">
+                  <!-- FR-115 — the euro figure only once EUR is on sale (`stripe.currencies`) -->
+                  <template v-if="(plan.prices || []).some((p) => p.currency === 'eur')">/ €{{ plan.price_cents / 100 }} </template>per user / month
+                </span>
                 <span v-else class="text-body-2 landing-muted">forever</span>
+                <div v-if="annualLine(plan)" class="text-body-2 landing-muted">{{ annualLine(plan) }}</div>
               </div>
               <v-divider class="mb-4" />
               <v-list density="compact" class="flex-grow-1 bg-transparent">
@@ -202,15 +262,24 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import ArchitectureGraphic from '@/components/landing/ArchitectureGraphic.vue'
 import NewsletterPrompt from '@/components/landing/NewsletterPrompt.vue'
 import StayInTouch from '@/components/landing/StayInTouch.vue'
-import { enrollCommands } from '@/utils/enrollCommands'
-import { CAPABILITIES, CTA, DOWNLOAD, FALLBACK_PLANS, HERO, PILLARS, PRICING, type Plan } from '@/utils/landing'
+import { BRAND_LOGO_LIGHT } from '@/composables/useBrand'
+import { useSetupFeaturesStore } from '@/stores/setupFeatures'
+import { installCards } from '@/utils/enrollCommands'
+import { CAPABILITIES, CTA, DOWNLOAD, FALLBACK_PLANS, HERO, PILLARS, PRICING, VIDEO_TOUR, annualLine, downloadLead, type Plan } from '@/utils/landing'
+import { FEATURED_VIDEO_ID } from '@/utils/videos'
+import VideoFacade from '@/components/common/VideoFacade.vue'
+import videoTourPoster from '@/assets/tutorial/video-C1YdfmhbAKM.jpg'
 
 const route = useRoute()
+// FR-116 — on a phone Log In moves into the ☰ menu, leaving the bar the
+// wordmark, Sign Up and the menu.
+const { xs } = useDisplay()
 
 // FR-87: the copy and the plan table live in `@/utils/landing`, shared with
 // the static homepage the docs generator writes for `/`.
@@ -218,19 +287,31 @@ const capabilities = CAPABILITIES
 const pillars = PILLARS
 
 // One-line installs — same vitest-locked template source the in-app
-// enrollment dialog uses (token placeholder until they have one).
+// enrollment dialog uses (token placeholder until they have one), and the
+// wizard only where it installs the agent: Windows (FR-97 D5), and Linux and
+// macOS each once the server advertises that OS (FR-129 B1-s;
+// `wizard_linux_daemon`, `wizard_macos_daemon` since B1-s2, so Linux can go
+// live without macOS). The server also says whether the download signs the
+// person in from the browser — `pairing` (this server answers `/api/pair/*`)
+// AND `wizard_pairing` (the released wizard uses it), both, for the lead.
+// Every switch reads false until it has said true (`stores/setupFeatures.ts`),
+// so the first paint is the Windows-only page with the token lead.
 const osIcon: Record<string, string> = {
   windows: 'mdi-microsoft-windows',
   linux: 'mdi-linux',
   macos: 'mdi-apple',
 }
-const downloads = enrollCommands('agent', window.location.origin, null).map((os) => ({
-  os: os.os,
-  title: os.title,
-  icon: osIcon[os.os]!,
-  wizardUrl: DOWNLOAD.wizard[os.os]!,
-  command: os.blocks[0]!.command,
-}))
+const setupFeatures = useSetupFeaturesStore()
+const downloads = computed(() =>
+  installCards(window.location.origin, {
+    wizardLinuxDaemon: setupFeatures.wizardLinuxDaemon,
+    wizardMacosDaemon: setupFeatures.wizardMacosDaemon,
+  }).map((card) => ({
+    ...card,
+    icon: osIcon[card.os]!,
+  })),
+)
+const installLead = computed(() => downloadLead(setupFeatures.wizardPairs))
 
 // The fallback until /api/stripe/plans (the single source of truth) answers.
 const plans = ref<Plan[]>(FALLBACK_PLANS.map((p) => ({ ...p, features: [...p.features] })))
@@ -241,6 +322,9 @@ const plans = ref<Plan[]>(FALLBACK_PLANS.map((p) => ({ ...p, features: [...p.fea
 // `/newsletter/confirmed` + `/newsletter/unsubscribed` pages.
 
 onMounted(async () => {
+  // Not awaited: the cards and the lead follow the store's refs when (if)
+  // the answer lands, and the plans below need not wait for it.
+  void setupFeatures.load()
   try {
     const resp = await fetch('/api/stripe/plans')
     if (resp.ok) {
@@ -261,6 +345,12 @@ onMounted(async () => {
 .landing-page {
   background: linear-gradient(180deg, #f5faf9 0%, #ffffff 40%);
   color: #1a1a2e;
+}
+/* The page forces the light theme, so the light lockup always fits. */
+.landing-brand-logo {
+  display: block;
+  height: 36px;
+  width: auto;
 }
 
 .landing-nav {

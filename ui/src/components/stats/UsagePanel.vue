@@ -30,8 +30,9 @@
       @select="openUser"
     />
 
-    <!-- Detail: the from-when-till-when view for one person. -->
-    <v-dialog v-model="dialog" max-width="1100" scrollable>
+    <!-- Detail: the from-when-till-when view for one person. FR-116: full
+         screen on a phone — centred, it left the timeline's track ~36 px. -->
+    <v-dialog v-model="dialog" max-width="1100" scrollable :fullscreen="xs">
       <v-card v-if="detail">
         <v-card-title class="d-flex align-center flex-wrap" style="gap: 8px">
           <span class="text-h6">{{ detail.user?.name || 'User' }}</span>
@@ -86,7 +87,9 @@
           <template v-if="(detail.calls ?? []).length">
             <v-divider class="my-4" />
             <div class="text-subtitle-1 mb-2">Calls</div>
-            <v-table density="compact">
+            <!-- FR-120 P4 — a card per row below 600 px (table-stack-xs): the
+                 duration and the traffic sat past the right edge. -->
+            <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
               <thead>
                 <tr>
                   <th>Room</th>
@@ -98,11 +101,11 @@
               </thead>
               <tbody>
                 <tr v-for="(c, i) in detail.calls" :key="i">
-                  <td>{{ c.room_name || c.room_id.slice(-6) }}</td>
-                  <td v-if="scope === 'platform'">{{ c.tenant_name || '—' }}</td>
-                  <td>{{ fmtTime(c.started_at) }}</td>
-                  <td>{{ c.ended_at ? fmtTime(c.ended_at) : 'still in call' }}</td>
-                  <td class="text-right">{{ fmtDuration(c.seconds) }}</td>
+                  <td class="font-weight-medium">{{ c.room_name || c.room_id.slice(-6) }}</td>
+                  <td v-if="scope === 'platform'" data-label="Org">{{ c.tenant_name || '—' }}</td>
+                  <td data-label="From">{{ fmtTime(c.started_at) }}</td>
+                  <td data-label="Until">{{ c.ended_at ? fmtTime(c.ended_at) : 'still in call' }}</td>
+                  <td data-label="Duration" class="text-right">{{ fmtDuration(c.seconds) }}</td>
                 </tr>
               </tbody>
             </v-table>
@@ -111,7 +114,7 @@
           <template v-if="(detail.tunnels ?? []).length">
             <v-divider class="my-4" />
             <div class="text-subtitle-1 mb-2">Tunnel sessions</div>
-            <v-table density="compact">
+            <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
               <thead>
                 <tr>
                   <th>Target device</th>
@@ -124,12 +127,12 @@
               </thead>
               <tbody>
                 <tr v-for="(t, i) in detail.tunnels" :key="i">
-                  <td>{{ t.agent_name || t.agent_id?.slice(-6) || '—' }}</td>
-                  <td v-if="scope === 'platform'">{{ t.tenant_name || '—' }}</td>
-                  <td>{{ fmtTime(t.started_at) }}</td>
-                  <td>{{ fmtTime(t.ended_at) }}</td>
-                  <td class="text-right">{{ fmtDuration(t.seconds) }}</td>
-                  <td class="text-right" :class="{ 'text-medium-emphasis': !t.bytes_known }">
+                  <td class="font-weight-medium">{{ t.agent_display_name || t.agent_name || t.agent_id?.slice(-6) || '—' }}</td>
+                  <td v-if="scope === 'platform'" data-label="Org">{{ t.tenant_name || '—' }}</td>
+                  <td data-label="From">{{ fmtTime(t.started_at) }}</td>
+                  <td data-label="Until">{{ fmtTime(t.ended_at) }}</td>
+                  <td data-label="Duration" class="text-right">{{ fmtDuration(t.seconds) }}</td>
+                  <td data-label="Traffic" class="text-right" :class="{ 'text-medium-emphasis': !t.bytes_known }">
                     {{ t.bytes_known ? fmtBytes(t.bytes ?? 0) : '—' }}
                   </td>
                 </tr>
@@ -156,6 +159,7 @@
 // (`scope="platform"`). The two differ only in which endpoint answers and
 // whether the org column/lane-subtitle is shown, so they share this panel.
 import { computed, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 import { timeFormat } from 'd3-time-format'
 import UsageTable from './UsageTable.vue'
 import UsageTimeline from './UsageTimeline.vue'
@@ -171,6 +175,7 @@ const props = defineProps<{
 }>()
 
 const statsStore = useStatsStore()
+const { xs } = useDisplay()
 const payload = ref<UsagePayload | null>(null)
 const detail = ref<UsageDetailPayload | null>(null)
 const loading = ref(false)

@@ -3,10 +3,15 @@
 import { createApp } from 'vue'
 import i18n from '@/plugins/i18n'
 import vuetify from '@/plugins/vuetify'
+// After Vuetify's own styles: the phone-width utilities (FR-116).
+import '@/styles/responsive.css'
 import pinia from '@/plugins/pinia'
 import router from '@/plugins/router'
 import App from '@/App.vue'
 import { clearLegacyTokens } from '@/api/session'
+import { loadAnalytics } from '@/utils/analytics'
+import { installStaleBuildRecovery } from '@/utils/staleBuild'
+import { installStaleBuildWatch } from '@/utils/staleBuildWatch'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 
 // Delete the tokens earlier versions kept in localStorage — an access token
@@ -15,6 +20,12 @@ import { useCapabilitiesStore } from '@/stores/capabilities'
 // written: a user who never signs out again would otherwise carry the old pair
 // until they expire. Runs before anything can read them.
 clearLegacyTokens()
+
+// FR-102 (#2127) — the analytics tracker, on the hosted site only. It was a
+// static tag in index.html, so every self-hosted install and every localhost
+// run reported to purestat.ai as roomler.ai. A no-op on any other host, and
+// under a WebDriver, so the e2e suite never loads it either.
+loadAnalytics()
 
 const app = createApp(App)
 
@@ -27,6 +38,15 @@ app.use(pinia)
 // and the navigation hides the pillars the server does not mount. Never
 // blocks the mount and never throws — an unanswered server fails OPEN.
 void useCapabilitiesStore().load()
+// #3582 — a tab that never navigates learns of a new build itself: it compares
+// the build it runs with the one the server serves, at every /ws reconnect and
+// every 10 minutes, and reloads at a moment that loses nothing, resuming a
+// remote session the reload took over (utils/staleBuildWatch.ts). Before the
+// router: the resume a reload handed over must be taken before any page renders.
+installStaleBuildWatch(router)
 app.use(router)
+// A tab left open across a promote asks for chunks the new image no longer
+// has: load the page the server serves now, once (utils/staleBuild.ts).
+installStaleBuildRecovery(window, router)
 
 app.mount('#app')

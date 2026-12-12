@@ -5,8 +5,11 @@
 //! A visitor lands on the site with `utm_*` on the URL; the site's own links
 //! carry those keys into the register view, and the register view sends them
 //! here — nothing is ever written to the visitor's device (the whole point of
-//! §3a of the spec). This module is the ONE place a client's claim about where
-//! a sign-up came from is turned into what `users.signup_attribution` stores:
+//! §3a of the spec). FR-91 §3e adds the one journey with no campaign: a reader
+//! who reached the blog from another site, whose `referrer_host` and
+//! `landing_path` arrive the same way, and alone. This module is the ONE place
+//! a client's claim about where a sign-up came from is turned into what
+//! `users.signup_attribution` stores:
 //!
 //! * [`AttributionInput`] — the shape a client may send, on the register body
 //!   (`attribution: {…}`) or as `utm_*` query keys on `GET /api/oauth/{p}`.
@@ -137,10 +140,24 @@ impl<'de> Deserialize<'de> for AttributionInput {
 /// fields get their own rule: a referrer keeps only a bare host (lower-cased,
 /// an optional `:port`), a landing path keeps only the path part and must
 /// start with a single `/`.
+///
+/// FR-102 P1b — `source` and `medium` then go through the campaign
+/// taxonomy (`campaign::normalize_source` / `normalize_medium`): lowercase,
+/// then the aliases (`YouTub` → `youtube`, `Twitter` → `x`), so the stored
+/// key is the one the reports and purestat group by. An unknown value is
+/// kept verbatim (lowercased), never dropped — it is reported under `other`.
 pub fn sanitize(input: AttributionInput) -> Option<SignupAttribution> {
     let attr = SignupAttribution {
-        source: input.source.as_deref().and_then(clean_value),
-        medium: input.medium.as_deref().and_then(clean_value),
+        source: input
+            .source
+            .as_deref()
+            .and_then(clean_value)
+            .map(|v| crate::campaign::normalize_source(&v)),
+        medium: input
+            .medium
+            .as_deref()
+            .and_then(clean_value)
+            .map(|v| crate::campaign::normalize_medium(&v)),
         campaign: input.campaign.as_deref().and_then(clean_value),
         content: input.content.as_deref().and_then(clean_value),
         term: input.term.as_deref().and_then(clean_value),
@@ -168,7 +185,12 @@ fn is_printable_ascii(c: char) -> bool {
 /// stripped: stripping `vidéo` to `vido` manufactures a campaign key that
 /// looks right and matches nothing the operator ever wrote. The keys are the
 /// operator's own slugs; anything else is not worth guessing at.
-fn clean_value(raw: &str) -> Option<String> {
+///
+/// FR-102 P6 — public because the campaign key the web plane's rows join by
+/// (`campaign::CampaignKey::normalized`) must be cleaned exactly as a
+/// sign-up's was at ingress, or a key purestat saw would never meet the
+/// sign-up that carried it.
+pub fn clean_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.chars().all(is_printable_ascii) {
         return None;
@@ -511,17 +533,53 @@ mod tests {
     #[test]
     fn unknown_keys_and_non_string_values_are_ignored() {
         let got = sanitize(input(json!({
-            "source": "yt",
+            "source": "tiktok",
             "bogus": "x",
             "medium": 5,
             "campaign": null,
             "content": ["a"],
         })))
         .unwrap();
-        assert_eq!(got.source.as_deref(), Some("yt"));
+        assert_eq!(got.source.as_deref(), Some("tiktok"));
         assert_eq!(got.medium, None);
         assert_eq!(got.campaign, None);
         assert_eq!(got.content, None);
+    }
+
+    /// FR-102 AC5 — the taxonomy is applied at ingress: the field's
+    /// `YouTub` and `Video` store as `youtube` / `video`, an alias stores as
+    /// its canonical, and an unknown source is stored verbatim (lowercased)
+    /// rather than dropped. Only `source` and `medium` are normalised: a
+    /// campaign slug is the operator's own and is kept as sent.
+    #[test]
+    fn source_and_medium_are_normalised_through_the_taxonomy() {
+        let got = sanitize(input(json!({
+            "source": "YouTub",
+            "medium": "Video",
+            "campaign": "20261019-Slug",
+            "content": "Desc-Top",
+        })))
+        .unwrap();
+        assert_eq!(got.source.as_deref(), Some("youtube"));
+        assert_eq!(got.medium.as_deref(), Some("video"));
+        assert_eq!(got.campaign.as_deref(), Some("20261019-Slug"));
+        assert_eq!(got.content.as_deref(), Some("Desc-Top"));
+
+        let alias = sanitize(input(json!({ "source": " Twitter ", "medium": "POST" }))).unwrap();
+        assert_eq!(alias.source.as_deref(), Some("x"));
+        assert_eq!(alias.medium.as_deref(), Some("post"));
+
+        let unknown = sanitize(input(json!({ "source": "Mastodon" }))).unwrap();
+        assert_eq!(unknown.source.as_deref(), Some("mastodon"));
+
+        // The OAuth query path goes through the same function.
+        let q: HashMap<String, String> = [("utm_source", "YouTub"), ("utm_medium", "Video")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let via_query = sanitize(AttributionInput::from_query(&q)).unwrap();
+        assert_eq!(via_query.source.as_deref(), Some("youtube"));
+        assert_eq!(via_query.medium.as_deref(), Some("video"));
     }
 
     #[test]
@@ -532,6 +590,33 @@ mod tests {
         assert_eq!(sanitize(input(json!("youtube"))), None);
         assert_eq!(sanitize(input(json!(42))), None);
         assert_eq!(sanitize(AttributionInput::default()), None);
+    }
+
+    /// FR-91 §3e: an organic journey from the blog has no campaign key, and
+    /// is kept as it stands, on the register body and on the OAuth start URL.
+    #[test]
+    fn an_organic_journey_is_kept_without_a_campaign() {
+        let want = SignupAttribution {
+            referrer_host: Some("www.google.com".into()),
+            landing_path: Some("/blog/x/".into()),
+            ..Default::default()
+        };
+        let strip = |a: Option<SignupAttribution>| {
+            a.map(|a| SignupAttribution {
+                captured_at: None,
+                ..a
+            })
+        };
+        let body = sanitize(input(
+            json!({ "referrer_host": "www.google.com", "landing_path": "/blog/x/" }),
+        ));
+        assert_eq!(strip(body), Some(want.clone()));
+        let query = HashMap::from([
+            ("referrer_host".to_string(), "www.google.com".to_string()),
+            ("landing_path".to_string(), "/blog/x/".to_string()),
+        ]);
+        let start = sanitize(AttributionInput::from_query(&query));
+        assert_eq!(strip(start), Some(want));
     }
 
     /// The register body reads the field through serde — the lenient impl,
@@ -610,6 +695,7 @@ mod tests {
             notification_preferences: NotificationPrefs::default(),
             tutorial: TutorialState::default(),
             signup_attribution: attribution,
+            activation_resent_at: None,
             created_at: now,
             updated_at: now,
             deleted_at: None,

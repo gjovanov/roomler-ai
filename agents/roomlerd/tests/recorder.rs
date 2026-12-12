@@ -17,18 +17,22 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use roomlerd::capture::pointer::{PointerSample, PointerShape, PointerSource, RecordedPointer};
-use roomlerd::capture::{Damage, Frame, PixelFormat, ScreenCapture};
+use roomlerd::capture::{
+    CaptureUnavailable, CaptureUnavailableCode, Damage, Frame, NoopCapture, PixelFormat,
+    ScreenCapture,
+};
 use roomlerd::encode::VideoEncoder;
 use roomlerd::encode::openh264_backend::Openh264Encoder;
 use roomlerd::recording::annexb::length_prefixed_to_annexb;
 use roomlerd::recording::folder::{PARTIAL_DIR, PARTIAL_SUFFIX};
 use roomlerd::recording::mp4::{ProgressiveFile, VIDEO_TRACK_ID};
 use roomlerd::recording::recorder::{
-    self, EncoderFactory, RecordOptions, RecorderEvent, StartError, StartRefusal,
+    self, EncoderFactory, FreeSpace, RecordOptions, RecorderEvent, StartError, StartRefusal,
 };
 use roomlerd::recording::sidecar::{Initiator, Pointer, Sidecar, StopReason};
 use tokio::sync::{mpsc, watch};
@@ -105,6 +109,8 @@ struct CounterCapture {
     /// FR-85 P1d — after this many frames the screen goes still: no new
     /// frame, the way DXGI, or X11's damage tracking, reports "unchanged".
     still_after: Option<u64>,
+    /// The screen's size (#2877 needs one wider than openh264 takes).
+    size: (u32, u32),
 }
 
 impl CounterCapture {
@@ -117,6 +123,7 @@ impl CounterCapture {
             fail: false,
             pointer: None,
             still_after: None,
+            size: (W, H),
         }
     }
 }
@@ -139,15 +146,15 @@ impl ScreenCapture for CounterCapture {
             return Ok(None);
         }
         let (w, h) = match self.resize_after {
-            Some(k) if self.n >= k => (W + 64, H),
-            _ => (W, H),
+            Some(k) if self.n >= k => (self.size.0 + 64, self.size.1),
+            _ => self.size,
         };
         let f = Frame {
             width: w,
             height: h,
             stride: w * 4,
             pixel_format: PixelFormat::Bgra,
-            data: render(self.n as u16, w, h),
+            data: render(self.n as u16, w, h).into(),
             monotonic_us: self.start.elapsed().as_micros() as u64,
             monitor: 0,
             damage: Damage::Unknown,
@@ -159,6 +166,11 @@ impl ScreenCapture for CounterCapture {
 
     fn monitor_count(&self) -> u8 {
         1
+    }
+
+    // A test double: no display.
+    fn refresh_hz(&self) -> Option<u16> {
+        None
     }
 
     fn recorded_pointer(&mut self) -> RecordedPointer {
@@ -198,16 +210,20 @@ async fn record_for(
     cap: CounterCapture,
     for_how_long: Duration,
 ) -> (Result<recorder::RecordingSummary>, Vec<RecorderEvent>) {
+    let fps = opts.fps;
+    record_with(opts, cap, openh264_factory(fps), for_how_long).await
+}
+
+/// [`record_for`] with the encoder factory given.
+async fn record_with(
+    opts: RecordOptions,
+    cap: CounterCapture,
+    factory: EncoderFactory,
+    for_how_long: Duration,
+) -> (Result<recorder::RecordingSummary>, Vec<RecorderEvent>) {
     let (stop_tx, stop_rx) = watch::channel(None);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let fps = opts.fps;
-    let handle = tokio::spawn(recorder::run(
-        opts,
-        Box::new(cap),
-        openh264_factory(fps),
-        stop_rx,
-        ev_tx,
-    ));
+    let handle = tokio::spawn(recorder::run(opts, Box::new(cap), factory, stop_rx, ev_tx));
     tokio::time::sleep(for_how_long).await;
     let _ = stop_tx.send(Some(StopReason::Requested));
     let result = handle.await.expect("the recorder task panicked");
@@ -409,6 +425,73 @@ async fn a_display_that_changes_size_ends_the_file_cleanly() {
     );
 }
 
+// ── #2877: a screen wider than the software encoder takes ────────────────────
+
+/// 4096 px wide, like the lab's arm64 host's 4096×2160 scanout, but only 256
+/// tall, so a debug build encodes it quickly. openh264 takes at most 3840 on
+/// the long side.
+const WIDE: (u32, u32) = (4096, 256);
+
+/// #2877 — the software rung records such a screen scaled to fit, keeping
+/// its shape (4096×256 → 3840×240), and every record of it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_screen_wider_than_the_software_encoder_records_scaled_to_fit() {
+    use roomlerd::recording::sidecar::SourceSize;
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    opts.fps = 10;
+    let mut cap = CounterCapture::new(10);
+    cap.size = WIDE;
+    let factory: EncoderFactory =
+        Box::new(|w, h| roomlerd::recording::fit::software_recording_encoder(w, h, 10, 20));
+    let (result, events) = record_with(opts, cap, factory, Duration::from_secs(3)).await;
+    let s = result.expect("the recording finalizes");
+    assert_eq!(s.reason, StopReason::Requested, "{s:?}");
+    let from = SourceSize {
+        width: WIDE.0,
+        height: WIDE.1,
+    };
+    assert!(
+        matches!(
+            events.first(),
+            Some(RecorderEvent::Started { width: 3840, height: 240, scaled_from: Some(f), .. })
+                if *f == from
+        ),
+        "{:?}",
+        events.first()
+    );
+    let path = s.path.expect("a finished file");
+    let file = ProgressiveFile::open(&path).unwrap();
+    let vf = file.video_format().unwrap();
+    assert_eq!(
+        (vf.width, vf.height),
+        (3840, 240),
+        "the track is the recorded size"
+    );
+    let samples = file.samples(VIDEO_TRACK_ID).unwrap().len();
+    assert!(samples >= 5, "{samples} frames");
+    let sc = s.sidecar.expect("a sidecar");
+    assert_eq!((sc.width, sc.height), (3840, 240));
+    assert_eq!(sc.scaled_from, Some(from));
+    assert_eq!(sc.frames as usize, samples);
+}
+
+/// …and the control: the bare software encoder at the screen's own size, as
+/// before #2877. It ends `encoder_failed`, with no frame written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bare_software_encoder_records_nothing_of_that_screen() {
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    opts.fps = 10;
+    let mut cap = CounterCapture::new(10);
+    cap.size = WIDE;
+    let (result, _) = record_with(opts, cap, openh264_factory(10), Duration::from_secs(6)).await;
+    let s = result.expect("the recorder ends on its own");
+    assert_eq!(s.reason, StopReason::EncoderFailed, "{s:?}");
+    // The empty file is kept fragmented, with a sidecar that says 0 frames.
+    assert_eq!(s.sidecar.map_or(0, |sc| sc.frames), 0);
+}
+
 // ── the pointer (FR-85 P1d) ──────────────────────────────────────────────────
 
 /// Where the test pointer is: at `a` for the first `switch_after` polls, at
@@ -541,6 +624,169 @@ async fn not_enough_disk_refuses_the_start_and_writes_nothing() {
     assert!(!dir.path().join("test.mp4").exists());
 }
 
+/// FR-85 P7 — a free-space check slower than a tick costs the recording no
+/// tick. Asked inside the paced loop, the real one (a full disk refresh) cost a
+/// Mac one tick every 5 s with nothing else running: 0.64 % late (FR-85's field
+/// log, 2026-11-05). This one takes 120 ms and is asked every 250 ms; inside
+/// the loop that is about 40 late ticks in 3 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_free_space_check_costs_the_recording_no_tick() {
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    let asked = Arc::new(AtomicU32::new(0));
+    opts.disk_check_every = Duration::from_millis(250);
+    opts.free_space = FreeSpace::new({
+        let asked = asked.clone();
+        move |_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(120));
+            Some(u64::MAX)
+        }
+    });
+    let (result, _) = record_for(opts, CounterCapture::new(60), Duration::from_secs(3)).await;
+    let summary = result.expect("the recording finalizes");
+    assert_eq!(summary.reason, StopReason::Requested);
+    let late = summary.sidecar.expect("a sidecar").late_ticks;
+    let asked = asked.load(Ordering::Relaxed);
+    println!("free-space checks {asked}, late ticks {late}");
+    assert!(asked >= 5, "the check ran {asked} times in 3 s");
+    // CI runners are noisy, so a few late ticks pass; inside the loop it is ~40.
+    assert!(
+        late <= 6,
+        "{late} late ticks: the paced loop waited for the free-space check"
+    );
+}
+
+/// #3355 — each reader of the free-space probe asks about its own folder: the
+/// start gate and the continue gate about the staging folder the recording is
+/// written in, the stop path's remux about the folder its copy goes to. Only a
+/// probe that records what it was asked can tell: one that answers the same for
+/// every folder passes whatever folder a reader asks about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_free_space_reader_asks_about_its_own_folder() {
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    opts.disk_check_every = Duration::from_millis(100);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    opts.free_space = FreeSpace::new({
+        let asked = asked.clone();
+        move |d: &Path| {
+            asked.lock().unwrap().push(d.to_path_buf());
+            Some(u64::MAX)
+        }
+    });
+    let (staging, dest_dir) = (opts.staging(), opts.dest_dir.clone());
+    let (result, _) = record_for(opts, CounterCapture::new(30), Duration::from_millis(1500)).await;
+    let summary = result.expect("the recording finalizes");
+    assert_eq!(summary.path, Some(dest_dir.join("test.mp4")));
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(
+        asked.first(),
+        Some(&staging),
+        "the start gate asks first, about the staging folder: {asked:#?}"
+    );
+    assert_eq!(
+        asked.iter().filter(|d| **d == dest_dir).count(),
+        1,
+        "the remux asks once, about the destination's folder: {asked:#?}"
+    );
+    let gate = asked.iter().skip(1).filter(|d| **d == staging).count();
+    assert!(
+        gate >= 3,
+        "the continue gate asked about the staging folder {gate} times in 1.5 s: {asked:#?}"
+    );
+    assert_eq!(
+        asked.len(),
+        2 + gate,
+        "every question is one of the three: {asked:#?}"
+    );
+}
+
+/// #3355 — the stop path's remux reads the recorder's own probe, about the
+/// destination's folder. With no room there for its copy it writes none, and the
+/// fragmented file is kept under the final name with every frame in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_with_no_room_for_the_copy_keeps_the_fragmented_file() {
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    let dest_dir = opts.dest_dir.clone();
+    opts.free_space = FreeSpace::new({
+        let dest_dir = dest_dir.clone();
+        move |d: &Path| Some(if d == dest_dir.as_path() { 0 } else { u64::MAX })
+    });
+    let (result, events) =
+        record_for(opts, CounterCapture::new(30), Duration::from_millis(1500)).await;
+    let summary = result.expect("the recording ends with a file");
+    let path = summary.path.expect("the fragmented file is kept");
+    assert_eq!(path, dest_dir.join("test.mp4"));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RecorderEvent::Stopped {
+                fragmented: true,
+                ..
+            }
+        )),
+        "no room for the copy, so the file stays fragmented: {events:?}"
+    );
+    assert!(
+        !dest_dir.join("test.mp4.remux-tmp").exists(),
+        "no copy was started"
+    );
+    let frames = roomlerd::recording::mp4::read_fragmented(&path)
+        .expect("the kept file is the fragmented recording")
+        .samples(VIDEO_TRACK_ID)
+        .len();
+    assert!(frames >= 15, "the recording is in it ({frames} frames)");
+}
+
+/// #3355 — the probe reads the folder's own file system. `/dev/shm` is a tmpfs,
+/// which `sysinfo`'s mount list leaves out, so a probe that matched the folder
+/// against that list read `/`'s free space for it. `df` asks the folder's own
+/// file system, and so must the probe.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tmpfs_folder_reads_its_own_free_space() {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        eprintln!("no /dev/shm on this host — skipping");
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("roomler-3355-")
+        .tempdir_in(shm)
+        .expect("a folder in /dev/shm");
+    let df = |p: &Path| -> u64 {
+        let out = std::process::Command::new("df")
+            .args(["-B1", "--output=avail"])
+            .arg(p)
+            .output()
+            .expect("run df");
+        assert!(out.status.success(), "df {}: {out:?}", p.display());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .last()
+            .and_then(|l| l.trim().parse().ok())
+            .unwrap_or_else(|| panic!("df's answer for {}: {out:?}", p.display()))
+    };
+    let (shm_df, root_df) = (df(dir.path()), df(Path::new("/")));
+    let probe = roomlerd::recording::folder::available_space(dir.path())
+        .expect("the probe answers for a folder that exists");
+    // Free space moves while other processes write; 64 MiB is far inside the
+    // difference between the two file systems that this test tells apart.
+    const SLACK: u64 = 64 << 20;
+    assert!(
+        probe.abs_diff(shm_df) <= SLACK,
+        "the probe read {probe} bytes free in {}, where df reads {shm_df} (and {root_df} for /)",
+        dir.path().display()
+    );
+    if shm_df.abs_diff(root_df) <= 2 * SLACK {
+        eprintln!(
+            "/dev/shm and / have the same room here ({shm_df}, {root_df}), so this run cannot tell them apart"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_frame_refuses_the_start() {
     let dir = scratch();
@@ -554,6 +800,34 @@ async fn no_frame_refuses_the_start() {
         err.downcast_ref::<StartError>().unwrap().refusal,
         StartRefusal::NoFrame
     );
+}
+
+/// FR-85 P2e — a capturer that could not open knows why, and the start says so
+/// at once. Waiting for a frame that cannot come hid it: a recorder launched
+/// with no `DISPLAY` answered "no frame from the capture backend" ten seconds
+/// later, and the reason stayed in the child's own log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capturer_that_could_not_open_says_why() {
+    let dir = scratch();
+    let mut opts = options(dir.path());
+    opts.first_frame_timeout = Duration::from_secs(60);
+    let fps = opts.fps;
+    let cap = NoopCapture::unavailable(CaptureUnavailable::new(
+        CaptureUnavailableCode::NoDisplay,
+        "no primary display: connection refused",
+    ));
+    let (_stop_tx, stop_rx) = watch::channel(None);
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        recorder::run(opts, Box::new(cap), openh264_factory(fps), stop_rx, ev_tx),
+    )
+    .await
+    .expect("refused at once, not after the wait for a first frame");
+    let err = result.unwrap_err();
+    let start = err.downcast_ref::<StartError>().unwrap();
+    assert_eq!(start.refusal, StartRefusal::NoFrame);
+    assert!(start.detail.contains("connection refused"), "{start}");
 }
 
 // ── audio (FR-85 P1c) ────────────────────────────────────────────────────────
@@ -745,6 +1019,7 @@ async fn a_recording_without_audio_has_no_audio_track() {
 #[cfg(feature = "synthetic-frame-source")]
 mod process {
     use super::*;
+    use roomlerd::recording::mp4::{ColorInfo, FragmentedWriter, VideoTrack, read_fragmented};
     use roomlerd::recording::recorder::PartialLock;
     use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
@@ -940,6 +1215,316 @@ mod process {
         );
     }
 
+    /// The partial a recorder left when it was killed past its first fragment,
+    /// and the staging folder it is in.
+    fn a_killed_recorders_partial(out: &Path) -> (PathBuf, PathBuf) {
+        let mut r = spawn(out);
+        r.wait_for("started", Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(3500));
+        r.child.kill().unwrap();
+        let _ = r.child.wait();
+        let staging = out.join(PARTIAL_DIR);
+        let partials = partials_in(&staging);
+        assert_eq!(partials.len(), 1);
+        (staging, partials[0].clone())
+    }
+
+    /// A recorder that dies during the remux leaves its temp beside the
+    /// destination and its partial whole. The retry refused that temp, and the
+    /// reconciler read the refusal as "nothing recoverable" and deleted the
+    /// partial: every fragment of a finished recording, gone (2026-11-02, on a
+    /// Windows guest, a fault during finalize on 0.4.197).
+    #[test]
+    fn a_recorder_that_died_during_the_remux_loses_nothing() {
+        let dir = scratch();
+        let (staging, partial) = a_killed_recorders_partial(dir.path());
+        let want = read_fragmented(&partial)
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .len();
+        assert!(want >= 60, "past the first fragment ({want} frames)");
+        let tmp = remux_temp_of(dir.path(), &partial);
+        std::fs::write(&tmp, b"half a remux").unwrap();
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert_eq!(
+            done.len(),
+            1,
+            "the partial was whole, so the file must exist"
+        );
+        let n = ProgressiveFile::open(&done[0])
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .unwrap()
+            .len();
+        assert_eq!(n, want, "every complete fragment survives");
+        assert!(!tmp.exists(), "the dead remux's temp is gone");
+        assert_eq!(
+            std::fs::read_dir(&staging).unwrap().count(),
+            0,
+            "the partial and its lock are gone"
+        );
+    }
+
+    /// A remux that fails follows the stop path's rule: the fragmented file
+    /// under its final name, marked `interrupted`, with every fragment. So one
+    /// attempt per partial, and what is left is listed, can be deleted and plays.
+    #[test]
+    fn a_failed_remux_keeps_the_fragmented_file_under_its_final_name() {
+        let dir = scratch();
+        let (staging, partial) = a_killed_recorders_partial(dir.path());
+        let before = read_fragmented(&partial).unwrap();
+        let frames = before.samples(VIDEO_TRACK_ID).len();
+        let bytes = std::fs::metadata(&partial).unwrap().len();
+        // A directory where the temp goes: no file can be created there.
+        let tmp = remux_temp_of(dir.path(), &partial);
+        std::fs::create_dir(&tmp).unwrap();
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert_eq!(done.len(), 1, "the `recovered` event names it");
+        let dest = &done[0];
+        let kept = read_fragmented(dest).unwrap();
+        assert_eq!(kept.fragment_count(), before.fragment_count());
+        assert_eq!(kept.samples(VIDEO_TRACK_ID).len(), frames);
+        assert_eq!(std::fs::metadata(dest).unwrap().len(), bytes);
+        let sc = sidecar_of(dest);
+        assert_eq!(sc.stop_reason, Some(StopReason::Interrupted));
+        assert_eq!(sc.frames, frames as u64);
+        assert_eq!(sc.bytes, bytes);
+        assert!(
+            sc.duration_ms > 1000,
+            "read from its fragments: {} ms",
+            sc.duration_ms
+        );
+        assert_eq!(
+            std::fs::read_dir(&staging).unwrap().count(),
+            0,
+            "no partial and no lock: nothing is left to retry"
+        );
+        let listed = roomlerd::recording::manager::list_recordings(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            Some(listed[0].name.as_str()),
+            dest.file_name().unwrap().to_str()
+        );
+        assert_eq!(listed[0].stop_reason.as_deref(), Some("interrupted"));
+        // The editor reads progressive files only: it finds no video here, as
+        // it does in the stop path's fragmented file.
+        let editable = ProgressiveFile::open(dest).and_then(|p| p.samples(VIDEO_TRACK_ID));
+        assert!(!matches!(editable, Ok(s) if !s.is_empty()));
+    }
+
+    /// The one case that waits for the next start: the final name cannot be
+    /// reached either, here because the folder is gone.
+    #[test]
+    fn a_partial_that_cannot_reach_its_folder_waits_for_the_next_start() {
+        let dir = scratch();
+        let (staging, partial) = a_killed_recorders_partial(dir.path());
+        let gone = dir.path().join("unplugged");
+        let want = read_fragmented(&partial)
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .len();
+
+        let done = recorder::reconcile_partials(&staging, &gone);
+        assert!(done.is_empty(), "nowhere to put it: {done:?}");
+        assert_eq!(partials_in(&staging), [partial], "the partial is kept");
+
+        std::fs::create_dir(&gone).unwrap();
+        let done = recorder::reconcile_partials(&staging, &gone);
+        assert_eq!(done.len(), 1, "and the next start finalizes it");
+        // The samples, not only an open: a fragmented file opens too.
+        let n = ProgressiveFile::open(&done[0])
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .unwrap()
+            .len();
+        assert_eq!(n, want, "a progressive file with every frame");
+    }
+
+    /// The temp is replaced, never opened: a link standing at its name, as
+    /// another user can plant in a shared folder, is not written through.
+    #[test]
+    fn a_link_at_the_temp_name_is_not_written_through() {
+        let dir = scratch();
+        let (staging, partial) = a_killed_recorders_partial(dir.path());
+        let theirs = dir.path().join("someone-elses.txt");
+        std::fs::write(&theirs, b"someone else's").unwrap();
+        std::fs::hard_link(&theirs, remux_temp_of(dir.path(), &partial)).unwrap();
+        let want = read_fragmented(&partial)
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .len();
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert_eq!(done.len(), 1);
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"someone else's");
+        // The samples, not only an open: a fragmented file opens too.
+        let n = ProgressiveFile::open(&done[0])
+            .unwrap()
+            .samples(VIDEO_TRACK_ID)
+            .unwrap()
+            .len();
+        assert_eq!(n, want, "a progressive file with every frame");
+    }
+
+    /// #3355 — the remux owns its temp name from its first step. A dead remux's
+    /// temp beside a partial that cannot be read goes too: the reconciler puts
+    /// that partial under its final name, and after that no retry ever comes
+    /// for the temp beside it.
+    #[test]
+    fn a_dead_remuxs_temp_beside_an_unreadable_partial_is_removed() {
+        let dir = scratch();
+        let staging = dir.path().join(PARTIAL_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let partial = staging.join(format!("unreadable.mp4{PARTIAL_SUFFIX}"));
+        let mut w = FragmentedWriter::create(
+            &partial,
+            VideoTrack {
+                width: W,
+                height: H,
+                fps: 30,
+                color: ColorInfo::BT601_LIMITED,
+            },
+            None,
+        )
+        .unwrap();
+        let idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88,
+        ];
+        w.push_video(0, &idr, true).unwrap();
+        drop(w);
+        // A media box with no fragment header before it: the file cannot be
+        // indexed, and that is not "nothing recoverable", so it is kept.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&partial)
+            .unwrap()
+            .write_all(&[0, 0, 0, 8, b'm', b'd', b'a', b't'])
+            .unwrap();
+        let Err(e) = read_fragmented(&partial) else {
+            panic!("precondition: the partial cannot be indexed");
+        };
+        assert!(
+            !e.is::<roomlerd::recording::mp4::NothingRecoverable>(),
+            "precondition: {e:#}"
+        );
+        let bytes = std::fs::read(&partial).unwrap();
+        let tmp = remux_temp_of(dir.path(), &partial);
+        std::fs::write(&tmp, b"half a remux").unwrap();
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert_eq!(
+            done,
+            [dir.path().join("unreadable.mp4")],
+            "the partial is kept under its final name"
+        );
+        assert_eq!(std::fs::read(&done[0]).unwrap(), bytes, "as it was");
+        assert!(!tmp.exists(), "the dead remux's temp outlived the partial");
+        assert!(partials_in(&staging).is_empty());
+    }
+
+    /// #3355 — a remux that fails on the stop path logs its whole error chain.
+    /// `%e` printed only the outermost context, so a failed create read "remux
+    /// failed" with no cause. A folder standing at the temp's name makes the
+    /// create fail.
+    #[test]
+    fn a_failed_remux_on_the_stop_path_logs_its_innermost_cause() {
+        let dir = scratch();
+        let mut r = spawn(dir.path());
+        let started = r.wait_for("started", Duration::from_secs(30));
+        let dest = PathBuf::from(started["path"].as_str().expect("the final path"));
+        let mut tmp = dest.file_name().unwrap().to_os_string();
+        tmp.push(".remux-tmp");
+        std::fs::create_dir(dest.with_file_name(tmp)).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        writeln!(r.stdin.as_mut().unwrap(), r#"{{"cmd":"stop"}}"#).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut logged = Vec::new();
+        let stopped = loop {
+            let line = r
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("no `stopped` event within 30 s");
+            match roomlerd::recording::child::parse_event_line(&line) {
+                Some(v) if v["ev"] == "stopped" => break v,
+                Some(_) => {}
+                None => logged.push(line),
+            }
+        };
+        assert_eq!(stopped["fragmented"], true, "the remux failed: {stopped}");
+        assert!(r.wait_exit(Duration::from_secs(30)).success());
+        let line = logged
+            .iter()
+            .find(|l| l.contains("the remux failed"))
+            .unwrap_or_else(|| panic!("no line says the remux failed: {logged:#?}"));
+        assert!(line.contains("os error"), "the cause is not named: {line}");
+    }
+
+    /// The other half of the rule above: a partial with no complete fragment
+    /// holds nothing, and it is removed rather than kept as a recording.
+    #[test]
+    fn a_partial_that_holds_nothing_is_removed() {
+        let dir = scratch();
+        let staging = dir.path().join(PARTIAL_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let empty = staging.join(format!("empty.mp4{PARTIAL_SUFFIX}"));
+        std::fs::write(&empty, b"").unwrap();
+        let headerless = staging.join(format!("headerless.mp4{PARTIAL_SUFFIX}"));
+        std::fs::write(
+            &headerless,
+            [0u8, 0, 0, 24, b'f', b't', b'y', b'p', 1, 2, 3],
+        )
+        .unwrap();
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert!(done.is_empty(), "there was nothing to finalize: {done:?}");
+        assert!(partials_in(&staging).is_empty(), "and nothing is kept");
+    }
+
+    /// The empty partial a real recorder leaves: killed during its first GOP,
+    /// with `ftyp` and `moov` on disk and no fragment.
+    #[test]
+    fn a_partial_with_a_header_and_no_fragment_is_removed() {
+        let dir = scratch();
+        let staging = dir.path().join(PARTIAL_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let partial = staging.join(format!("first-gop.mp4{PARTIAL_SUFFIX}"));
+        let mut w = FragmentedWriter::create(
+            &partial,
+            VideoTrack {
+                width: W,
+                height: H,
+                fps: 30,
+                color: ColorInfo::BT601_LIMITED,
+            },
+            None,
+        )
+        .unwrap();
+        // SPS, PPS and an IDR: the header is written, the fragment never closes.
+        let idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88,
+        ];
+        w.push_video(0, &idr, true).unwrap();
+        drop(w);
+        assert_eq!(read_fragmented(&partial).unwrap().fragment_count(), 0);
+
+        let done = recorder::reconcile_partials(&staging, dir.path());
+        assert!(done.is_empty(), "there was nothing to finalize: {done:?}");
+        assert!(partials_in(&staging).is_empty(), "and nothing is kept");
+        assert!(!dir.path().join("first-gop.mp4").exists());
+    }
+
+    /// Where the remux of `partial` puts its temp, in the recording's folder.
+    fn remux_temp_of(folder: &Path, partial: &Path) -> PathBuf {
+        let name = partial
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(PARTIAL_SUFFIX))
+            .unwrap();
+        folder.join(format!("{name}.remux-tmp"))
+    }
+
     fn partials_in(staging: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(staging)
             .unwrap()
@@ -1023,6 +1608,9 @@ mod process {
                 .is_some_and(|p| Path::new(p).starts_with(&out))
         );
         assert!(is_recording(), "the updater's defer gate sees it");
+        // #3467 — and the recording holds the display: display match refuses
+        // `recording` while it runs.
+        assert!(roomlerd::display_match::recording_holds());
         assert!(
             matches!(m.start(software()).await, Response::Error { .. }),
             "one recording at a time"
@@ -1034,6 +1622,10 @@ mod process {
             other => panic!("stop: {other:?}"),
         };
         assert!(!st.active && !is_recording());
+        assert!(
+            !roomlerd::display_match::recording_holds(),
+            "a stop answers with the display let go"
+        );
         let last = st.last.expect("how it ended");
         assert_eq!(last.reason, "requested");
         assert!(last.duration_ms >= 1000, "{last:?}");
@@ -1107,6 +1699,8 @@ mod process {
         assert!(!st.active, "a killed recorder started anyway: {st:?}");
         assert!(st.path.is_none(), "it reported `started` after all: {st:?}");
         assert_eq!(st.last.map(|l| l.reason).as_deref(), Some("start_timeout"));
+        // #3467 — and a stopped recorder holds the display no longer.
+        assert!(!roomlerd::display_match::recording_holds());
         // (A killed child may not even have created the folder.)
         let written = std::fs::read_dir(&out)
             .map(|d| {
@@ -1116,6 +1710,96 @@ mod process {
             })
             .unwrap_or(0);
         assert_eq!(written, 0, "no recording was written");
+    }
+
+    /// The manager for the P2f-3 tests: a synthetic recorder whose microphone
+    /// "asks the person" and is answered after `answer_ms`.
+    #[cfg(feature = "audio")]
+    fn asking_manager(
+        dir: &std::path::Path,
+        answer_ms: &'static str,
+    ) -> roomlerd::recording::manager::RecordingManager {
+        let out = dir.join("Recordings");
+        let cfg_path = dir.join("config.toml");
+        let mut cfg = roomler_node_core::config::test_fixture();
+        cfg.record_dir = Some(out.to_string_lossy().into_owned());
+        roomler_node_core::config::save(&cfg_path, &cfg).unwrap();
+        roomlerd::recording::manager::RecordingManager::new(
+            PathBuf::from(env!("CARGO_BIN_EXE_roomlerd")),
+            cfg_path,
+        )
+        .with_service_identity(false)
+        .with_child_env([
+            ("ROOMLERD_SYNTHETIC_FRAMES", "1"),
+            ("ROOMLERD_SYNTHETIC_AUDIO", "1"),
+            ("ROOMLERD_SYNTHETIC_MIC_QUESTION_MS", answer_ms),
+        ])
+    }
+
+    /// FR-97 P2f-3 — a recorder that says it is asking the person a question
+    /// (macOS's microphone question, measured on the operator's MacBook) gets
+    /// past the start deadline: the start waits for the answer instead of
+    /// killing the recorder while the person reads it.
+    #[cfg(feature = "audio")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_to_the_person_outlasts_the_start_deadline() {
+        use tunnel_core::localapi::{RecordStartOpts, Response};
+
+        let _serial = MANAGER_TESTS.lock().await;
+        let dir = scratch();
+        // The person answers after 9 s; the plain deadline is 5 s.
+        let m = asking_manager(dir.path(), "9000")
+            .with_start_timeout(Duration::from_secs(5))
+            .with_ask_timeout(Duration::from_secs(60));
+        let opts = RecordStartOpts {
+            encoder: Some("software".into()),
+            microphone: true,
+            ..Default::default()
+        };
+        let st = match m.start(opts).await {
+            Response::Recording(s) => s,
+            other => panic!("the question must not end the start: {other:?}"),
+        };
+        assert!(st.active, "{st:?}");
+        assert!(
+            st.microphone,
+            "it records the microphone it asked about: {st:?}"
+        );
+        let _ = m.stop().await;
+    }
+
+    /// …and the wait it buys is bounded: a question nobody answers still ends
+    /// the start, and the recorder is stopped rather than left to begin later,
+    /// unseen.
+    #[cfg(feature = "audio")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_question_still_ends_the_start() {
+        use tunnel_core::localapi::{RecordStartOpts, Response};
+
+        let _serial = MANAGER_TESTS.lock().await;
+        let dir = scratch();
+        let m = asking_manager(dir.path(), "60000")
+            .with_start_timeout(Duration::from_secs(5))
+            .with_ask_timeout(Duration::from_secs(4));
+        let opts = RecordStartOpts {
+            encoder: Some("software".into()),
+            microphone: true,
+            ..Default::default()
+        };
+        match m.start(opts).await {
+            Response::Error { message } => assert!(
+                message.contains("of asking the person a question"),
+                "{message}"
+            ),
+            other => panic!("an unanswered question must end the start: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let st = match m.status() {
+            Response::Recording(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert!(!st.active, "the recorder was left running: {st:?}");
+        assert_eq!(st.last.map(|l| l.reason).as_deref(), Some("start_timeout"));
     }
 
     /// FR-85 P1c — `--system-audio` through the real process, the synthetic
@@ -1338,7 +2022,7 @@ mod process {
         use roomlerd::recording::launch::{self, Identity};
         use tokio::io::AsyncBufReadExt;
         let parent = launch::describe_self();
-        let expected = launch::decide().expect("a test run is never refused");
+        let expected = launch::decide().await.expect("a test run is never refused");
         let whoami = |identity: Identity| async move {
             let l = launch::spawn(
                 identity,
@@ -1413,7 +2097,7 @@ mod process {
         use tunnel_core::localapi::{RecordStartOpts, Response};
 
         let _serial = MANAGER_TESTS.lock().await;
-        let identity = launch::decide().expect("a test run is never refused");
+        let identity = launch::decide().await.expect("a test run is never refused");
         let dir = scratch();
         let out = dir.path().join("Recordings");
         let cfg_path = dir.path().join("config.toml");

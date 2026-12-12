@@ -1,9 +1,11 @@
 # FR-79: One validity gate — a window is evidence about the pipe, or it is not
 
-**Issue:** [#1524](https://github.com/gjovanov/roomler-ai/issues/1524) · **Status:** proposed 2026-09-08; V1–V5a shipped (`agent-v0.4.93` → `0.4.97`), V3b in SHADOW (`0.4.98` → `0.4.100`), docs 2026-09-25; AC8 half-met, AC9 open ·
+**Issue:** [#1524](https://github.com/gjovanov/roomler-ai/issues/1524) · **Status:** **closed not planned 2026-11-16**: superseded by [FR-148](FR-148-path-measured-plan-follows.md) ([#3953](https://github.com/gjovanov/roomler-ai/issues/3953)). V1 to V5a stay live, and V3b's `Pipe` stays in shadow. V3b's flip is FR-148's first invariant, V5b (PR #3374) is the first step of FR-148 P1, and AC8 and AC9 are read there. FR-148 §12 maps each open criterion. At the close: proposed 2026-09-08; V1–V5a shipped (`agent-v0.4.93` → `0.4.97`), V3b in SHADOW (`0.4.98` → `0.4.100`), docs 2026-09-25; AC8 half-met, AC9 partly met 2026-10-31; **V5b built 2026-11-03** for the V5 loop FR-71's 2026-10-29 fleet read found (the operator chose A on 2026-11-02), parked for the FR-63 read ·
 **Parent:** the consolidation FR-70's AC4 asks for (8 estimators → 1) and the rule
 FR-71's three field events wrote by induction. Deletes rather than adds:
 `transit_hold`, `transit_classify`, T2's quarantine and T2b's shadow all go.
+
+**Anchors:** master `1c584fb7e` (closed 2026-11-16): this spec is the record of the work, and its line anchors read at that commit.
 
 ## Goal
 
@@ -168,6 +170,138 @@ while opening over costs dropped frames, an abandoned ceiling and a visible
 stall — which is what the operator reported and what tonight's five sessions
 stopped doing.
 
+### Extended by FR-119 P2b-8 (2026-10-23): every window, the opening, whole windows
+
+[FR-119](FR-119-high-refresh-streaming.md) §4.10 found three gaps in what this gate
+saw, when a freshly granted 120 fps was taken back one second into two of four
+direct sessions on the MacBook:
+
+- **The gate ran on constrained windows only.** A direct window was evidence by
+  definition, and FR-119's grant, which only runs on a direct path, read capacity
+  claims nothing had gated. It now runs on every window; on a direct one the
+  classifier does not run, so only the agent's own stall and the opening apply.
+- **A fifth reason, `Opening`.** A window any pass of which fell inside FR-35's
+  opener window (now kept for every session) is not evidence: the first keyframe
+  meeting a ramping transport blocked sends for 43–82 ms and folded as 14–22 Mbps
+  of capacity against a 104 Mbps ceiling. Not congestion either. Its counter is
+  appended to `evidence_rejected`, so the first four keep their positions.
+- **The window was one pass long.** The pump hands its sender facts over on every
+  pass and each call overwrote the last, so `AgentStalled` only ever saw a stall in
+  a window's final pass. The governor now sums the passes
+  (`WindowSenderStats::absorb`).
+
+### V5b — only a measurement is evidence about the rate (built 2026-11-03)
+
+V5 taught the gate that a stall is push-back. Four field reads then showed the
+same mistake in four places: **a number nobody measured was being treated as one.**
+A stand-in judged stalls, a reading stood after the path disproved it, a hold
+nobody carried was written as the pair's rate, and a trickle became the pipe.
+
+**The chain, end to end.** jupiter, 2026-11-02 21:05:18–21:07:34, `0.4.197`, one
+relayed `h264_vaapi` session that never lost a byte to a slow path:
+
+1. A minute at 10.7 Mbps, then the screen stopped.
+2. The viewer's queue read as growing on idle traffic: 145 ms twice, at 9,489 bps
+   arriving, with 9,120 bps written. That trickle became the pipe. The target fell
+   6.2 M → 200 kbps and FR-59 P6 abandoned the ceiling the session had just earned.
+3. The session walked 9,489 down to 3,322 and wrote that to the pair memory.
+4. The next sessions opened there.
+5. Each wrote its own stand-in back with a fresh TTL: 3,322 → 2,989 → 2,690, five
+   writes with no rise, so the key held itself low with nothing behind it.
+
+`the_jupiter_chain_replays_to_the_unit_with_the_switch_off` (`governor.rs:5130`) is (2026-11-17)
+one driver through the real governor, and every number above is asserted to the
+unit: the target, the ceiling abandoned, the twelve rungs, and "3,322 → 2,989 →
+2,690", which is one seed rung plus half the gap. That arm stays, because it pins
+the switch and says the replay is the session.
+
+**One switch, five rules.** `measured_evidence` (`ROOMLERD_MEASURED_EVIDENCE`,
+default on; off is V5a's rules byte for byte, apart from the heartbeat's new
+fields). All five are constrained-only, so a direct window moves nothing.
+
+| rule | what it says | where | what it ends |
+|---|---|---|---|
+| **q1** | A stall is judged against a live reading: the goodput, or the viewer's arrival rate inside its 15 s TTL, the lower of the two. With neither there is no claim to contradict, so it cuts nothing, and a stall that carries no number no longer walks the prior. | `measured_bps` (`governor.rs:683`), `:1362` | the V5 loop; no step of the chain (2026-11-17) |
+| **q2** | A delivery that raised the demonstrated floor, in a valid window, takes out every reading it beats by `CONTRADICTION_FACTOR` (2×): the goodput is forgotten, the arrival-rate clamp lifts, and the prior re-anchors on it. | `refute_readings` (`governor.rs:756`) | the 223,794 and 709,460 readings; no step of the chain (2026-11-17) |
+| **q3** | A hold reaches `stable_bps` only if a valid window carried it at 70 %. | `note_carried` (`ceiling_learn.rs:147`), `governor.rs:1642` | AC8's 18 rungs; no step of the chain (2026-11-17) |
+| **(a)** | The write-back records a reading or nothing: the carried hold, a live reading, or the last reading the session took. Never the stand-in. A session with none of them leaves the entry's value and age alone. | `session_evidence_bps` (`governor.rs:724`) | step 5, and the 84,195 write (2026-11-17) |
+| **(b)** | A growing queue counts only while the sender offered more than arrived, two windows running. | `offered` (`governor.rs:1473`), `viewer_rate::OfferLoop` (`viewer_rate.rs:676`) | step 2, and with it step 3 (2026-11-17) |
+
+⚠️ **(b) needed a second clause.** `bytes_written` counts what left the pump's own
+channel, and both pumps stamp a frame before it (`peer.rs:5306`, `:10033`), so a (2026-11-17)
+queue growing INSIDE that channel reads sent ≈ rx even though the encoder is
+overdriving. The classifier already calls that window `Overproduced`, so it counts
+as an offer. jupiter's two windows were `clear` in the field (`pipe_states` read
+`[0,64,2,4,0]` at 21:06:31 and `[0,66,2,4,0]` at 21:06:33), so this clause does not
+let the false report back in.
+
+⚠️ **Why 1.1 × and two windows.** A FIFO that grew `QUEUE_GROWTH_MS` (100 ms) over a
+one-second window was fed at least 1.1 × what it delivered, so `sent ≤ 1.1 × rx`
+contradicts the report itself. 1.2 × would also drop true reports, and at the
+nominal 1.5 M floor the age loop cannot cut, so a path at 1.25–1.5 M would be left
+with no reading. Noise is not what separates the reports: a 76 B frame is 7 % of an
+idle window and the windows are not aligned. The two windows do that. A keyframe
+sent at the end of a window offers 214 KB while the arrival rate still reads
+9 kbps, and jupiter's report came 5 s after one, so one window, or the sum of two,
+would let the same trickle through.
+
+The week's congested reports, all three, across 10 agents. **Thin: this is a
+premise, not a measurement of how often the rule fires.**
+
+| report | arrival | sent before | 1.1 × arrival | sent after | (b) | what it was |
+|---|---|---|---|---|---|---|
+| jupiter 2026-11-02 21:06:32 | 9,489 | **8,928** | 10,437 | 229,630, its own rebuild's 56 KB keyframe | **stopped** | false: the idle session, 15.9 M delivered a minute earlier |
+| CORPLAP-2 2026-10-30 12:04:05 | 581,546 | 1,107,067 | 639,700 | 2,051,049 | stands | false; q2 takes it out, 4.66 M two seconds later |
+| CORPLAP-2 2026-10-30 12:19:50 | 12,070 | 145,305 | 13,277 | 77,741 | stands | true: age 4,988 over a 698 floor, 26 more stalls |
+
+Why jupiter's queue read as growing is not proven. The viewer box sat at 96 % CPU,
+and `QueueDrift` sums `Δarrival − Δwire` on the worker's clock, so a busy viewer can
+read as a queue; an SCTP retransmit after the load is not ruled out either. (b) does
+not need the cause.
+
+⚠️ **The order is the rule, not the size.** q2 asks whether the floor ROSE after a
+reading, because comparing a reading with the floor gets it backwards: the true
+reading sits lower than the false ones. Two laptops, 7 days, 13,575 heartbeats,
+12,308 constrained, 5 readings. **Thin: say so wherever this is cited.**
+
+| reading | when | ÷ floor when taken | floor raised after it? | truth |
+|---|---|---|---|---|
+| 223,794 | 2026-10-30 11:48:36 | 1.00 | +2 s, to 1,199,442 | false: the path delivered 5.39 M |
+| 709,460 | 2026-10-30 12:04:06 | 0.39 | +2 s, to 4,657,230 | false |
+| 180,484 | 2026-10-30 12:19:52 | 0.23 | never in its 60 s; 26 more stalls, age to 1,402 | true |
+| 14,382,431 | 2026-10-31 22:33:50 | 1.00 | no | high, stands |
+| 13,044,940 | 2026-10-31 22:41:19 | 1.00 | no | high, stands |
+
+The window fold with these rules in it, as a diagram, is in
+[`docs/rate-control.md`](../rate-control.md#v5b--only-a-measurement-is-evidence-about-the-rate).
+
+⚠️ **(a) gives something up, on purpose.** FR-70 P1 wrote the decayed prior so a
+session measuring nothing could free a pair misremembered slow. Now such a session
+no longer raises a low entry at all, so the entry stands until a session measures
+or carries a hold, or its 7-day TTL runs out. That way out was already mostly gone:
+since V4 a write moves an entry 10 % of the gap upward; at the band `stand_in_bps`
+is `None`, so a long session writes nothing; P1's own field proof freed its pair
+through `stable_bps` (6,083,280), which (a) keeps; and on jupiter it moved the key
+DOWN, 3,322 → 2,989 → 2,690 over five writes with no rise.
+`a_poisoned_key_runs_out_or_a_measurement_lifts_it` (`governor.rs:5357`) holds the (2026-11-17)
+new behaviour: seven daily seeded sessions leave value and age alone, the seed is
+gone one second after the TTL, and a measuring session moves 3,322 → 102,989 at once.
+
+⚠️ **A known limit.** Inside a session q2 re-anchors a seed only on a floor rise. A
+seeded idle session re-anchors on its first delivery (9,120 in the replay), and the
+anchored ladder climbs ×1.1 per ten clean windows, not ×1.25, so its stand-in takes
+about 540 s to reach the band against about 270 s from the seed. It matters only
+while nothing moves: motion raises the floor and re-anchors again.
+
+`last_reading_bps` is a field of its own, not the prior's anchor, because q2 can put
+a delivery there: a lower bound, which `damp` would then use to move an entry above
+it down for a session that measured nothing.
+
+**The heartbeat.** `pipe_measured` (what a stall is judged against),
+`readings_refuted` (deliveries that took out what stood below them) and
+`link_unoffered` (valid congested windows the sender was not feeding, a subset of
+`link_stats.0`), in both pumps.
+
 ## Phases
 
 | phase | scope | kill switch | status |
@@ -179,6 +313,7 @@ stopped doing.
 | **V4** | the memory keeps what was MEASURED, damped down-fast/up-slow, and writes nothing when a session measured nothing; deletes the `max` rule, `had_decrease`, the opener arithmetic and its three constants | — | **built 2026-09-08** (net −159 lines), shipped `agent-v0.4.95` (#1542); AC8 half-met |
 | **V5** | the gate answers *is this a MEASUREMENT*, which V1 let every consumer read as *does this window say anything at all*. A transit stall above the measured pipe still reaches the rate-limited MD, the ramp verdict, the age streak and the prior's push-back; everything that sets a NUMBER still reads `valid` | — | **built 2026-09-09**, shipped `agent-v0.4.96` (#1552); AC9 open |
 | **V5a** | `stall_is_ours` compares the target against the composed `pipe_bps` (goodput → the viewer's arrival rate → the prior), not `blocked_send_bps`: the agent's sends block only when the queue is LOCAL, and on a relay it is downstream | — | **built 2026-09-09**, shipped `agent-v0.4.97` (#1566) — `0.4.96` was inert on CORPLAP-3 (`goodput_samples=(0, 5)`) |
+| **V5b** | only a measurement is evidence about the rate. Five rules behind one switch: a stall is judged against a live reading; a delivery takes out a reading it beats by 2×; a hold must be carried; the write-back records a reading or nothing; a growing queue counts only while the sender offered more than arrived. Test-first on the 2026-10-20 14:16 arc and the 2026-11-02 chain (§Key design, *V5b*) | `measured_evidence` (`ROOMLERD_MEASURED_EVIDENCE`), default on: V1's "none" stands for the gate; this one guards a behaviour change while FR-63's read runs | **built 2026-11-03**; agent code, so it rides the first release after the FR-63 read has started; AC8 and AC9 need that build |
 | **Docs** | `docs/rate-control.md` opens with the gate: the verdict, every consumer, V5's exception, the write-back and the seed, and the V3b belief labelled as the shadow it is; `docs/README.md` row updated | — | **2026-09-25** (AC7), in the PR that carries these corrections |
 
 ## Acceptance criteria
@@ -280,8 +415,30 @@ stopped doing.
       and the write was `Some(8000000) → 6318171` — one damped step UP; that
       entry has since expired as well. The "well below" case needs a thin relay
       day, the same condition AC9 waits for.*
+      *2026-10-30, classified: **needs a field pair.** The magnitude needs a
+      carrier measured WELL below the memory, which is a thin relay, and a thin
+      relay cannot be produced on demand without traffic shaping (§Open
+      decisions, *The rig*).*
+      *2026-10-31, read from the server's `agent_logs`: **the entry moves, but
+      not on evidence, so this criterion cannot be proved from `kept < old`.**
+      On CORPLAP-2's `100.65.4.2|relay:derp/tcp`, 2026-10-25 → 10-30, all 18
+      writes with evidence are rungs of the session's own opener: 0.85 × the
+      memory × (17/16)^k, six of them at k = 0. 17 of those 18 sessions held no
+      live measurement in any heartbeat, and the session that held one for 60
+      heartbeats wrote nothing. The entry fell 5,955,306 → 3,379,312 (−43 %)
+      while those sessions delivered up to 10.2 M. So the sessions that
+      measured nothing are the ones writing, the reverse of V4's rule. The
+      2026-09-08 read above held because that opener sat at the nominal, where
+      `stable_bps()` returns `None` (`ceiling_learn.rs:266`). A second path is
+      field-seen too: at 2026-10-30 12:22:06 a session wrote the prior's
+      stand-in as its evidence (§Open decisions, *The V5 loop*).*
+      *2026-11-03, V5b built, still `[~]`: q3 makes the first choice a measurement
+      and (a) stops the stand-in writing, so `kept < old` will mean what this
+      criterion says from the release that carries it. The replay shows the
+      mechanism on the chain; the magnitude still needs a carrier measured WELL
+      below the memory, on that build (§Open decisions, *The rig*).*
 
-- [ ] **AC9 (V5)** — field: on a session whose transport stalls repeatedly while
+- [~] **AC9 (V5)** — field: on a session whose transport stalls repeatedly while
       the target sits above the measured pipe, the target CONVERGES toward the
       measurement instead of climbing through every stall. Read `target_bps`
       against `goodput_bps` across a window drag on CORPLAP-2.
@@ -299,6 +456,43 @@ stopped doing.
       scale: 117 of 118 stalls in a three-hour CORPLAP-2 session did not move
       the target. Still open — it needs a stall inside a MEASURED minute on a
       thin relay.*
+      *2026-10-30, classified: **waits on an operator decision, then a field
+      pair.** FR-71's 2026-10-29 read of the corporate laptops' logs
+      (2026-10-15 → 10-29, `0.4.137` → `0.4.184`, 40,654 constrained windows)
+      caught V5 cutting through stalls on thin afternoons, but toward the
+      prior's stand-in rather than a measurement. It found 55 drops of exactly
+      ×0.85 on gap or split windows with nothing sender-side, every one on a
+      session whose prior stood at 0.02–0.8 M. On CORPLAP-2, 10-20
+      13:53–14:19, the prior read 17.8–23.7 kbps against a 3.63 M target, so
+      every stall read as "ours", and the target fell 3.63 → 0.94 M with 0 B
+      in flight and a 3.1 s paint age. That is not this criterion: the
+      criterion asks for convergence toward a MEASUREMENT, and what tells the
+      two apart is a live `goodput_bps` in the stalled window.*
+      *2026-10-31, **partly met**, read from the server's `agent_logs`: the
+      first sustained run of stalls above a live measurement since V5 shipped.
+      CORPLAP-2, 2026-10-30
+      12:19:52–12:20:48, `agent-v0.4.187`, a constrained session on a genuinely
+      bad path (27 transit stalls at ≤ 253 kbps, paint age to 6.1 s):
+      `goodput_bps=180,484` live throughout, target 200,000–253,125, so
+      1.11–1.40× the measurement. It did not climb through them. A stall
+      landing above 1.2× the measurement took the target back to the 200 kbps
+      floor (231,370 → 200,000; 225,000 → 200,000), and from 12:20:18 it left
+      the floor for one step only. Compare 1.6–2.1× and rising at 07:41. The
+      control held 15 minutes earlier: at 12:04:10–14 three stalls under a live
+      709,460, with the target at 494,314, did not cut.
+      ⚠️ Why this stays `[~]`: (a) the floor bounds the convergence, so it never
+      reached the measurement; (b) this session's key is a bare public address,
+      not a tagged carrier; (c) the same rule, the same morning, over DERP,
+      converged toward a reading the path had already disproved: at 11:49:14 it
+      cut 3.0 → 2.55 M against a live 223,794 taken from one 102 ms block, on a
+      path that delivered 1.2 M before that and 5.39 M after. That is the open
+      risk this issue recorded on 2026-09-09, now observed (§Open decisions,
+      *The V5 loop*).*
+      *2026-11-03, V5b built, still `[~]`: q1 stops the stand-in judging a stall
+      and q2 takes a disproved reading out, which answers the third ⚠️ point in
+      code. The first two still need a tagged carrier that is thin but above the
+      floor, read on the release that carries V5b, with the convergence shown
+      RED on the build before it.*
       ⚠️ **The control is FR-71's finding 4**: a transit stall on a path the
       session is NOT overdriving must still not cut — that is what
       `stall_is_ours` gates on, and
@@ -315,6 +509,159 @@ own starvation.
 
 ## Open decisions
 
+- **The V5 loop: a stall is "ours" because the last stall said so.**
+  **DECIDED 2026-11-02: A, by the operator, built as V5b (§Key design).** What
+  follows is the record it was decided on, as it stood. FR-71's
+  2026-10-29 fleet read found it. Anchors printed from master on 2026-10-31:
+  - `stall_is_ours` (`governor.rs:1207`–`1216`) lets a `TransitStalled`
+    window cut ×0.85 when `desired > 1.2 × pipe_bps`.
+  - `pipe_bps` (`:634`) falls back to the prior's stand-in (`:648`) when
+    neither the goodput nor the viewer's arrival rate is live. The arrival
+    rate's TTL is `LINK_CEILING_TTL`, 15 s (`:415`).
+  - The branch that cuts also calls `RatePrior::on_window(None, true)`
+    (`:1434`–`1440`). That walks the prior one step down per two such windows
+    (`prior.rs:85`), and it climbs back only one step per ten clean ones
+    (`prior.rs:66`).
+
+  So each cut lowers the number the next stall is judged against, and once the
+  stand-in sits far below the target the comparison is true on every stall.
+  Over 2026-10-15 → 10-29 (`0.4.137` → `0.4.184`) there were
+  55 drops of exactly ×0.85 on clean gap or split windows. Every one was on a
+  session whose prior stood at 0.02–0.8 M. The worst is CORPLAP-2, 10-20
+  13:53–14:19: a prior of 17.8–23.7 kbps under a 3.63 M target, 24 gap
+  windows, and 3.63 → 0.94 M with 0 B in flight and a 3.1 s paint age. That
+  is the inverse of AC9's failing run: there nothing could lower the rate,
+  and here nothing stops lowering it. The options put to the operator:
+
+  | | change | what it rests on |
+  |---|---|---|
+  | **A** (recommended) | **V5b, here.** `stall_is_ours` compares only against a MEASURED source: the goodput, or the arrival rate inside its TTL. A stall that carries no number stops walking the prior. | The gate's own rule: "with nothing measured there is no claim to contradict". The smallest change that ends the loop and keeps the 07:41 fix. |
+  | B | The same change, as FR-71 T3 | The same code. FR-79 still cannot close before it ships, because AC9 is V5's own criterion. |
+  | C | Delete V5's cut, back to V1 | Ends the loop, but brings back 07:41: the rate climbed through 11 stalls to a 7.8 s paint age. |
+  | D | Change nothing; baseline AC9 as debt; move the loop to a new FR | Leaves a ×0.85-per-gap ratchet on every relay session whose prior is low. |
+
+  The fail-first cell is the 10-20 14:16 arc: prior 19,578, three gap windows,
+  target 1.17 → 1.00 → 0.85 → 0.61 M. Two controls must stay green:
+  `a_transit_stall_above_the_measured_pipe_cuts_the_rate` (`governor.rs:3160`,
+  where a measurement stands and the stall still cuts) and
+  `finding_4_keeps_the_rate_with_the_validity_gate` (`sim.rs:2452`).
+
+  **The field A/B behind A.** CORPLAP-2, 2026-10-30 11:48–12:19,
+  `agent-v0.4.187`, `relay:derp/tcp`, read from `agent_logs`. One session, one
+  path, one build, sorted by what `pipe_bps` held at each stall:
+
+  | while the session held | stalls | cut | not cut |
+  |---|---|---|---|
+  | a stand-in, nothing measured | 16 | **13**, ×0.85 each | 1 under the 1.2× line; 2 where an additive step landed in the same heartbeat |
+  | nothing at all | 26 | **0** | 26, the target flat at 2.55–3.19 M |
+  | a live measurement | 6 | 2 | 3 with the target under the measurement; 1 the heartbeat cannot explain |
+
+  Around the first row's cuts the session read healthy, with a paint age of at
+  most 107 ms bar one 203 ms and at most 43 KB in flight. The target still spent
+  3 min 12 s under 1 M on a path that delivered 5.39 M.
+
+  ⚠️ **A is necessary, not sufficient: a live measurement can be wrong.** At
+  11:48:36 one 102 ms blocked send folded into `goodput_bps=223,794`, because a
+  window needs only 60 ms of blocked time (`goodput.rs:82`), and it stood for
+  its 60 s TTL (`:85`). V3b's delivered floor read 1.2 M eight seconds later
+  and 5.39 M seven minutes later. While that reading stood the target fell
+  3.0 → 0.68 M in 22 s at a paint age of 50–104 ms. V5 accounts for two of those
+  cuts at most. The rest read `overproduced`, the classifier's verdict for the
+  queue budget's gate, which is denominated in the same `pipe_bps`
+  (`peer.rs:8108`): the door FR-70 P1 was written for, opened this time by a
+  measurement rather than a seed. At 12:04:06 the shape repeated: one 106 ms
+  block, 709,460, the arrival-rate clamp at 3.19 → 0.52 M, and 4.66 M delivered
+  two seconds later. A does not touch this, because a blocked-send number is a
+  measured source. What would is V3b's own rule, `believed = max(capacity,
+  floor)`: a reading below what the path just delivered is the reading being
+  wrong. That makes the floor a consumer for the first time, so it is a second
+  decision, recorded here and not bundled into A.
+  **DECIDED 2026-11-02: yes, as q2, narrower than `max(capacity, floor)`.** A
+  reading below the floor is not enough, because the true reading of the week
+  sat lower than the false ones. What counts is a delivery AFTER the reading
+  (§Key design, *The order is the rule*).
+
+  ⚠️ **The walk is not what made that prior small (worked out 2026-10-31 from
+  FR-71's numbers).** The arithmetic is firm; the last step is an inference.
+  - FR-71's arc has the stand-in at 23,688 → 21,535 → 19,578. Those values lie
+    on the ×11/10 ladder (`prior.rs:80`), which `stand_in_bps` uses only when
+    the prior holds a measured anchor (`prior.rs:167`).
+  - The seed's ×5/4 ladder gives 24,472 from 19,578, and a walk below the base
+    from 23,688 gives 21,534 and 19,576, so neither fits.
+  - 17,799 → 19,578 → 21,535 → 23,688 reproduces the read's whole 17.8–23.7
+    kbps range. The walk only moved the prior between four rungs above a
+    measured base of at most 17,799 bps.
+  - That session read `goodput_bps=None` throughout, which leaves the viewer's
+    arrival rate as the likely source. A congested report stores it with no
+    floor (`governor.rs:1343`), and the same window re-anchors the prior on it
+    (`:1433`, `prior.rs:128`).
+  - FR-71's second open decision, the stall's onset, is the likeliest way so
+    low a rate gets reported. It is not proven for this arc: the read did not
+    pull the report that set the anchor. Readings that low are field-seen,
+    though: at 2026-10-30 12:19:52 `pipe_belief`'s capacity read 12,070 bps
+    while `goodput_bps` read 180,484, so that number came from a congested
+    report.
+
+  So what cut the rate is the comparison reading the stand-in, and that is
+  what V5b fixes. V5b does not remove the anchor. Until it climbs back, at
+  ×1.1 per ten clean windows, `pipe_bps` still offers it to FR-59 P6's
+  contradiction (`governor.rs:777`), the encoder plan (`peer.rs:8081`), the
+  queue budget (`peer.rs:8108`) and the write-back. V5b also still reads the
+  arrival rate itself for its 15 s TTL. That is why the onset decision may
+  belong beside this one.
+
+  ⚠️ **The stand-in reaches the pair memory: field-seen once.** When the learner
+  holds no above-nominal stable rate, the write-back takes `pipe_bps` as the
+  session's evidence (`peer.rs:9437`–`8980`), and `pipe_bps`'s last source is
+  the stand-in (`governor.rs:648`). The 2026-10-30 12:19 session anchored at
+  180,484, lost its goodput to the TTL at 12:20:50, and walked eight rungs down
+  in 28 s: 180,484 → 164,076 → … → 84,195, the last one exact to the unit. It
+  ended with `prior_bps=84195` and `goodput_bps=None`, and at 12:22:06 wrote
+  `evidence=Some(84195) kept=84195` as a new entry. Nobody measured 84,195.
+  FR-71's "next session 2.55 → 0.20 M" stays unconfirmed: its read did not pull
+  the write-back's line (`peer.rs:2151`–`2118`). V5b's second half closes the
+  stall's path into the memory.
+
+  It does not settle an older tension, which is not part of this decision.
+  FR-70 P1 writes the decayed prior on purpose, as its way out of a stale low
+  memory, while V4's rule is that only evidence moves the memory. The
+  write-back's first choice is the larger gap: `stable_bps()` is a held target,
+  not a measurement, and AC8's 18 of 18 rungs are that (the question FR-35 AC1
+  turns on; `docs/rate-control.md`, the write-back's field rows).
+  **DECIDED 2026-11-02 for both.** The hold is q3: it must be carried. The tension
+  is (a): V4's rule wins and FR-70 P1's way out goes, with what that costs in
+  §Key design.
+  **Still open.** Nothing clamps a live reading to `hi` in the write-back:
+  2026-10-31 wrote 13,044,940 from a live goodput, not a hold, and moved the
+  memory +28.9 % in 45 s (`docs/rate-control.md`, *Three writes in one night*).
+  That is evidence by these rules, so V5b does not touch it. FR-71's *stall's
+  onset* stays FR-71's: there the sender really is offering, so (b) leaves it.
+- **The rig AC8 and AC9 need (2026-10-30).** Both need a relay that is thin
+  AND measured, on demand. The fleet's relays cannot be summoned thin: the
+  same carrier measured 1.06 M at 07:41 and 4.41 M at 14:42 on 2026-09-09.
+  Shaping is allowed only inside throwaway VMs, never on the dev box, a fleet
+  device or a shared host. The cell:
+  - Two throwaway Linux VMs, each running the released `roomlerd` package of
+    the build under test, so nothing has to be built.
+  - The host VM captures a virtual framebuffer (`scripts/dev-xvfb.sh`). The
+    viewer VM runs the browser through `roomler.ai`.
+  - The overlay pair is forced onto DERP by dropping UDP between the two VMs,
+    inside the VMs. The carrier then tags itself `relay:derp/tcp`, as the
+    CORPLAP cells did.
+  - `tc` rate shaping (`tbf`/`netem`) runs on the host VM's own egress.
+
+  The runs, in order:
+  1. RED on a build without V5b, then GREEN on V5b's build (AC9).
+  2. An unshaped session writes the memory; a shaped session measures well
+     below it and the write-back lowers the entry; the next shaped session
+     opens inside the measured range (AC8's magnitude half).
+
+  It is not built. It costs two VMs and waits for a go.
+  *2026-11-03: "a build without V5b" is `0.4.197`, and V5b's build is the release
+  carrying it, or a branch `.deb` from a `release-agent.yml` dispatch with
+  `publish_release=false`. Motion must come from a script in the guest, because
+  an idle screen produces no rate moves. Guests stay inside the zeus cap,
+  `ROOMLERD_AUTO_UPDATE=0`, destroyed by name.*
 - Whether a `ViewerLate` window is evidence about the pipe. Today it is (only
   `TransitStalled` rejects); the viewer being the limiter says nothing about the
   path's capacity, but the goodput estimator only counts blocked sends anyway.
@@ -330,6 +677,9 @@ own starvation.
   belief's capacity is fed by the same two sources today, so reading it would
   change nothing until a transit stall itself feeds the belief — and what a
   stall with no number attached should feed is exactly what is not settled.
+  *2026-10-30: "inert on a thin one" held only while no prior stood. When a
+  prior stands, the rule falls through to its stand-in and loops (the first
+  decision above).*
 
 ## Out of scope
 
@@ -349,3 +699,6 @@ own starvation.
 | 2026-09-10 08:38–08:39 UTC (read 2026-09-25) | **agent-v0.4.97** (V1–V5a) | CORPLAP-2, AV1 over `relay:derp/tcp`, a 61 s session; read from the host's own `roomlerd.log.2026-09-10` over Fleet RPC | **AC8, second half — the mechanism observed, the magnitude not.** Seeded from `100.65.4.2\|relay:derp/tcp` = **3,233,525**; the opener queued (440 KB, 133 ms worst wait, `opener_measured_bps=Some(3201927)`), the goodput held 3,201,927 for 30 windows, the learner proved 3,187,500, and the write-back logged `evidence_bps=Some(3187500) kept_bps=3210512`. That is `damp(3,233,525, 3,187,500)` to the unit (3,233,525 − 0.5 × 46,025 = 3,210,512.5 → 3,210,512), and the first field write that lowered an entry: the pre-V4 rule, `max(stable 3,187,500, old 3,233,525, growth 3,201,927)`, would have kept 3,233,525. 🔑 One line suffices as proof — `kept` lies between the old value and the evidence, so `kept > evidence` means the entry moved DOWN. ⚠️ Honest bound: a 0.7 % move on a carrier measured 1.4 % below the memory is the rule working, not the "measured well below" scenario the criterion describes, and no seeded opener followed inside the TTL — the entry expired on 09-17 and the next relay session (09-24 08:26) adopted its own 3,386,718 outright. |
 | 2026-09-10 12:51–14:03 UTC (read 2026-09-25) | **agent-v0.4.97** | CORPLAP-1, HEVC over `relay:derp/tcp`, 72 min, 2,124 constrained windows | **The 6,131,302 question, answered: it moved UP, damped, on a measurement.** The session opened from the 6,131,302 seed at 5,211,606 (85 %), the opener queued 514 ms but the estimator had no confidence (`opener_measured_bps=None`), and then the relay was fast: goodput **11,550,209–17,044,136** in 88 windows, the learner at the 8 M `hi` cap, and the write-back `evidence_bps=Some(8000000) kept_bps=6318171` — one `ALPHA_UP` step (6,131,302 + 0.1 × 1,868,698 = 6,318,171.8). 69 transit stalls with the target (≤ 8 M) UNDER the measured pipe: no V5 cut is attributable and none should be; the cuts that did happen (12:57:48 8.0 → 5.78 M with `send_wait_max_ms=181`, age 3,435; 13:02:52 5.77 → 3.55 M with `send_wait_max_ms=504`, `bytes_inflight=229397`, age 2,132) are the local queue filling — the AIMD's own occupancy loop and the age loop, in windows the gate did not reject. No relay session has written that key since; it expired on 09-17. |
 | 2026-09-25 (logs of 2026-09-10 → 09-25) | **agent-v0.4.97 → 0.4.101** (V5a + V3b shadow throughout) | AC9 sweep of the three relay laptops' daemon **log files** over Fleet RPC — not `roomler logs`, whose 64 KiB tail ages a finished session out; `KEEP_DAYS = 14` had already pruned the 09-09 files (V5's first day and the 14:41 control run) | **AC9 — no natural occurrence; coverage recorded so that "none" is a count.** 20 worker logs (`service-logs\roomlerd.log.<date>`), **24,013 heartbeats, 7,442 constrained windows in 8 relay sessions**: CORPLAP-1 5 sessions / 2,171 windows (09-10, 09-11), CORPLAP-2 3 sessions / 5,271 windows (09-10, 09-24), CORPLAP-3 0 constrained in 14,373 heartbeats (every session direct — `av1_qsv` at a 34.56 M target; the zero positive-controlled by counting `constrained=false`). Transit stalls in those sessions: 118 + 69 + 6 = **193**, and at every one of them the session held **no pipe estimate**: `goodput_bps` was live in 147 constrained windows in total (2 %: one accepted sample per long session, held for its 60 s TTL), never in a stalled window, and `prior_bps` was `None` in every window pulled (7,395 of the 7,442 — no seed in force, or a measurement at the band leaving nothing to stand in). The detector's verdict function (`analyse`, kept outside the repo because it names hosts; its selftest had been lost, so it was re-validated the same day: `NONE` on these rows, `did NOT converge — ratio 1.89x → 1.82x` on an arc shaped like the 07:41 failure, `CONVERGED` on one that steps ×0.85 per stall) reads **NONE**. What the sweep does show is the negative-control half at scale: the three-hour CORPLAP-2 session (`6ab4de94`, 09-24 08:26–11:21, AV1 over `relay:derp/tcp`, `0.4.100`) held its target at the learned 3,386,718 through **117 of 118** transit stalls — the exception, 10:33:30–34, is an 800 ms locally blocked send inside an `agent-stalled` window (the AIMD's own loop, not the gate) — at a paint age of p50 76 / p95 99 / max 988 ms, `bytes_inflight` ≤ 71 KB, and `pipe_belief_n=(9912, 1)`: one push-back with a number in three hours. ⚠️ The condition AC9 needs — a stall INSIDE a measured minute on a thin relay — did not happen in two weeks of fleet traffic, and nothing here can summon it; the 07:41 arc stays the baseline. |
+| 2026-10-15 → 10-29 (read 2026-10-29 for FR-71; re-read against this FR 2026-10-30) | **agent-v0.4.137 → 0.4.184**; no line of the comparison or the prior's walk changed from `agent-v0.4.137` to master `dfca419fe` (tag diffs, 2026-10-31) | The three corporate laptops' worker logs over Fleet RPC: 67 constrained sessions, 40,654 constrained windows, 812 `transit-stalled` | **AC9: V5 caught converging, but toward the stand-in, not a measurement — the V5 loop, and not the criterion.** 55 drops of exactly ×0.85 on clean gap or split windows, every one on a session whose prior stood at 0.02–0.8 M. Worst: CORPLAP-2, 10-20 13:53–14:19, HEVC over `relay:derp/tcp`, a prior of 17.8–23.7 kbps under a 3.63 M target, 24 gap windows, 3.63 → 0.94 M, 0 B in flight, 3.1 s paint age; the next session 2.55 → 0.20 M. The half that must not regress held where nothing was measured: 433 of 482 clean stall episodes kept the target. Read on master the same day: the comparison falls through `pipe_bps` to the stand-in (`governor.rs:648`), and the cutting branch walks the prior down with no number (`:1439`). The stand-in's values show what set it: 23,688 → 21,535 → 19,578 lie on the measured ×11/10 ladder, above a base of at most 17,799 bps (§Open decisions). **AC8 was not read**: the write-back's line (`peer.rs:2111`–`2118`) was not part of the pull. Decision and rig: §Open decisions. |
+| 2026-10-24 → 10-31 (read 2026-10-31) | **agent-v0.4.187** and **0.4.188** on the sessions traced | The server's `agent_logs`, not the hosts (exec is off-limits on the corporate laptops): CORPLAP-1 2,203 heartbeats, 312 constrained, no prior in any; CORPLAP-2 8,040 heartbeats, 7,766 constrained, 308 with a prior, 30 write-backs. Bounded: one agent and one day per query; Mongo's restart count stayed 1 | **AC9, partly met; the V5 loop on `0.4.187`; AC8's rule reversed.** All three are in §Acceptance criteria and §Open decisions with their numbers. The A/B: over one DERP session stalls cut 13 of 16 times with a stand-in and 0 of 26 with nothing. The measured minute: 2026-10-30 12:19:52–12:20:48, 27 stalls at a live 180,484, the target held at 1.11–1.40×. The write-backs: 18 of 18 on the pair are rungs of the session's own opener, 17 with nothing measured, −43 % in six days; one wrote the stand-in, 84,195. New on the same trace: a live goodput of 223,794 from one 102 ms block on a path that delivered 5.39 M, the open risk of 2026-09-09. ⚠️ Scope: two laptops of the three, a heartbeat spans two windows so a cut is attributed by its heartbeat's counters, `agent_logs` drops lines under load so every count is a lower bound, and the upload keeps 7 days, so these numbers are the record. |
+| 2026-10-27 → 11-03 (read 2026-11-02 and 11-03) | **agent-v0.4.187** → **0.4.197** | The server's `agent_logs`: 10 agents, 7 days, 91,895 heartbeats, 12,643 constrained, bounded reads with Mongo's restart count checked; and the load test on jupiter, 2026-11-02 21:05:18–21:07:34 | **V5b's premises, and how much of the field it moves.** The chain and both tables are in §Key design. Direct windows: **0 move**, all five rules are constrained-only. 360 constrained heartbeats held a prior (308 CORPLAP-2, 52 the load test). Of 601 stall windows by heartbeat, 497 had nothing standing and 51 a live goodput, all unchanged; **53 had only a stand-in** (25 and 28), which is what q1 changes. Of 3 congested reports, (b) stops 1, the load test's, and q2 refutes 1, a natural one. Of 28 write-backs, (a) changes 6, 1 natural: CORPLAP-2's 84,195 and the load test's 5; 1 came from a goodput; 21 are learner holds, which q3 decides. FR-35's replay has 6 of 18 such writes carried, moving that key's end value from 3.38 M to about 4.13 M. RED for the rules is the replay, not the field: the switch-off arm reproduces the session to the unit, and the on arm failed at steps 2, 3 and 5 until (a) and (b) went in. ⚠️ Scope: heartbeats span two windows, `agent_logs` drops lines under load, 10 agents of the fleet, and the VP9 pump's `viewer-rate` line has a different message, so its reports are not in the 3. **No field read of V5b itself yet:** it needs a release. |

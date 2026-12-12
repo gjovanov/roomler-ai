@@ -29,7 +29,9 @@
         <span class="mini-label">You</span>
       </div>
 
-      <!-- Remote streams (up to 3) -->
+      <!-- Remote streams (up to 3). Muted (#3563): pictures only — the call's
+           audio owner (CallAudio, in AppLayout) plays every participant,
+           the ones past these three included. -->
       <div
         v-for="[key, remote] in visibleStreams"
         :key="key"
@@ -38,11 +40,12 @@
         <video
           :ref="(el) => setRemoteVideoRef(key, el as HTMLVideoElement)"
           autoplay
+          muted
           playsinline
           class="mini-video"
           :class="{ 'active-speaker': conferenceStore.activeSpeakerKey === key }"
         />
-        <span class="mini-label">{{ remote.userId.slice(0, 6) }}</span>
+        <span class="mini-label">{{ participantName(remote.userId) }}</span>
       </div>
     </div>
 
@@ -74,14 +77,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, nextTick, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useConferenceStore } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
+import { useCallControls } from '@/composables/useCallControls'
 
 const conferenceStore = useConferenceStore()
 const roomStore = useRoomStore()
-const router = useRouter()
 
 const localVideoRef = ref<HTMLVideoElement | null>(null)
 const remoteVideoRefs = new Map<string, HTMLVideoElement>()
@@ -109,23 +111,14 @@ function setRemoteVideoRef(key: string, el: HTMLVideoElement | null) {
   }
 }
 
-function returnToCall() {
-  if (conferenceStore.tenantId && conferenceStore.roomId) {
-    router.push({
-      name: 'room-call',
-      params: {
-        tenantId: conferenceStore.tenantId,
-        roomId: conferenceStore.roomId,
-      },
-    })
-  }
-}
+// One copy of return / hang up, shared with the phone's app-bar menu.
+const { returnToCall, hangUp: handleHangup } = useCallControls()
 
-async function handleHangup() {
-  if (conferenceStore.tenantId && conferenceStore.roomId) {
-    await roomStore.leaveCall(conferenceStore.tenantId, conferenceStore.roomId)
-  }
-  conferenceStore.leaveRoom()
+/** A participant by name, as the call page labels them (its
+ *  `getDisplayName`) — the tile used to show a 6-character user-id prefix. */
+function participantName(userId: string): string {
+  const p = roomStore.participants.find((x) => x.user_id === userId)
+  return p?.display_name || userId.slice(0, 8)
 }
 
 // Attach local stream to video element
@@ -154,11 +147,55 @@ watch(
   },
 )
 
+// FR-127 P1 — receive what is visible. While the call page is away this
+// widget is the only thing showing remote video, and its tiles are plain
+// `<video>`s, not VideoTiles, so they report themselves. Without this the
+// call page's tiles unmounted, the store sent an empty view, the server
+// paused every camera, and the widget showed frozen last frames while the
+// speaker outline still moved (found in review). The store counts reporters
+// per key, so this report overlapping a tile's during the page switch is
+// harmless: the key stays on screen until both have let go.
+const reportedOnScreen = new Set<string>()
+
+function syncOnScreenReports() {
+  const shown = new Set(visibleStreams.value.map(([key]) => key))
+  for (const key of [...reportedOnScreen]) {
+    if (shown.has(key)) continue
+    reportedOnScreen.delete(key)
+    conferenceStore.reportTileVisible(key, { visible: false, w: 0, h: 0 })
+  }
+  const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1
+  for (const key of shown) {
+    if (reportedOnScreen.has(key)) continue
+    reportedOnScreen.add(key)
+    const rect = remoteVideoRefs.get(key)?.getBoundingClientRect()
+    conferenceStore.reportTileVisible(key, {
+      visible: true,
+      w: rect ? Math.round(rect.width * dpr) : 0,
+      h: rect ? Math.round(rect.height * dpr) : 0,
+    })
+  }
+}
+
+watch(visibleStreams, async () => {
+  await nextTick()
+  syncOnScreenReports()
+})
+
 onMounted(async () => {
   await nextTick()
   if (localVideoRef.value && conferenceStore.localStream) {
     localVideoRef.value.srcObject = conferenceStore.localStream
   }
+  syncOnScreenReports()
+})
+
+onBeforeUnmount(() => {
+  // While the store still listens: what this widget showed leaves the view.
+  for (const key of reportedOnScreen) {
+    conferenceStore.reportTileVisible(key, { visible: false, w: 0, h: 0 })
+  }
+  reportedOnScreen.clear()
 })
 </script>
 

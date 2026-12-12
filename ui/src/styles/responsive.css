@@ -1,0 +1,182 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copyright (C) 2026 G ROX EOOD */
+
+/*
+ * FR-116 — `table-stack-xs`: a plain `v-table` whose row is a card below
+ * 600 px.
+ *
+ * A wide table on a phone hides its rightmost columns — usually the row's
+ * actions or its result — behind a sideways scroll nobody discovers. On `xs`
+ * each row becomes a block, each cell a line, and each cell's
+ * `data-label="…"` names it (the header row is hidden). ONE template for both
+ * widths, so the phone cannot drift from the desktop; above 600 px nothing
+ * changes.
+ *
+ * For `v-data-table` / `v-data-table-server` use Vuetify's own mobile rows
+ * instead (`:mobile="xs"`) — they render the same idea from the headers. Scope
+ * any natural-width rule of that table (`width: max-content`, `nowrap`) away
+ * from them, or every value sits past the right edge (`MembersSection.vue`).
+ */
+@media (max-width: 599.98px) {
+  .table-stack-xs thead {
+    display: none;
+  }
+  .table-stack-xs table,
+  .table-stack-xs tbody,
+  .table-stack-xs tr,
+  .table-stack-xs td {
+    display: block;
+    width: 100%;
+  }
+  .table-stack-xs .v-table__wrapper {
+    overflow-x: visible;
+  }
+  .table-stack-xs tbody tr {
+    border: thin solid rgba(var(--v-border-color), var(--v-border-opacity));
+    border-radius: 4px;
+    margin-bottom: 8px;
+    padding: 8px 12px;
+  }
+  .table-stack-xs tbody tr > td {
+    height: auto !important;
+    min-height: 0;
+    padding: 4px 0 !important;
+    border-bottom: 0 !important;
+    white-space: normal !important;
+    text-align: left !important;
+    overflow-wrap: anywhere;
+  }
+  .table-stack-xs tbody tr > td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.75rem;
+    letter-spacing: 0.0333em;
+    color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
+  }
+
+  /*
+   * `table-stack-xs--compact`, for lists read row after row (the audit
+   * lists): a short cell's label sits BESIDE its value rather than above it,
+   * so a six-cell card is about half as tall. A cell whose value runs long (a
+   * command, a detail) keeps the label on its own line with `stack-block`.
+   */
+  .table-stack-xs--compact tbody tr > td[data-label]:not(.stack-block) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 8px;
+  }
+  .table-stack-xs--compact tbody tr > td[data-label]:not(.stack-block)::before {
+    flex: 0 0 4.5rem;
+  }
+
+  /*
+   * FR-120 P4 — a phone row shows what decides, and the rest opens on a tap.
+   * The row's first cell is a phone-only summary (rendered only on a phone,
+   * `v-if="xs"`) holding a `stack-toggle` button; a `stack-detail` cell shows only while its row is
+   * open (`stack-open` on the `<tr>`, from `useOpenRows`). Above 600 px a
+   * `stack-detail` cell is an ordinary column.
+   */
+  .table-stack-xs tbody tr:not(.stack-open) > td.stack-detail {
+    display: none !important;
+  }
+}
+
+/*
+ * FR-120 P4 — the button that opens a phone row (a `table-stack-xs` summary
+ * cell, a Devices card's head): the whole width of its row, so the tap that
+ * opens it lands anywhere on the line.
+ */
+.stack-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.stack-toggle:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+.stack-toggle__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * FR-120 P4 — the phone row a `v-data-table(-server)` renders through its
+ * `#item` slot (Members, Invites, Files): one cell the width of the row. Its
+ * `<tr>` must not carry `v-data-table__tr--mobile`, whose cells are a
+ * two-column grid (label | value): that squeezed the line into half the
+ * width ("An/yo/ne") and set the opened details beside it.
+ */
+.v-data-table .stack-row {
+  height: auto !important;
+  padding-top: 4px !important;
+  padding-bottom: 4px !important;
+}
+
+/*
+ * FR-120 P5 — a page outside AppLayout clips what its gutters push past the
+ * screen. A `v-row`'s negative margins (12 px) inside the house `pa-2` (8 px)
+ * overhang it by 4 px on a phone, and with no clipped `<v-main>` around them
+ * (AppLayout's `.app-main-no-scroll`, FR-116) the document scrolled 4 px
+ * sideways under a finger (sign-in and sign-up at 360 and 390 px).
+ * `clip`, not `hidden`: `hidden` would turn the page into a second vertical
+ * scroller.
+ */
+.page-no-sideways {
+  overflow-x: clip;
+}
+
+/*
+ * FR-120 P6 — on a touch screen a target is at least 36 × 36 px.
+ *
+ * A `size="small"` button is 28 px tall, a small chip 26 px and an x-small
+ * one 20 px: fine for a mouse, a miss for a finger. On a coarse pointer each
+ * button and each tappable chip gets an invisible `::before` that grows its
+ * HIT AREA to 36 px, centred on it. Its box, and so every layout, stays as it
+ * was, and a mouse matches none of this, so a desktop is pixel-identical.
+ *
+ * - The insets are half the shortfall, negative, on each side (`top` and
+ *   `bottom` percentages resolve against the height, `left` and `right`
+ *   against the width), and 0 on a side already 36 px or more.
+ * - `isolation: isolate` makes the control its own stacking context, so the
+ *   `::before` sits at `z-index: -1`: under the control's own content (a
+ *   chip's close button keeps its taps) and still above the row around it.
+ * - `::before`, because Vuetify's `.v-btn::after` is the focus ring.
+ * - A chip clips what overflows it (`overflow: hidden`), which would clip the
+ *   hit area too; a tappable chip clips its label instead. `.v-chip.v-chip--link`
+ *   so that this wins over Vuetify's `.v-chip` whichever stylesheet loads last.
+ */
+@media (pointer: coarse) {
+  .v-btn,
+  .v-chip--link {
+    isolation: isolate;
+  }
+  .v-btn::before,
+  .v-chip--link::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    top: min(0px, (100% - 36px) / 2);
+    bottom: min(0px, (100% - 36px) / 2);
+    left: min(0px, (100% - 36px) / 2);
+    right: min(0px, (100% - 36px) / 2);
+  }
+  .v-chip.v-chip--link {
+    overflow: visible;
+  }
+  .v-chip--link > .v-chip__content {
+    min-width: 0;
+    overflow: hidden;
+  }
+}

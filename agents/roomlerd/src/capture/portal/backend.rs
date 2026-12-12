@@ -39,52 +39,117 @@ pub struct PortalCapture {
     input_route_generation: Option<u64>,
     /// FR-85 P1d — the compositor draws the pointer into the frames.
     cursor_embedded: bool,
+    /// FR-93 P2 — frames from mutter's own ScreenCast, not the portal: the
+    /// arm the controller is told about.
+    mutter: bool,
+    /// FR-93 P5f — whether this user's display session is the one on its
+    /// seat (a user switch, the login screen), as [`watch_session`] last read
+    /// it. `None` where nothing watches: a root daemon, or
+    /// `ROOMLERD_SESSION_WATCH=0`.
+    watch: Option<std::sync::Arc<SessionWatch>>,
+    /// When the last frame arrived: proof the compositor draws this session,
+    /// newer than the watch's read on the way back (see [`away_now`]).
+    last_frame: Option<std::time::Instant>,
+    /// #3695 — the frame the reader refused, when one ended the stream: the
+    /// reason [`ScreenCapture::next_frame`] gives for the end.
+    refused: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>>,
+}
+
+/// What one portal session is opened with. [`PortalOpen::from_env`] is the
+/// configured answer. FR-93 P2's automatic arms build their own, because the
+/// keys they act on are unset by definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalOpen {
+    /// Frames from `org.gnome.Mutter.ScreenCast`, which asks nobody.
+    pub mutter: bool,
+    /// Input over the same session's RemoteDesktop.
+    pub input: bool,
+    /// One window rather than the desktop: a picker, so attended.
+    pub window: bool,
+}
+
+impl PortalOpen {
+    pub fn from_env() -> Self {
+        let mutter = tunnel_core::env::flag("MUTTER_CAPTURE", false);
+        let input = tunnel_core::env::flag("PORTAL_INPUT", false)
+            // FR-93 P4 — on the mutter arm, input rides mutter's RemoteDesktop,
+            // and `mutter_input = false` keeps it view-only there too.
+            && (!mutter || super::mutter::input_enabled());
+        Self {
+            // P4 — input rides the same portal session ONLY when the operator
+            // opts in (`ROOMLERD_PORTAL_INPUT=1`). Default OFF, deliberately: a
+            // `WithInput` session uses a SEPARATE consent grant and restore
+            // token from capture-only, so defaulting it on would make every
+            // portal capture — even on a host that already granted+persisted
+            // capture — demand a FRESH see+touch dialog, and block or fall
+            // through if it is not answered. That regresses capture on hosts
+            // where capture-only works, to buy an input path that has not yet
+            // been field-proven to land. Off by default keeps capture
+            // byte-for-byte P3c; a host that wants input turns it on.
+            // ⚠️ This is the CONFIGURED arm's rule. The automatic portal (FR-93
+            // P4b, `capture::auto_portal_input`) asks for remote control unless
+            // `portal_input = false`: nothing was granted there before, so its
+            // first dialog may as well ask for both.
+            input,
+            // FR-45 P5 — take frames from mutter's own ScreenCast API instead
+            // of the portal. ⚠️⚠️ UNATTENDED: it shows no consent dialog.
+            // Default OFF and loud when it engages, exactly like FR-36's DRM
+            // backend, which is its real peer — NOT the portal, whose whole
+            // point is that it asks.
+            mutter,
+            // FR-56 P4 — record one application window rather than the
+            // desktop. ⚠️ Default OFF and it must stay that way: the portal
+            // answers this by showing a WINDOW PICKER, so on an unattended
+            // host the capture simply never starts. There is no way to name
+            // the window from here — GNOME refuses `Introspect.GetWindows`
+            // (measured), so mutter's `RecordWindow` has no id to take either.
+            window: tunnel_core::env::flag("WINDOW_CAPTURE", false),
+        }
+    }
 }
 
 impl PortalCapture {
-    /// Spawn the helper and wait for its first frame.
+    /// Spawn the helper and wait for its first frame, as configured.
     ///
     /// Returns an error rather than an empty capturer when anything fails, so
     /// `open_default` can fall through to the rest of the cascade with a reason
     /// in the log.
     pub fn open(target_fps: u32) -> Result<Self> {
-        // P4 — input rides the same portal session ONLY when the operator opts
-        // in (`ROOMLERD_PORTAL_INPUT=1`). Default OFF, deliberately: a
-        // `WithInput` session uses a SEPARATE consent grant and restore token
-        // from capture-only, so defaulting it on would make every portal
-        // capture — even on a host that already granted+persisted capture —
-        // demand a FRESH see+touch dialog, and block or fall through if it is
-        // not answered. That regresses capture on hosts where capture-only
-        // works, to buy an input path that has not yet been field-proven to
-        // land. Off by default keeps capture byte-for-byte P3c; a host that
-        // wants input turns it on.
-        let want_input = tunnel_core::env::flag("PORTAL_INPUT", false);
-        // FR-45 P5 — take frames from mutter's own ScreenCast API instead of
-        // the portal. ⚠️⚠️ UNATTENDED: it shows no consent dialog. Default OFF
-        // and loud when it engages, exactly like FR-36's DRM backend, which is
-        // its real peer — NOT the portal, whose whole point is that it asks.
-        let use_mutter = tunnel_core::env::flag("MUTTER_CAPTURE", false);
+        Self::open_with(target_fps, PortalOpen::from_env())
+    }
+
+    /// [`Self::open`] with the session's options given, not read.
+    pub fn open_with(target_fps: u32, opts: PortalOpen) -> Result<Self> {
+        let PortalOpen {
+            mutter: use_mutter,
+            input: want_input,
+            window: window_capture,
+        } = opts;
         if use_mutter {
             tracing::warn!(
-                "portal capture: using org.gnome.Mutter.ScreenCast DIRECTLY \
-                 (ROOMLERD_MUTTER_CAPTURE=1) — this captures WITHOUT a consent dialog"
+                "portal capture: using org.gnome.Mutter.ScreenCast DIRECTLY — this captures \
+                 WITHOUT a consent dialog"
             );
         }
-        // FR-56 P4 — record one application window rather than the desktop.
-        // ⚠️ Default OFF and it must stay that way: the portal answers this by
-        // showing a WINDOW PICKER, so on an unattended host the capture simply
-        // never starts. There is no way to name the window from here — GNOME
-        // refuses `Introspect.GetWindows` (measured), so mutter's
-        // `RecordWindow` has no id to take either.
-        let window_capture = tunnel_core::env::flag("WINDOW_CAPTURE", false);
         if window_capture {
             tracing::info!(
                 "portal capture: asking for ONE WINDOW (ROOMLERD_WINDOW_CAPTURE=1) — the portal \
                  will show a picker, so somebody has to be at the screen"
             );
         }
-        let mut child =
+        let child =
             super::helper::spawn_streaming(target_fps, want_input, use_mutter, window_capture)?;
+        Self::from_helper(child, use_mutter, want_input)
+    }
+
+    /// The capture over a helper already started: its handshake, then its
+    /// frames. Split from [`Self::open_with`] so a test can hand it a
+    /// stand-in helper.
+    fn from_helper(child: std::process::Child, use_mutter: bool, want_input: bool) -> Result<Self> {
+        // #3695 — held by `Starting` until the capture owns it: every return
+        // below that does not hand it over ends it and waits for it.
+        let mut helper = Starting(Some(child));
+        let child = helper.child();
         let stdout = child
             .stdout
             .take()
@@ -99,6 +164,8 @@ impl PortalCapture {
         //    open instead, and the capture cascade falls through with a reason.
         let (hs_tx, hs_rx) = std::sync::mpsc::channel::<Result<super::helper::StreamStarted>>();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let refused = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let refused_by_reader = refused.clone();
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let handshake = super::helper::read_stream_handshake(&mut reader);
@@ -118,6 +185,12 @@ impl PortalCapture {
                     Ok(None) => break, // clean EOF — the helper exited
                     Err(e) => {
                         tracing::warn!(error = %e, "portal capture: frame stream ended");
+                        // #3695 — a refused frame is why the capture ends.
+                        // Kept before `tx` drops with this thread, so the
+                        // pump that sees the channel close finds it.
+                        if e.is::<Refused>() {
+                            *refused_by_reader.lock().expect("refused mutex") = Some(e);
+                        }
                         break;
                     }
                 }
@@ -128,8 +201,6 @@ impl PortalCapture {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(anyhow!(
                     "the portal helper did not start a stream within {}s — a consent dialog \
                      left unanswered, most likely (the portal is attended)",
@@ -165,9 +236,21 @@ impl PortalCapture {
                         }
                     }
                 });
-                input_route_generation = Some(super::input_route::register(in_tx));
+                // FR-93 P4 — a mutter helper's input rides mutter's own
+                // RemoteDesktop session, the portal's rides the portal's.
+                let kind = if use_mutter {
+                    crate::input::reach::RouteKind::Mutter
+                } else {
+                    crate::input::reach::RouteKind::Portal
+                };
+                input_route_generation = Some(super::input_route::register(in_tx, kind));
                 tracing::info!(
-                    "portal capture: input routed through the portal RemoteDesktop session"
+                    "portal capture: input routed through {}",
+                    if use_mutter {
+                        "mutter's RemoteDesktop session (FR-93 P4)"
+                    } else {
+                        "the portal RemoteDesktop session"
+                    }
                 );
             }
         } else if want_input {
@@ -177,13 +260,22 @@ impl PortalCapture {
             );
         }
 
+        // FR-93 P5f — a per-user install captures only its own user's session,
+        // which the compositor stops drawing while another session holds the
+        // seat. Watched, so the controller can be told why the picture stopped.
+        let watch = watch_session();
+
         Ok(Self {
-            child,
+            child: helper.hand_over(),
             rx,
             width,
             height,
             input_route_generation,
             cursor_embedded: started.cursor_embedded,
+            mutter: use_mutter,
+            watch,
+            last_frame: None,
+            refused,
         })
     }
 
@@ -192,6 +284,33 @@ impl PortalCapture {
     }
     pub fn height(&self) -> u32 {
         self.height
+    }
+}
+
+/// #3695 — the helper from its start until a capture owns it. Every return
+/// from [`PortalCapture::from_helper`] that does not hand it over drops this,
+/// and the drop ends the helper and waits for it.
+struct Starting(Option<std::process::Child>);
+
+impl Starting {
+    fn child(&mut self) -> &mut std::process::Child {
+        self.0
+            .as_mut()
+            .expect("the helper is held until it is handed over")
+    }
+
+    /// The capture takes the helper, and nothing is ended.
+    fn hand_over(mut self) -> std::process::Child {
+        self.0.take().expect("the helper is handed over once")
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -206,12 +325,258 @@ impl Drop for PortalCapture {
         if let Some(generation) = self.input_route_generation.take() {
             super::input_route::unregister(generation);
         }
+        if let Some(watch) = &self.watch {
+            watch.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+/// FR-93 P5f — how often the user's display session is asked whether it is
+/// on its seat: a D-Bus property read, no process.
+const SESSION_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// FR-93 P5f kill switch `ROOMLERD_SESSION_WATCH=0`: no watcher, and a
+/// session switched away reads as it did before, its last frame kept alive.
+fn session_watch_enabled() -> bool {
+    tunnel_core::env::flag("SESSION_WATCH", true)
+}
+
+/// FR-93 P5f — a watcher of this user's display session, for a per-user
+/// daemon: its read says "away" while logind says the session is not the
+/// active one on its seat, and the thread ends when `stop` is set. `None` for
+/// a root daemon, whose captures are not one user's, or with the kill switch.
+fn watch_session() -> Option<std::sync::Arc<SessionWatch>> {
+    use std::sync::atomic::Ordering;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || !session_watch_enabled() {
+        return None;
+    }
+    let watch = std::sync::Arc::new(SessionWatch::new());
+    let thread_watch = std::sync::Arc::clone(&watch);
+    let spawned = std::thread::Builder::new()
+        .name("session-watch".into())
+        .spawn(move || {
+            let Ok(conn) = zbus::blocking::Connection::system() else {
+                return;
+            };
+            let mut was_away = false;
+            while !thread_watch.stop.load(Ordering::Relaxed) {
+                let began = std::time::Instant::now();
+                let now_away = session_away(&seat_sessions(&conn, uid));
+                if now_away != was_away {
+                    tracing::info!(
+                        away = now_away,
+                        "capture: this user's session is {} its seat (FR-93 P5f)",
+                        if now_away { "away from" } else { "back on" }
+                    );
+                    was_away = now_away;
+                }
+                thread_watch.record(now_away, began);
+                std::thread::sleep(SESSION_POLL);
+            }
+        });
+    spawned.ok().map(|_| watch)
+}
+
+/// FR-93 P5f — what the session watch last read, shared by its thread and
+/// the capture, and the capture's word to stop it.
+struct SessionWatch {
+    /// The last read: [`SessionWatch::AWAY`] for "away", and below it when
+    /// the read began, in µs since `base`. One word, so an answer is never
+    /// read with another answer's time.
+    read: std::sync::atomic::AtomicU64,
+    base: std::time::Instant,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl SessionWatch {
+    /// The top bit of [`SessionWatch::read`].
+    const AWAY: u64 = 1 << 63;
+
+    /// Nothing read yet: not away.
+    fn new() -> Self {
+        Self {
+            read: std::sync::atomic::AtomicU64::new(0),
+            base: std::time::Instant::now(),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A read's answer, with the time it began.
+    fn record(&self, away: bool, began: std::time::Instant) {
+        use std::sync::atomic::Ordering;
+        let at = began.saturating_duration_since(self.base).as_micros() as u64 & !Self::AWAY;
+        let flag = if away { Self::AWAY } else { 0 };
+        self.read.store(at | flag, Ordering::Relaxed);
+    }
+
+    /// The last read: away or not, and when it began.
+    fn last(&self) -> (bool, std::time::Instant) {
+        use std::sync::atomic::Ordering;
+        let read = self.read.load(Ordering::Relaxed);
+        (
+            read & Self::AWAY != 0,
+            self.base + std::time::Duration::from_micros(read & !Self::AWAY),
+        )
+    }
+}
+
+/// FR-93 P5f — the newer evidence wins. logind's "away" counts only when its
+/// read began after the last frame: a frame proves the compositor draws this
+/// session, and on the way back the frames come before the next read. Without
+/// this, a still desktop's first empty tick after the return told the
+/// controller "away" again, once, after its picture had come back.
+fn away_now(
+    away: bool,
+    read_began: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+) -> bool {
+    away && last_frame.is_none_or(|frame| read_began > frame)
+}
+
+/// FR-93 P5f — away when this user has a graphical session on a seat and none
+/// of them is the active one there. No graphical seat session (logged out,
+/// or logind could not be asked) is not "away": the capture goes on as before,
+/// and the session's own end is another path's to report.
+fn session_away(sessions: &[SeatSession]) -> bool {
+    let mut graphical = sessions.iter().filter(|s| s.graphical).peekable();
+    graphical.peek().is_some() && graphical.all(|s| !s.active)
+}
+
+/// One of this user's sessions on a seat, as logind reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeatSession {
+    /// `Type` is `wayland` or `x11`.
+    graphical: bool,
+    /// `Active`: the session is the one its seat shows.
+    active: bool,
+}
+
+/// FR-93 P5f — this user's sessions on a seat (`ListSessions`, then each
+/// one's `Type` and `Active`). Empty when logind cannot be asked.
+fn seat_sessions(conn: &zbus::blocking::Connection, uid: u32) -> Vec<SeatSession> {
+    use zbus::blocking::Proxy;
+    use zbus::zvariant::OwnedObjectPath;
+    const LOGIND: &str = "org.freedesktop.login1";
+    let Ok(manager) = Proxy::new(
+        conn,
+        LOGIND,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(all) = manager
+        .call::<_, _, Vec<(String, u32, String, String, OwnedObjectPath)>>("ListSessions", &())
+    else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|(_id, owner, _name, seat, _path)| *owner == uid && !seat.is_empty())
+        .filter_map(|(_id, _owner, _name, _seat, path)| {
+            let session = Proxy::new(conn, LOGIND, path, "org.freedesktop.login1.Session").ok()?;
+            let kind = session.get_property::<String>("Type").ok()?;
+            let active = session.get_property::<bool>("Active").ok()?;
+            Some(SeatSession {
+                graphical: kind == "wayland" || kind == "x11",
+                active,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod session_away_tests {
+    use super::{SeatSession, SessionWatch, away_now, session_away};
+    use std::time::{Duration, Instant};
+
+    const fn s(graphical: bool, active: bool) -> SeatSession {
+        SeatSession { graphical, active }
+    }
+
+    /// P5f — away only when this user's graphical seat session exists and is
+    /// not the one on screen; a user with none is not away (logged out, or
+    /// logind silent), and a tty login on the seat does not count.
+    #[test]
+    fn away_means_a_graphical_session_that_is_not_on_screen() {
+        assert!(!session_away(&[]), "no seat session: not away");
+        assert!(!session_away(&[s(true, true)]), "on screen");
+        assert!(
+            session_away(&[s(true, false)]),
+            "a user switch, the greeter"
+        );
+        assert!(
+            !session_away(&[s(false, false)]),
+            "a tty only: no picture to lose"
+        );
+        assert!(
+            !session_away(&[s(true, false), s(true, true)]),
+            "one of them on screen"
+        );
+        assert!(
+            session_away(&[s(false, true), s(true, false)]),
+            "the tty is the active one, the desktop is not"
+        );
+    }
+
+    /// P5f — the newer evidence wins: a frame after the read that said "away"
+    /// means the session came back before the watch read it again, so only a
+    /// read newer than the last frame counts.
+    #[test]
+    fn a_frame_newer_than_the_read_means_the_session_is_back() {
+        let read = Instant::now();
+        let later = read + Duration::from_millis(400);
+        assert!(away_now(true, read, None), "away, and no frame yet");
+        assert!(
+            away_now(true, later, Some(read)),
+            "a read newer than the frame"
+        );
+        assert!(
+            !away_now(true, read, Some(later)),
+            "a frame after the read: back"
+        );
+        assert!(!away_now(false, later, Some(read)), "not away");
+    }
+
+    /// P5f — the watch's one word keeps an answer with its own time.
+    #[test]
+    fn the_watch_keeps_each_answer_with_its_time() {
+        let watch = SessionWatch::new();
+        assert!(!watch.last().0, "nothing read yet: not away");
+        let began = watch.base + Duration::from_millis(1500);
+        watch.record(true, began);
+        assert_eq!(watch.last(), (true, began));
+        let back = began + Duration::from_secs(1);
+        watch.record(false, back);
+        assert_eq!(watch.last(), (false, back));
+    }
+}
+
+/// #3695 — a frame the reader refused from its header: the reason the
+/// capture ends, as distinct from the stream itself ending.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the portal helper sent a frame that was refused: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Read one framed frame. `Ok(None)` is a clean end of stream.
+///
+/// #3695 — the header is checked whole before anything is allocated: its
+/// size rules ([`FrameHeader::decode`]) and its pixel format. A frame that
+/// fails either check is a [`Refused`] error.
 fn read_frame(r: &mut impl std::io::Read) -> Result<Option<Frame>> {
     let mut head = [0u8; HEADER_LEN];
     match r.read_exact(&mut head) {
@@ -219,7 +584,9 @@ fn read_frame(r: &mut impl std::io::Read) -> Result<Option<Frame>> {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let h = FrameHeader::decode(&head).map_err(|e| anyhow!("{e}"))?;
+    let h = FrameHeader::decode(&head).map_err(|e| anyhow::Error::new(Refused(e)))?;
+    let pixel_format =
+        pixel_format_of(h.video_format).map_err(|e| anyhow::Error::new(Refused(e.to_string())))?;
     let mut data = vec![0u8; h.len as usize];
     r.read_exact(&mut data)?;
 
@@ -227,8 +594,8 @@ fn read_frame(r: &mut impl std::io::Read) -> Result<Option<Frame>> {
         width: h.width,
         height: h.height,
         stride: h.stride,
-        pixel_format: pixel_format_of(h.video_format)?,
-        data,
+        pixel_format,
+        data: data.into(),
         monotonic_us: now_us(),
         monitor: 0,
         // ⚠️ The portal reports no damage, so every frame is "assume
@@ -267,13 +634,31 @@ impl ScreenCapture for PortalCapture {
         // each other.
         let rx = &self.rx;
         match tokio::task::block_in_place(|| rx.recv_timeout(FRAME_WAIT)) {
-            Ok(f) => Ok(Some(f)),
+            Ok(f) => {
+                // FR-93 P5f — proof the compositor draws this session.
+                self.last_frame = Some(std::time::Instant::now());
+                Ok(Some(f))
+            }
             // No frame inside the window is not an error: a still screen
             // legitimately produces nothing, and `Ok(None)` is the pump's
-            // "nothing this tick".
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            // "nothing this tick". #4570 — it is said after one yield: the
+            // wait above blocks in place, a caller with no frame yet has no
+            // other await, and an abort or a deadline lands where one suspends.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tokio::task::yield_now().await;
+                Ok(None)
+            }
+            // FR-93 P6c — why the helper ended is in its exit status, which
+            // follows its stdout closing within moments. #3695 — unless the
+            // reader refused a frame: then that is why.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("the portal helper stopped producing frames"))
+                let refused = self.refused.lock().expect("refused mutex").take();
+                let child = &mut self.child;
+                let code = || {
+                    tokio::task::block_in_place(|| reap(child, HELPER_EXIT_WAIT))
+                        .and_then(|s| s.code())
+                };
+                Err(stream_end(refused, code, screen_stop_enabled()))
             }
         }
     }
@@ -293,11 +678,95 @@ impl ScreenCapture for PortalCapture {
             crate::capture::pointer::RecordedPointer::Absent
         }
     }
+
+    fn arm(&self) -> Option<crate::capture::CaptureArm> {
+        Some(if self.mutter {
+            crate::capture::CaptureArm::Mutter
+        } else {
+            crate::capture::CaptureArm::Portal
+        })
+    }
+
+    /// FR-119 P2b — the arm's own name. The pace is the helper's, negotiated
+    /// at the open, so `set_target_fps` keeps the default: a trial above it
+    /// fails on what the helper delivers.
+    fn backend(&self) -> &'static str {
+        if self.mutter { "mutter" } else { "portal" }
+    }
+
+    /// FR-119 P2b-3 — none to read: the PipeWire stream does not carry the
+    /// monitor's mode here, so a trial finds out instead.
+    fn refresh_hz(&self) -> Option<u16> {
+        None
+    }
+
+    /// FR-93 P5f — this user's session is away from its seat: the pumps tell
+    /// the controller, and keep no keepalive while it lasts.
+    fn waits_for(&self) -> Option<crate::capture::WaitFor> {
+        let (away, read_began) = self.watch.as_ref()?.last();
+        away_now(away, read_began, self.last_frame).then_some(crate::capture::WaitFor::SessionAway)
+    }
+}
+
+/// FR-93 P6c kill switch `ROOMLERD_SCREEN_STOP=0`: a share stopped at the
+/// screen is reopened, as before P6c.
+fn screen_stop_enabled() -> bool {
+    tunnel_core::env::flag("SCREEN_STOP", true)
+}
+
+/// How long a pump waits for a helper whose stdout closed to exit.
+const HELPER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// FR-93 P6c — the helper's exit status once its stdout has closed: the pipe
+/// closes as the process exits, so the status follows within moments. Bounded,
+/// so a helper that closed its stdout and lingers cannot hold the pump.
+fn reap(
+    child: &mut std::process::Child,
+    within: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let until = std::time::Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// FR-93 P6c — what a pump reads when the helper stopped. The person's Stop
+/// is typed, and the pump ends the session; any other end is the error it
+/// always was, and the pump reopens. The status goes in for the journal.
+fn helper_ended(code: Option<i32>, honour_stop: bool) -> anyhow::Error {
+    match code {
+        Some(c) if c == super::helper::EXIT_STOPPED_AT_SCREEN && honour_stop => {
+            anyhow::Error::new(crate::capture::StoppedAtScreen)
+        }
+        Some(c) => anyhow!("the portal helper stopped producing frames (exit status {c})"),
+        None => anyhow!("the portal helper stopped producing frames"),
+    }
+}
+
+/// #3695 — why a capture's frames ended: the frame the reader refused when
+/// there is one, which the helper's exit status knows nothing of and which is
+/// not waited for; else the exit status, as [`helper_ended`] reads it.
+fn stream_end(
+    refused: Option<anyhow::Error>,
+    code: impl FnOnce() -> Option<i32>,
+    honour_stop: bool,
+) -> anyhow::Error {
+    match refused {
+        Some(e) => e,
+        None => helper_ended(code(), honour_stop),
+    }
 }
 
 /// How long a single `next_frame` waits before reporting "nothing this tick".
 /// Long enough not to spin on a still screen, short enough that the pump stays
-/// responsive to a resize or a teardown.
+/// responsive to a resize or a teardown: with no frame, an abort or a deadline
+/// lands at the yield that follows a timeout (#4570), so within one such wait.
 const FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long `open` waits for the helper's stream handshake before giving up.
@@ -305,7 +774,7 @@ const FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// a human answering the portal's consent dialog — but bounded, because an
 /// unanswered dialog must not park a media-pump worker forever. Restored,
 /// already-granted sessions return in well under a second.
-const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[cfg(test)]
 mod tests {
@@ -339,10 +808,10 @@ mod tests {
 
         let a = read_frame(&mut cur).unwrap().unwrap();
         assert_eq!((a.width, a.height, a.stride), (4, 2, 16));
-        assert!(a.data.iter().all(|b| *b == 0xAB));
+        assert!(a.cpu().iter().all(|b| *b == 0xAB));
 
         let b = read_frame(&mut cur).unwrap().unwrap();
-        assert!(b.data.iter().all(|b| *b == 0xCD));
+        assert!(b.cpu().iter().all(|b| *b == 0xCD));
 
         assert!(
             read_frame(&mut cur).unwrap().is_none(),
@@ -369,5 +838,175 @@ mod tests {
         assert!(pixel_format_of(ty::VIDEO_FORMAT_BGRA).is_ok());
         let e = pixel_format_of(99).unwrap_err().to_string();
         assert!(e.contains("not in our offer"), "{e}");
+    }
+
+    /// FR-93 P6c — only the person's Stop is typed, so only it ends the
+    /// session, and `ROOMLERD_SCREEN_STOP=0` makes it the plain error that
+    /// reopens. Every other end keeps the error it was, with its status.
+    #[test]
+    fn only_the_stop_at_the_screen_is_typed_and_the_switch_turns_it_off() {
+        let stop = super::super::helper::EXIT_STOPPED_AT_SCREEN;
+        let typed = |e: anyhow::Error| crate::capture::stopped_at_screen(&e);
+        assert!(typed(helper_ended(Some(stop), true)));
+        assert!(!typed(helper_ended(Some(stop), false)));
+        for code in [Some(0), Some(1), Some(3), Some(4), None] {
+            assert!(!typed(helper_ended(code, true)), "{code:?}");
+        }
+        let e = helper_ended(Some(3), true).to_string();
+        assert!(e.contains("exit status 3"), "{e}");
+    }
+
+    /// #3695 — a frame whose payload is not its header's rows is refused from
+    /// the header, as a [`Refused`] error, and that refusal is the reason the
+    /// capture ends: the exit status is not waited for. A stream that simply
+    /// ended keeps the exit status's reading, the person's Stop included.
+    #[test]
+    fn a_refused_frame_is_the_reason_the_capture_ends() {
+        let mut short = hdr(32);
+        short.len = 31;
+        let mut cur = std::io::Cursor::new(framed(short, 1));
+        let e = read_frame(&mut cur).err().expect("refused");
+        assert!(e.is::<Refused>(), "{e}");
+        assert!(e.to_string().contains("rows of 16 bytes"), "{e}");
+        assert_eq!(cur.position(), HEADER_LEN as u64, "no payload read");
+
+        let mut truncated = framed(hdr(32), 1);
+        truncated.truncate(HEADER_LEN + 10);
+        let e = read_frame(&mut std::io::Cursor::new(truncated))
+            .err()
+            .expect("ended");
+        assert!(!e.is::<Refused>(), "a stream that ended is not a refusal");
+
+        let refused = anyhow::Error::new(Refused("why".into()));
+        let not_waited = || -> Option<i32> { panic!("the exit status was waited for") };
+        let e = stream_end(Some(refused), not_waited, true).to_string();
+        assert!(e.contains("why"), "{e}");
+
+        let stop = super::super::helper::EXIT_STOPPED_AT_SCREEN;
+        let e = stream_end(None, || Some(stop), true);
+        assert!(crate::capture::stopped_at_screen(&e), "{e}");
+        let e = stream_end(None, || Some(3), true).to_string();
+        assert!(e.contains("exit status 3"), "{e}");
+    }
+
+    /// P6c — a real child's status is read once it has exited, and a child
+    /// still running is not waited on past the bound.
+    #[test]
+    fn a_helper_s_status_is_reaped_within_the_bound() {
+        let mut done = std::process::Command::new("sh")
+            .args(["-c", "exit 5"])
+            .spawn()
+            .unwrap();
+        let status = reap(&mut done, std::time::Duration::from_secs(5));
+        assert_eq!(status.and_then(|s| s.code()), Some(5));
+
+        let mut running = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(reap(&mut running, std::time::Duration::from_millis(100)).is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let _ = running.kill();
+        let _ = running.wait();
+    }
+
+    /// #3695 — a handshake that fails ends the helper and waits for it. The
+    /// stand-in closes its stdout without announcing a stream and stays up;
+    /// once the open has returned, it is no longer in the process table.
+    #[test]
+    fn a_failed_handshake_ends_the_helper_and_waits_for_it() {
+        let helper = std::process::Command::new("sh")
+            .args(["-c", "exec >&-; exec sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+        let e = PortalCapture::from_helper(helper, false, false)
+            .err()
+            .expect("the handshake failed");
+        assert!(e.to_string().contains("before announcing a stream"), "{e}");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the helper is still in the process table"
+        );
+    }
+
+    /// How long a test lets a wait that should have ended run on before it
+    /// closes the stream: far above one `FRAME_WAIT`, so a slow runner does not
+    /// read as a failure.
+    const STUCK: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A capture on a stream that never sends a frame, and the stream's other
+    /// end. Dropping that end closes the stream, which ends a wait that nothing
+    /// else did: a failure below is a failure and not a hang.
+    fn a_capture_with_no_frame() -> (PortalCapture, std::sync::mpsc::SyncSender<Frame>) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+        let capture = PortalCapture {
+            child,
+            rx,
+            width: 4,
+            height: 2,
+            input_route_generation: None,
+            cursor_embedded: false,
+            mutter: false,
+            watch: None,
+            last_frame: None,
+            refused: Default::default(),
+        };
+        (capture, tx)
+    }
+
+    /// #4570 — an abort lands only where a task suspends, and the wait for a
+    /// frame blocks in place. A pump with no frame yet reaches no other await,
+    /// so each "nothing this tick" has to pass one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pump_with_no_frame_yet_ends_at_its_abort() {
+        let (mut capture, tx) = a_capture_with_no_frame();
+        let mut pump = tokio::spawn(async move {
+            // What a pump does with no frame yet: it asks again.
+            while let Ok(None) = capture.next_frame().await {}
+        });
+        // Aborted inside its first wait.
+        tokio::time::sleep(FRAME_WAIT / 5).await;
+        pump.abort();
+        let ended = tokio::time::timeout(STUCK, &mut pump).await;
+        drop(tx);
+        let Ok(ended) = ended else {
+            let _ = pump.await;
+            panic!("the abort did not end a pump that had no frame yet");
+        };
+        assert!(
+            ended.is_err_and(|e| e.is_cancelled()),
+            "the pump ended by itself, not by its abort"
+        );
+    }
+
+    /// #4570 — the same wait under a deadline. A recording waits for its first
+    /// frame with a loop of asks inside a timeout, and a timeout fires only
+    /// where the future it wraps returns to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deadline_around_waits_with_no_frame_fires() {
+        let (mut capture, tx) = a_capture_with_no_frame();
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let closer = std::thread::spawn(move || {
+            let _ = done_rx.recv_timeout(STUCK);
+            drop(tx);
+        });
+        let first = tokio::time::timeout(FRAME_WAIT / 5, async {
+            // A recording's wait for its first frame: it asks again.
+            while let Ok(None) = capture.next_frame().await {}
+        })
+        .await;
+        drop(done);
+        closer.join().unwrap();
+        assert!(
+            first.is_err(),
+            "the deadline did not end a wait that had no frame"
+        );
     }
 }

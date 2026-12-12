@@ -5,7 +5,9 @@
     <div class="d-flex align-center flex-wrap ga-2 mb-2 mb-md-4">
       <h1 class="text-h5 text-md-h4">{{ $t('nav.files') }}</h1>
       <v-spacer />
-      <!-- FR-11: server-side search over filename / display name. -->
+      <!-- FR-11: server-side search over filename / display name.
+           FR-116: a row of its own on a phone, under the title; the view
+           toggle and Upload take the next one. -->
       <v-text-field
         v-model="gridSearch"
         density="compact"
@@ -13,8 +15,8 @@
         clearable
         prepend-inner-icon="mdi-magnify"
         placeholder="Search files"
-        style="max-width: 240px"
-        class="flex-grow-0"
+        :style="xs ? 'flex: 1 1 100%' : 'max-width: 240px'"
+        :class="xs ? 'order-1' : 'flex-grow-0'"
       />
       <v-btn
         icon="mdi-table-cog"
@@ -25,11 +27,17 @@
         aria-label="Configure columns"
         @click="colDialogOpen = true"
       />
-      <v-btn-toggle v-model="viewMode" mandatory density="compact">
+      <v-btn-toggle v-model="viewMode" mandatory density="compact" :class="{ 'order-2': xs }">
         <v-btn value="all" size="small">All Files</v-btn>
         <v-btn value="room" size="small" :disabled="!currentRoomId">Room Files</v-btn>
       </v-btn-toggle>
-      <v-btn color="primary" prepend-icon="mdi-upload" @click="triggerUpload" :disabled="!currentRoomId">
+      <v-btn
+        color="primary"
+        prepend-icon="mdi-upload"
+        :class="{ 'order-2 flex-grow-1': xs }"
+        @click="triggerUpload"
+        :disabled="!currentRoomId"
+      >
         {{ $t('files.upload') }}
       </v-btn>
       <input
@@ -52,9 +60,71 @@
         :items-per-page-options="[10, 25, 50, 100]"
         density="compact"
         class="files-table"
+        :class="{ 'files-table--stacked': xs }"
         item-value="id"
+        :mobile="xs"
         @update:options="onGridOptions"
       >
+        <!-- FR-120 P4 — on a phone a file is one line: its name, its size and
+             Download, its one action. A tap opens its room, type, upload date
+             and Delete. Every column stacked made a file about 290 px. -->
+        <template v-if="xs" #item="{ item }">
+          <tr class="v-data-table__tr" :class="{ 'stack-open': isOpen(item.id) }">
+            <td class="v-data-table__td stack-row">
+              <div class="d-flex align-center ga-2">
+                <button
+                  type="button"
+                  class="stack-toggle"
+                  :aria-expanded="isOpen(item.id)"
+                  data-testid="file-row-toggle"
+                  @click="toggle(item.id)"
+                >
+                  <v-icon size="small" class="flex-shrink-0" aria-hidden="true">{{ fileIcon(item.content_type) }}</v-icon>
+                  <span class="stack-toggle__text">
+                    {{ item.filename }}
+                    <span class="text-caption text-medium-emphasis"> · {{ formatSize(item.size) }}</span>
+                  </span>
+                  <v-icon size="small" class="flex-shrink-0" aria-hidden="true">
+                    {{ isOpen(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+                  </v-icon>
+                </button>
+                <v-btn
+                  icon="mdi-download"
+                  size="small"
+                  variant="text"
+                  class="flex-shrink-0"
+                  :href="fileStore.downloadUrl(tenantId, item.id)"
+                  :aria-label="`Download ${item.filename}`"
+                />
+              </div>
+              <div v-if="isOpen(item.id)" class="pb-2" data-testid="file-row-details">
+                <div class="text-body-2">
+                  <router-link
+                    v-if="item.room_id"
+                    :to="{ name: 'room-chat', params: { tenantId: tenantId, roomId: item.room_id } }"
+                    class="text-decoration-none"
+                  >
+                    {{ item.room_name || item.room_id }}
+                  </router-link>
+                  <span v-else class="text-medium-emphasis">no room</span>
+                </div>
+                <div class="text-caption text-medium-emphasis">
+                  {{ item.content_type }} · uploaded {{ new Date(item.created_at).toLocaleDateString() }}
+                </div>
+                <v-btn
+                  size="small"
+                  variant="text"
+                  color="error"
+                  prepend-icon="mdi-delete"
+                  class="mt-1"
+                  @click="handleDelete(item.id)"
+                >
+                  Delete
+                </v-btn>
+              </div>
+            </td>
+          </tr>
+        </template>
         <template #item.filename="{ item }">
           <v-icon size="small" class="mr-2">{{ fileIcon(item.content_type) }}</v-icon>
           {{ item.filename }}
@@ -85,12 +155,14 @@
               size="small"
               variant="text"
               :href="fileStore.downloadUrl(tenantId, item.id)"
+              :aria-label="`Download ${item.filename}`"
             />
             <v-btn
               icon="mdi-delete"
               size="small"
               variant="text"
               color="error"
+              :aria-label="`Delete ${item.filename}`"
               @click="handleDelete(item.id)"
             />
           </div>
@@ -122,19 +194,38 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import { useFileStore } from '@/stores/files'
 import { useRoomStore } from '@/stores/rooms'
 import { useAuthStore } from '@/stores/auth'
 import { useGridColumns } from '@/composables/useGridColumns'
+import { useOpenRows } from '@/composables/useOpenRows'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
 
 const route = useRoute()
 const fileStore = useFileStore()
 const roomStore = useRoomStore()
 const auth = useAuthStore()
+// FR-116 — below 600 px each file is a stacked row (Vuetify's mobile rows,
+// from the same headers): only the name fitted, and Download / Delete were
+// behind a sideways scroll inside the table.
+const { xs } = useDisplay()
+// FR-120 P4 — on a phone a file is one line until tapped.
+const { isOpen, toggle } = useOpenRows<string>()
 
 const tenantId = computed(() => route.params.tenantId as string)
-const currentRoomId = computed(() => roomStore.current?.id || roomStore.rooms[0]?.id || '')
+// #4332 — the room the page names is one of ITS org's: Room Files asks this
+// org for it, and an upload names it. The current room (the last one opened in
+// a chat) stays current across a change of org and the API's room carries no
+// org, so it counts only while the store records it as this org's; else this
+// org's first room, once the list is this org's; else none, and Room Files and
+// Upload wait for the org's rooms.
+const currentRoomId = computed(() => {
+  const tid = tenantId.value
+  if (roomStore.current && roomStore.currentTenantId === tid) return roomStore.current.id
+  if (roomStore.roomsTenantId === tid) return roomStore.rooms[0]?.id || ''
+  return ''
+})
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const viewMode = ref<'all' | 'room'>('all')
@@ -217,6 +308,19 @@ watch(viewMode, () => {
   else fetchGrid()
 })
 
+// #4257 — the grid follows the page's org. A link to another org's files
+// reuses this page, and nothing fires the table's @update:options again, so
+// the change itself reloads: a clean first page of all the org's files (the
+// room view named the previous org's room), as AgentsSection's org watch
+// does. Not immediate: the table's options event is the first load.
+watch(tenantId, (tid) => {
+  if (!tid) return
+  gridSearch.value = ''
+  if (viewMode.value !== 'all') viewMode.value = 'all' // its watch fetches
+  else if (gridPage.value !== 1) gridPage.value = 1 // options handler fetches
+  else fetchGrid()
+})
+
 function triggerUpload() {
   fileInputRef.value?.click()
 }
@@ -230,8 +334,11 @@ async function handleFileSelect(event: Event) {
   const roomId = currentRoomId.value
   if (!roomId) return
 
+  // #4257 — the batch goes to the org it was started under, with that org's
+  // room, even when the page moves on to another org before it ends.
+  const tid = tenantId.value
   for (const file of files) {
-    await fileStore.uploadFile(tenantId.value, roomId, file)
+    await fileStore.uploadFile(tid, roomId, file)
   }
   uploading.value = false
   input.value = ''
@@ -263,16 +370,23 @@ function formatSize(bytes: number): string {
 <style scoped>
 /* Never squeeze the columns into the viewport — cells keep their natural
    width and the WRAPPER scrolls horizontally (house rule: wide tables
-   scroll in their own container). */
+   scroll in their own container). FR-116: the desktop layout only — in the
+   stacked rows of a phone these rules pushed every value off the edge. */
 .files-table :deep(.v-table__wrapper) {
   overflow-x: auto;
 }
-.files-table :deep(table) {
+.files-table:not(.files-table--stacked) :deep(table) {
   width: max-content;
   min-width: 100%;
 }
-.files-table :deep(th),
-.files-table :deep(td) {
+.files-table:not(.files-table--stacked) :deep(th),
+.files-table:not(.files-table--stacked) :deep(td) {
   white-space: nowrap;
+}
+/* FR-116 — a stacked row's value can be one long unbroken token (an email,
+   a file name): it wraps rather than widening the row past the screen. */
+.files-table--stacked :deep(.v-data-table__td-value) {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 </style>

@@ -6,12 +6,12 @@
 //! OS thread + `std::mpsc` command channel + enigo `SendInput`), but
 //! the worker thread:
 //!
-//! 1. Calls [`super::super::system_context::desktop_rebind::attach_to_winsta0`]
-//!    once at startup. The SCM service container's window-station is
-//!    `Service-0x0-3e7$` by default — `OpenDesktopW("Default" |
-//!    "Winlogon")` fails with `ERROR_NOACCESS` from there. Attaching
-//!    to `WinSta0` is the bootstrap that unblocks every subsequent
-//!    desktop call.
+//! 1. Starts as every desktop thread of the worker does (#4858,
+//!    [`super::super::system_context::desktop_rebind::DesktopThread`]).
+//!    The SCM service container's window-station is `Service-0x0-3e7$` by
+//!    default — `OpenDesktopW("Default" | "Winlogon")` fails with
+//!    `ERROR_NOACCESS` from there — so its first step, `WinSta0` once a
+//!    process, is the bootstrap that unblocks every later desktop call.
 //! 2. Runs an initial [`super::super::system_context::desktop_rebind::try_change_desktop`]
 //!    so the thread starts bound to whichever desktop currently
 //!    receives input (`Default` if a user is logged in, `Winlogon` if
@@ -20,10 +20,10 @@
 //!    enigo's lazy keyboard-layout cache (HKL) is loaded against the
 //!    right desktop's window-station ACL.
 //! 4. Re-runs `try_change_desktop` before every inject. The cost is
-//!    one `OpenInputDesktop` syscall (microseconds); cheap enough at
-//!    1000+ events/s during fast typing. `try_change_desktop` is
-//!    self-deduping — only fires `SetThreadDesktop` when the input
-//!    desktop actually differs from the thread's current binding.
+//!    a few syscalls (microseconds); cheap enough at 1000+ events/s
+//!    during fast typing. `try_change_desktop` rebinds on every call,
+//!    even to the same desktop, so the thread always holds the rights
+//!    of a fresh handle (its own comment says why).
 //!
 //! ## Why a dedicated thread
 //!
@@ -54,18 +54,26 @@
 //!
 //! ## Failure modes
 //!
-//! * `attach_to_winsta0` failing at startup → constructor returns
-//!   `Err(...)`. Caller falls back to the standard EnigoInjector
-//!   which still works in user context (the perUser MSI never gets
-//!   here because `worker_role::probe_self()` returns
-//!   `WorkerRole::User`).
+//! * The process not on `WinSta0` as the thread starts → the
+//!   constructor returns `Err(...)`, as it does when `Enigo` fails to
+//!   build. Since #4858 `attach_to_winsta0` runs once a process, from
+//!   `DesktopThread::start`: the first call that succeeds attaches the
+//!   process and keeps WinSta0's handle for its life, and later calls
+//!   open nothing; a call that fails remembers nothing, so the next
+//!   desktop thread tries again. The caller (`input::open_default`)
+//!   falls back to the standard EnigoInjector, which still works in
+//!   user context (the perUser MSI never gets here because
+//!   `worker_role::probe_self()` returns `WorkerRole::User`).
 //! * `try_change_desktop` failing per-event → log at warn and
 //!   dispatch against the last-known binding. Better than dropping
 //!   the event silently — the operator sees their click land on the
 //!   previous desktop, which is wrong but recoverable on the next
 //!   event after the rebind succeeds.
-//! * Enigo `SendInput` failing per-event → log at debug; events drop
-//!   silently (matches the user-context backend's behaviour).
+//! * Enigo `SendInput` failing per-event → the first failure of a
+//!   streak logs at warn, rebinds and retries that event once (a
+//!   desktop handle recycled by a lock or an unlock fails this way);
+//!   the streak's later failures drop their events, with a warn every
+//!   32nd. A success ends the streak.
 
 #![cfg(all(
     feature = "system-context",
@@ -74,12 +82,13 @@
 ))]
 
 use anyhow::{Context, Result, anyhow};
-use enigo::{Enigo, Settings};
+use enigo::Enigo;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
 use super::enigo_backend;
-use super::{InputInjector, InputMsg};
+use super::enigo_backend::Job;
+use super::{InputInjector, InputMsg, PxJob};
 use crate::system_context::desktop_rebind;
 use tunnel_core::env::node_env;
 
@@ -97,19 +106,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 /// successfully attached to `WinSta0` AND constructed `Enigo`; then
 /// returns. After that all `inject` calls just push onto the mpsc.
 pub struct SystemContextInjector {
-    tx: std_mpsc::Sender<InputMsg>,
+    tx: std_mpsc::Sender<Job>,
     has_perm: bool,
 }
 
 impl SystemContextInjector {
     pub fn new() -> Result<Self> {
-        let (tx, rx) = std_mpsc::channel::<InputMsg>();
+        let (tx, rx) = std_mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
 
         thread::Builder::new()
             .name("roomlerd-system-input".into())
             .spawn(move || {
-                if let Err(e) = desktop_rebind::attach_to_winsta0() {
+                // #4858 — the desktop thread's start, as every desktop thread
+                // of this worker's starts. DECLARED FIRST, so it drops last,
+                // after `Enigo`: one thread a process, but one that ends early
+                // (`Enigo` failing after the bind below) then leaves no handle.
+                let desktop = desktop_rebind::DesktopThread::start();
+                if let Err(e) = desktop.on_winsta0() {
                     let _ = ready_tx.send(Err(anyhow!("attach_to_winsta0: {e}")));
                     return;
                 }
@@ -132,7 +146,8 @@ impl SystemContextInjector {
                         );
                     }
                 }
-                let settings = Settings::default();
+                // FR-109 — enigo_settings, or `Coordinate::Rel` goes out absolute.
+                let settings = enigo_backend::enigo_settings();
                 let enigo = match Enigo::new(&settings) {
                     Ok(e) => {
                         let _ = ready_tx.send(Ok(()));
@@ -169,13 +184,31 @@ impl SystemContextInjector {
 }
 
 /// Worker loop. Receives `InputMsg` commands; rebinds the thread's
-/// desktop on each one (cheap; self-deduping); dispatches via the
-/// shared enigo dispatcher.
-fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
+/// desktop on each one (cheap); dispatches via the shared enigo
+/// dispatcher.
+fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<Job>) {
     let mut events_since_log: u64 = 0;
     let mut consec_dispatch_errors: u64 = 0;
     let mut key_events: u64 = 0;
-    while let Ok(msg) = rx.recv() {
+    while let Ok(job) = rx.recv() {
+        let msg = match job {
+            Job::Input(msg) => msg,
+            // FR-92 — keep-busy's reads and moves run on THIS thread, after
+            // the same rebind an event gets: a GetCursorPos from a thread
+            // still bound to a stale desktop answers for the wrong one.
+            Job::Px(px) => {
+                if let Ok(desktop_rebind::DesktopChange::Switched(name)) =
+                    desktop_rebind::try_change_desktop()
+                {
+                    tracing::info!(%name, "system-context input: rebound desktop before a keep-busy job");
+                    if let Ok(fresh) = Enigo::new(&enigo_backend::enigo_settings()) {
+                        enigo = fresh;
+                    }
+                }
+                enigo_backend::run_px_job(&mut enigo, px);
+                continue;
+            }
+        };
         events_since_log = events_since_log.wrapping_add(1);
         // rc.121 — rc.120 PROVED this is NOT UIPI on WINHOST-L (worker
         // integrity=System 0x4000 > foreground powershell.exe High 0x3000 ⇒
@@ -232,7 +265,7 @@ fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
                 // modifiers can't be released because their down-
                 // events landed on the OLD desktop. Rebuilding Enigo
                 // is cheap (~ms) and resets cached state cleanly.
-                if let Ok(fresh) = Enigo::new(&Settings::default()) {
+                if let Ok(fresh) = Enigo::new(&enigo_backend::enigo_settings()) {
                     enigo = fresh;
                 }
             }
@@ -250,21 +283,19 @@ fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
         // chars as real virtual keys, not VK_PACKET. If `dispatch=err`, injection
         // itself failed. If letters arrive as `path=key(real-VK)` (not key_text),
         // the deployed browser is sending VK codes → fix is browser-side.
-        if log_key {
-            if let Some(desc) = &key_diag {
-                let dispatch = match &dispatch_result {
-                    Ok(_) => "ok".to_string(),
-                    Err(e) => format!("err: {e}"),
-                };
-                tracing::info!(
-                    seq = key_events,
-                    detail = %desc,
-                    dispatch = %dispatch,
-                    worker_integrity = %self_integrity_label(),
-                    foreground = %foreground_window_diag(),
-                    "system-context input: key dispatch diagnostic (rc.121)"
-                );
-            }
+        if log_key && let Some(desc) = &key_diag {
+            let dispatch = match &dispatch_result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("err: {e}"),
+            };
+            tracing::info!(
+                seq = key_events,
+                detail = %desc,
+                dispatch = %dispatch,
+                worker_integrity = %self_integrity_label(),
+                foreground = %foreground_window_diag(),
+                "system-context input: key dispatch diagnostic (rc.121)"
+            );
         }
         match dispatch_result {
             Ok(_) => {
@@ -284,7 +315,7 @@ fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
                         "system-context input dispatch error; forcing rebind + retry"
                     );
                     let _ = desktop_rebind::try_change_desktop();
-                    if let Ok(fresh) = Enigo::new(&Settings::default()) {
+                    if let Ok(fresh) = Enigo::new(&enigo_backend::enigo_settings()) {
                         enigo = fresh;
                     }
                     if let Err(e2) = enigo_backend::dispatch_for_external(&mut enigo, msg) {
@@ -311,12 +342,24 @@ fn run_worker(mut enigo: Enigo, rx: std_mpsc::Receiver<InputMsg>) {
 impl InputInjector for SystemContextInjector {
     fn inject(&mut self, event: InputMsg) -> Result<()> {
         self.tx
-            .send(event)
+            .send(Job::Input(event))
             .map_err(|_| anyhow!("system-context input worker exited"))
     }
 
     fn has_permission(&self) -> bool {
         self.has_perm
+    }
+
+    fn cursor_px(&mut self) -> Result<(i32, i32)> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Locate(reply)))
+    }
+
+    fn move_px(&mut self, x: i32, y: i32) -> Result<()> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Move { x, y, reply }))
+    }
+
+    fn buttons_held(&mut self) -> Result<bool> {
+        super::px_round_trip(&self.tx, |reply| Job::Px(PxJob::Buttons(reply)))
     }
 }
 

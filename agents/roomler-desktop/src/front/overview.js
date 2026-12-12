@@ -16,8 +16,11 @@
   let routesActive = null; // painted by tunnels.js via the shared event below
 
   function paintStatus(s) {
+    // #4020 — the device service holds an enrollment this app cannot read,
+    // and no service named it: not known, so no "Not enrolled" and no set-up.
+    const unknown = !s.enrolled && !!s.enrollment_unknown;
     // Banners.
-    if (s.enrolled) hide($('ov-not-enrolled'));
+    if (s.enrolled || unknown) hide($('ov-not-enrolled'));
     else show($('ov-not-enrolled'));
     if (s.attention) {
       show($('ov-attention'));
@@ -34,8 +37,18 @@
 
     const chip = $('ov-enrolled-chip');
     if (chip) {
-      chip.textContent = s.enrolled ? 'Enrolled' : 'Not enrolled';
-      chip.className = 'chip ' + (s.enrolled ? 'chip-ok' : 'chip-warn');
+      chip.textContent = unknown ? 'Offline' : s.enrolled ? 'Enrolled' : 'Not enrolled';
+      chip.className = 'chip ' + (unknown ? 'chip-muted' : s.enrolled ? 'chip-ok' : 'chip-warn');
+    }
+    // The encoders and files cards' words for a stopped service (#4020).
+    const note = $('ov-enrolled-note');
+    if (note) {
+      note.textContent = !unknown
+        ? ''
+        : s.service_running
+          ? 'The device service did not answer.'
+          : 'The device service is not running.';
+      note.hidden = !unknown;
     }
 
     setText('ov-server', s.server_url || '—');
@@ -44,9 +57,13 @@
       'ov-service',
       s.service_kind === 'scmService'
         ? 'System service' + (s.service_running ? ' · running' : ' · stopped')
-        : s.service_kind === 'scheduledTask'
-          ? 'Per-user auto-start' + (s.service_running ? ' · running' : '')
-          : 'not installed',
+        : s.service_kind === 'systemDaemon'
+          // #2871: a Linux or macOS root daemon (launchd / systemd). Before
+          // this branch a supervised Mac read "not installed" here.
+          ? 'System daemon (root)' + (s.service_running ? ' · running' : ' · stopped')
+          : s.service_kind === 'scheduledTask'
+            ? 'Per-user auto-start' + (s.service_running ? ' · running' : '')
+            : 'not installed',
     );
     // Config-file identity is a fallback for the fields the live daemon
     // fills in below when it's reachable.
@@ -68,23 +85,31 @@
     setText('ov-name', st.name || '—');
     setText('ov-daemon-version', st.version || '—');
     setText('ov-link', st.connected ? 'connected' : 'disconnected');
+    const ip = st.overlay_ip
+      ? st.overlay_ip6
+        ? st.overlay_ip + ' · ' + st.overlay_ip6
+        : st.overlay_ip
+      : '(no overlay IP)';
+    // #2892 — on a Mac's per-user half the address is the ROOT half's (FR-97
+    // P2h lends it) and the daemon says so (`network_from`): label it as the
+    // machine's, served by that daemon, not as this daemon's own.
     setText(
       'ov-ip',
-      st.overlay_ip
-        ? st.overlay_ip6
-          ? st.overlay_ip + ' · ' + st.overlay_ip6
-          : st.overlay_ip
-        : '(no overlay IP)',
+      st.network_from && st.network_from.name
+        ? ip + ' · the root daemon’s (' + st.network_from.name + ')'
+        : ip,
     );
     paintExit(st.exit_node);
-    paintDns(st.dns);
+    paintDns(st.dns, dv.dns_health);
     paintCounts(dv);
   }
 
   // S2 — MagicDNS status: hidden unless the overlay publishes a magic
-  // domain; the two failure states (resolver down / OS steer failed) are
-  // spelled out so name-resolution complaints never need log spelunking.
-  function paintDns(dns) {
+  // domain; its states are spelled out so name-resolution complaints never
+  // need log spelunking. #1363: `health` is the app's own words for the
+  // state (`DnsStatus::health`, the same `roomler status` prints), and it
+  // says `active` only when the OS was measured to reach the resolver.
+  function paintDns(dns, health) {
     const label = $('ov-dns-label');
     const dd = $('ov-dns');
     if (!label || !dd) return;
@@ -95,19 +120,22 @@
     }
     label.hidden = false;
     dd.hidden = false;
-    const health = !dns.resolver_bound
-      ? 'resolver DOWN'
-      : !dns.os_steer_active
-        ? 'OS steer failed'
-        : 'active';
     dd.textContent =
-      dns.magic_domain + ' · ' + health + (dns.answer_aaaa ? '' : ' · AAAA off');
+      dns.magic_domain +
+      ' · ' +
+      (health || 'state unknown') +
+      (dns.answer_aaaa ? '' : ' · AAAA off');
   }
 
+  // #4367: while a control socket is down the daemon keeps listing the
+  // peers its mesh still holds, each marked `control_down`; their `online`
+  // is the server's word from before the outage, so the count says so.
   function paintCounts(dv) {
     const peers = (dv && dv.peers) || [];
     const online = peers.filter((p) => p.online).length;
+    const kept = peers.filter((p) => p.control_down).length;
     let text = online + ' of ' + peers.length + ' devices online';
+    if (kept) text += kept === peers.length ? ' (last known)' : ' (' + kept + ' last known)';
     if (routesActive !== null) text += ' · ' + routesActive + ' routes active';
     setText('ov-counts', peers.length ? text : '—');
   }
@@ -126,7 +154,13 @@
       chip.className = 'chip ' + (exit.active ? 'chip-ok' : 'chip-warn');
     }
     let detail;
-    if (exit.active) {
+    if (exit.active && exit.socks5_port) {
+      // FR-97 P0c-3 — a netstack node installs no OS routes: only what its
+      // SOCKS5 front dials rides the exit, so the v6/DNS caveats below (which
+      // describe a host whose traffic all goes through it) would mislead.
+      detail = 'only SOCKS5 clients of 127.0.0.1:' + exit.socks5_port +
+        ' use the exit (IPv4 destinations) · nothing else on this device does';
+    } else if (exit.active) {
       const caveats = [];
       if (!exit.v6_active) caveats.push('IPv6 blackholed (exit is v4-only)');
       if (!exit.dns_steered) caveats.push('DNS not steered — queries may leak locally');
@@ -142,6 +176,112 @@
     if (!el) return;
     el.textContent = text;
     show(el);
+  }
+
+  /* ── Updates: one check, from the button or the tray (#2936) ─────── */
+
+  let checking = false;
+
+  // A check that answers in 200 ms looked like no check at all: "Up to date"
+  // was simply there (field 2026-10-26, on a Mac). The "Checking…" state stays
+  // up at least this long, and the answer carries the time it was asked.
+  const MIN_CHECKING_MS = 700;
+
+  function checkedAt() {
+    return 'Checked at ' + new Date().toLocaleTimeString() + '.';
+  }
+
+  // The one update check, for the card's button and the tray's menu item
+  // alike. A stale "Install update" from an earlier check is hidden first;
+  // a second click while a check runs is ignored. `reveal` (the tray) brings
+  // the card into view again when the answer lands: the cards above may have
+  // grown while it ran.
+  async function runUpdateCheck({ reveal = false } = {}) {
+    if (checking) return;
+    checking = true;
+    const btn = $('btn-check-update');
+    if (btn) btn.disabled = true;
+    hide($('btn-apply-update'));
+    pushOutput('Checking for updates…');
+    const started = Date.now();
+    let text;
+    let available = false;
+    try {
+      const out = String(await invoke('cmd_check_update'));
+      available = out.toLowerCase().includes('update available');
+      text = out;
+    } catch (e) {
+      text = 'Error: ' + e;
+    }
+    const wait = MIN_CHECKING_MS - (Date.now() - started);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    pushOutput(text + '\n' + checkedAt());
+    if (available) show($('btn-apply-update'));
+    if (btn) btn.disabled = false;
+    checking = false;
+    if (reveal) scrollToUpdates();
+  }
+
+  // Bring the Updates card to the top of the content pane (`#content` scrolls,
+  // the body does not). INSTANT on purpose: a smooth scroll is driven by
+  // animation frames, and a page whose window is still coming up gets none.
+  // On macOS 0.4.177's smooth scroll never happened (field 2026-10-26).
+  function scrollToUpdates() {
+    const card = $('ov-updates');
+    if (card) card.scrollIntoView({ block: 'start' });
+  }
+
+  // Draw the eye to the card the tray just opened.
+  function flashUpdates() {
+    const card = $('ov-updates');
+    if (!card) return;
+    card.classList.remove('flash');
+    void card.offsetWidth; // restart the animation on a second click
+    card.classList.add('flash');
+    setTimeout(() => card.classList.remove('flash'), 1600);
+  }
+
+  // The last card of Overview, so a tray click that only switched views left
+  // the answer below the fold. When the view must change first, this runs
+  // once app.js has unhidden it (it announces the view after unhiding). A page
+  // that is not visible yet (the tray shows the window and runs this at once)
+  // is placed again the moment it becomes visible.
+  function revealUpdates() {
+    const reveal = () => {
+      scrollToUpdates();
+      flashUpdates();
+      if (document.visibilityState === 'visible') return;
+      const onVisible = () => {
+        if (document.visibilityState !== 'visible') return;
+        document.removeEventListener('visibilitychange', onVisible);
+        scrollToUpdates();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+    };
+    const section = $('view-overview');
+    if (currentView() === 'overview' && section && !section.hidden) {
+      reveal();
+      return;
+    }
+    const onView = (ev) => {
+      if (ev.detail !== 'overview') return;
+      document.removeEventListener('roomler:view', onView);
+      reveal();
+    };
+    document.addEventListener('roomler:view', onView);
+    navigate('overview');
+  }
+
+  // The tray's "Check for Updates" (tray.rs): it shows the window, raises the
+  // pending flag and fires the event. One click does it all here.
+  function trayCheckUpdate() {
+    window.__roomler_tray_check_pending = false;
+    // The check first: it puts "Checking for updates…" in the card before its
+    // first await, so the scroll below already sees the card at that height
+    // (scrolled the other way round, its last line sat below the pane).
+    const running = runUpdateCheck({ reveal: true });
+    revealUpdates();
+    void running;
   }
 
   /* ── FR-84 D4: what this device can encode ─────────────────────────
@@ -247,6 +387,12 @@
       if (view.reason === 'old_daemon') {
         encChip('Unavailable', 'chip-muted');
         encNote('The device service predates this view — update the service to see this.');
+      } else if (view.reason === 'root_only') {
+        // #3831 — a Linux system install whose service predates #3831 refuses
+        // this over the person socket the app reaches it by: an answer, not a
+        // failure.
+        encChip('Unavailable', 'chip-muted');
+        encNote("The encoders are shown to this device's administrator.");
       } else if (view.reason === 'daemon_unreachable') {
         encChip('Offline', 'chip-muted');
         encNote('The device service is not running.');
@@ -545,7 +691,41 @@
     const inputRow = $('ov-perm-input');
     if (screenRow) screenRow.hidden = p.screen_recording;
     if (inputRow) inputRow.hidden = p.accessibility;
+    // #3164 — Screen Recording reaches a freshly started agent only, so its
+    // row comes with the restart that applies it. Accessibility is live.
+    const restartRow = $('ov-perm-restart');
+    if (restartRow) restartRow.hidden = p.screen_recording;
     show(banner);
+  }
+
+  /*
+   * #3164 — the restart a Screen Recording grant needs, through the app's one
+   * restart flow (settings.js, `window.Roomler.restartDaemon`: LocalAPI
+   * `RestartDaemon`, the agent's own supervisor relaunches it, no crash
+   * counted). Before this the card said "restart the agent" with no way to,
+   * and the one way macOS offers, Quit & Reopen, left an agent that predates
+   * #3164 offline. A refusal is shown verbatim.
+   */
+  let permRestarting = false;
+  async function restartForPermissions(btn) {
+    const R = window.Roomler || {};
+    if (permRestarting || typeof R.restartDaemon !== 'function') return;
+    permRestarting = true;
+    btn.disabled = true;
+    const out = $('ov-perm-restart-result');
+    const say = (text) => {
+      if (!out) return;
+      out.textContent = text || '';
+      out.hidden = !text;
+    };
+    try {
+      const r = await R.restartDaemon('macOS permissions: Screen Recording applies after a restart', say);
+      say(r.ok ? 'roomlerd restarted.' : r.message);
+      await refreshPermissions();
+    } finally {
+      permRestarting = false;
+      btn.disabled = false;
+    }
   }
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -602,6 +782,10 @@
         }
       });
     }
+    const permRestart = $('ov-btn-perm-restart');
+    if (permRestart) {
+      permRestart.addEventListener('click', () => void restartForPermissions(permRestart));
+    }
 
     $('ov-btn-onboard').addEventListener('click', () => navigate('onboarding'));
     $('ov-attention-reenroll').addEventListener('click', () => navigate('onboarding'));
@@ -615,18 +799,7 @@
       }
     });
 
-    $('btn-check-update').addEventListener('click', async () => {
-      pushOutput('Checking for updates…');
-      try {
-        const out = await invoke('cmd_check_update');
-        pushOutput(out);
-        if (out.toLowerCase().includes('update available')) {
-          show($('btn-apply-update'));
-        }
-      } catch (e) {
-        pushOutput('Error: ' + e);
-      }
-    });
+    $('btn-check-update').addEventListener('click', () => void runUpdateCheck());
 
     $('btn-apply-update').addEventListener('click', async () => {
       pushOutput('Applying update…');
@@ -642,18 +815,10 @@
       }
     });
 
-    // Tray's "Check for Updates" menu item evals a global + dispatches this
-    // event (tray.rs) — surface the result where it's visible.
-    window.addEventListener('roomler-update-check', () => {
-      const r = window.__roomler_check_update_result;
-      if (r && r.check) {
-        navigate('overview');
-        pushOutput(r.check);
-        if (r.check.toLowerCase().includes('update available')) {
-          show($('btn-apply-update'));
-        }
-      }
-    });
+    // #2936 — the tray's "Check for Updates" (tray.rs fires this by name).
+    // A click that landed before this script listened left the flag up.
+    window.addEventListener('roomler-tray-check-update', trayCheckUpdate);
+    if (window.__roomler_tray_check_pending) trayCheckUpdate();
 
     // tunnels.js broadcasts its route list; the overview only needs the count.
     document.addEventListener('roomler:routes', (ev) => {

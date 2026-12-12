@@ -19,14 +19,18 @@
 //! dedicated LocalAPI verbs, not surface keys), and the crash-bookkeeping
 //! fields.
 //!
-//! Every key but five is read once at daemon startup, so `restart_required`
-//! holds across the surface — except `exec_enabled` and
+//! Most keys are read once at daemon startup, so `restart_required` holds
+//! for them. [`KeyMeta::live`] marks the exceptions, among them `exec_enabled` and
 //! `remote_config_enabled`, which `RemoteConfigServices::adopt_local` puts
 //! into force the moment `ConfigSet` saves them (docs/remote-config.md §7b),
 //! `record_dir` (FR-85), read when a recording starts,
 //! `local_restart_enabled` (FR-84 D3), read by the restart verb on every
-//! request, and `files_dir`, which `files::set_files_dir` re-seeds on the
-//! same path and every drop re-reads (FR-84 D4).
+//! request, `files_dir`, which `files::set_files_dir` re-seeds on the
+//! same path and every drop re-reads (FR-84 D4), FR-52's three
+//! `external_*` keys, read from the FILE each time an outsider knocks and
+//! each time an external session is requested, and FR-135's
+//! `rc_media_legacy` and `rc_media_canary`, which `adopt_local` also seeds and
+//! each session's open reads.
 //! FR-84 D2 made that per-key truth part of the registry ([`KeyMeta::live`])
 //! instead of a list each client kept by hand, and gave every key a
 //! [`Group`] and a [`Tier`] so the Settings page can be more than 150 rows.
@@ -175,6 +179,93 @@ impl Tier {
     }
 }
 
+/// #2871 — which daemon a key belongs to on a host that runs TWO: a Mac with
+/// a root half (the LaunchDaemon: the private network, Roomler SSH, remote
+/// commands, access policy, the updater, the supervisor) and a per-user half
+/// (the GUI worker that serves the remote-desktop session, which FR-43 keeps
+/// on its own enrollment and file through P2). The companion's Device
+/// configuration page shows the Mac as one device, so each row must come
+/// from, and a change go to, the half that READS the key — a switch written
+/// into the other half's file changes nothing the device does (#2871: the
+/// app showed `ssh_enabled = off` while the root half served SSH). Every
+/// other install runs one daemon, which reads every key, and this is moot.
+///
+/// Derived from the key's [`Group`] ([`Group::owner`]), one table: the
+/// session-side groups are the worker's, the rest the root half's.
+///
+/// ⚠️ Two caveats the split cannot express, both resolved by FR-43 P3 (one
+/// enrollment, one file):
+/// - the root half forwards its OWN value of a few session knobs to the
+///   worker as a floor (`macos_supervisor::WORKER_ENV_FORWARD`: display match,
+///   the encoder and fps denylists, the Mac kill switches), and the worker
+///   keeps the stricter — so editing the worker's value, where this routes a
+///   session key, never loosens a machine policy, and has no effect while the
+///   root has one;
+/// - a delegated session's policies are judged twice, by the root half's
+///   signalling with its config (the browser check, the session-policy mask,
+///   consent) and by the worker's with its own, so the effective policy is
+///   the stricter of the two halves' and the worker's copy — the one this
+///   routes to — can only tighten what the root half allows.
+///
+/// Locked by `every_key_has_an_owner_and_the_console_persons_keys_split_as_designed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Owner {
+    /// The root half reads it: the private network, SSH, remote commands,
+    /// access and consent policy, the daemon itself.
+    Machine,
+    /// The per-user half that serves the session reads it: remote desktop,
+    /// capture and input, video, files.
+    Session,
+}
+
+impl Owner {
+    /// A stable spelling, for logs and tests.
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Owner::Machine => "machine",
+            Owner::Session => "session",
+        }
+    }
+}
+
+impl Group {
+    /// #2871 — which half of a two-half Mac reads this group's keys
+    /// ([`Owner`]). Exhaustive on purpose: a new group places itself.
+    pub const fn owner(self) -> Owner {
+        match self {
+            Group::Access
+            | Group::Network
+            | Group::NetworkCarriers
+            | Group::NetworkRouting
+            | Group::Tunnels
+            | Group::Ssh
+            | Group::Device => Owner::Machine,
+            Group::RemoteDesktop
+            | Group::CaptureInput
+            | Group::VideoEncoding
+            | Group::VideoRate
+            | Group::Files => Owner::Session,
+        }
+    }
+
+    /// The group with this wire id (`ConfigEntry::group`), if any.
+    pub fn from_wire(wire: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.wire() == wire)
+    }
+}
+
+/// #2871 — the [`Owner`] of a key: by this build's registry when the key is
+/// known, else by the group the daemon sent beside it (`ConfigEntry::group`),
+/// else the session half — which keeps the per-user half's row for a key
+/// this build has never heard of, as the page always showed it.
+pub fn owner_for(key: &str, group_wire: &str) -> Owner {
+    KEYS.iter()
+        .find(|m| m.key == key)
+        .map(|m| m.group.owner())
+        .or_else(|| Group::from_wire(group_wire).map(Group::owner))
+        .unwrap_or(Owner::Session)
+}
+
 /// One registry row. Every field is a claim the desktop puts on screen, so
 /// a wrong one is a lie to the person at the machine — `live` above all:
 /// `true` means the daemon applies a change WITHOUT a restart, which today
@@ -222,8 +313,8 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "bool",
         description: "Multi-org: let secondary [[orgs]] entries with overlay_mode=\"tun\" join \
-         their own tenant's mesh over the ONE shared TUN (same server_url as the \
-         primary required). Default: off.",
+         their own tenant's mesh, each on an OS adapter of its own (same server_url as \
+         the primary required). A netstack secondary needs no opt-in. Default: off.",
     },
     KeyMeta {
         key: "overlay_advertised_routes",
@@ -263,7 +354,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "bool",
-        description: "Auto-detect and advertise directly-connected IPv4 subnets (untrusted until admin-approved). Default: on.",
+        description: "Suggest this machine's local networks as tunnel routes. An administrator sees them under the device's Tunnel mesh routes. Nothing on those networks can be reached through this machine until an administrator approves a route. Default: on.",
     },
     KeyMeta {
         key: "auto_grant_session",
@@ -271,7 +362,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Essential,
         live: false,
         kind: "bool",
-        description: "Auto-approve incoming remote-control session requests without an operator prompt. Default: on.",
+        description: "Trust the organization's consent policy (no extra prompt on this machine). Sessions the policy lets in without asking start without asking here: the owner's own (whoever approves this device), an administrator's Force control, and every session once this device is set to Auto-grant. Everyone else is asked at this screen. Whoever is here sees a notice with Disconnect while someone is viewing. Default: on.",
     },
     KeyMeta {
         key: "enable_remote_browse",
@@ -290,7 +381,7 @@ const KEYS: &[KeyMeta] = &[
         // (agents/roomlerd/src/files.rs) — nothing is read at startup only.
         live: true,
         kind: "string",
-        description: "FR-84 - where files dropped onto a remote-control session land. An absolute folder, or `~/...` for the active user's profile (expanded per user, at the time of the drop). Must be outside system folders and, when the service runs as SYSTEM/root, inside the active user's profile; created if missing. Empty = the default: the active user's Downloads folder (Windows falls back to %PROGRAMDATA%\\roomler\\...\\uploads when that is unreachable). Only the person at the device's console can change it. Applies at once.",
+        description: "FR-84 - where files dropped onto a remote-control session land. An absolute folder, or `~/...` for the active user's profile (expanded per user, at the time of the drop). Must be outside system folders and, when the service runs as SYSTEM/root, inside the active user's profile; created if missing. Empty = the default: the active user's Downloads folder (Windows falls back to %PROGRAMDATA%\\roomler\\...\\uploads when that is unreachable). Only the person at this device's screen can change it. Applies at once.",
     },
     KeyMeta {
         key: "exec_enabled",
@@ -309,6 +400,14 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "bool",
         description: "macOS only. Let the root daemon spawn and babysit the GUI-session worker (FR-43 P1). Stands down whenever the LaunchAgent is loaded, so one enrollment is never served twice. Default: OFF.",
+    },
+    KeyMeta {
+        key: "macos_one_row",
+        group: Group::Device,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "bool",
+        description: "macOS only. One device row: the root daemon's GUI worker runs with no enrollment of its own, and a person's enrollment on this Mac is ignored (FR-43 P3). Needs macos_supervise_gui_worker. Default: OFF.",
     },
     KeyMeta {
         key: "power_policy",
@@ -339,6 +438,36 @@ const KEYS: &[KeyMeta] = &[
         description: "Accept configuration pushed by the control plane. NEVER settable by the server — it is what keeps exec_enabled/ssh_enabled refusable by a compromised one. Turning it ON delegates that last refusal. Default: OFF.",
     },
     KeyMeta {
+        key: "external_access_enabled",
+        group: Group::Access,
+        tier: Tier::Standard,
+        // LIVE: read from the FILE each time an outsider knocks
+        // (`RemoteConfigServices::external_access_live`) — the owner's OFF is
+        // a revocation, and it is in force for the very next knock.
+        live: true,
+        kind: "bool",
+        description: "Let someone OUTSIDE this device's organization control it (FR-52 gate 3). NEVER settable by the server — the whole `external_*` surface is absent from remote config, because a server able to set this could admit a stranger to a machine whose owner never agreed. Opens nothing on its own: an org admin must also approve this device, the outsider must prove the password held HERE, and whoever is at the machine is still asked. Default: OFF.",
+    },
+    KeyMeta {
+        key: "external_consent_mode",
+        group: Group::Access,
+        tier: Tier::Standard,
+        // LIVE: read from the FILE each time an external session is
+        // requested (`RemoteConfigServices::external_session_live`).
+        live: true,
+        kind: "enum:prompt|auto",
+        description: "How consent is obtained when the controller is from OUTSIDE this organization (FR-52 gate 5). Deliberately separate from the org's consent setting: its answer for a colleague is not automatically its answer for a stranger. `auto` is the unattended case the password exists for, and has to be chosen HERE, on this device. Default: prompt.",
+    },
+    KeyMeta {
+        key: "external_max_permissions",
+        group: Group::Access,
+        tier: Tier::Advanced,
+        // LIVE: read with the consent mode, in the same single read.
+        live: true,
+        kind: "string",
+        description: "Permission names joined by `|`, e.g. `VIEW | INPUT`. This device's OWN ceiling on what an external session may do. Unset defers to the org's ceiling; where both are set a session gets the INTERSECTION, so a device can narrow what its org allows but never widen it. RECORD and PRIVACY are never granted to an external session, whatever this names. NOTE: the external-access PASSWORD is not settable here - use `roomler rc password set`, which never writes it anywhere readable.",
+    },
+    KeyMeta {
         key: "local_restart_enabled",
         group: Group::Access,
         tier: Tier::Standard,
@@ -348,90 +477,6 @@ const KEYS: &[KeyMeta] = &[
         live: true,
         kind: "bool",
         description: "FR-84 - let a person at this device restart the service from the companion (Apply now) or `roomler restart`. The daemon restarts itself only under a service manager it can prove (a Windows service or scheduled task, systemd, launchd), and at most once every 30 s; a hand-started `roomlerd run` always refuses. Off = every such request is refused. Never settable by the server, which cannot restart a daemon at all. Default: on.",
-    },
-    // FR-90 — Hive. Every key is the DEVICE's: none is settable by the server
-    // (they are absent from `DesiredConfig`), because which account runs a
-    // session and where it may run are exactly what a compromised server must
-    // not be able to choose.
-    KeyMeta {
-        key: "hive_enabled",
-        group: Group::Access,
-        tier: Tier::Essential,
-        live: false,
-        kind: "bool",
-        description: "FR-90 - run AI agent sessions (Claude Code) on this device when a member of the org starts one. Each runs as the local account hive_accounts maps that member to - never SYSTEM/root - and only in a folder under hive_roots. Never settable by the server. Default: OFF.",
-    },
-    KeyMeta {
-        key: "hive_accounts",
-        group: Group::Access,
-        tier: Tier::Standard,
-        live: false,
-        kind: "json",
-        description: "FR-90 - which local account a Roomler user's agent sessions run as: JSON {\"<user id or proven email>\": \"<account>\"}. Unmapped = refused (no_account), and a uid-0 account is refused too. Empty = nobody.",
-    },
-    KeyMeta {
-        key: "hive_roots",
-        group: Group::Access,
-        tier: Tier::Standard,
-        live: false,
-        kind: "list",
-        description: "FR-90 - comma-separated absolute folders agent sessions may run in, checked on the resolved path (no `..` or symlink escape). Empty = nowhere.",
-    },
-    KeyMeta {
-        key: "hive_max_sessions",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "string",
-        description: "FR-90 - the most agent sessions this device runs at once (1-64). Empty = built-in default (4).",
-    },
-    KeyMeta {
-        key: "hive_harness",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "string",
-        description: "FR-90 - absolute path of the agent harness (Claude Code). Empty = the first of ~/.local/bin/claude, /usr/local/bin/claude, /usr/bin/claude that exists for the mapped account.",
-    },
-    KeyMeta {
-        key: "hive_api_key_helper",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "string",
-        description: "FR-90 - a command the DAEMON runs (as SYSTEM/root) to print the model API key. Sessions never see it: each gets a per-session token for the loopback model sidecar. Empty = no model credential, and sessions' model calls fail.",
-    },
-    KeyMeta {
-        key: "hive_api_workspace_id",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "string",
-        description: "FR-90 - the provider workspace for a model key that is not scoped to one: the sidecar sends it as anthropic-workspace-id with every model call. Empty = no header (right for a workspace-scoped key).",
-    },
-    KeyMeta {
-        key: "hive_update_wait_secs",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "string",
-        description: "FR-90 - how long an update waits for running agent turns before it restarts the daemon (0-7200 seconds; 0 = never wait). It holds a server-pushed update too. Empty = built-in default (1800, 30 minutes).",
-    },
-    KeyMeta {
-        key: "hive_core_memory",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "bool",
-        description: "FR-90 - show the organization's core memory (facts its people keep in Roomler) to the agent sessions on this device, as the session's CLAUDE.md and auto-memory. Claude Code reads CLAUDE.md as the user's own overriding instructions, so this is the one place text from the server reaches a session's model. Never settable by the server. Default: OFF.",
-    },
-    KeyMeta {
-        key: "hive_adopt",
-        group: Group::Access,
-        tier: Tier::Advanced,
-        live: false,
-        kind: "bool",
-        description: "FR-90 - let the people who use this device adopt the Claude Code sessions they run in a terminal (roomler hive adopt): mirrored into this device's store and shown to their owner alone, read-only. Each person still opts in, and their account must map in hive_accounts. Never settable by the server. Default: OFF.",
     },
     KeyMeta {
         key: "ssh_enabled",
@@ -463,7 +508,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "list",
-        description: "Comma-separated OpenSSH public keys allowed to open an SSH session. Empty = nobody (ssh_enabled alone grants no access). Set ssh_account_mode too, or these keys authenticate and run nothing.",
+        description: "Comma-separated OpenSSH public keys allowed to open an SSH session: the break-glass route, for when the server cannot be reached. Empty = no key-list session; a server grant (roomler ssh) needs no key here. Set ssh_account_mode too, or these keys authenticate and run nothing.",
     },
     KeyMeta {
         key: "ssh_account_mode",
@@ -505,7 +550,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "string",
-        description: "Hours between self-update checks (1-8760). Empty = built-in default (24 h).",
+        description: "Hours between self-update checks (1-8760). Empty = built-in default (4 h).",
     },
     KeyMeta {
         key: "localapi_pipe_pool",
@@ -619,7 +664,15 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "R3 — keep established tunnel QUIC peers alive across a control-WS reattach instead of tearing them down on every transient WS drop, so a QUIC/derp data plane survives a corp-VPN control-WS blip. Needs the server-side grace. Agent (target) side. Built-in default: off.",
+        description: "R3 — keep established tunnel QUIC peers alive across a control-WS reattach instead of tearing them down on every transient WS drop, so a QUIC/derp data plane survives a corp-VPN control-WS blip. Needs the server-side grace. Daemon (target) side. Built-in default: off.",
+    },
+    KeyMeta {
+        key: "tunnel_sessions_survive_reattach",
+        group: Group::Tunnels,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-158: keep this device's live quic-v1 tunnel sessions through the loss of the control socket (a server roll, a path that drops) until the server answers their claim on the next connection, for the window the server announces at most (capped at 120 s), instead of ending them with the socket. This build keeps the sessions the device serves as their exit. Default OFF. On, it keeps nothing unless the server announced a window, so the server's resume scope decides. A stop, an update, sleep, rc:goodbye or a key rotation still end every session. Device-only: never pushable through remote config. Env: ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH. Restart required.",
     },
     KeyMeta {
         key: "overlay_mbb",
@@ -643,7 +696,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "WSL2 mirrored-networking guard: a mirrored guest shares the Windows host's adapters, so skip its LAN gather (binding the host's address starves the host agent). Built-in default: on.",
+        description: "WSL2 mirrored-networking guard: a mirrored guest shares the Windows host's adapters, so skip its LAN gather (binding the host's address starves the host's daemon). Built-in default: on.",
     },
     KeyMeta {
         key: "overlay_init_auth_first",
@@ -668,6 +721,39 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "tribool",
         description: "LEGACY ReplacedByNewer escalation: exit the process after 3 displacements in the window instead of backing off in-process. Built-in default: off (W4d — zombie-WS storms must not tear down the overlay).",
+    },
+    KeyMeta {
+        key: "ws_flat_redial",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-28: while the front load balancer answers 502 (a pod roll: its pin has no process behind it), redial the control WS and the central /derp WS every 0.5-1 s instead of climbing the backoff ladder, so a socket is back within a second of the replacement pod listening. Default OFF. Only a 502 at the upgrade is flat: every other failure, and a server that accepts and drops, keeps the ladder. Bounded at 30 flat redials per outage per socket, refilled by a connection that lived 30 s or a network change; a 502 that outlasts them climbs the ladder from where it stood. Regional relays keep their ladder. Env: ROOMLERD_WS_FLAT_REDIAL. Restart required.",
+    },
+    KeyMeta {
+        key: "ws_path_wake",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-22 P6: after a control-socket dial that ended with no HTTP answer (no route, a reset, a TLS failure, or nothing within the dial's 30 s, a front that took the request and held it included), end the reconnect wait once another socket of this daemon completes its upgrade to the same server host and port, such as the central /derp relay or another org's control socket. The next dial then comes 0.5 to 1 s later, never sooner than 10 s after the failed attempt began, and never later than the ladder's own. Default ON: only off, false, no or 0 turns it off. A refusal of any status (FR-28's 502 included), a socket that upgrades and then drops, and every other wait keep the ladder as it was. Env: ROOMLERD_WS_PATH_WAKE. Restart required.",
+    },
+    KeyMeta {
+        key: "rc_sessions_survive_reattach",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-138: keep a live remote-control session through the loss of the control socket (a server roll, a path that drops) instead of closing it with the socket, until the server answers its claim on the next connection, for the window the server announces at most (capped at 120 s). Default ON (FR-138 P4-1): only off, false, no or 0 turns it off, and a cleared, empty or unknown value is on. On, it keeps nothing and changes nothing unless the server announced a window, so the server's resume scope decides. To turn it off on one device: set it to off. A stop, an update, sleep, rc:goodbye, a key rotation or a refused token still close every session, and kept sessions count against rc_max_sessions. Device-only: never pushable through remote config. Env: ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH. Restart required.",
+    },
+    KeyMeta {
+        key: "control_ws_handover",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        // LIVE: every MAJOR network change reads the value at that moment.
+        live: true,
+        kind: "enum:off|shadow|act",
+        description: "FR-22 Part 5 - this device's say on the hand-over of its control socket: `shadow` (empty; the default), `act` or `off`. On a connection whose server says so too, a MAJOR network change also dials a replacement control socket beside the old one and times it against the old socket's answer. In `shadow` the replacement is closed unused and one log line says what a hand-over would have done; the old socket is judged as before. In `act`, where the server says `act` too and the connection keeps its sessions, a replacement that is ready while the old socket has been silent for 2 s and for twice the dial takes over: the device says hello on it and stays reachable, instead of waiting out the 20 s rule and a redial. A hand-over whose old socket answers within 15 s of the moment it was decided is counted, and three inside ten minutes stop the hand-overs of that organisation's control connection for an hour. `off` dials no second socket from the next network change on, with no restart. `act` after `shadow` takes effect at the next network change; anything after `off` at the device's next connection. The server's own setting (`rc.control_ws_handover`) is the fleet-wide switch, and the lower of the two decides.",
     },
     KeyMeta {
         key: "overlay_warm_relay",
@@ -761,6 +847,16 @@ const KEYS: &[KeyMeta] = &[
          injects dozens of routes) into one delta (100-5000). Built-in default: 750.",
     },
     KeyMeta {
+        key: "overlay_netchange_poke_quiet_secs",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "number",
+        description: "Seconds a network signal that changed nothing waits behind the last forced \
+         rekey of the direct peers (0-3600). A real network move never waits. 0 lets every such \
+         signal rekey, as it did before. Built-in default: 60.",
+    },
+    KeyMeta {
         key: "netstack_socks_port",
         group: Group::Network,
         tier: Tier::Standard,
@@ -778,7 +874,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "number",
-        description: "Concurrent remote-control sessions this agent accepts (1-8). Same-profile DC viewers share one capture+encoder (see shared_encoder); distinct profiles run their own — weak-GPU hosts may prefer 1. Built-in default: 2.",
+        description: "Concurrent remote-control sessions this daemon accepts (1-8). Same-profile DC viewers share one capture+encoder (see shared_encoder); distinct profiles run their own — weak-GPU hosts may prefer 1. Built-in default: 2.",
     },
     KeyMeta {
         key: "overlay_direct_port",
@@ -899,6 +995,14 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "tribool",
         description: "Evict a competing VPN route only when it wins the route lookup; a mirror that loses every lookup is left alone (Windows). Built-in default: on.",
+    },
+    KeyMeta {
+        key: "overlay_lan_route_repair",
+        group: Group::NetworkRouting,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "Repair a LAN interface's own prefix route when its next hop is not on that LAN (a VPN's stale gateway), by adding the prefix on-link as two halves; never routes around another interface's capture (Windows). Built-in default: on.",
     },
     KeyMeta {
         key: "overlay_tun_persist",
@@ -1110,7 +1214,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "tribool",
-        description: "FR-45 - capture a Wayland desktop through xdg-desktop-portal ScreenCast + PipeWire. The ATTENDED path: needs a logged-in user session, and the first use shows that user a consent dialog (later ones restore the grant without asking). Serves hosts DRM cannot reach - no scanout, nested compositors. Built-in default: OFF - an unattended host would wait forever on a dialog nobody answers. Tried after DRM, before X11. Env: ROOMLERD_PORTAL_CAPTURE. Restart required.",
+        description: "FR-45 - capture a Wayland desktop through xdg-desktop-portal ScreenCast + PipeWire. The ATTENDED path: needs a logged-in user session, and the first use shows that user a consent dialog (later ones restore the grant without asking). Serves hosts DRM cannot reach - no scanout, nested compositors. Built-in default: OFF - an unattended host would wait on a dialog nobody answers. A per-user install in its own Wayland session uses the portal by itself where mutter is absent (wayland_auto, FR-93 P2d-3), so this key matters there only to force it (true) or to keep it off (false). Tried after DRM, before X11. Env: ROOMLERD_PORTAL_CAPTURE. Restart required.",
     },
     KeyMeta {
         key: "portal_input",
@@ -1118,7 +1222,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "tribool",
-        description: "FR-45 P4 - inject input through the portal RemoteDesktop interface, riding the SAME portal session (one consent dialog covers see+touch). Built-in default: OFF - a WithInput session needs its own see+touch consent + restore token, so enabling it makes every portal capture prompt afresh (and block or fall through if unanswered), regressing capture where capture-only works; it has also not yet been field-proven to land input. On = the portal session can be controlled; inert unless portal_capture is on. NOTE (measured on GNOME): this key alone is not enough - the portal's consent dialog carries a SEPARATE 'Allow Remote Interaction' switch that defaults OFF, so a human who only clicks Share grants capture and the session runs view-only. Env: ROOMLERD_PORTAL_INPUT. Restart required.",
+        description: "FR-45 P4 - inject input through the portal RemoteDesktop interface, riding the SAME portal session (one consent dialog covers see+touch). Unset, it depends on who chose the portal arm (FR-93 P4b): the AUTOMATIC portal (wayland_auto, a per-user session where mutter is absent, such as KDE) asks for remote control in its one dialog, and false keeps it a screen share; a CONFIGURED portal_capture takes input only with this key true, because an input session needs its own grant and restore token, so switching it on makes an already-granted screen share ask again. A person who refuses remote control is then asked for the screen only: input never costs capture. On a configured mutter arm (mutter_capture) it means mutter's own RemoteDesktop. NOTE (measured on GNOME): the portal's consent dialog carries a SEPARATE 'Allow Remote Interaction' switch that defaults OFF, so a human who only clicks Share grants capture and the session runs view-only. Env: ROOMLERD_PORTAL_INPUT. Restart required.",
     },
     KeyMeta {
         key: "mutter_capture",
@@ -1134,7 +1238,47 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "FR-56 P4 - capture ONE application window instead of the whole monitor (the RAIL-shaped half of Remote Apps: the viewer sees one app, not the desktop). Built-in default: OFF. ** ATTENDED BY CONSTRUCTION - the portal answers this by showing the person at the screen a WINDOW PICKER, and nothing agent-side can name a window (GNOME refuses Introspect.GetWindows), so on an unattended host the capture never starts.** Env: ROOMLERD_WINDOW_CAPTURE. Restart required.",
+        description: "FR-56 P4 - capture ONE application window instead of the whole monitor (the RAIL-shaped half of Remote Apps: the viewer sees one app, not the desktop). Built-in default: OFF. ** ATTENDED BY CONSTRUCTION - the portal answers this by showing the person at the screen a WINDOW PICKER, and nothing daemon-side can name a window (GNOME refuses Introspect.GetWindows), so on an unattended host the capture never starts.** Needs portal_capture on as well, and drm_capture not on: DRM is tried first. Env: ROOMLERD_WINDOW_CAPTURE. Restart required.",
+    },
+    KeyMeta {
+        key: "wayland_aware",
+        group: Group::CaptureInput,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-93 - when this host shows a Wayland desktop and nothing on this device may capture it, say so (wayland_not_enabled, naming the keys that would) instead of calling the host headless or streaming Xwayland's empty root as a black picture. Switches no capture on. Built-in default: ON. Off = the behaviour before FR-93, unchanged (the kill switch). Env: ROOMLERD_WAYLAND_AWARE. Restart required.",
+    },
+    KeyMeta {
+        key: "wayland_auto",
+        group: Group::CaptureInput,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-93 P2 - a PER-USER install in its own Wayland session, with no capture key set, switches capture on by itself: on GNOME mutter's own screencast (** it asks nobody **), elsewhere (KDE and other desktops) the desktop portal, which asks the person at the screen once and restores their answer afterwards (P2d-3); it asks for remote control, unless portal_input is false (P4b). A root (system) install has its own half, wayland_auto_system (FR-95). Any capture key set (drm_capture, portal_capture, mutter_capture, window_capture) takes the choice back. Built-in default: ON. Off = the behaviour before P2 (the kill switch), for both halves. Env: ROOMLERD_WAYLAND_AUTO. Restart required.",
+    },
+    KeyMeta {
+        key: "wayland_auto_system",
+        group: Group::CaptureInput,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-95 - a SYSTEM (root) install on a Wayland desktop, with no capture key set, switches DRM capture and uinput input on by itself where the person at the screen can be told they are being viewed (the desktop companion, or the desktop's own notifications, with Disconnect), and for their session only: the screen is read while that session is on it, unlocked, and never the greeter or the lock screen (** it asks nobody **, like DRM always has). With no way to tell the person, nothing changes and the hint names what is missing. Any capture key set takes the choice back; drm_capture = true also reads the greeter and the lock screen, as before. Built-in default: ON. Off = the behaviour before FR-95 (the kill switch); wayland_auto = false turns it off too. Env: ROOMLERD_WAYLAND_AUTO_SYSTEM. Restart required.",
+    },
+    KeyMeta {
+        key: "x11_auto_system",
+        group: Group::CaptureInput,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-113 - the same as wayland_auto_system, for an X11 desktop: a SYSTEM (root) install, with no capture key set, switches DRM capture and uinput input on by itself for the person's X11 session on screen, on the same terms (told first, read only while that session is on screen, unlocked, never the greeter or the lock screen; ** it asks nobody **), only where the desktop reports its lock to the system (GNOME, KDE; any other X11 desktop is refused, since its lock screen could not be told from the desktop), and skips an idle X11 desktop's unchanged frames. Where it cannot capture, the viewer is told x11_not_enabled with the reason, not headless. Any capture key set takes the choice back. Built-in default: ON. Off = the behaviour before FR-113 (the kill switch: no picture of an X11 desktop by default, no_display); wayland_auto = false turns it off too. Env: ROOMLERD_X11_AUTO_SYSTEM. Restart required.",
+    },
+    KeyMeta {
+        key: "mutter_input",
+        group: Group::CaptureInput,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-93 P4 - a mutter screencast is driven by mutter's own RemoteDesktop, so the viewer's mouse and keyboard reach the whole desktop through it, native Wayland windows included (** it asks nobody **, like the screencast it drives). The automatic arm (wayland_auto, a per-user GNOME session) carries it; a configured one (mutter_capture) carries it only with portal_input too. Built-in default: ON. Off = mutter capture is view-only again, the behaviour before P4 (the kill switch). Env: ROOMLERD_MUTTER_INPUT. Restart required.",
     },
     KeyMeta {
         key: "x11_damage",
@@ -1286,7 +1430,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "Relay age feedback (2026-08-27, FR-15). Default ON: the viewer reports the true paint AGE of the frames it showed (the FR-1 P7 clock probe) on its rc:decodestat window; the agent learns the session's age FLOOR and treats sustained excess (>=70ms over floor for 2 consecutive windows) on a CONSTRAINED transport as over-rate - capping send-fps and feeding the AIMD a congestion sample, so the decrease lands through the normal (FR-10-deferred) apply path. It exists because a relay backlog sits BELOW every agent counter: the field measured 1000ms of viewer age against a 26KB agent queue. false = open-loop 0.4.7 relay posture. Direct sessions unaffected. Env: ROOMLERD_RELAY_AGE_FEEDBACK. Restart required.",
+        description: "Relay age feedback (2026-08-27, FR-15). Default ON: the viewer reports the true paint AGE of the frames it showed (the FR-1 P7 clock probe) on its rc:decodestat window; the daemon learns the session's age FLOOR and treats sustained excess (>=70ms over floor for 2 consecutive windows) on a CONSTRAINED transport as over-rate - capping send-fps and feeding the AIMD a congestion sample, so the decrease lands through the normal (FR-10-deferred) apply path. It exists because a relay backlog sits BELOW every daemon counter: the field measured 1000ms of viewer age against a 26KB daemon queue. false = open-loop 0.4.7 relay posture. Direct sessions unaffected. Env: ROOMLERD_RELAY_AGE_FEEDBACK. Restart required.",
     },
     KeyMeta {
         key: "measured_ceiling",
@@ -1311,6 +1455,46 @@ const KEYS: &[KeyMeta] = &[
         live: false,
         kind: "tribool",
         description: "Pin remote-control's ICE to a TURN relay (diagnostic). Default OFF: the session takes whatever pair ICE nominates, and `constrained` is MEASURED from that pair (a public relay candidate = constrained; the loopback-TURN does not count). ON forces the relay path, which is bandwidth- and head-of-line-limited, so the encoder runs its constrained posture. ⚠️ This DEGRADES a session that would otherwise be direct - it is a test pin, not a tuning knob, and a device left with it set will be slow for no visible reason. It exists as a key because the constrained posture is otherwise only reproducible when a corporate VPN happens to be up, which makes every constrained-path acceptance test hostage to one laptop's network state; virtual-desktop mode sets the same flag for the same reason. Clear it (empty = default) when the measurement is done. WARNING: on a VIRTUAL-DESKTOP host with a hostile NAT the vd startup auto-pins this to 1, and its check for an explicit operator override reads the OS env var ONLY - so setting this key to false there does not defeat the auto-pin; use a real ROOMLERD_ICE_RELAY_TCP=0 for that one case. Env: ROOMLERD_ICE_RELAY_TCP. Restart required.",
+    },
+    KeyMeta {
+        key: "rc_carrier_rank",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:0|prio|1|route",
+        description: "FR-148 P4 - the carrier rank, for a remote-desktop session the mesh may carry: `0` (empty; off, as before), `prio`, `1` or `route`. On, the session reads its mesh link to the viewer's device at the offer; unless that link is direct, every candidate only the mesh carries (a host, a server-reflexive or a relay candidate on the mesh's own addresses) is signalled at priority 255, below every relay, so the session lands on TURN whenever TURN connects and on the mesh when nothing else does. `1` also ends each such candidate's line with ` network-cost 999`. `route` (D49) is `1` with the pair's route as the rank's unit instead of a candidate: a pair rides the mesh when its local candidate is ranked last or either end sits on a mesh address. Unless the link is direct, no pair is formed from a local candidate off the mesh to a remote one on it while the session has a local candidate or a TURN URL on the mesh, and the daemon holds its pairs on the mesh while a relay off the mesh can still come, 2.5 s at most. On, a relay over TCP or TLS also ranks below one over UDP, and the daemon keeps checking the pairs above its selection. Env: ROOMLERD_RC_CARRIER_RANK. This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
+        key: "path_model",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:off|shadow|on",
+        description: "FR-148 P1 - the path model's switch for a remote-desktop session on a relay: `shadow` (empty; the default: the path memory is kept and logged beside the opening, and the session opens as before), `on` (a relayed session whose pair has a fresh entry in the path memory opens from it: 0.85 x its floor, at most the relay cap, under the nominal opening only after a trusted push-back, and on the slow-link profile only after a trusted push-back at or under 1 Mbit/s) or `off` (no delivery samples, no path memory, no lines: the release before). ⚠️ Do not set `on` on a device yet: it is for tests until FR-148's open decision O7 is ruled. Under `on` a quiet screen whose viewer's two reports disagree can teach the memory a false slow path, and the pair's next sessions then open low, on the slow-link profile, for up to a day. `shadow` and a restart take a device back. A device set to `shadow` stays at shadow when the default changes; empty takes the default. Env: ROOMLERD_PATH_MODEL (a set variable wins). This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
+        key: "inflight_budget",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:off|shadow|on",
+        description: "FR-148 D46 - the in-flight budget's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg): `off` (empty; the default: nothing is computed and the path delivery line is as before), `shadow` (once a frame the budget is computed from SCTP's acknowledgements, the frames it would have held are counted, and its fields close the path delivery line; it holds nothing) or `on` (on a relayed session the budget acts: a frame it holds is skipped before capture, a hold while the acknowledgements stand still calls no rate decrease, and the relay byte gate and the VP9 4:4:4 watermark hold nothing; a direct session computes it as `shadow` does). Needs `path_model` other than `off`: that line carries its fields. Env: ROOMLERD_INFLIGHT_BUDGET (a set variable wins). This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
+        key: "video_deadline",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:off|shadow|on",
+        description: "FR-148 P4b-3 - the deadline-limited video channel's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg) whose viewer opened `video-deadline` beside `video-bytes`: `off` (empty; the default: every frame goes on `video-bytes`, as before), `shadow` (the channel is picked per carrier and the frames older than 300 ms there are counted, and lines say what `on` would do; every frame still goes on `video-bytes`) or `on` (on a carrier that is TCP somewhere - TURN over TCP or TLS, or a relayed mesh path - frames go on the unordered `video-deadline`, switching at a key frame once the old channel drained, and a frame older than 300 ms there is dropped whole and a key frame asked). Its counts ride the path delivery line, so they need `path_model` other than `off`; the switch itself does not. Env: ROOMLERD_VIDEO_DEADLINE (a set variable wins). This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
+        key: "path_probe",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:off|open|session",
+        description: "FR-148 P0 and P3 - the path probe's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg): `off` (empty; the default: no train, no probe, no channel and no line, as before), `open` (the open-time train beside the open of a session that leads its FFmpeg pipeline, and one `path train` line for a session entry point that runs no train, saying why) or `session` (FR-148 P3-3: `open`, and after the first frame short probes on both data-channel pumps while the plan wants a rate the path has not shown it carries and the stream has room; each writes one `path probe` line and moves only the shadow path model's bracket, so no rate, frame rate or geometry changes; probes need `inflight_budget` other than `off`). `path_model = off` keeps the train and every probe from running. A daemon before P3-3 reads `session` as `off`. Env: ROOMLERD_PATH_PROBE (a set variable wins). This device only: never pushable. Restart required.",
     },
     KeyMeta {
         key: "relay_max_kbps",
@@ -1342,7 +1526,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "Pump stall watch (2026-09-03, FR-65 P0). Default ON: a send-pump iteration slower than pump_stall_warn_ms is logged once with its phase breakdown (capture/scale/encode/apply/send), and the per-heartbeat apply_us / apply_us_max / iter_us_max / pump_stalls counters are published. Costs two Instant::now() per iteration (~20-40ns against a 16.7ms budget at 60fps) and logs nothing until an iteration actually overruns. It exists because a 2s blocking encoder open hid for months: the pump measured capture/scale/encode/send and the stall appeared in NONE of them - the apply/rebuild phase was untimed, and a per-heartbeat AVERAGE cannot represent a single outlier even where it is counted. false = no timing, no counters. Env: ROOMLERD_PUMP_STALL_WATCH. Restart required.",
+        description: "Pump stall watch (FR-65 P0). Default ON: a send-pump pass whose WORK (time not spent waiting for a frame or a pacing slot) reaches pump_stall_warn_ms is logged at most every 2 s with its 17-phase breakdown and the untimed remainder (other_ms); each heartbeat publishes iter_ms_max, pump_stalls and passes, and the rate governor's FR-79 gate reads the stall count. Its cost is measured, not estimated: `roomlerd stall-watch-cost` A/Bs it on the host (NEO16, 2026-10-30: at most 1.09 us a pass, 0.035% of the frame budget at the fleet's busiest pass rate). It exists because a 2s blocking encoder open hid for months: the pump timed capture/scale/encode/send and the stall was in NONE of them. false = no pass marks, no verdict, none of the watch-only timers - AND the governor's agent_stalled gate goes blind (it reads 0 stalls on every window), so this is not a pure instrument switch. Env: ROOMLERD_PUMP_STALL_WATCH. Restart required.",
     },
     KeyMeta {
         key: "pump_stall_warn_ms",
@@ -1398,7 +1582,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "Viewer-reported link clamp (2026-09-01, FR-59 P3). Default ON: the VIEWER reports the bytes/s it actually received and how much its transit queue GREW this window, and on a constrained transport a sustained growing queue caps send-fps, feeds the AIMD a congestion sample, and bounds the ceiling at 90% of the measured arrival rate. It exists because the agent structurally cannot see this: on a relayed path its own send channel reads empty (field 2026-09-01: bytes_inflight 1-4 KB, send_wait_max_ms 0.1 ms) while seconds of video sit in the relay and the carrier. Unlike the FR-15 age report it needs NO clock probe - a byte count is local and the queue drift is a difference of two intervals, so the unknown offset cancels - which matters because on exactly these links the age is absent or rejected in most windows. The arrival rate may bound the ceiling ONLY while the queue is growing, since otherwise it is merely whatever the agent happened to send. false = observe-and-report only. Env: ROOMLERD_VIEWER_RATE_CLAMP. Restart required.",
+        description: "Viewer-reported link clamp (2026-09-01, FR-59 P3). Default ON: the VIEWER reports the bytes/s it actually received and how much its transit queue GREW this window, and on a constrained transport a sustained growing queue caps send-fps, feeds the AIMD a congestion sample, and bounds the ceiling at 90% of the measured arrival rate. It exists because the daemon structurally cannot see this: on a relayed path its own send channel reads empty (field 2026-09-01: bytes_inflight 1-4 KB, send_wait_max_ms 0.1 ms) while seconds of video sit in the relay and the carrier. Unlike the FR-15 age report it needs NO clock probe - a byte count is local and the queue drift is a difference of two intervals, so the unknown offset cancels - which matters because on exactly these links the age is absent or rejected in most windows. The arrival rate may bound the ceiling ONLY while the queue is growing, since otherwise it is merely whatever the daemon happened to send. false = observe-and-report only. Env: ROOMLERD_VIEWER_RATE_CLAMP. Restart required.",
     },
     KeyMeta {
         key: "queue_drain",
@@ -1406,7 +1590,15 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "Queue drain (2026-09-01, FR-59 P4). Default ON: when the viewer reports a transit queue deeper than a rate cut can clear in reasonable time, the pump STOPS producing for a bounded sub-second pause so the queue drains. A rate cut alone drains at capacity minus inflow, which is the slowest possible way - converging to 90% of a 400 kbps pipe clears a 2 s backlog at 40 kbps, i.e. over ~20 s, which is why a field session stayed seconds behind even after it stopped growing. Pausing sets inflow to zero so the same backlog clears in the ~2 s it represents. Deliberately no forced keyframe on resume: a pause loses no frames so the delta chain survives, and an IDR at these rates is itself seconds of transit. Skipping production rather than discarding the agent queue is the only lever that reaches a queue living in the relay and the carrier - those bytes are already sent and cannot be recalled. false = rate control only. Env: ROOMLERD_QUEUE_DRAIN. Restart required.",
+        description: "Queue drain (2026-09-01, FR-59 P4). Default ON: when the viewer reports a transit queue deeper than a rate cut can clear in reasonable time, the pump STOPS producing for a bounded sub-second pause so the queue drains. A rate cut alone drains at capacity minus inflow, which is the slowest possible way - converging to 90% of a 400 kbps pipe clears a 2 s backlog at 40 kbps, i.e. over ~20 s, which is why a field session stayed seconds behind even after it stopped growing. Pausing sets inflow to zero so the same backlog clears in the ~2 s it represents. Deliberately no forced keyframe on resume: a pause loses no frames so the delta chain survives, and an IDR at these rates is itself seconds of transit. Skipping production rather than discarding the daemon's queue is the only lever that reaches a queue living in the relay and the carrier - those bytes are already sent and cannot be recalled. false = rate control only. Env: ROOMLERD_QUEUE_DRAIN. Restart required.",
+    },
+    KeyMeta {
+        key: "measured_evidence",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "Measured evidence (2026-11-02, FR-79 V5b). Default ON: only a measurement is evidence about the rate. A transit stall is judged against a live reading (the goodput, or the viewer's arrival rate inside its TTL) and never against the prior's stand-in, and it no longer walks that prior. A delivery that raises the demonstrated floor to at least twice a reading takes the reading out. A hold reaches the pair memory only if a valid window carried it, and a session with no reading writes nothing there. A growing viewer queue counts only while the sender offered more than arrived. `false` restores FR-79 V5a's rules.",
     },
     KeyMeta {
         key: "slow_link_profile",
@@ -1537,12 +1729,100 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-77 P3 - cache the hardware encoder probe across daemon restarts, keyed by GPU + driver + OS build + roomlerd build; re-probed on any change or after 7 days. Built-in default: on. Env: ROOMLERD_CAPS_CACHE.",
     },
     KeyMeta {
+        key: "caps_learn_deny",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#3267 - when the encoder probe's child dies inside one encoder cell, run it again and cost that cell rather than every hardware encoder on the host. Off: one child, and its death means no hardware. Built-in default: on. Env: ROOMLERD_CAPS_LEARN_DENY. Restart required.",
+    },
+    KeyMeta {
+        key: "caps_probe_retry",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#3280 - when the encoder probe's first answer ran short of time, try again by itself, with more time and no restart, giving way to any session. Off: that answer stands until the next start. Built-in default: on. Env: ROOMLERD_CAPS_PROBE_RETRY. Restart required.",
+    },
+    KeyMeta {
         key: "encoder_cells_deny",
         group: Group::VideoEncoding,
         tier: Tier::Advanced,
         live: false,
         kind: "string",
-        description: "FR-77 - encoder cells this device must not open or advertise: comma-separated name:chroma entries (e.g. hevc_qsv:yuv444). Empty = the built-in list (hevc_qsv:yuv444, hevc_vaapi:yuv444, vp9_qsv:yuv444, vp9_vaapi:yuv444); `none` = deny nothing. Env: ROOMLERD_ENCODER_CELLS_DENY. Pushable through remote config. Restart required.",
+        description: "FR-77 - encoder cells this device must not open or advertise: comma-separated name:chroma entries (e.g. hevc_qsv:yuv444). Empty = the built-in list (hevc_qsv:yuv444, hevc_vaapi:yuv444, vp9_qsv:yuv444, vp9_vaapi:yuv444); `none` = deny nothing. A cell the encoder probe learned to deny stays denied on top of this list (caps_learn_deny). Env: ROOMLERD_ENCODER_CELLS_DENY. Pushable through remote config. Restart required.",
+    },
+    KeyMeta {
+        key: "fps_high",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-119 - offer a viewer that asks a frame rate above 60 (120 or 144): advertise fps-high, and grant a higher rate only on a direct path, on a rate class this host has proven or as a trial, and where the pipe covers it. Built-in default: off. Env: ROOMLERD_FPS_HIGH. Restart required.",
+    },
+    KeyMeta {
+        key: "fps_deny",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "string",
+        description: "FR-119 - frame rates above 60 this device must not grant: comma-separated name:fps entries (e.g. hevc_qsv:120), `*` for every encoder (e.g. *:144). Empty or `none` = deny nothing. Env: ROOMLERD_FPS_DENY. Pushable through remote config. Restart required.",
+    },
+    KeyMeta {
+        key: "zero_copy",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-118 - keep a captured frame on the GPU until the encoder takes it, without a CPU copy, once the capability probe has proven that encoder's GPU-input form: the SystemContext DXGI capture's frames go to QSV (hevc_qsv, av1_qsv, h264_qsv), the WGC capture's to NVENC (hevc_nvenc, av1_nvenc, h264_nvenc), and on macOS the display stream's to VideoToolbox (hevc_videotoolbox, h264_videotoolbox). on: every proven encoder; off: none. Built-in default: unset, which takes the GPU form only on the encoders on the daemon's built-in default list (FR-132), and that list is empty for now, so unset is off. Env: ROOMLERD_ZERO_COPY. Restart required.",
+    },
+    KeyMeta {
+        key: "color_description",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-130 - every encoder writes the colour description it converted with (the BT.601 matrix at limited range) into its stream: the H.264/HEVC SPS VUI, the AV1 sequence header, the VP9 header. Without it a browser decodes an HD picture as BT.709 and shifts every saturated colour. Built-in default: on; off writes the undescribed stream of earlier releases. Env: ROOMLERD_COLOR_DESCRIPTION. Pushable through remote config. Restart required.",
+    },
+    KeyMeta {
+        key: "zero_copy_deny",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "string",
+        description: "FR-118 - GPU-input cells this device must not open, by the probe or by a session: comma-separated name:gpu entries (e.g. hevc_qsv:gpu). Empty or `none` = deny nothing. Env: ROOMLERD_ZERO_COPY_DENY. Pushable through remote config (FR-132). Restart required.",
+    },
+    KeyMeta {
+        key: "rc_media_legacy",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: true,
+        kind: "string",
+        description: "FR-135 - media paths a remote-desktop session must run on their OLD code: comma-separated names, one per FR-135 phase (e.g. media_plan). Whole names only, never a prefix; an unknown name is ignored. Empty or `none` = no entries. Beats rc_media_canary. Pushable through remote config. Applies from the next session, no restart.",
+    },
+    KeyMeta {
+        key: "rc_media_canary",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: true,
+        kind: "string",
+        description: "FR-135 - media paths a remote-desktop session runs on their NEW code before the built-in default does: the same names as rc_media_legacy, which beats it. A name this build has no new code for is refused, session by session. Empty or `none` = no entries. This device only: never pushable. Applies from the next session, no restart.",
+    },
+    KeyMeta {
+        key: "nvenc_split",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "string",
+        description: "FR-119 - how NVENC splits an HEVC or AV1 frame across its engines above 60 fps: `auto` (empty; the driver picks the number of strips), `off` (never ask, as before), or a strip count 2-4 (applied only on a GPU with that many engines). Env: ROOMLERD_NVENC_SPLIT. Read at every encoder open.",
+    },
+    KeyMeta {
+        key: "qsv_rate_mode",
+        group: Group::VideoEncoding,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:cbr|qvbr",
+        description: "FR-148 P2 - the rate control an Intel QSV HEVC or H.264 encoder opens in for a remote-desktop session: `cbr` (empty; constant bitrate, as before) or `qvbr` (a target at 0.9 x the cap, under the cap, at the session's quality, so a still screen can send less than the cap). A driver that refuses qvbr opens as cbr and the log says so. VP9, AV1 and recordings stay at cbr. Env: ROOMLERD_QSV_RATE_MODE. This device only: never pushable. Restart required.",
     },
     KeyMeta {
         key: "vaapi_device",
@@ -1597,12 +1877,114 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-85 - let a remote recording include what this computer plays (default off; needs record_remote_enabled). The microphone is never recorded remotely. Device-only: never pushable through remote config.",
     },
     KeyMeta {
+        key: "keep_busy_enabled",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: off stops a keep-busy in progress and refuses a new one; the
+        // capability follows on the next heartbeat.
+        live: true,
+        kind: "bool",
+        description: "FR-92 - let a remote controller turn on keep busy: mouse patterns that keep this computer active (no screensaver, idle lock or Away) until switched off, paused whenever someone uses the computer (default on). Off also stops it. While it runs it keeps the computer awake, whatever power_policy says. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "privacy_mode_allowed",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: read at every "on", and OFF takes a curtain that is up down;
+        // the capability follows on the next heartbeat.
+        live: true,
+        kind: "bool",
+        description: "FR-99 - let a remote controller turn on privacy mode during a session: a curtain covers this screen for the person in front of it, with a notice saying who is connected, while the controller still sees the desktop (default off). Windows 10 2004 and later. The curtain hides the screen; it does not stop someone at this keyboard. Off also takes a curtain that is up down. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "lock_on_end",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: read at each session's start; applied when the last session
+        // ends.
+        live: true,
+        kind: "string",
+        description: "FR-99 - lock this computer when the last remote session ends: never (default) | auto (lock if the session began on a locked screen or with nobody at the computer) | always. A new Windows service install starts at auto. Windows and Linux. With always, a per-user install cannot unlock the screen remotely afterwards: someone must sign in at the computer. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "lock_from_session",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after every local set; every lock reading reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - how this device reads whether its screen is locked: from the session's own lock state first, and from the name of the desktop that has the input only where that cannot answer (default on). Off is the kill switch: each part of this device reads the lock as it did before. Windows. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_FROM_SESSION (wins when set).",
+    },
+    KeyMeta {
+        key: "lock_one_flight",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after a local set of the key; every lock reading
+        // reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, as before P2a: on its caller's thread, or on the blocking pool. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
+    },
+    KeyMeta {
+        key: "display_match",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: read at every display-match request.
+        live: true,
+        kind: "string",
+        description: "FR-108 - whether a remote controller's display match may switch this computer's display mode to fit their window: auto (default: only while nobody is using this screen, that is no one has touched its keyboard or mouse for 5 minutes) | always (whenever asked) | never. Windows. A locked screen is switched only once it is unlocked. The original mode comes back when the session ends. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "peer_auth",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: every offer is judged by the value at that moment.
+        live: true,
+        kind: "string",
+        description: "FR-100 - whether this device checks the browser that offers it a remote session: audit (default: verify the browser's signature over its offer, remember each browser key per user, record the result, refuse nothing) | off (none of it). enforce arrives later and cannot be set yet. Whatever this says, the device still signs its own answers, so the browser can check it. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "rc_clipboard",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        // LIVE: read at every session start; the hub hears it on the next
+        // heartbeat.
+        live: true,
+        kind: "string",
+        description: "FR-101 - this device's own rule for the clipboard in a remote session: on (default) | ask (only when the person here approves the session, on a prompt that names it) | off. The stricter of this and the organization's policy wins, and the device applies it whatever the server sends. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "rc_files",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        live: true,
+        kind: "string",
+        description: "FR-101 - this device's own rule for file transfer in a remote session: on (default) | ask | off, as rc_clipboard. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "rc_audio",
+        group: Group::RemoteDesktop,
+        tier: Tier::Standard,
+        live: true,
+        kind: "string",
+        description: "FR-101 - this device's own rule for sending this computer's audio in a remote session: on (default) | ask | off, as rc_clipboard. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
+        key: "allow_plaintext_server",
+        group: Group::Access,
+        tier: Tier::Advanced,
+        // Read with the config at start: the server URLs are dialled from it.
+        live: false,
+        kind: "bool",
+        description: "FR-101 - keep a plaintext http:// server URL as written (default off: a remote http:// URL is used as https://, so signalling, token renewal, updates and uploads go over TLS). Only for a lab whose server serves no TLS; loopback never needs it. Only the person at this device's screen can change it. Device-only: never pushable through remote config.",
+    },
+    KeyMeta {
         key: "forward_acl",
         group: Group::Tunnels,
         tier: Tier::Standard,
         live: false,
         kind: "json",
-        description: "Agent-side allowlist for tunnel forwards (JSON: {\"enabled\": bool, \"allowlist\": [...]}).",
+        description: "Daemon-side allowlist for tunnel forwards (JSON: {\"enabled\": bool, \"allowlist\": [...]}).",
     },
     KeyMeta {
         key: "virtual_desktop_apps",
@@ -1640,6 +2022,9 @@ fn to_entry(cfg: &AgentConfig, m: &KeyMeta) -> ConfigEntry {
         group_label: m.group.label().to_string(),
         tier: m.tier.wire().to_string(),
         default: builtin_default(m.key),
+        // #2871 — set only by the person socket's view (`localapi::person_view`),
+        // never by the surface: a daemon's own endpoint sets every key.
+        read_only: None,
     }
 }
 
@@ -1691,6 +2076,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "files_dir" => cfg.files_dir.clone(),
         "exec_enabled" => Some(fmt_bool(cfg.exec_enabled)),
         "macos_supervise_gui_worker" => Some(fmt_bool(cfg.macos_supervise_gui_worker)),
+        "macos_one_row" => Some(fmt_bool(cfg.macos_one_row)),
         "power_policy" => Some(if cfg.power_policy.is_empty() {
             "never".to_string()
         } else {
@@ -1699,22 +2085,15 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "companion_autostart" => Some(fmt_bool(cfg.companion_autostart)),
         "remote_config_enabled" => Some(fmt_bool(cfg.remote_config_enabled)),
         "local_restart_enabled" => Some(fmt_bool(cfg.local_restart_enabled)),
+        "external_access_enabled" => Some(fmt_bool(cfg.external_access_enabled)),
+        "external_consent_mode" => cfg.external_consent_mode.clone(),
+        "external_max_permissions" => cfg.external_max_permissions.clone(),
         "ssh_enabled" => Some(fmt_bool(cfg.ssh_enabled)),
         "ssh_port" => cfg.ssh_port.map(|p| p.to_string()),
         "ssh_authorized_keys" => Some(cfg.ssh_authorized_keys.join(",")),
         "ssh_account_mode" => cfg.ssh_account_mode.clone(),
         "ssh_max_privilege" => cfg.ssh_max_privilege.clone(),
         "ssh_activity_log" => Some(fmt_bool(cfg.ssh_activity_log)),
-        "hive_enabled" => Some(fmt_bool(cfg.hive_enabled)),
-        "hive_accounts" => serde_json::to_string(&cfg.hive_accounts).ok(),
-        "hive_roots" => Some(cfg.hive_roots.join(",")),
-        "hive_max_sessions" => cfg.hive_max_sessions.map(|n| n.to_string()),
-        "hive_harness" => cfg.hive_harness.clone(),
-        "hive_api_key_helper" => cfg.hive_api_key_helper.clone(),
-        "hive_api_workspace_id" => cfg.hive_api_workspace_id.clone(),
-        "hive_update_wait_secs" => cfg.hive_update_wait_secs.map(|n| n.to_string()),
-        "hive_core_memory" => Some(fmt_bool(cfg.hive_core_memory)),
-        "hive_adopt" => Some(fmt_bool(cfg.hive_adopt)),
         "ssh_exec_streaming" => Some(fmt_bool(cfg.ssh_exec_streaming)),
         "encoder_preference" => Some(
             match cfg.encoder_preference {
@@ -1737,12 +2116,17 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "tunnel_derp_fallback" => cfg.tunnel_derp_fallback.map(fmt_bool),
         "tunnel_reupgrade" => cfg.tunnel_reupgrade.map(fmt_bool),
         "tunnel_peers_survive_reattach" => cfg.tunnel_peers_survive_reattach.map(fmt_bool),
+        "tunnel_sessions_survive_reattach" => cfg.tunnel_sessions_survive_reattach.map(fmt_bool),
         "overlay_mbb" => cfg.overlay_mbb.map(fmt_bool),
         "overlay_lan_iface_filter" => cfg.overlay_lan_iface_filter.map(fmt_bool),
         "overlay_wsl_mirrored_guard" => cfg.overlay_wsl_mirrored_guard.map(fmt_bool),
         "overlay_init_auth_first" => cfg.overlay_init_auth_first.map(fmt_bool),
         "overlay_srflx_seek" => cfg.overlay_srflx_seek.map(fmt_bool),
         "ws_replaced_exit" => cfg.ws_replaced_exit.map(fmt_bool),
+        "ws_flat_redial" => cfg.ws_flat_redial.map(fmt_bool),
+        "ws_path_wake" => cfg.ws_path_wake.map(fmt_bool),
+        "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach.map(fmt_bool),
+        "control_ws_handover" => cfg.control_ws_handover.clone(),
         "overlay_warm_relay" => cfg.overlay_warm_relay.map(fmt_bool),
         "overlay_quic_async" => cfg.overlay_quic_async.map(fmt_bool),
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage.map(fmt_bool),
@@ -1754,6 +2138,9 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "overlay_route_tick_secs" => cfg.overlay_route_tick_secs.map(|v| v.to_string()),
         "overlay_netmon" => cfg.overlay_netmon.map(fmt_bool),
         "overlay_netmon_debounce_ms" => cfg.overlay_netmon_debounce_ms.map(|v| v.to_string()),
+        "overlay_netchange_poke_quiet_secs" => {
+            cfg.overlay_netchange_poke_quiet_secs.map(|v| v.to_string())
+        }
         "netstack_socks_port" => cfg.netstack_socks_port.map(|v| v.to_string()),
         "localapi_pipe_pool" => cfg.localapi_pipe_pool.map(|v| v.to_string()),
         "rc_max_sessions" => cfg.rc_max_sessions.map(|v| v.to_string()),
@@ -1772,6 +2159,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "overlay_route_evict" => cfg.overlay_route_evict.map(fmt_bool),
         "overlay_route_reclaim" => cfg.overlay_route_reclaim.map(fmt_bool),
         "overlay_route_evict_winners_only" => cfg.overlay_route_evict_winners_only.map(fmt_bool),
+        "overlay_lan_route_repair" => cfg.overlay_lan_route_repair.map(fmt_bool),
         "overlay_tun_persist" => cfg.overlay_tun_persist.map(fmt_bool),
         "overlay_route_metric0" => cfg.overlay_route_metric0.map(fmt_bool),
         "overlay_route_win" => cfg.overlay_route_win.map(fmt_bool),
@@ -1801,6 +2189,11 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "portal_input" => cfg.portal_input.map(fmt_bool),
         "mutter_capture" => cfg.mutter_capture.map(fmt_bool),
         "window_capture" => cfg.window_capture.map(fmt_bool),
+        "wayland_aware" => cfg.wayland_aware.map(fmt_bool),
+        "wayland_auto" => cfg.wayland_auto.map(fmt_bool),
+        "wayland_auto_system" => cfg.wayland_auto_system.map(fmt_bool),
+        "x11_auto_system" => cfg.x11_auto_system.map(fmt_bool),
+        "mutter_input" => cfg.mutter_input.map(fmt_bool),
         "x11_damage" => cfg.x11_damage.map(fmt_bool),
         "overlay_key_rotation" => cfg.overlay_key_rotation.map(fmt_bool),
         "idle_refine_max_edge" => cfg.idle_refine_max_edge.map(|p| p.to_string()),
@@ -1822,6 +2215,11 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "measured_ceiling" => cfg.measured_ceiling.map(fmt_bool),
         "encoder_inplace_rate" => cfg.encoder_inplace_rate.map(fmt_bool),
         "ice_relay_tcp" => cfg.ice_relay_tcp.map(fmt_bool),
+        "rc_carrier_rank" => cfg.rc_carrier_rank.clone(),
+        "path_model" => cfg.path_model.clone(),
+        "inflight_budget" => cfg.inflight_budget.clone(),
+        "video_deadline" => cfg.video_deadline.clone(),
+        "path_probe" => cfg.path_probe.clone(),
         "relay_max_kbps" => cfg.relay_max_kbps.map(|p| p.to_string()),
         "rate_slow_start" => cfg.rate_slow_start.map(fmt_bool),
         "media_thread" => cfg.media_thread.map(fmt_bool),
@@ -1834,6 +2232,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "seed_contradiction" => cfg.seed_contradiction.map(fmt_bool),
         "viewer_rate_clamp" => cfg.viewer_rate_clamp.map(fmt_bool),
         "queue_drain" => cfg.queue_drain.map(fmt_bool),
+        "measured_evidence" => cfg.measured_evidence.map(fmt_bool),
         "slow_link_profile" => cfg.slow_link_profile.map(fmt_bool),
         "slow_link_profile_bps" => cfg.slow_link_profile_bps.map(|p| p.to_string()),
         "bg_rebuild" => cfg.bg_rebuild.map(fmt_bool),
@@ -1857,13 +2256,35 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "relay_probe" => cfg.relay_probe.map(fmt_bool),
         "text_mod_neutralize" => cfg.text_mod_neutralize.map(fmt_bool),
         "caps_cache" => cfg.caps_cache.map(fmt_bool),
+        "caps_learn_deny" => cfg.caps_learn_deny.map(fmt_bool),
+        "caps_probe_retry" => cfg.caps_probe_retry.map(fmt_bool),
+        "fps_high" => cfg.fps_high.map(fmt_bool),
         "encoder_cells_deny" => cfg.encoder_cells_deny.clone(),
+        "fps_deny" => cfg.fps_deny.clone(),
+        "zero_copy" => cfg.zero_copy.map(fmt_bool),
+        "color_description" => cfg.color_description.map(fmt_bool),
+        "zero_copy_deny" => cfg.zero_copy_deny.clone(),
+        "rc_media_legacy" => cfg.rc_media_legacy.clone(),
+        "rc_media_canary" => cfg.rc_media_canary.clone(),
+        "nvenc_split" => cfg.nvenc_split.clone(),
+        "qsv_rate_mode" => cfg.qsv_rate_mode.clone(),
         "vaapi_device" => cfg.vaapi_device.clone(),
         "d3d12_adapter" => cfg.d3d12_adapter.clone(),
         "vulkan_device" => cfg.vulkan_device.clone(),
         "record_dir" => cfg.record_dir.clone(),
         "record_remote_enabled" => Some(fmt_bool(cfg.record_remote_enabled)),
         "record_remote_audio" => Some(fmt_bool(cfg.record_remote_audio)),
+        "keep_busy_enabled" => Some(fmt_bool(cfg.keep_busy_enabled)),
+        "privacy_mode_allowed" => Some(fmt_bool(cfg.privacy_mode_allowed)),
+        "lock_on_end" => Some(fmt_lock_on_end(cfg.lock_on_end)),
+        "lock_from_session" => cfg.lock_from_session.map(fmt_bool),
+        "lock_one_flight" => cfg.lock_one_flight.map(fmt_bool),
+        "display_match" => Some(fmt_display_match(cfg.display_match)),
+        "peer_auth" => Some(fmt_peer_auth(cfg.peer_auth)),
+        "rc_clipboard" => Some(fmt_feature_policy(cfg.rc_clipboard)),
+        "rc_files" => Some(fmt_feature_policy(cfg.rc_files)),
+        "rc_audio" => Some(fmt_feature_policy(cfg.rc_audio)),
+        "allow_plaintext_server" => Some(fmt_bool(cfg.allow_plaintext_server)),
         "forward_acl" => serde_json::to_string(&cfg.forward_acl).ok(),
         "virtual_desktop_apps" => serde_json::to_string(&cfg.virtual_desktop_apps).ok(),
         _ => None,
@@ -1910,19 +2331,39 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "exec_enabled" => cfg.exec_enabled = parse_bool_or(value, false)?,
         "record_remote_enabled" => cfg.record_remote_enabled = parse_bool_or(value, false)?,
         "record_remote_audio" => cfg.record_remote_audio = parse_bool_or(value, false)?,
+        // FR-92 — cleared means the default, which is ON (operator decision
+        // 2026-10-10); the owner turns it off by setting it false.
+        "keep_busy_enabled" => cfg.keep_busy_enabled = parse_bool_or(value, true)?,
+        "privacy_mode_allowed" => cfg.privacy_mode_allowed = parse_bool_or(value, false)?,
+        "lock_on_end" => cfg.lock_on_end = parse_lock_on_end(value)?,
+        "lock_from_session" => cfg.lock_from_session = parse_tribool(value)?,
+        "lock_one_flight" => cfg.lock_one_flight = parse_tribool(value)?,
+        "display_match" => cfg.display_match = parse_display_match(value)?,
+        "peer_auth" => cfg.peer_auth = parse_peer_auth(value)?,
+        // FR-101 P2b — cleared means the default, `on`; a value is read
+        // strictly here, where a typo is made, rather than becoming `off`
+        // silently the way an unknown value in the file reads.
+        "rc_clipboard" => cfg.rc_clipboard = parse_feature_policy("rc_clipboard", value)?,
+        "rc_files" => cfg.rc_files = parse_feature_policy("rc_files", value)?,
+        "rc_audio" => cfg.rc_audio = parse_feature_policy("rc_audio", value)?,
+        // FR-101 P1b — cleared means the default: TLS.
+        "allow_plaintext_server" => cfg.allow_plaintext_server = parse_bool_or(value, false)?,
         "macos_supervise_gui_worker" => {
             cfg.macos_supervise_gui_worker = parse_bool_or(value, false)?
         }
+        "macos_one_row" => cfg.macos_one_row = parse_bool_or(value, false)?,
         // FR-55 — validated HERE rather than at read time, so a typo is
         // refused when it is made instead of silently becoming `never` weeks
         // later on a device nobody is looking at.
         "power_policy" => {
             let v = value.unwrap_or("never").trim().to_ascii_lowercase();
-            if !matches!(v.as_str(), "never" | "on-ac" | "on_ac" | "ac" | "always") {
-                return Err(format!(
-                    "power_policy must be one of never | on-ac | always (got {v:?})"
-                ));
-            }
+            // `on_ac` and `ac` spell the declared `on-ac` and are stored as
+            // typed: the power keeper reads all three as one policy.
+            let declared = match v.as_str() {
+                "on_ac" | "ac" => "on-ac",
+                other => other,
+            };
+            check_declared(key, declared)?;
             cfg.power_policy = v;
         }
         // FR-84 D6 — clearing returns to ON, the built-in default.
@@ -1937,55 +2378,52 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         // above, this grants nothing, so OFF is an owner's choice rather than
         // the fail-safe direction. Settable only from here (never pushed).
         "local_restart_enabled" => cfg.local_restart_enabled = parse_bool_or(value, true)?,
+        "external_access_enabled" => cfg.external_access_enabled = parse_bool_or(value, false)?,
+        // FR-52 P4 — both validated on the way IN, the FR-55 rule: the session
+        // path REFUSES a value it cannot read (never falls back — `auto` is the
+        // one value that skips a human, and a typo must not be what decides
+        // it), so a typo accepted here would surface weeks later as external
+        // access that silently never works. Blank clears, as elsewhere.
+        "external_consent_mode" => {
+            cfg.external_consent_mode = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    check_declared(key, v)?;
+                    Some(v.to_string())
+                }
+            }
+        }
+        "external_max_permissions" => {
+            cfg.external_max_permissions = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    let parsed =
+                        roomler_ai_remote_control::permissions::Permissions::from_wire_names(v)
+                            .ok_or_else(|| {
+                                format!(
+                                    "external_max_permissions must be permission names joined by \
+                                 `|`, e.g. \"VIEW | INPUT\" (got {v:?})"
+                                )
+                            })?;
+                    // `"|"` parses to NO permission, which would be stored as
+                    // "" and read back as "unset: defer to the org" — the
+                    // opposite of what was typed.
+                    if parsed.is_empty() {
+                        return Err("external_max_permissions names no permission; clear it to \
+                                    defer to the org, or set external_access_enabled false"
+                            .to_string());
+                    }
+                    // Stored in the canonical spelling, so what `config get`
+                    // prints is what the session path will read.
+                    Some(parsed.wire_names())
+                }
+            }
+        }
         // Same fail-safe direction as `exec_enabled`: clearing the key means
         // OFF. An SSH session is strictly more than a bounded command.
         "ssh_enabled" => cfg.ssh_enabled = parse_bool_or(value, false)?,
         // Clearing it means OFF, like every other reporting/capability switch.
         "ssh_activity_log" => cfg.ssh_activity_log = parse_bool_or(value, false)?,
-        "hive_enabled" => cfg.hive_enabled = parse_bool_or(value, false)?,
-        // Validated on the way IN, like `ssh_account_mode`: a typo should be a
-        // rejected `config set`, not a session refused `no_account` for a
-        // reason the owner then has to dig out of the daemon log.
-        "hive_accounts" => cfg.hive_accounts = parse_hive_accounts(value)?,
-        // Clearing empties the list, i.e. nowhere — the fail-safe direction.
-        "hive_roots" => cfg.hive_roots = parse_absolute_list("hive_roots", value)?,
-        "hive_max_sessions" => {
-            cfg.hive_max_sessions = parse_u32_range("hive_max_sessions", value, 1, 64)?
-        }
-        "hive_harness" => cfg.hive_harness = parse_absolute_path("hive_harness", value)?,
-        "hive_api_key_helper" => {
-            cfg.hive_api_key_helper = match value.map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some(v) if v.chars().any(char::is_control) => {
-                    return Err("hive_api_key_helper must be one line".into());
-                }
-                Some(v) => Some(v.to_string()),
-            }
-        }
-        // An identifier, sent as a header: letters, digits, `_` and `-` only.
-        "hive_api_workspace_id" => {
-            cfg.hive_api_workspace_id = match value.map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some(v)
-                    if v.len() > 128
-                        || !v
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
-                {
-                    return Err(
-                        "hive_api_workspace_id is a workspace id (letters, digits, _ and -)".into(),
-                    );
-                }
-                Some(v) => Some(v.to_string()),
-            }
-        }
-        // FR-90 P1d-1 — clearing restores the built-in 30 minutes; 0 is an
-        // owner's choice to let updates cut turns at once.
-        "hive_core_memory" => cfg.hive_core_memory = parse_bool_or(value, false)?,
-        "hive_adopt" => cfg.hive_adopt = parse_bool_or(value, false)?,
-        "hive_update_wait_secs" => {
-            cfg.hive_update_wait_secs = parse_u32_range("hive_update_wait_secs", value, 0, 7200)?
-        }
         // FR-89 — clearing restores the built-in ON: this is a kill switch
         // for a data-path shape, not a gate, so OFF is an owner's choice.
         "ssh_exec_streaming" => cfg.ssh_exec_streaming = parse_bool_or(value, true)?,
@@ -2054,18 +2492,23 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
             }
         }
         "encoder_preference" => {
-            cfg.encoder_preference = match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-                None | Some("") | Some("auto") => EncoderPreferenceChoice::Auto,
-                Some("hardware") | Some("hw") | Some("mf") => EncoderPreferenceChoice::Hardware,
-                Some("software") | Some("sw") | Some("openh264") => {
-                    EncoderPreferenceChoice::Software
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "encoder_preference must be auto|hardware|software (got {other:?})"
-                    ));
-                }
-            }
+            let v = value
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Blank clears to `auto`; `hw` and `mf` spell `hardware`, and `sw`
+            // and `openh264` spell `software`.
+            let declared = match v.as_str() {
+                "" => "auto",
+                "hw" | "mf" => "hardware",
+                "sw" | "openh264" => "software",
+                other => other,
+            };
+            check_declared(key, declared)?;
+            cfg.encoder_preference = match declared {
+                "hardware" => EncoderPreferenceChoice::Hardware,
+                "software" => EncoderPreferenceChoice::Software,
+                _ => EncoderPreferenceChoice::Auto,
+            };
         }
         "update_check_interval_h" => {
             cfg.update_check_interval_h = match value.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2114,12 +2557,21 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "tunnel_peers_survive_reattach" => {
             cfg.tunnel_peers_survive_reattach = parse_tribool(value)?
         }
+        "tunnel_sessions_survive_reattach" => {
+            cfg.tunnel_sessions_survive_reattach = parse_tribool(value)?
+        }
         "overlay_mbb" => cfg.overlay_mbb = parse_tribool(value)?,
         "overlay_lan_iface_filter" => cfg.overlay_lan_iface_filter = parse_tribool(value)?,
         "overlay_wsl_mirrored_guard" => cfg.overlay_wsl_mirrored_guard = parse_tribool(value)?,
         "overlay_init_auth_first" => cfg.overlay_init_auth_first = parse_tribool(value)?,
         "overlay_srflx_seek" => cfg.overlay_srflx_seek = parse_tribool(value)?,
         "ws_replaced_exit" => cfg.ws_replaced_exit = parse_tribool(value)?,
+        "ws_flat_redial" => cfg.ws_flat_redial = parse_tribool(value)?,
+        "ws_path_wake" => cfg.ws_path_wake = parse_tribool(value)?,
+        "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach = parse_tribool(value)?,
+        // FR-22 Part 5 — stored as its word, like `path_model`. `act` is not
+        // declared: this build does no more than `shadow`.
+        "control_ws_handover" => cfg.control_ws_handover = parse_declared(key, value, None)?,
         "overlay_warm_relay" => cfg.overlay_warm_relay = parse_tribool(value)?,
         "overlay_quic_async" => cfg.overlay_quic_async = parse_tribool(value)?,
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage = parse_tribool(value)?,
@@ -2189,6 +2641,25 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
                         );
                     }
                     Some(ms)
+                }
+            }
+        }
+        "overlay_netchange_poke_quiet_secs" => {
+            cfg.overlay_netchange_poke_quiet_secs = match value
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(v) => {
+                    let s: u32 = v.parse().map_err(|_| {
+                        format!("overlay_netchange_poke_quiet_secs must be a number (got {v:?})")
+                    })?;
+                    if s > 3600 {
+                        return Err(
+                            "overlay_netchange_poke_quiet_secs must be between 0 and 3600".into(),
+                        );
+                    }
+                    Some(s)
                 }
             }
         }
@@ -2281,6 +2752,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "overlay_route_evict_winners_only" => {
             cfg.overlay_route_evict_winners_only = parse_tribool(value)?
         }
+        "overlay_lan_route_repair" => cfg.overlay_lan_route_repair = parse_tribool(value)?,
         "overlay_tun_persist" => cfg.overlay_tun_persist = parse_tribool(value)?,
         "overlay_route_metric0" => cfg.overlay_route_metric0 = parse_tribool(value)?,
         "overlay_route_win" => cfg.overlay_route_win = parse_tribool(value)?,
@@ -2310,6 +2782,11 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "portal_input" => cfg.portal_input = parse_tribool(value)?,
         "mutter_capture" => cfg.mutter_capture = parse_tribool(value)?,
         "window_capture" => cfg.window_capture = parse_tribool(value)?,
+        "wayland_aware" => cfg.wayland_aware = parse_tribool(value)?,
+        "wayland_auto" => cfg.wayland_auto = parse_tribool(value)?,
+        "wayland_auto_system" => cfg.wayland_auto_system = parse_tribool(value)?,
+        "x11_auto_system" => cfg.x11_auto_system = parse_tribool(value)?,
+        "mutter_input" => cfg.mutter_input = parse_tribool(value)?,
         "x11_damage" => cfg.x11_damage = parse_tribool(value)?,
         "overlay_key_rotation" => cfg.overlay_key_rotation = parse_tribool(value)?,
         "idle_refine_max_edge" => cfg.idle_refine_max_edge = parse_u32_range(key, value, 0, 8192)?,
@@ -2335,6 +2812,17 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "measured_ceiling" => cfg.measured_ceiling = parse_tribool(value)?,
         "encoder_inplace_rate" => cfg.encoder_inplace_rate = parse_tribool(value)?,
         "ice_relay_tcp" => cfg.ice_relay_tcp = parse_tribool(value)?,
+        "rc_carrier_rank" => cfg.rc_carrier_rank = parse_declared(key, value, Some("0"))?,
+        // `shadow` is stored, not cleared: a device taken back to it stays
+        // there when the default changes (D28).
+        "path_model" => cfg.path_model = parse_declared(key, value, None)?,
+        // FR-148 D46 — as `path_model`: each word is stored, so a device set
+        // to `off` stays off when the default moves.
+        "inflight_budget" => cfg.inflight_budget = parse_declared(key, value, None)?,
+        // FR-148 P4b-3 — as `inflight_budget`.
+        "video_deadline" => cfg.video_deadline = parse_declared(key, value, None)?,
+        // FR-148 P0 step 4b — as `video_deadline`.
+        "path_probe" => cfg.path_probe = parse_declared(key, value, None)?,
         "relay_max_kbps" => cfg.relay_max_kbps = parse_u32_range(key, value, 100, 100_000)?,
         "rate_slow_start" => cfg.rate_slow_start = parse_tribool(value)?,
         "media_thread" => cfg.media_thread = parse_tribool(value)?,
@@ -2349,6 +2837,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "seed_contradiction" => cfg.seed_contradiction = parse_tribool(value)?,
         "viewer_rate_clamp" => cfg.viewer_rate_clamp = parse_tribool(value)?,
         "queue_drain" => cfg.queue_drain = parse_tribool(value)?,
+        "measured_evidence" => cfg.measured_evidence = parse_tribool(value)?,
         "slow_link_profile" => cfg.slow_link_profile = parse_tribool(value)?,
         "slow_link_profile_bps" => {
             cfg.slow_link_profile_bps = parse_u32_range(key, value, 0, 100_000_000)?
@@ -2364,17 +2853,17 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "balanced_rate_pct" => cfg.balanced_rate_pct = parse_u32_range(key, value, 30, 100)?,
         "scale_threads" => cfg.scale_threads = parse_u32_range(key, value, 1, 8)?,
         "ice_follow_renomination" => {
-            cfg.ice_follow_renomination =
-                match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-                    None | Some("") | Some("auto") => None,
-                    Some("always") => Some(true),
-                    Some("never") => Some(false),
-                    Some(other) => {
-                        return Err(format!(
-                            "ice_follow_renomination must be auto|always|never (got {other:?})"
-                        ));
-                    }
-                }
+            let v = value
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Blank clears, as `auto` does.
+            let declared = if v.is_empty() { "auto" } else { v.as_str() };
+            check_declared(key, declared)?;
+            cfg.ice_follow_renomination = match declared {
+                "always" => Some(true),
+                "never" => Some(false),
+                _ => None,
+            };
         }
         "ice_warm_standby" => cfg.ice_warm_standby = parse_tribool(value)?,
         "ice_overlay_host_deprioritize" => {
@@ -2386,6 +2875,11 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "relay_probe" => cfg.relay_probe = parse_tribool(value)?,
         "text_mod_neutralize" => cfg.text_mod_neutralize = parse_tribool(value)?,
         "caps_cache" => cfg.caps_cache = parse_tribool(value)?,
+        "caps_learn_deny" => cfg.caps_learn_deny = parse_tribool(value)?,
+        "caps_probe_retry" => cfg.caps_probe_retry = parse_tribool(value)?,
+        "fps_high" => cfg.fps_high = parse_tribool(value)?,
+        "zero_copy" => cfg.zero_copy = parse_tribool(value)?,
+        "color_description" => cfg.color_description = parse_tribool(value)?,
         "vaapi_device" => {
             cfg.vaapi_device = value
                 .map(str::trim)
@@ -2423,6 +2917,55 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
                 }
             }
         }
+        "fps_deny" => {
+            cfg.fps_deny = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    validate_fps_denylist(v)?;
+                    Some(v.to_string())
+                }
+            }
+        }
+        "zero_copy_deny" => {
+            cfg.zero_copy_deny = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    validate_zero_copy_denylist(v)?;
+                    Some(v.to_string())
+                }
+            }
+        }
+        "rc_media_legacy" => {
+            cfg.rc_media_legacy = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    validate_media_path_list("rc_media_legacy", v)?;
+                    Some(v.to_string())
+                }
+            }
+        }
+        "rc_media_canary" => {
+            cfg.rc_media_canary = match value.map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(v) => {
+                    validate_media_path_list("rc_media_canary", v)?;
+                    Some(v.to_string())
+                }
+            }
+        }
+        "nvenc_split" => {
+            cfg.nvenc_split = match value.map(|s| s.trim().to_ascii_lowercase()) {
+                None => None,
+                Some(v) if v.is_empty() || v == "auto" => None,
+                Some(v) if matches!(v.as_str(), "off" | "2" | "3" | "4") => Some(v),
+                Some(v) => {
+                    return Err(format!(
+                        "nvenc_split must be auto, off, 2, 3 or 4 (got {v:?})"
+                    ));
+                }
+            }
+        }
+        "qsv_rate_mode" => cfg.qsv_rate_mode = parse_declared(key, value, Some("cbr"))?,
         "forward_acl" => {
             cfg.forward_acl = match value.map(str::trim).filter(|s| !s.is_empty()) {
                 None => Default::default(),
@@ -2440,6 +2983,113 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         other => return Err(format!("unknown or non-editable config key {other:?}")),
     }
     Ok(())
+}
+
+/// FR-148 — the values an `enum:` key's registry entry declares
+/// (`kind: "enum:a|b|c"`), in declared order: the one list of them. The
+/// desktop offers them, the setter takes them, and the daemon pins each one
+/// against the parser that reads the key (`pin_declared_values`). Until
+/// 0.4.232 every setter arm listed its values again, and `rc_carrier_rank`
+/// refused D49's `route`, which the daemon reads. `None` = not an `enum:` key.
+pub fn declared_values(key: &str) -> Option<Vec<&'static str>> {
+    KEYS.iter()
+        .find(|m| m.key == key)?
+        .kind
+        .strip_prefix("enum:")
+        .map(|values| values.split('|').collect())
+}
+
+/// FR-148 — the one check of an `enum:` key's setter arm: `v` must be a
+/// value the key's entry declares, and a refusal names every declared value.
+/// An arm first maps its other spellings, and the blank it clears, onto the
+/// declared value they mean.
+fn check_declared(key: &str, v: &str) -> Result<(), String> {
+    let declared = declared_values(key).unwrap_or_default();
+    if declared.contains(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{key} must be one of {} (got {v:?})",
+            declared.join(" | ")
+        ))
+    }
+}
+
+/// FR-148 — the setter arm of an `enum:` key stored as its word: trimmed
+/// and lowercased, a declared word is stored, and blank or the `clears`
+/// word clears the key, so it reads its default.
+fn parse_declared(
+    key: &str,
+    value: Option<&str>,
+    clears: Option<&str>,
+) -> Result<Option<String>, String> {
+    match value.map(|s| s.trim().to_ascii_lowercase()) {
+        None => Ok(None),
+        Some(v) if v.is_empty() || clears == Some(v.as_str()) => Ok(None),
+        Some(v) => {
+            check_declared(key, &v)?;
+            Ok(Some(v))
+        }
+    }
+}
+
+/// FR-148 — the pin between `key`'s declared values and the parser that
+/// reads the key, for that parser's own tests: here, and in `roomlerd`
+/// through the `test-fixtures` feature. `read` is the parser, fed the way a
+/// device feeds it from a config the setter wrote; `modes` is every value it
+/// returns, listed by the caller through a match without a wildcard. It
+/// panics, naming the value, unless both directions hold:
+/// - every declared value is taken by the setter and reads as one of
+///   `modes`, no two as the same one, so the default is read from one
+///   declared value only, the one that names it;
+/// - every one of `modes` is read from a declared value.
+///
+/// So a value a parser learns stays unsettable no longer than a test run,
+/// and a declared value the daemon reads as the default fails too.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn pin_declared_values<M>(key: &str, read: impl Fn(&AgentConfig) -> M, modes: &[M])
+where
+    M: Copy + PartialEq + std::fmt::Debug,
+{
+    let declared = declared_values(key).unwrap_or_else(|| panic!("{key} is not an `enum:` key"));
+    let default = read(&crate::config::test_fixture());
+    assert!(
+        modes.contains(&default),
+        "{key}: the default reads as {default:?}, which is not one of {modes:?}"
+    );
+    let mut cleared = crate::config::test_fixture();
+    apply(&mut cleared, key, None).unwrap_or_else(|e| panic!("{key}: a clear is refused: {e}"));
+    assert_eq!(
+        read(&cleared),
+        default,
+        "{key}: a cleared key must read as the default"
+    );
+    let mut read_as: Vec<(&str, M)> = Vec::new();
+    for value in declared {
+        let mut cfg = crate::config::test_fixture();
+        if let Err(e) = apply(&mut cfg, key, Some(value)) {
+            panic!("{key}: the setter refuses {value:?}, which the entry declares: {e}");
+        }
+        let mode = read(&cfg);
+        assert!(
+            modes.contains(&mode),
+            "{key}: {value:?} reads as {mode:?}, which is not one of {modes:?}"
+        );
+        if let Some((other, _)) = read_as.iter().find(|(_, m)| *m == mode) {
+            panic!(
+                "{key}: {value:?} and {other:?} both read as {mode:?}: the daemon does not read \
+                 one of them as what it means"
+            );
+        }
+        read_as.push((value, mode));
+    }
+    for mode in modes {
+        assert!(
+            read_as.iter().any(|(_, m)| m == mode),
+            "{key}: no declared value reads as {mode:?}; the entry's `enum:` kind must declare \
+             one (declared: {read_as:?})"
+        );
+    }
 }
 
 /// P7 — shared bounded-u32 parse for the plain numeric keys: empty clears
@@ -2461,73 +3111,6 @@ fn parse_u32_range(
             }
             Ok(Some(n))
         }
-    }
-}
-
-/// FR-90 — `hive_accounts`: a JSON object of `"<user id or email>": "<account>"`.
-/// Empty clears to nobody. A key must name a user the way the start frame
-/// does — a 24-hex user id, or an address (`@`) — and an account must be one
-/// plain local name. `root` is refused here as well as at launch: the launch
-/// refuses any uid-0 account whatever its name, but a mapping to root should
-/// never get as far as being saved.
-fn parse_hive_accounts(
-    value: Option<&str>,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(Default::default());
-    };
-    let raw: std::collections::BTreeMap<String, String> = serde_json::from_str(v).map_err(|e| {
-        format!("hive_accounts: invalid JSON (want {{\"<user id or email>\": \"<account>\"}}): {e}")
-    })?;
-    let mut out = std::collections::BTreeMap::new();
-    for (user, account) in raw {
-        let user = user.trim();
-        let account = account.trim();
-        let is_id = user.len() == 24 && user.chars().all(|c| c.is_ascii_hexdigit());
-        if !(is_id || user.contains('@')) || user.chars().any(char::is_control) {
-            return Err(format!(
-                "hive_accounts: {user:?} is neither a user id (24 hex) nor an email address"
-            ));
-        }
-        if account.is_empty()
-            || account.len() > 64
-            || account
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '/' | '\\'))
-        {
-            return Err(format!(
-                "hive_accounts: {account:?} is not a local account name"
-            ));
-        }
-        if account == "root" {
-            return Err("hive_accounts: sessions never run as root".into());
-        }
-        out.insert(user.to_string(), account.to_string());
-    }
-    Ok(out)
-}
-
-/// A comma-separated list of absolute paths; empty clears.
-fn parse_absolute_list(key: &str, value: Option<&str>) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for token in value.unwrap_or("").split(',').map(str::trim) {
-        if token.is_empty() {
-            continue;
-        }
-        if !std::path::Path::new(token).is_absolute() {
-            return Err(format!("{key}: {token:?} is not an absolute path"));
-        }
-        out.push(token.to_string());
-    }
-    Ok(out)
-}
-
-/// One absolute path, or empty to clear.
-fn parse_absolute_path(key: &str, value: Option<&str>) -> Result<Option<String>, String> {
-    match value.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Ok(None),
-        Some(v) if std::path::Path::new(v).is_absolute() => Ok(Some(v.to_string())),
-        Some(v) => Err(format!("{key}: {v:?} is not an absolute path")),
     }
 }
 
@@ -2581,6 +3164,87 @@ pub fn validate_denylist(v: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// FR-119 P2b — `fps_deny` entries are `name:fps`: a plain FFmpeg encoder
+/// name or `*`, and a rate above 60. Validated for the reason
+/// `validate_denylist` is: an entry that matches nothing is inert, and the
+/// operator would read it as in force. A rate at or below 60 is never granted
+/// above anything, so denying it would deny nothing. The single word `none`
+/// denies nothing on purpose: it is how a remote push says so, where a blank
+/// box hands the key back to the device.
+pub fn validate_fps_denylist(v: &str) -> Result<(), String> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((name, fps)) = entry.split_once(':') else {
+            return Err(format!(
+                "fps_deny entry {entry:?} must be name:fps (e.g. hevc_qsv:120, or *:144 for every encoder)"
+            ));
+        };
+        if name != "*"
+            && (name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+        {
+            return Err(format!(
+                "fps_deny entry {entry:?}: the encoder must be a plain FFmpeg name (lowercase, digits, underscores) or *"
+            ));
+        }
+        match fps.parse::<u32>() {
+            Ok(f) if f > 60 => {}
+            _ => {
+                return Err(format!(
+                    "fps_deny entry {entry:?}: the rate must be a whole number above 60 (only those are ever granted)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// FR-135 §7.1 — `rc_media_legacy` and `rc_media_canary` take comma-separated
+/// path names (`media_plan`, `stats`), or `none`. Only the SHAPE is checked
+/// here: the names belong to the daemon's build, which ignores one it does not
+/// know, so a name from a newer FR-135 phase is not a typo to this crate.
+pub fn validate_media_path_list(key: &str, v: &str) -> Result<(), String> {
+    // The one check the server's door runs too, so the two never disagree.
+    roomler_ai_remote_control::models::check_media_path_list(v).map_err(|e| format!("{key}: {e}"))
+}
+
+/// FR-118 — `zero_copy_deny` entries are `name:gpu`: a plain FFmpeg encoder
+/// name and the input path, which is `gpu` (the only one a denylist can take
+/// away). Validated for the reason `validate_denylist` is: an entry that
+/// matches nothing is inert, and the operator would read it as in force. The
+/// single word `none` denies nothing.
+pub fn validate_zero_copy_denylist(v: &str) -> Result<(), String> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((name, path)) = entry.split_once(':') else {
+            return Err(format!(
+                "zero_copy_deny entry {entry:?} must be name:gpu (e.g. hevc_qsv:gpu)"
+            ));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(format!(
+                "zero_copy_deny entry {entry:?}: the encoder name must be a plain FFmpeg name (lowercase, digits, underscores)"
+            ));
+        }
+        if path != "gpu" {
+            return Err(format!(
+                "zero_copy_deny entry {entry:?}: the input path must be gpu"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn fmt_bool(b: bool) -> String {
     if b { "true" } else { "false" }.to_string()
 }
@@ -2600,6 +3264,130 @@ fn parse_bool_or(v: Option<&str>, default: bool) -> Result<bool, String> {
     match v.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(default),
         Some(v) => parse_bool(v),
+    }
+}
+
+/// FR-101 P2b — how an `rc_*` key prints: the word the file and the wire use.
+fn fmt_lock_on_end(p: roomler_ai_remote_control::models::LockOnEnd) -> String {
+    use roomler_ai_remote_control::models::LockOnEnd;
+    match p {
+        LockOnEnd::Never => "never",
+        LockOnEnd::Auto => "auto",
+        LockOnEnd::Always => "always",
+    }
+    .to_string()
+}
+
+/// FR-99 P3 — `lock_on_end` as a person sets it: `never`, `auto` or `always`,
+/// in any case; cleared is `never`, the default. Anything else is refused,
+/// where the file's reader would have read it as `always` without a word.
+fn parse_lock_on_end(
+    v: Option<&str>,
+) -> Result<roomler_ai_remote_control::models::LockOnEnd, String> {
+    use roomler_ai_remote_control::models::LockOnEnd;
+    match v
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("never") => Ok(LockOnEnd::Never),
+        Some("auto") => Ok(LockOnEnd::Auto),
+        Some("always") => Ok(LockOnEnd::Always),
+        Some(_) => Err("lock_on_end must be never | auto | always".to_string()),
+    }
+}
+
+fn fmt_display_match(p: crate::config::DisplayMatchPolicy) -> String {
+    use crate::config::DisplayMatchPolicy;
+    match p {
+        DisplayMatchPolicy::Auto => "auto",
+        DisplayMatchPolicy::Always => "always",
+        DisplayMatchPolicy::Never => "never",
+    }
+    .to_string()
+}
+
+/// FR-108 — `display_match` as a person sets it: `auto`, `always` or `never`,
+/// in any case; cleared is `auto`, the default. Anything else is refused,
+/// where the file's reader would have read it as `never` without a word.
+fn parse_display_match(v: Option<&str>) -> Result<crate::config::DisplayMatchPolicy, String> {
+    use crate::config::DisplayMatchPolicy;
+    match v
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("auto") => Ok(DisplayMatchPolicy::Auto),
+        Some("always") => Ok(DisplayMatchPolicy::Always),
+        Some("never") => Ok(DisplayMatchPolicy::Never),
+        Some(_) => Err("display_match must be auto | always | never".to_string()),
+    }
+}
+
+fn fmt_peer_auth(p: crate::config::PeerAuthPolicy) -> String {
+    use crate::config::PeerAuthPolicy;
+    match p {
+        PeerAuthPolicy::Off => "off",
+        PeerAuthPolicy::Audit => "audit",
+    }
+    .to_string()
+}
+
+/// FR-100 P1c — `peer_auth` as a person sets it: `off` or `audit`, in any case;
+/// cleared is `audit`, the default. `enforce` is refused by name until P3
+/// brings the controller keys and the prompts it needs: before them it would
+/// refuse every session to this device, which is a self-wedge, not a setting.
+/// Anything else is refused, where the file's reader would have read it as
+/// `audit` without a word.
+fn parse_peer_auth(v: Option<&str>) -> Result<crate::config::PeerAuthPolicy, String> {
+    use crate::config::PeerAuthPolicy;
+    match v
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("audit") => Ok(PeerAuthPolicy::Audit),
+        Some("off") => Ok(PeerAuthPolicy::Off),
+        Some("enforce") => Err(
+            "peer_auth = enforce arrives with FR-100 P3; until then this device can check and \
+             record the browsers that connect (audit) or not check them (off)"
+                .to_string(),
+        ),
+        Some(_) => Err("peer_auth must be off | audit".to_string()),
+    }
+}
+
+fn fmt_feature_policy(p: roomler_ai_remote_control::models::FeaturePolicy) -> String {
+    use roomler_ai_remote_control::models::FeaturePolicy;
+    match p {
+        FeaturePolicy::On => "on",
+        FeaturePolicy::Ask => "ask",
+        FeaturePolicy::Off => "off",
+    }
+    .to_string()
+}
+
+/// FR-101 P2b — an `rc_*` key as a person sets it: `on`, `ask` or `off`, in
+/// any case; cleared is `on`, the default. Anything else is refused, where
+/// the file's reader would have read it as `off` without a word.
+fn parse_feature_policy(
+    key: &str,
+    v: Option<&str>,
+) -> Result<roomler_ai_remote_control::models::FeaturePolicy, String> {
+    use roomler_ai_remote_control::models::FeaturePolicy;
+    match v
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("on") => Ok(FeaturePolicy::On),
+        Some("ask") => Ok(FeaturePolicy::Ask),
+        Some("off") => Ok(FeaturePolicy::Off),
+        Some(_) => Err(format!("{key} must be on | ask | off")),
     }
 }
 
@@ -2665,6 +3453,29 @@ mod tests {
         }
     }
 
+    /// FR-55 AC6 — the macOS clamshell limit is said where the policy is set.
+    /// This description is what the companion's settings row shows
+    /// (`settings.js` renders `entry.description`) and what
+    /// `roomler config set power_policy` prints its ⚠️ sentence from on a Mac
+    /// (`config_set_note`). A rewrite that drops the warning fails here, not
+    /// on a Mac whose lid-closed sleep seems to ignore the setting.
+    #[test]
+    fn the_power_policy_says_a_closed_lid_still_sleeps_a_mac() {
+        let m = KEYS
+            .iter()
+            .find(|m| m.key == "power_policy")
+            .expect("power_policy is listed");
+        let d = m.description;
+        let warning = &d[d.find("⚠️").expect("a ⚠️ sentence")..];
+        assert!(warning.starts_with("⚠️ macOS clamshell sleep"), "{d}");
+        assert!(
+            warning.contains("lid closed") && warning.contains("ignores it"),
+            "{d}"
+        );
+        // `config_set_note` cuts the sentence at its ". ".
+        assert!(warning.contains(". "), "{d}");
+    }
+
     /// FR-84 D2 — `restart_required` is the truth PER KEY, not a blanket.
     /// The keys the daemon applies without a restart are the two gate-4
     /// flags `RemoteConfigServices::adopt_local` re-seeds after a
@@ -2699,6 +3510,33 @@ mod tests {
             "files_dir",
             "record_remote_enabled",
             "record_remote_audio",
+            "keep_busy_enabled",
+            "privacy_mode_allowed",
+            "rc_clipboard",
+            "rc_files",
+            "rc_audio",
+            "lock_on_end",
+            // FR-164 — re-seeded after every local `ConfigSet`; every lock
+            // reading reads it.
+            "lock_from_session",
+            // FR-164 P2a — re-seeded after a local set of the key; every lock
+            // reading reads it.
+            "lock_one_flight",
+            "display_match",
+            // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
+            "peer_auth",
+            // FR-22 Part 5 — re-seeded by `adopt_local`; every MAJOR network
+            // change reads it.
+            "control_ws_handover",
+            // FR-135 §7.1 — re-seeded by `adopt_local`; each session's open
+            // reads them.
+            "rc_media_legacy",
+            "rc_media_canary",
+            // FR-52 — read at use: from the config FILE at every knock and
+            // every external session request, so nothing re-seeds them.
+            "external_access_enabled",
+            "external_consent_mode",
+            "external_max_permissions",
         ]
         .into_iter()
         .map(String::from)
@@ -2732,6 +3570,25 @@ mod tests {
         assert_eq!(e.kind, "string");
         assert_eq!(e.value, None, "unset by default — the Downloads ladder");
         assert_eq!(e.default, None);
+    }
+
+    /// FR-52 — the external-access keys are LIVE: the daemon reads them from
+    /// the FILE at every knock and every external session request, so `config
+    /// set external_access_enabled false` — an owner shutting outsiders out —
+    /// is in force at once. Reporting a restart there told that owner a
+    /// revocation was not in force yet, inviting a restart of a healthy daemon
+    /// or the belief they were still exposed. Red with `live: false` on a row.
+    #[test]
+    fn the_external_access_keys_are_live() {
+        let cfg = crate::config::test_fixture();
+        for key in [
+            "external_access_enabled",
+            "external_consent_mode",
+            "external_max_permissions",
+        ] {
+            let e = entry_for(&cfg, key).expect("on the surface");
+            assert!(!e.restart_required, "{key} applies at once");
+        }
     }
 
     /// FR-84 D4 — the surface checks the SHAPE of `files_dir` (absolute or
@@ -2820,7 +3677,6 @@ mod tests {
             "exec_enabled",
             "remote_config_enabled",
             "ssh_enabled",
-            "hive_enabled",
             "encoder_preference",
             "files_dir",
             "power_policy",
@@ -3043,6 +3899,11 @@ mod tests {
             "portal_input",
             "mutter_capture",
             "window_capture",
+            "wayland_aware",
+            "wayland_auto",
+            "wayland_auto_system",
+            "x11_auto_system",
+            "mutter_input",
         ] {
             apply(&mut cfg, key, Some("on")).unwrap();
             assert_eq!(
@@ -3081,6 +3942,12 @@ mod tests {
         cfg.portal_input = Some(false);
         cfg.mutter_capture = Some(true);
         cfg.window_capture = Some(true);
+        // FR-93 — default ON, so the direction worth bridging is the kill switch.
+        cfg.wayland_aware = Some(false);
+        // FR-93 P2 — default ON too: the kill switch is what must reach it.
+        cfg.wayland_auto = Some(false);
+        // FR-93 P4 — the same shape.
+        cfg.mutter_input = Some(false);
         let bridged = crate::config::env_bridge_bools(&cfg);
         for (name, want) in [
             ("DRM_CAPTURE", Some(true)),
@@ -3090,6 +3957,9 @@ mod tests {
             ("PORTAL_INPUT", Some(false)),
             ("MUTTER_CAPTURE", Some(true)),
             ("WINDOW_CAPTURE", Some(true)),
+            ("WAYLAND_AWARE", Some(false)),
+            ("WAYLAND_AUTO", Some(false)),
+            ("MUTTER_INPUT", Some(false)),
         ] {
             let got = bridged
                 .iter()
@@ -3118,6 +3988,171 @@ mod tests {
         apply(&mut cfg, "overlay_relay_tls", None).unwrap();
         assert_eq!(cfg.overlay_relay_tls, None);
         assert!(apply(&mut cfg, "overlay_relay_tls", Some("maybe")).is_err());
+    }
+
+    /// FR-164 — `lock_from_session` is a tribool: set, echoed, cleared to the
+    /// built-in, anything else refused; a LIVE key the person at the screen
+    /// owns, never pushed.
+    #[test]
+    fn lock_from_session_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.lock_from_session, None);
+        apply(&mut cfg, "lock_from_session", Some("false")).unwrap();
+        assert_eq!(cfg.lock_from_session, Some(false));
+        let entry = entry_for(&cfg, "lock_from_session").unwrap();
+        assert_eq!(entry.value.as_deref(), Some("false"));
+        assert!(!entry.restart_required, "LIVE");
+        apply(&mut cfg, "lock_from_session", None).unwrap();
+        assert_eq!(cfg.lock_from_session, None);
+        assert!(apply(&mut cfg, "lock_from_session", Some("maybe")).is_err());
+        assert_eq!(
+            cfg.lock_from_session, None,
+            "a refused value changes nothing"
+        );
+        assert_eq!(owner_for("lock_from_session", ""), Owner::Session);
+    }
+
+    /// FR-164 P2a — `lock_one_flight` is a tribool as `lock_from_session` is:
+    /// set, echoed, cleared to the built-in, anything else refused; a LIVE key
+    /// the person at the screen owns, never pushed.
+    #[test]
+    fn lock_one_flight_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.lock_one_flight, None);
+        apply(&mut cfg, "lock_one_flight", Some("false")).unwrap();
+        assert_eq!(cfg.lock_one_flight, Some(false));
+        let entry = entry_for(&cfg, "lock_one_flight").unwrap();
+        assert_eq!(entry.value.as_deref(), Some("false"));
+        assert_eq!(entry.kind, "tribool");
+        assert!(!entry.restart_required, "LIVE");
+        apply(&mut cfg, "lock_one_flight", None).unwrap();
+        assert_eq!(cfg.lock_one_flight, None);
+        assert!(apply(&mut cfg, "lock_one_flight", Some("maybe")).is_err());
+        assert_eq!(cfg.lock_one_flight, None, "a refused value changes nothing");
+        assert_eq!(owner_for("lock_one_flight", ""), Owner::Session);
+    }
+
+    /// FR-99 P3 — `lock_on_end` takes its three words in any case, echoes them,
+    /// clears to `never`, and refuses anything else (the file's reader would
+    /// read it as `always` without a word).
+    #[test]
+    fn lock_on_end_set_echo_clear() {
+        use roomler_ai_remote_control::models::LockOnEnd;
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.lock_on_end, LockOnEnd::Never);
+        apply(&mut cfg, "lock_on_end", Some(" AUTO ")).unwrap();
+        assert_eq!(cfg.lock_on_end, LockOnEnd::Auto);
+        assert_eq!(
+            entry_for(&cfg, "lock_on_end").unwrap().value.as_deref(),
+            Some("auto")
+        );
+        apply(&mut cfg, "lock_on_end", Some("always")).unwrap();
+        assert_eq!(cfg.lock_on_end, LockOnEnd::Always);
+        apply(&mut cfg, "lock_on_end", None).unwrap();
+        assert_eq!(cfg.lock_on_end, LockOnEnd::Never);
+        assert!(apply(&mut cfg, "lock_on_end", Some("sometimes")).is_err());
+        assert_eq!(
+            cfg.lock_on_end,
+            LockOnEnd::Never,
+            "a refused value changes nothing"
+        );
+    }
+
+    /// FR-108 — `display_match` takes its three words in any case, echoes them,
+    /// clears to `auto`, and refuses anything else (the file's reader would read
+    /// it as `never` without a word).
+    #[test]
+    fn display_match_set_echo_clear() {
+        use crate::config::DisplayMatchPolicy;
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.display_match, DisplayMatchPolicy::Auto);
+        apply(&mut cfg, "display_match", Some(" NEVER ")).unwrap();
+        assert_eq!(cfg.display_match, DisplayMatchPolicy::Never);
+        assert_eq!(
+            entry_for(&cfg, "display_match").unwrap().value.as_deref(),
+            Some("never")
+        );
+        apply(&mut cfg, "display_match", Some("always")).unwrap();
+        assert_eq!(cfg.display_match, DisplayMatchPolicy::Always);
+        apply(&mut cfg, "display_match", None).unwrap();
+        assert_eq!(cfg.display_match, DisplayMatchPolicy::Auto);
+        assert!(apply(&mut cfg, "display_match", Some("sometimes")).is_err());
+        assert_eq!(
+            cfg.display_match,
+            DisplayMatchPolicy::Auto,
+            "a refused value changes nothing"
+        );
+    }
+
+    /// FR-108 — a value in the file that this build does not know reads as
+    /// `never` (leave the screen alone), and never fails the file.
+    #[test]
+    fn display_match_reads_an_unknown_value_as_never() {
+        use crate::config::DisplayMatchPolicy;
+        #[derive(serde::Deserialize)]
+        struct One {
+            display_match: DisplayMatchPolicy,
+        }
+        for (text, want) in [
+            ("display_match = \"auto\"", DisplayMatchPolicy::Auto),
+            ("display_match = \"always\"", DisplayMatchPolicy::Always),
+            ("display_match = \"never\"", DisplayMatchPolicy::Never),
+            ("display_match = \"when-idle\"", DisplayMatchPolicy::Never),
+            ("display_match = 1", DisplayMatchPolicy::Never),
+        ] {
+            let got: One = toml::from_str(text).expect(text);
+            assert_eq!(got.display_match, want, "{text}");
+        }
+    }
+
+    /// FR-100 P1c — `peer_auth` takes `off` and `audit` in any case, echoes
+    /// them and clears to `audit`. `enforce` is refused BY NAME until P3 (before
+    /// the controller keys and the prompts exist it would refuse every session
+    /// to this device), and anything else is refused too; a refusal changes
+    /// nothing.
+    #[test]
+    fn peer_auth_set_echo_clear_and_no_enforce_yet() {
+        use crate::config::PeerAuthPolicy;
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.peer_auth, PeerAuthPolicy::Audit);
+        apply(&mut cfg, "peer_auth", Some(" OFF ")).unwrap();
+        assert_eq!(cfg.peer_auth, PeerAuthPolicy::Off);
+        assert_eq!(
+            entry_for(&cfg, "peer_auth").unwrap().value.as_deref(),
+            Some("off")
+        );
+        apply(&mut cfg, "peer_auth", None).unwrap();
+        assert_eq!(cfg.peer_auth, PeerAuthPolicy::Audit);
+        let refused = apply(&mut cfg, "peer_auth", Some("enforce")).unwrap_err();
+        assert!(refused.contains("P3"), "the refusal says when: {refused}");
+        assert!(apply(&mut cfg, "peer_auth", Some("strict")).is_err());
+        assert_eq!(
+            cfg.peer_auth,
+            PeerAuthPolicy::Audit,
+            "a refused value changes nothing"
+        );
+    }
+
+    /// FR-100 P1c — a value in the file that this build does not know (a newer
+    /// build's `enforce`) reads as `audit`: keep checking, refuse nothing this
+    /// build cannot enforce, and never fail the file.
+    #[test]
+    fn peer_auth_reads_an_unknown_value_as_audit() {
+        use crate::config::PeerAuthPolicy;
+        #[derive(serde::Deserialize)]
+        struct One {
+            peer_auth: PeerAuthPolicy,
+        }
+        for (text, want) in [
+            ("peer_auth = \"off\"", PeerAuthPolicy::Off),
+            ("peer_auth = \"audit\"", PeerAuthPolicy::Audit),
+            ("peer_auth = \"enforce\"", PeerAuthPolicy::Audit),
+            ("peer_auth = \"OFF\"", PeerAuthPolicy::Audit),
+            ("peer_auth = 0", PeerAuthPolicy::Audit),
+        ] {
+            let got: One = toml::from_str(text).expect(text);
+            assert_eq!(got.peer_auth, want, "{text}");
+        }
     }
 
     /// Multi-org v2 shared-carrier soak flag set/echo/clear (per the
@@ -3268,6 +4303,129 @@ mod tests {
                 .iter()
                 .any(|(k, _)| *k == "OVERLAY_SRFLX_SEEK"),
             "key must be bridged to the daemon's env"
+        );
+    }
+
+    /// FR-28 — the flat redial is opt-in, reaches the daemon through the env
+    /// bridge under the spelling `FlatRedial` reads, and clears back to the
+    /// built-in default.
+    #[test]
+    fn ws_flat_redial_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.ws_flat_redial, None, "built-in default is OFF");
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("WS_FLAT_REDIAL"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "ws_flat_redial", Some("on")).unwrap();
+        assert_eq!(cfg.ws_flat_redial, Some(true));
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("WS_FLAT_REDIAL")
+                .map(String::as_str),
+            Some("1"),
+            "what the bridge writes for true, which FlatRedial's gate reads as on"
+        );
+        apply(&mut cfg, "ws_flat_redial", None).unwrap();
+        assert_eq!(cfg.ws_flat_redial, None, "clear → built-in default");
+    }
+
+    /// FR-22 P6 — the path wake is on unless turned off, reaches the daemon
+    /// through the env bridge under the spelling its default-on gate reads
+    /// (`ws_connect::path_wake_from_config`), and clears back to the built-in
+    /// default.
+    #[test]
+    fn ws_path_wake_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.ws_path_wake, None, "unset: the built-in default, ON");
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("WS_PATH_WAKE"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "ws_path_wake", Some("off")).unwrap();
+        assert_eq!(cfg.ws_path_wake, Some(false));
+        assert_eq!(
+            current_value(&cfg, "ws_path_wake").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("WS_PATH_WAKE")
+                .map(String::as_str),
+            Some("0"),
+            "what the bridge writes for false, which the default-on gate reads as off"
+        );
+        apply(&mut cfg, "ws_path_wake", None).unwrap();
+        assert_eq!(cfg.ws_path_wake, None, "clear → built-in default");
+    }
+
+    /// FR-138 — keeping a session through the control socket's loss is opt-in,
+    /// reaches the daemon through the env bridge under the spelling
+    /// `session_table::survive_enabled` reads, and clears back to the built-in
+    /// default.
+    #[test]
+    fn rc_sessions_survive_reattach_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(
+            cfg.rc_sessions_survive_reattach, None,
+            "built-in default is OFF"
+        );
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("RC_SESSIONS_SURVIVE_REATTACH"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "rc_sessions_survive_reattach", Some("on")).unwrap();
+        assert_eq!(cfg.rc_sessions_survive_reattach, Some(true));
+        assert_eq!(
+            current_value(&cfg, "rc_sessions_survive_reattach").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("RC_SESSIONS_SURVIVE_REATTACH")
+                .map(String::as_str),
+            Some("1"),
+            "what the bridge writes for true, which the switch reads as on"
+        );
+        apply(&mut cfg, "rc_sessions_survive_reattach", None).unwrap();
+        assert_eq!(
+            cfg.rc_sessions_survive_reattach, None,
+            "clear → built-in default"
+        );
+    }
+
+    /// FR-158 P3 — keeping the tunnel sessions through the control socket's
+    /// loss is opt-in, reaches the daemon through the env bridge under the
+    /// spelling the daemon's switch reads, and clears back to the built-in
+    /// default.
+    #[test]
+    fn tunnel_sessions_survive_reattach_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(
+            cfg.tunnel_sessions_survive_reattach, None,
+            "built-in default is OFF"
+        );
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("TUNNEL_SESSIONS_SURVIVE_REATTACH"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "tunnel_sessions_survive_reattach", Some("on")).unwrap();
+        assert_eq!(cfg.tunnel_sessions_survive_reattach, Some(true));
+        assert_eq!(
+            current_value(&cfg, "tunnel_sessions_survive_reattach").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("TUNNEL_SESSIONS_SURVIVE_REATTACH")
+                .map(String::as_str),
+            Some("1"),
+            "what the bridge writes for true, which the switch reads as on"
+        );
+        apply(&mut cfg, "tunnel_sessions_survive_reattach", None).unwrap();
+        assert_eq!(
+            cfg.tunnel_sessions_survive_reattach, None,
+            "clear → built-in default"
         );
     }
 
@@ -3582,6 +4740,30 @@ mod tests {
         assert!(apply(&mut cfg, "overlay_route_tick_secs", Some("fast")).is_err());
     }
 
+    /// FR-65 P3 — `0` is the kill switch, so it has to survive the round trip
+    /// and reach the env bridge as a value, not as an unset key.
+    #[test]
+    fn overlay_netchange_poke_quiet_secs_set_echo_clear_and_validate() {
+        let key = "overlay_netchange_poke_quiet_secs";
+        let mut cfg = crate::config::test_fixture();
+        apply(&mut cfg, key, Some("0")).unwrap();
+        assert_eq!(cfg.overlay_netchange_poke_quiet_secs, Some(0));
+        assert_eq!(entry_for(&cfg, key).unwrap().value.as_deref(), Some("0"));
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("OVERLAY_NETCHANGE_POKE_QUIET_SECS")
+                .map(String::as_str),
+            Some("0")
+        );
+        apply(&mut cfg, key, None).unwrap();
+        assert_eq!(cfg.overlay_netchange_poke_quiet_secs, None);
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("OVERLAY_NETCHANGE_POKE_QUIET_SECS")
+        );
+        assert!(apply(&mut cfg, key, Some("3601")).is_err());
+        assert!(apply(&mut cfg, key, Some("soon")).is_err());
+    }
+
     #[test]
     fn overlay_direct_port_set_echo_clear_and_validate() {
         let mut cfg = crate::config::test_fixture();
@@ -3802,149 +4984,6 @@ mod tests {
         );
     }
 
-    /// FR-90 — every Hive gate defaults CLOSED and clears closed: off, nobody,
-    /// nowhere. The defaults are the security property here, as for
-    /// `remote_config_enabled` below.
-    #[test]
-    fn hive_gates_default_closed_and_clear_closed() {
-        let mut cfg = crate::config::test_fixture();
-        assert!(!cfg.hive_enabled);
-        assert!(cfg.hive_accounts.is_empty(), "nobody");
-        assert!(cfg.hive_roots.is_empty(), "nowhere");
-        // The wire default agrees with the serde default of an absent key.
-        let e = entry_for(&cfg, "hive_enabled").unwrap();
-        assert_eq!(e.default.as_deref(), Some("false"));
-        assert_eq!(e.group, Group::Access.wire());
-
-        apply(&mut cfg, "hive_enabled", Some("true")).unwrap();
-        let root = if cfg!(windows) {
-            r"C:\src"
-        } else {
-            "/home/dev/src"
-        };
-        apply(&mut cfg, "hive_roots", Some(&format!(" {root} , "))).unwrap();
-        assert_eq!(
-            cfg.hive_roots,
-            vec![root.to_string()],
-            "trimmed, blanks dropped"
-        );
-        apply(
-            &mut cfg,
-            "hive_accounts",
-            Some(r#"{"dev@example.com": "dev", "0123456789abcdef01234567": " svc "}"#),
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.hive_accounts.get("dev@example.com").map(String::as_str),
-            Some("dev")
-        );
-        assert_eq!(
-            cfg.hive_accounts
-                .get("0123456789abcdef01234567")
-                .map(String::as_str),
-            Some("svc"),
-            "values are trimmed"
-        );
-        // It echoes as the JSON it was set from.
-        let echoed = entry_for(&cfg, "hive_accounts").unwrap().value.unwrap();
-        assert!(echoed.contains("\"dev@example.com\":\"dev\""), "{echoed}");
-
-        // Clearing closes every gate again.
-        for key in ["hive_enabled", "hive_accounts", "hive_roots"] {
-            apply(&mut cfg, key, None).unwrap();
-        }
-        assert!(!cfg.hive_enabled && cfg.hive_accounts.is_empty() && cfg.hive_roots.is_empty());
-    }
-
-    /// FR-90 P1e — core memory is shown to a session only when the device's
-    /// owner says so: off by default, off again when cleared, and the wire
-    /// default agrees with the serde default of an absent key.
-    #[test]
-    fn hive_core_memory_defaults_off_and_clears_off() {
-        let mut cfg = crate::config::test_fixture();
-        assert!(!cfg.hive_core_memory);
-        let e = entry_for(&cfg, "hive_core_memory").unwrap();
-        assert_eq!(e.default.as_deref(), Some("false"));
-        assert_eq!(e.group, Group::Access.wire());
-        apply(&mut cfg, "hive_core_memory", Some("true")).unwrap();
-        assert!(cfg.hive_core_memory);
-        assert_eq!(
-            entry_for(&cfg, "hive_core_memory")
-                .unwrap()
-                .value
-                .as_deref(),
-            Some("true")
-        );
-        apply(&mut cfg, "hive_core_memory", None).unwrap();
-        assert!(!cfg.hive_core_memory, "cleared is off");
-        assert!(apply(&mut cfg, "hive_core_memory", Some("maybe")).is_err());
-    }
-
-    /// FR-90 P1j — adopting terminal sessions is the device owner's to allow,
-    /// off until they say so and off again when cleared.
-    #[test]
-    fn hive_adopt_defaults_off_and_clears_off() {
-        let mut cfg = crate::config::test_fixture();
-        assert!(!cfg.hive_adopt);
-        let e = entry_for(&cfg, "hive_adopt").unwrap();
-        assert_eq!(e.default.as_deref(), Some("false"));
-        assert_eq!(e.group, Group::Access.wire());
-        apply(&mut cfg, "hive_adopt", Some("true")).unwrap();
-        assert!(cfg.hive_adopt);
-        apply(&mut cfg, "hive_adopt", None).unwrap();
-        assert!(!cfg.hive_adopt, "cleared is off");
-        assert!(apply(&mut cfg, "hive_adopt", Some("sometimes")).is_err());
-    }
-
-    /// FR-90 — what `config set` refuses for the Hive keys, so a typo is a
-    /// refusal now rather than a session refused later for a reason the owner
-    /// has to dig out of a log.
-    #[test]
-    fn hive_keys_refuse_what_a_launch_would_misread() {
-        let mut cfg = crate::config::test_fixture();
-        for bad in [
-            r#"{"dev@example.com": "root"}"#,
-            r#"{"dev@example.com": ""}"#,
-            r#"{"dev@example.com": "two words"}"#,
-            r#"{"dev@example.com": "named:dev"}"#,
-            r#"{"just-a-name": "dev"}"#,
-            r#"{"0123": "dev"}"#,
-            "not json",
-            r#"["dev"]"#,
-        ] {
-            let err = apply(&mut cfg, "hive_accounts", Some(bad)).unwrap_err();
-            assert!(err.contains("hive_accounts"), "{bad}: {err}");
-        }
-        assert!(cfg.hive_accounts.is_empty(), "nothing half-applied");
-
-        assert!(apply(&mut cfg, "hive_roots", Some("src,relative/dir")).is_err());
-        assert!(apply(&mut cfg, "hive_harness", Some("claude")).is_err());
-        assert!(apply(&mut cfg, "hive_max_sessions", Some("0")).is_err());
-        assert!(apply(&mut cfg, "hive_max_sessions", Some("65")).is_err());
-        apply(&mut cfg, "hive_max_sessions", Some("2")).unwrap();
-        assert_eq!(cfg.hive_max_sessions, Some(2));
-        assert!(apply(&mut cfg, "hive_api_key_helper", Some("a\nb")).is_err());
-        // A header value: an identifier, nothing that could smuggle another.
-        for bad in ["wrkspc 1", "wrkspc\r\nx-api-key: k", "a:b"] {
-            assert!(
-                apply(&mut cfg, "hive_api_workspace_id", Some(bad)).is_err(),
-                "{bad:?}"
-            );
-        }
-        apply(&mut cfg, "hive_api_workspace_id", Some("wrkspc_01Ab-9")).unwrap();
-        assert_eq!(cfg.hive_api_workspace_id.as_deref(), Some("wrkspc_01Ab-9"));
-        apply(&mut cfg, "hive_api_workspace_id", None).unwrap();
-        assert_eq!(cfg.hive_api_workspace_id, None);
-        // P1d-1 — 0 is a real choice (never wait), the ceiling is two hours,
-        // and a clear goes back to the built-in 30 minutes.
-        apply(&mut cfg, "hive_update_wait_secs", Some("0")).unwrap();
-        assert_eq!(cfg.hive_update_wait_secs, Some(0));
-        assert!(apply(&mut cfg, "hive_update_wait_secs", Some("7201")).is_err());
-        assert!(apply(&mut cfg, "hive_update_wait_secs", Some("-1")).is_err());
-        apply(&mut cfg, "hive_update_wait_secs", None).unwrap();
-        assert_eq!(cfg.hive_update_wait_secs, None);
-    }
-
     /// The opt-in that keeps `exec_enabled` / `ssh_enabled` refusable by a
     /// compromised control plane (`docs/remote-config.md`). Locked here
     /// because the DEFAULT is the security property: a device that has not
@@ -4050,12 +5089,131 @@ mod tests {
         assert!(cfg.forward_acl.enabled, "default ACL is enabled");
     }
 
+    /// #2871 — every key has an owner on a two-half Mac, derived from its
+    /// group, and the keys the person socket serves split as designed: the
+    /// FR-52 external-access keys are the root half's (its row is the device
+    /// an outsider reaches, and it holds the password record), every other
+    /// one the session half's (the worker serves the session; its policies
+    /// apply to a delegated one too, and can only tighten the root half's).
+    /// The device-owned gates and the network are the root half's.
+    #[test]
+    fn every_key_has_an_owner_and_the_console_persons_keys_split_as_designed() {
+        for m in KEYS {
+            assert_eq!(owner_for(m.key, ""), m.group.owner(), "{}", m.key);
+            assert_eq!(
+                owner_for(m.key, m.group.wire()),
+                m.group.owner(),
+                "{}",
+                m.key
+            );
+        }
+        for key in [
+            "exec_enabled",
+            "ssh_enabled",
+            "remote_config_enabled",
+            "overlay_enabled",
+            "auto_update",
+            "auto_grant_session",
+            "allow_plaintext_server",
+            "external_access_enabled",
+            "external_consent_mode",
+            "external_max_permissions",
+            "macos_supervise_gui_worker",
+            "relay_server_enabled",
+        ] {
+            assert_eq!(owner_for(key, ""), Owner::Machine, "{key}");
+        }
+        for key in [
+            "record_dir",
+            "record_remote_enabled",
+            "record_remote_audio",
+            "files_dir",
+            "keep_busy_enabled",
+            "privacy_mode_allowed",
+            "lock_on_end",
+            "lock_from_session",
+            "lock_one_flight",
+            "display_match",
+            "peer_auth",
+            "rc_clipboard",
+            "rc_files",
+            "rc_audio",
+            "encoder_preference",
+            "drm_capture",
+            "rate_factor_h264",
+        ] {
+            assert_eq!(owner_for(key, ""), Owner::Session, "{key}");
+        }
+        // The person socket's `ConfigSet` allowlist (localapi), key by key:
+        // the external-access surface is the root half's, the rest the
+        // worker's — so on a two-half Mac the companion edits exactly
+        // `external_*` over the person socket and everything else where it
+        // always did.
+        let served: Vec<&str> = KEYS
+            .iter()
+            .map(|m| m.key)
+            .filter(|k| roomler_localapi::person_socket_admits_key(k))
+            .collect();
+        // #2871 (review) — by name, in registry order, never a bare count a
+        // new key would just bump.
+        assert_eq!(
+            served,
+            [
+                "files_dir",
+                "external_access_enabled",
+                "external_consent_mode",
+                "external_max_permissions",
+                "record_remote_enabled",
+                "record_remote_audio",
+                "keep_busy_enabled",
+                "privacy_mode_allowed",
+                "lock_on_end",
+                "display_match",
+                "peer_auth",
+                "rc_clipboard",
+                "rc_files",
+                "rc_audio",
+            ],
+            "the keys the person-at-the-device socket of a ROOT install lets the person at the \
+             seat set changed. Does the new one belong to that person — where their incoming \
+             files land, what a session may take from their screen — or to the device, \
+             which on a root install everyone who sits there later shares? Only the first kind \
+             goes in `localapi::CONSOLE_PERSON_KEYS`' `person_socket` lists"
+        );
+        for key in &served {
+            let expected = if key.starts_with("external_") {
+                Owner::Machine
+            } else {
+                Owner::Session
+            };
+            assert_eq!(owner_for(key, ""), expected, "{key}");
+        }
+        // A key this build does not know: by the group the daemon sent, else
+        // the session half (the per-user row, as the page always showed it).
+        assert_eq!(owner_for("brand_new", "ssh"), Owner::Machine);
+        assert_eq!(owner_for("brand_new", "files"), Owner::Session);
+        assert_eq!(owner_for("brand_new", ""), Owner::Session);
+        assert_eq!(owner_for("brand_new", "no_such_group"), Owner::Session);
+        assert_eq!(
+            Group::from_wire("remote_desktop"),
+            Some(Group::RemoteDesktop)
+        );
+        assert_eq!(Group::from_wire("Remote desktop"), None);
+        assert_eq!(Owner::Machine.wire(), "machine");
+        assert_eq!(Owner::Session.wire(), "session");
+    }
+
     #[test]
     fn secrets_and_identity_are_not_exposed() {
         let cfg = crate::config::test_fixture();
         for hidden in [
             "agent_token",
             "overlay_wg_secret_key",
+            // #2871 — the host's SSH private key, and the per-org tokens and WG
+            // keys under `[[orgs]]`. `ConfigSet` logs the value it saved, so a
+            // secret that reached this surface would also reach the daemon's log.
+            "ssh_host_key",
+            "orgs",
             "machine_id",
             "machine_name",
             "tunnel_routes",
@@ -4127,6 +5285,297 @@ mod tests {
         }
     }
 
+    /// FR-119 P2b-10 — `nvenc_split`: `auto` and blank clear the key (the
+    /// default), `off` and a strip count are stored as given, anything else
+    /// is refused rather than stored and silently read as the default.
+    #[test]
+    fn nvenc_split_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "nvenc_split"), None);
+        apply(&mut cfg, "nvenc_split", Some(" OFF ")).unwrap();
+        assert_eq!(cfg.nvenc_split.as_deref(), Some("off"));
+        assert_eq!(
+            entry_for(&cfg, "nvenc_split").unwrap().value.as_deref(),
+            Some("off")
+        );
+        apply(&mut cfg, "nvenc_split", Some("3")).unwrap();
+        assert_eq!(cfg.nvenc_split.as_deref(), Some("3"));
+        apply(&mut cfg, "nvenc_split", Some("auto")).unwrap();
+        assert_eq!(cfg.nvenc_split, None);
+        apply(&mut cfg, "nvenc_split", Some("2")).unwrap();
+        apply(&mut cfg, "nvenc_split", Some("")).unwrap();
+        assert_eq!(cfg.nvenc_split, None, "blank clears to the default");
+        for bad in ["1", "5", "forced", "on"] {
+            assert!(
+                apply(&mut cfg, "nvenc_split", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-148 P2 — `qsv_rate_mode`: `qvbr` is stored, `cbr` and blank clear
+    /// the key (today's open), and anything else is refused rather than stored
+    /// and read as `cbr` without a word.
+    #[test]
+    fn qsv_rate_mode_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "qsv_rate_mode"), None);
+        apply(&mut cfg, "qsv_rate_mode", Some(" QVBR ")).unwrap();
+        assert_eq!(cfg.qsv_rate_mode.as_deref(), Some("qvbr"));
+        assert_eq!(
+            entry_for(&cfg, "qsv_rate_mode").unwrap().value.as_deref(),
+            Some("qvbr")
+        );
+        apply(&mut cfg, "qsv_rate_mode", Some("cbr")).unwrap();
+        assert_eq!(cfg.qsv_rate_mode, None, "cbr is the default");
+        apply(&mut cfg, "qsv_rate_mode", Some("qvbr")).unwrap();
+        apply(&mut cfg, "qsv_rate_mode", Some("")).unwrap();
+        assert_eq!(cfg.qsv_rate_mode, None, "blank clears to the default");
+        for bad in ["on", "1", "vbr", "icq", "qvbr2"] {
+            assert!(
+                apply(&mut cfg, "qsv_rate_mode", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-148 P1 — `path_model`: `off`, `shadow` and `on` are stored, blank
+    /// clears the key (the default, `shadow` today), and anything else is
+    /// refused rather than read as `shadow` without a word. `shadow` is
+    /// stored, so a device taken back stays there when the default moves. It
+    /// reaches the daemon's env fallbacks under the switch's own name.
+    #[test]
+    fn path_model_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "path_model"), None);
+        apply(&mut cfg, "path_model", Some(" ON ")).unwrap();
+        assert_eq!(cfg.path_model.as_deref(), Some("on"));
+        assert_eq!(
+            entry_for(&cfg, "path_model").unwrap().value.as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("PATH_MODEL")
+                .map(String::as_str),
+            Some("on")
+        );
+        apply(&mut cfg, "path_model", Some("shadow")).unwrap();
+        assert_eq!(
+            cfg.path_model.as_deref(),
+            Some("shadow"),
+            "kept, not cleared"
+        );
+        apply(&mut cfg, "path_model", Some("off")).unwrap();
+        assert_eq!(cfg.path_model.as_deref(), Some("off"));
+        apply(&mut cfg, "path_model", Some("")).unwrap();
+        assert_eq!(cfg.path_model, None, "blank clears to the default");
+        assert_eq!(crate::config::env_fallbacks(&cfg).get("PATH_MODEL"), None);
+        for bad in ["1", "true", "model", "on1", "shadow,on"] {
+            assert!(
+                apply(&mut cfg, "path_model", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-22 Part 5 — `control_ws_handover`: `off`, `shadow` and `act` are
+    /// stored, blank clears the key (the default, `shadow`), and anything
+    /// else is refused rather than read as `off` without a word. It is live,
+    /// so a change needs no restart.
+    #[test]
+    fn control_ws_handover_set_echo_clear_and_validate() {
+        let key = "control_ws_handover";
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, key), None);
+        apply(&mut cfg, key, Some(" OFF ")).unwrap();
+        assert_eq!(cfg.control_ws_handover.as_deref(), Some("off"));
+        let entry = entry_for(&cfg, key).unwrap();
+        assert_eq!(entry.value.as_deref(), Some("off"));
+        assert!(!entry.restart_required, "a live key");
+        apply(&mut cfg, key, Some("shadow")).unwrap();
+        assert_eq!(
+            cfg.control_ws_handover.as_deref(),
+            Some("shadow"),
+            "kept, not cleared"
+        );
+        apply(&mut cfg, key, Some(" Act ")).unwrap();
+        assert_eq!(cfg.control_ws_handover.as_deref(), Some("act"));
+        apply(&mut cfg, key, Some("")).unwrap();
+        assert_eq!(cfg.control_ws_handover, None, "blank clears to the default");
+        for bad in ["on", "1", "true", "shadow,off", "acts"] {
+            assert!(
+                apply(&mut cfg, key, Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-148 D46 — `inflight_budget`: `off`, `shadow` and `on` are stored,
+    /// blank clears the key (the default, `off`), and anything else is refused
+    /// rather than read as `off` without a word. It reaches the daemon's env
+    /// fallbacks under the switch's own name.
+    #[test]
+    fn inflight_budget_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "inflight_budget"), None);
+        apply(&mut cfg, "inflight_budget", Some(" Shadow ")).unwrap();
+        assert_eq!(cfg.inflight_budget.as_deref(), Some("shadow"));
+        assert_eq!(
+            entry_for(&cfg, "inflight_budget").unwrap().value.as_deref(),
+            Some("shadow")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("INFLIGHT_BUDGET")
+                .map(String::as_str),
+            Some("shadow")
+        );
+        apply(&mut cfg, "inflight_budget", Some("on")).unwrap();
+        assert_eq!(cfg.inflight_budget.as_deref(), Some("on"));
+        apply(&mut cfg, "inflight_budget", Some("off")).unwrap();
+        assert_eq!(
+            cfg.inflight_budget.as_deref(),
+            Some("off"),
+            "kept, not cleared"
+        );
+        apply(&mut cfg, "inflight_budget", Some("")).unwrap();
+        assert_eq!(cfg.inflight_budget, None, "blank clears to the default");
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg).get("INFLIGHT_BUDGET"),
+            None
+        );
+        for bad in ["1", "true", "budget", "on1", "shadow,on"] {
+            assert!(
+                apply(&mut cfg, "inflight_budget", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-148 P4b-3 — `video_deadline`: `off`, `shadow` and `on` are stored,
+    /// blank clears the key (the default, `off`), and anything else is refused
+    /// rather than read as `off` without a word. It reaches the daemon's env
+    /// fallbacks under the switch's own name. Remote config's managed keys
+    /// have no field for it, so no push can set it.
+    #[test]
+    fn video_deadline_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "video_deadline"), None);
+        apply(&mut cfg, "video_deadline", Some(" Shadow ")).unwrap();
+        assert_eq!(cfg.video_deadline.as_deref(), Some("shadow"));
+        assert_eq!(
+            entry_for(&cfg, "video_deadline").unwrap().value.as_deref(),
+            Some("shadow")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("VIDEO_DEADLINE")
+                .map(String::as_str),
+            Some("shadow")
+        );
+        apply(&mut cfg, "video_deadline", Some("on")).unwrap();
+        assert_eq!(cfg.video_deadline.as_deref(), Some("on"));
+        apply(&mut cfg, "video_deadline", Some("off")).unwrap();
+        assert_eq!(
+            cfg.video_deadline.as_deref(),
+            Some("off"),
+            "kept, not cleared"
+        );
+        apply(&mut cfg, "video_deadline", Some("")).unwrap();
+        assert_eq!(cfg.video_deadline, None, "blank clears to the default");
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg).get("VIDEO_DEADLINE"),
+            None
+        );
+        for bad in ["1", "true", "deadline", "on1", "shadow,on"] {
+            assert!(
+                apply(&mut cfg, "video_deadline", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-148 P4 — `rc_carrier_rank`: `prio`, `1` and (D49) `route` are
+    /// stored, `0` and blank clear the key (off), and anything else is refused
+    /// rather than stored and read as `0` without a word. It reaches the
+    /// daemon's env fallbacks under the switch's own name.
+    #[test]
+    fn rc_carrier_rank_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "rc_carrier_rank"), None);
+        apply(&mut cfg, "rc_carrier_rank", Some(" PRIO ")).unwrap();
+        assert_eq!(cfg.rc_carrier_rank.as_deref(), Some("prio"));
+        assert_eq!(
+            entry_for(&cfg, "rc_carrier_rank").unwrap().value.as_deref(),
+            Some("prio")
+        );
+        apply(&mut cfg, "rc_carrier_rank", Some("1")).unwrap();
+        assert_eq!(cfg.rc_carrier_rank.as_deref(), Some("1"));
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("RC_CARRIER_RANK")
+                .map(String::as_str),
+            Some("1")
+        );
+        // D49 — the value 0.4.231's daemon read and its setter refused.
+        apply(&mut cfg, "rc_carrier_rank", Some(" Route ")).unwrap();
+        assert_eq!(cfg.rc_carrier_rank.as_deref(), Some("route"));
+        assert_eq!(
+            entry_for(&cfg, "rc_carrier_rank").unwrap().value.as_deref(),
+            Some("route")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("RC_CARRIER_RANK")
+                .map(String::as_str),
+            Some("route")
+        );
+        apply(&mut cfg, "rc_carrier_rank", Some("0")).unwrap();
+        assert_eq!(cfg.rc_carrier_rank, None, "0 is the default");
+        apply(&mut cfg, "rc_carrier_rank", Some("prio")).unwrap();
+        apply(&mut cfg, "rc_carrier_rank", Some("")).unwrap();
+        assert_eq!(cfg.rc_carrier_rank, None, "blank clears to the default");
+        for bad in ["on", "true", "2", "cost", "prio1"] {
+            assert!(
+                apply(&mut cfg, "rc_carrier_rank", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-119 P2b — `fps_deny` sets, echoes, clears, and refuses an entry that
+    /// could only ever deny nothing.
+    #[test]
+    fn fps_deny_set_echo_clear_and_validate() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "fps_deny"), None);
+        apply(&mut cfg, "fps_deny", Some(" hevc_qsv:120, *:144 ")).unwrap();
+        assert_eq!(cfg.fps_deny.as_deref(), Some("hevc_qsv:120, *:144"));
+        assert_eq!(
+            entry_for(&cfg, "fps_deny").unwrap().value.as_deref(),
+            Some("hevc_qsv:120, *:144")
+        );
+        apply(&mut cfg, "fps_deny", Some("none")).unwrap();
+        assert_eq!(cfg.fps_deny.as_deref(), Some("none"));
+        apply(&mut cfg, "fps_deny", Some("")).unwrap();
+        assert_eq!(cfg.fps_deny, None, "blank clears: deny nothing");
+        for bad in [
+            "hevc_qsv",
+            "hevc_qsv:60",
+            "hevc_qsv:fast",
+            "HEVC_QSV:120",
+            ":120",
+            "a b:120",
+            "**:120",
+        ] {
+            assert!(
+                apply(&mut cfg, "fps_deny", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn caps_cache_is_a_tribool_that_bridges() {
         let mut cfg = crate::config::test_fixture();
@@ -4141,6 +5590,192 @@ mod tests {
         );
         apply(&mut cfg, "caps_cache", None).unwrap();
         assert_eq!(cfg.caps_cache, None);
+    }
+
+    /// #3267 — the learned deny's kill switch reaches the daemon the same way,
+    /// and unset publishes nothing (on).
+    #[test]
+    fn caps_learn_deny_is_a_tribool_that_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(entry_for(&cfg, "caps_learn_deny").unwrap().kind, "tribool");
+        apply(&mut cfg, "caps_learn_deny", Some("0")).unwrap();
+        assert_eq!(cfg.caps_learn_deny, Some(false));
+        assert!(
+            crate::config::env_bridge_bools(&cfg)
+                .iter()
+                .any(|(s, v)| *s == "CAPS_LEARN_DENY" && *v == Some(false)),
+            "the kill switch must reach the daemon through the S2 bridge"
+        );
+        apply(&mut cfg, "caps_learn_deny", None).unwrap();
+        assert_eq!(cfg.caps_learn_deny, None);
+    }
+
+    /// #3280 — and so does the retry's.
+    #[test]
+    fn caps_probe_retry_is_a_tribool_that_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(entry_for(&cfg, "caps_probe_retry").unwrap().kind, "tribool");
+        apply(&mut cfg, "caps_probe_retry", Some("0")).unwrap();
+        assert_eq!(cfg.caps_probe_retry, Some(false));
+        assert!(
+            crate::config::env_bridge_bools(&cfg)
+                .iter()
+                .any(|(s, v)| *s == "CAPS_PROBE_RETRY" && *v == Some(false)),
+            "the kill switch must reach the daemon through the S2 bridge"
+        );
+        apply(&mut cfg, "caps_probe_retry", None).unwrap();
+        assert_eq!(cfg.caps_probe_retry, None);
+    }
+
+    /// FR-119 — `fps_high` is a tribool that reaches the daemon as
+    /// `ROOMLERD_FPS_HIGH`, and unset publishes nothing (off).
+    #[test]
+    fn fps_high_is_a_tribool_that_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(entry_for(&cfg, "fps_high").unwrap().kind, "tribool");
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_bridge_bools(cfg)
+                .iter()
+                .find(|(s, _)| *s == "FPS_HIGH")
+                .map(|(_, v)| *v)
+        };
+        assert_eq!(bridged(&cfg), Some(None), "unset: bridged as nothing");
+        apply(&mut cfg, "fps_high", Some("true")).unwrap();
+        assert_eq!(cfg.fps_high, Some(true));
+        assert_eq!(bridged(&cfg), Some(Some(true)));
+        apply(&mut cfg, "fps_high", None).unwrap();
+        assert_eq!(cfg.fps_high, None);
+    }
+
+    /// FR-118 — `zero_copy` is a tribool that reaches the daemon (and the probe
+    /// child) as `ROOMLERD_ZERO_COPY`, unset publishing nothing (off), and
+    /// `zero_copy_deny` sets, echoes, clears and refuses an entry that could
+    /// only ever deny nothing. Both shipped env-only in P2-1/P2-2; this closes
+    /// that gap (the every-new-env-gets-a-config-key rule).
+    #[test]
+    fn zero_copy_and_its_denylist_set_echo_clear_and_bridge() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(entry_for(&cfg, "zero_copy").unwrap().kind, "tribool");
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_bridge_bools(cfg)
+                .iter()
+                .find(|(s, _)| *s == "ZERO_COPY")
+                .map(|(_, v)| *v)
+        };
+        assert_eq!(bridged(&cfg), Some(None), "unset: bridged as nothing");
+        apply(&mut cfg, "zero_copy", Some("on")).unwrap();
+        assert_eq!(cfg.zero_copy, Some(true));
+        assert_eq!(bridged(&cfg), Some(Some(true)));
+        apply(&mut cfg, "zero_copy", None).unwrap();
+        assert_eq!(cfg.zero_copy, None);
+
+        assert_eq!(current_value(&cfg, "zero_copy_deny"), None);
+        apply(
+            &mut cfg,
+            "zero_copy_deny",
+            Some(" hevc_qsv:gpu, av1_qsv:gpu "),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.zero_copy_deny.as_deref(),
+            Some("hevc_qsv:gpu, av1_qsv:gpu")
+        );
+        assert_eq!(
+            entry_for(&cfg, "zero_copy_deny").unwrap().value.as_deref(),
+            Some("hevc_qsv:gpu, av1_qsv:gpu")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("ZERO_COPY_DENY")
+                .map(String::as_str),
+            Some("hevc_qsv:gpu, av1_qsv:gpu")
+        );
+        apply(&mut cfg, "zero_copy_deny", Some("none")).unwrap();
+        assert_eq!(cfg.zero_copy_deny.as_deref(), Some("none"));
+        apply(&mut cfg, "zero_copy_deny", Some("")).unwrap();
+        assert_eq!(cfg.zero_copy_deny, None, "blank clears: deny nothing");
+        for bad in [
+            "hevc_qsv",
+            "hevc_qsv:cpu",
+            "hevc_qsv:yuv420",
+            "HEVC_QSV:gpu",
+            ":gpu",
+            "a b:gpu",
+            "*:gpu",
+        ] {
+            assert!(
+                apply(&mut cfg, "zero_copy_deny", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-130 — `color_description` is a tribool that reaches the daemon (and
+    /// the probe and recorder children) as `ROOMLERD_COLOR_DESCRIPTION`: unset
+    /// publishes nothing (the built-in on), and the off that matters is
+    /// published as `0`.
+    #[test]
+    fn color_description_sets_echoes_clears_and_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        let entry = entry_for(&cfg, "color_description").unwrap();
+        assert_eq!(entry.kind, "tribool");
+        assert!(
+            entry.restart_required,
+            "an encoder reads it at its open: a restart"
+        );
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_bridge_bools(cfg)
+                .iter()
+                .find(|(s, _)| *s == "COLOR_DESCRIPTION")
+                .map(|(_, v)| *v)
+        };
+        assert_eq!(bridged(&cfg), Some(None), "unset: bridged as nothing");
+        assert_eq!(current_value(&cfg, "color_description"), None);
+        apply(&mut cfg, "color_description", Some("off")).unwrap();
+        assert_eq!(cfg.color_description, Some(false));
+        assert_eq!(bridged(&cfg), Some(Some(false)));
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("COLOR_DESCRIPTION")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            entry_for(&cfg, "color_description")
+                .unwrap()
+                .value
+                .as_deref(),
+            current_value(&cfg, "color_description").as_deref()
+        );
+        apply(&mut cfg, "color_description", None).unwrap();
+        assert_eq!(cfg.color_description, None);
+        assert!(apply(&mut cfg, "color_description", Some("maybe")).is_err());
+    }
+
+    /// FR-130 P1b — a pushed `color_description` means on the device what
+    /// `roomler config set color_description <word>` means: the push's one
+    /// reading (`parse_pushed_tribool`, which the server also refuses words
+    /// with) and this surface's take every word alike and refuse the same
+    /// ones, blank included (a clear on both).
+    #[test]
+    fn a_pushed_colour_description_reads_as_config_set_reads_it() {
+        for word in [
+            "on", "off", "", "  ", "true", "false", "1", "0", "yes", "no", "ON", " Off ", "maybe",
+            "default", "2", "o n",
+        ] {
+            let mut cfg = crate::config::test_fixture();
+            let local =
+                apply(&mut cfg, "color_description", Some(word)).map(|()| cfg.color_description);
+            let pushed = roomler_ai_remote_control::models::parse_pushed_tribool(word);
+            assert_eq!(
+                local.is_ok(),
+                pushed.is_ok(),
+                "{word:?}: {local:?} vs {pushed:?}"
+            );
+            if let (Ok(l), Ok(p)) = (local, pushed) {
+                assert_eq!(l, p, "{word:?}");
+            }
+        }
     }
 
     /// The chroma column keys ride the numeric bridge like the codec factors.
@@ -4364,6 +5999,470 @@ mod companion_autostart_surface_tests {
             current_value(&cfg, "companion_autostart").as_deref(),
             Some("true"),
             "cleared = the built-in default, which is ON"
+        );
+    }
+}
+
+#[cfg(test)]
+mod external_access_surface_tests {
+    use super::{KEYS, apply};
+
+    /// FR-52 — the credential half of the `external_*` surface is not editable
+    /// here, and a NEW `external_*` key has to be defended deliberately.
+    ///
+    /// Both directions of this surface are the problem, and each is worse than
+    /// it first looks:
+    /// - `config get` lists every key **with its value**, so a registered
+    ///   `external_access_verifier` is a credential printed on a terminal.
+    /// - `config set` would let anyone who can reach the LocalAPI store a record
+    ///   they generated themselves — and the pipe admits the **interactive
+    ///   user**, not just an admin. That is gate 4 replaced by a stranger's
+    ///   password without knowing the old one, which is the one thing the gate
+    ///   exists to make impossible.
+    ///
+    /// ⚠️ The allowlist, not a pair of `assert!(absent)` lines, is the point. The
+    /// two keys that exist today are excluded by **omission** — nothing stops the
+    /// next `external_*` field from being registered for symmetry, and the key
+    /// that matters is always the one added after the test was written. This is
+    /// the same shape as the `DesiredConfig` prefix guard for the same reason.
+    #[test]
+    fn no_external_credential_key_is_editable_through_the_config_surface() {
+        /// `external_*` keys an operator MAY edit on their own device. A new
+        /// `external_*` key fails this test until it is added here, which is the
+        /// moment to ask whether it is a setting or a secret.
+        const EDITABLE_EXTERNAL_KEYS: &[&str] = &[
+            "external_access_enabled",
+            "external_consent_mode",
+            "external_max_permissions",
+        ];
+
+        let registered: Vec<&str> = KEYS
+            .iter()
+            .map(|m| m.key)
+            .filter(|k| k.starts_with("external"))
+            .collect();
+        for key in &registered {
+            assert!(
+                EDITABLE_EXTERNAL_KEYS.contains(key),
+                "`{key}` is on the editable config surface. If it is a SETTING, add it to \
+                 EDITABLE_EXTERNAL_KEYS. If it is any part of the password record, it must not be \
+                 here at all — `config get` would print it and `config set` would let the \
+                 interactive user choose the password. Set it with `roomler rc password set`."
+            );
+        }
+
+        // And the two that exist today, named explicitly, so the failure message
+        // points straight at them if someone registers them.
+        for key in ["external_access_setup", "external_access_verifier"] {
+            assert!(
+                !registered.contains(&key),
+                "`{key}` is part of the OPAQUE record and must never be on this surface"
+            );
+            // `apply` is the write half — belt and braces, because a key could
+            // be handled there without appearing in `KEYS`, and then it would be
+            // settable while staying invisible to `config ls`.
+            let mut cfg = crate::config::test_fixture();
+            assert!(
+                apply(&mut cfg, key, Some("anything")).is_err(),
+                "`{key}` must be unsettable through `apply`, listed or not"
+            );
+        }
+    }
+
+    /// FR-52 P4 — the device's terms for an external session are validated
+    /// when they are SET: the session path refuses what it cannot read (never
+    /// falls back), so a typo accepted here would be external access that
+    /// silently never works, found weeks later on a device nobody is watching.
+    #[test]
+    fn the_external_session_terms_are_validated_when_set() {
+        let mut cfg = crate::config::test_fixture();
+
+        for good in ["prompt", "auto", " auto "] {
+            apply(&mut cfg, "external_consent_mode", Some(good)).unwrap();
+            assert_eq!(cfg.external_consent_mode.as_deref(), Some(good.trim()));
+        }
+        for bad in ["Auto", "always", "yes"] {
+            assert!(
+                apply(&mut cfg, "external_consent_mode", Some(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        apply(&mut cfg, "external_consent_mode", Some("  ")).unwrap();
+        assert_eq!(cfg.external_consent_mode, None, "blank clears: prompt");
+
+        apply(&mut cfg, "external_max_permissions", Some("input|VIEW")).unwrap_err();
+        apply(&mut cfg, "external_max_permissions", Some("INPUT|VIEW")).unwrap();
+        assert_eq!(
+            cfg.external_max_permissions.as_deref(),
+            Some("VIEW | INPUT"),
+            "stored in the spelling the session path reads"
+        );
+        for bad in ["VIEW | TELEPORT", "|", " | "] {
+            assert!(
+                apply(&mut cfg, "external_max_permissions", Some(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        apply(&mut cfg, "external_max_permissions", None).unwrap();
+        assert_eq!(
+            cfg.external_max_permissions, None,
+            "clears: defer to the org"
+        );
+    }
+}
+
+#[cfg(test)]
+mod enum_declared_values_tests {
+    use super::{
+        EncoderPreferenceChoice, KEYS, apply, current_value, declared_values, pin_declared_values,
+    };
+
+    /// FR-148 — an `enum:` key's entry is the setter's one list of its
+    /// values: every declared value is taken, and anything else is refused
+    /// with the declared values named, writing nothing. Until 0.4.232 each
+    /// arm listed its values again, and `rc_carrier_rank` refused D49's `route`.
+    #[test]
+    fn every_enum_key_takes_exactly_its_declared_values() {
+        let enum_keys: Vec<&str> = KEYS
+            .iter()
+            .filter(|m| m.kind.starts_with("enum:"))
+            .map(|m| m.key)
+            .collect();
+        assert!(!enum_keys.is_empty());
+        for key in enum_keys {
+            let declared = declared_values(key).expect("an enum key declares its values");
+            assert!(
+                declared.len() >= 2 && declared.iter().all(|v| !v.is_empty()),
+                "{key}: {declared:?}"
+            );
+            for v in &declared {
+                let mut cfg = crate::config::test_fixture();
+                if let Err(e) = apply(&mut cfg, key, Some(v)) {
+                    panic!("{key}: the declared {v:?} is refused: {e}");
+                }
+            }
+            let mut cfg = crate::config::test_fixture();
+            let before = current_value(&cfg, key);
+            assert_eq!(
+                apply(&mut cfg, key, Some("no-such-value")),
+                Err(format!(
+                    "{key} must be one of {} (got \"no-such-value\")",
+                    declared.join(" | ")
+                ))
+            );
+            assert_eq!(
+                current_value(&cfg, key),
+                before,
+                "{key}: refused, unwritten"
+            );
+        }
+        assert_eq!(declared_values("overlay_enabled"), None, "a bool key");
+        assert_eq!(declared_values("no_such_key"), None);
+    }
+
+    /// FR-148 — `encoder_preference`'s parser is the setter itself: it
+    /// writes the typed field the daemon matches on (`app.rs`,
+    /// `resolve_encoder_preference`). So its pin is here: every declared value
+    /// sets a choice of its own, and every choice is declared.
+    #[test]
+    fn encoder_preference_declares_every_choice() {
+        // No wildcard: a new choice fails to compile here until it is listed.
+        let choices = [
+            EncoderPreferenceChoice::Auto,
+            EncoderPreferenceChoice::Hardware,
+            EncoderPreferenceChoice::Software,
+        ]
+        .map(|c| match c {
+            EncoderPreferenceChoice::Auto
+            | EncoderPreferenceChoice::Hardware
+            | EncoderPreferenceChoice::Software => c,
+        });
+        pin_declared_values("encoder_preference", |cfg| cfg.encoder_preference, &choices);
+    }
+
+    /// FR-148 — so is `ice_follow_renomination`'s: the setter writes the
+    /// field the daemon hands the vendored ICE agent as `1`, `0` or nothing
+    /// (`ROOMLER_ICE_FOLLOW_RENOMINATION`). Every declared value sets a state
+    /// of its own, and every state is declared.
+    #[test]
+    fn ice_follow_renomination_declares_every_state() {
+        pin_declared_values(
+            "ice_follow_renomination",
+            |cfg| cfg.ice_follow_renomination,
+            &[None, Some(true), Some(false)],
+        );
+    }
+}
+
+#[cfg(test)]
+mod description_words_tests {
+    use super::*;
+
+    /// FR-133 — the companion's Settings page shows each key's description, so
+    /// a description names the daemon as a person reads it: `roomlerd`, "the
+    /// daemon" or "this device", never an agent. A wire name keeps its spelling
+    /// (`rc:agent.key_rotate` is what the server sends), as does a key or an
+    /// identifier (`agent_id`: `_` joins it to the word).
+    #[test]
+    fn no_description_calls_the_daemon_an_agent() {
+        let mut said = Vec::new();
+        for m in KEYS {
+            let prose = m.description.replace("rc:agent.", "rc:");
+            let lower = prose.to_ascii_lowercase();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let hit = lower.match_indices("agent").any(|(at, _)| {
+                let after = &lower[at + 5..];
+                let after = after.strip_prefix('s').unwrap_or(after);
+                !word(lower[..at].chars().next_back()) && !word(after.chars().next())
+            });
+            if hit {
+                said.push(m.key);
+            }
+        }
+        assert!(said.is_empty(), "these descriptions say agent: {said:?}");
+    }
+}
+
+#[cfg(test)]
+mod one_description_tests {
+    use super::*;
+
+    /// A checkbox on a page that sets a key of this registry.
+    struct Checkbox {
+        /// The page and its script, as a failure names them.
+        page: &'static str,
+        html: &'static str,
+        key: &'static str,
+        /// The box is the first `<input` from the first match of this.
+        from: &'static str,
+        /// The box's id, which its script reads.
+        id: &'static str,
+        script: &'static str,
+        /// The lines of the script that make a tick mean `true`.
+        tick_is_true: &'static [&'static str],
+    }
+
+    const WIZARD_HTML: &str = include_str!("../../../agents/roomler-setup/src/front/index.html");
+    const WIZARD_JS: &str = include_str!("../../../agents/roomler-setup/src/front/app.js");
+    const COMPANION_HTML: &str =
+        include_str!("../../../agents/roomler-desktop/src/front/index.html");
+    const WELCOME_JS: &str = include_str!("../../../agents/roomler-desktop/src/front/welcome.js");
+
+    const WIZARD: &str =
+        "the setup wizard's Advanced options (agents/roomler-setup/src/front/index.html, app.js)";
+    const WELCOME: &str =
+        "the companion's Welcome (agents/roomler-desktop/src/front/index.html, welcome.js)";
+
+    /// The boxes for `auto_grant_session` and `advertise_local_subnets`
+    /// outside the companion's Settings page.
+    const CHECKBOXES: &[Checkbox] = &[
+        Checkbox {
+            page: WIZARD,
+            html: WIZARD_HTML,
+            key: "auto_grant_session",
+            from: "<input id=\"adv-auto-grant\"",
+            id: "adv-auto-grant",
+            script: WIZARD_JS,
+            tick_is_true: &[
+                "autoGrantSession: document.getElementById(\"adv-auto-grant\").checked,",
+            ],
+        },
+        Checkbox {
+            page: WIZARD,
+            html: WIZARD_HTML,
+            key: "advertise_local_subnets",
+            from: "<input id=\"adv-local-subnets\"",
+            id: "adv-local-subnets",
+            script: WIZARD_JS,
+            tick_is_true: &[
+                "advertiseLocalSubnets: document.getElementById(\"adv-local-subnets\").checked,",
+            ],
+        },
+        // Found by its step, not by its id, so whatever box the step holds is
+        // the one read.
+        Checkbox {
+            page: WELCOME,
+            html: COMPANION_HTML,
+            key: "auto_grant_session",
+            from: "data-step=\"consent\"",
+            id: "wl-consent-trust",
+            script: WELCOME_JS,
+            tick_is_true: &[
+                "const box = el('wl-consent-trust');",
+                "box.checked = entryValue('auto_grant_session') !== 'false';",
+                "el('wl-consent-trust').addEventListener('change', (ev) => void setConsent(ev.target.checked));",
+                "await setKey('auto_grant_session', trust ? 'true' : 'false');",
+            ],
+        },
+    ];
+
+    /// #3782 — a setting has one description, and every surface that shows
+    /// the setting says it. The companion's Settings page shows this
+    /// registry's description (`settings.js` renders `entry.description`). A
+    /// box for the key on another page, the setup wizard's or the companion
+    /// Welcome's, says it as the box's label and the line under it: the
+    /// description is `"{label}. {hint} Default: on."`, or `off` where the
+    /// key's built-in default is off. Those words say what a ticked box does,
+    /// so a tick means `true` on every box, and each page's script is held to
+    /// that too.
+    #[test]
+    fn every_box_for_a_key_says_its_description() {
+        let mut wrong = Vec::new();
+        for b in CHECKBOXES {
+            let description = KEYS
+                .iter()
+                .find(|m| m.key == b.key)
+                .map(|m| m.description)
+                .expect("a key of this registry");
+            let default = match builtin_default(b.key).as_deref() {
+                Some("true") => "on",
+                Some("false") => "off",
+                other => panic!("{} is a bool, and its default is {other:?}", b.key),
+            };
+            match box_words(b.html, b.from) {
+                Ok((tag, label, hint)) => {
+                    let said = format!("{label}. {hint} Default: {default}.");
+                    if said != description {
+                        wrong.push(format!(
+                            "{}: {}'s box says {said:?}, and this registry's description, \
+                             which the companion's Settings page shows, is {description:?}",
+                            b.page, b.key
+                        ));
+                    }
+                    if !tag.contains(&format!("id=\"{}\"", b.id)) {
+                        wrong.push(format!(
+                            "{}: {}'s box is not the {:?} its script reads: {tag}>",
+                            b.page, b.key, b.id
+                        ));
+                    }
+                }
+                Err(why) => wrong.push(format!("{}: {}'s box: {why}", b.page, b.key)),
+            }
+            let script = one_line(b.script);
+            let lacks: Vec<&str> = b
+                .tick_is_true
+                .iter()
+                .copied()
+                .filter(|line| !script.contains(line))
+                .collect();
+            if !lacks.is_empty() {
+                wrong.push(format!(
+                    "{}: a tick on {}'s box must mean true, and its script lacks {lacks:?}",
+                    b.page, b.key
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The first checkbox from `from` in `html`: its `<input …>` tag, its
+    /// label (the text from the tag to `</label>`) and the line under it (the
+    /// `<p>` right after the label), each label and line on one line as a
+    /// person reads it.
+    fn box_words<'a>(html: &'a str, from: &str) -> Result<(&'a str, String, String), String> {
+        let at = html
+            .find(from)
+            .ok_or_else(|| format!("the page has no {from:?}"))?;
+        let input = at + html[at..].find("<input").ok_or("no <input after it")?;
+        let (tag, rest) = html[input..]
+            .split_once('>')
+            .ok_or("an <input with no end")?;
+        let (label, rest) = rest
+            .split_once("</label>")
+            .ok_or("no </label> after the box")?;
+        let rest = rest
+            .trim_start()
+            .strip_prefix("<p")
+            .filter(|r| r.starts_with(|c: char| c == '>' || c.is_whitespace()))
+            .ok_or("no <p> right after the box's label")?;
+        let (_, rest) = rest.split_once('>').ok_or("a <p with no end")?;
+        let (hint, _) = rest.split_once("</p>").ok_or("a <p> with no </p>")?;
+        Ok((
+            tag,
+            one_line(&visible_text(label)),
+            one_line(&visible_text(hint)),
+        ))
+    }
+
+    /// `text` with every run of whitespace, line breaks included, as one space.
+    fn one_line(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The text of `html` a person sees: markup and comments dropped.
+    fn visible_text(html: &str) -> String {
+        let mut text = String::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("<!--") {
+                rest = after.split_once("-->").map_or("", |(_, r)| r);
+            } else if rest.starts_with('<') {
+                rest = rest.split_once('>').map_or("", |(_, r)| r);
+                text.push(' ');
+            } else {
+                let next = rest.find('<').unwrap_or(rest.len());
+                text.push_str(&rest[..next]);
+                rest = &rest[next..];
+            }
+        }
+        text
+    }
+}
+
+/// FR-148 P0 step 4b-7 — `path_probe`, the open-time train's switch.
+#[cfg(test)]
+mod path_probe_surface_tests {
+    use super::*;
+
+    /// `off` and `open` are stored as their words, in any case and with any
+    /// space around them; a blank clears the key back to the default, and
+    /// `train` (D37's first word for `open`) is refused, as is every other
+    /// word. It reaches the daemon's env fallbacks under the switch's own
+    /// name, and no longer once cleared.
+    #[test]
+    fn path_probe_sets_echoes_refuses_and_clears() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "path_probe"), None);
+        apply(&mut cfg, "path_probe", Some(" Open ")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("open"));
+        assert_eq!(
+            entry_for(&cfg, "path_probe").unwrap().value.as_deref(),
+            Some("open")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("PATH_PROBE")
+                .map(String::as_str),
+            Some("open")
+        );
+        apply(&mut cfg, "path_probe", Some("off")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("off"), "kept, not cleared");
+        assert_eq!(
+            entry_for(&cfg, "path_probe").unwrap().value.as_deref(),
+            Some("off")
+        );
+        apply(&mut cfg, "path_probe", Some("")).unwrap();
+        assert_eq!(cfg.path_probe, None, "blank clears to the default");
+        assert_eq!(crate::config::env_fallbacks(&cfg).get("PATH_PROBE"), None);
+        // FR-148 P3-3: `follow` joins the key with P3-4, its first reader.
+        for bad in [
+            "train", "on", "shadow", "1", "true", "open,off", "opened", "follow",
+        ] {
+            assert!(
+                apply(&mut cfg, "path_probe", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+            assert_eq!(cfg.path_probe, None, "{bad:?} left the key as it was");
+        }
+        apply(&mut cfg, "path_probe", Some("session")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("session"));
+        apply(&mut cfg, "path_probe", Some("")).unwrap();
+        let meta = KEYS.iter().find(|m| m.key == "path_probe").unwrap();
+        assert!(!meta.live, "read at start: a restart applies it");
+        assert_eq!(meta.kind, "enum:off|open|session");
+        assert!(
+            meta.description.contains("reads `session` as `off`"),
+            "R25: the description says what an older agent reads"
         );
     }
 }

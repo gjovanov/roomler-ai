@@ -217,6 +217,11 @@ describe('RegisterView — attribution (FR-88)', () => {
     expect(plain.w.find('a[href^="/login"]').attributes('href')).toBe('/login')
   })
 
+  it('offers the way back to a sign-up that never activated, whose address answers 409 here (#3199)', async () => {
+    const { w } = await mountAt('/register')
+    expect(w.find('[data-test="register-activation-help"]').attributes('href')).toBe('/auth/activate')
+  })
+
   it('writes nothing to the device: no localStorage, no sessionStorage, no cookie', async () => {
     const { w } = await mountAt('/register?utm_source=youtube&utm_campaign=c1')
     w.findComponent({ name: 'VSelect' }).vm.$emit('update:modelValue', 'reddit')
@@ -249,5 +254,18 @@ describe('RegisterView — the signup goal (FR-88)', () => {
     await fillAndSubmit(w)
     expect(mockApi.post).toHaveBeenCalledWith('/auth/register', expect.any(Object))
     await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('dashboard'))
+  })
+})
+
+// FR-116 P7 — the same keyboard rules as the sign-in page: an account made
+// on a phone must not be "Goran" when its owner typed "goran".
+describe('RegisterView — on a phone keyboard (FR-116)', () => {
+  it('asks the keyboard not to capitalise the username or the email, and names the new password', async () => {
+    const { w } = await mountAt('/register')
+    const user = w.find('input[autocomplete="username"]')
+    expect(user.attributes('autocapitalize')).toBe('none')
+    expect(user.attributes('autocorrect')).toBe('off')
+    expect(w.find('input[autocomplete="email"]').attributes('autocapitalize')).toBe('none')
+    expect(w.find('input[autocomplete="new-password"]').exists()).toBe(true)
   })
 })

@@ -1,6 +1,6 @@
 ---
 title: Video conferencing
-description: HD video calls with screen sharing and recording, built on a selective forwarding unit — and the one networking requirement that catches self-hosters.
+description: HD video calls with screen sharing, built on a selective forwarding unit — and the one networking requirement that catches self-hosters.
 tags: [collaboration, video, calls, webrtc, self-hosting]
 hero: calls.svg
 heroAlt: A video call with several participants and a shared screen
@@ -40,8 +40,9 @@ feature is which. The rest of the product does not work this way.
 
 ## Browser support
 
-Calls work in current Chromium browsers, Firefox and Safari. (The
-**remote-desktop viewer** is the Chromium-only part — not calls.)
+Calls work in current Chromium browsers, Firefox and Safari. So does the
+**remote-desktop viewer**, where Chromium browsers are the recommendation (they
+have had the most testing) and Safari and Firefox work too.
 
 ## Self-hosting: the one thing that catches people
 
@@ -69,4 +70,7 @@ is fine.
 
 ## Limits by plan
 
-Participant counts vary by plan. See [pricing](/pricing).
+On the Free plan a meeting holds up to 10 people and runs for up to 60 minutes.
+Everyone in it sees a notice five minutes before the end, and at 60 minutes the
+meeting ends for everyone; starting it again begins a new meeting. Paid plans
+hold more people and have no time limit. See [pricing](/pricing).

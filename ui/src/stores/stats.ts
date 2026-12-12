@@ -37,6 +37,8 @@ export interface SeriesPayload {
   uptime?: Array<{
     agent_id: string
     name?: string
+    /** FR-116 D4 — the admin's friendly name; null when the device has none. */
+    display_name?: string | null
     intervals: Array<{ from: number; to: number; presence: string }>
   }>
   /** machines endpoint: overlay + tunnel BYTES moved per bucket (wave 3).
@@ -132,8 +134,32 @@ export interface ResourcesPayload {
     basis?: string
     window?: string
   } | null
-  /** null until quotas exist; the slot renders dark rather than as satisfied */
-  quota?: unknown | null
+  /** null where plans are not sold; the slot renders dark rather than as satisfied */
+  quota?: { relay?: RelayAllowance | null } | null
+}
+
+/**
+ * FR-115 P4a — the org's relay allowance this month, by the throttle's own
+ * arithmetic: bytes relayed through DERP (and TURN, when `counts_turn`) since
+ * the first of the month (UTC) against the plan's allowance for its seats.
+ * Units, never money.
+ */
+export interface RelayAllowance {
+  month_start: string
+  resets_at: string
+  used_bytes: number
+  /** null = the plan has no allowance (unlimited) */
+  allowance_bytes: number | null
+  /** the rate past the allowance: relay slows to it, it is never cut off */
+  rate_kbps: number | null
+  /** the throttle is on for this deployment; off, the allowance is only shown */
+  enforced: boolean
+  throttled: boolean
+  /**
+   * FR-115 P4c-0: TURN bytes count toward `used_bytes` (remote desktop and
+   * meetings included), not DERP alone. Absent from older servers: DERP alone.
+   */
+  counts_turn?: boolean
 }
 
 export interface OrgsPayload {
@@ -248,6 +274,8 @@ export interface UsageViewingWindow {
   session_id: string
   agent_id: string
   agent_name?: string
+  /** FR-116 D4 — the admin's friendly name; null when the device has none. */
+  agent_display_name?: string | null
   tenant_id: string
   tenant_name?: string
   started_at: number
@@ -286,6 +314,7 @@ export interface UsageDetailPayload {
     session_id?: string
     agent_id?: string
     agent_name?: string
+    agent_display_name?: string | null
     tenant_id?: string
     tenant_name?: string
     started_at: number
@@ -307,12 +336,27 @@ export const useStatsStore = defineStore('stats', () => {
   const relayCurrent = ref<RelayCurrent | null>(null)
   const mesh = ref<MeshPayload | null>(null)
   const error = ref<string | null>(null)
+  // #4257 — the overview and the mesh are ONE org's each: the org of the
+  // latest fetch, answered or not. A fetch for another org drops the previous
+  // org's at once, and only the latest fetch writes. The org dashboard is
+  // reused when only its org changes, and its poll and its org watch can each
+  // have a fetch in flight: an answer for the org asked before is dropped.
+  const overviewTenantId = ref<string | null>(null)
+  const meshTenantId = ref<string | null>(null)
+  let overviewSeq = 0
+  let meshSeq = 0
 
   async function fetchOverview(tenantId: string): Promise<TenantOverview | null> {
+    const mySeq = ++overviewSeq
+    if (overviewTenantId.value !== null && overviewTenantId.value !== tenantId) overview.value = null
+    overviewTenantId.value = tenantId
     try {
-      overview.value = await api.get<TenantOverview>(`/tenant/${tenantId}/stats/overview`)
+      const resp = await api.get<TenantOverview>(`/tenant/${tenantId}/stats/overview`)
+      if (mySeq !== overviewSeq) return overview.value
+      overview.value = resp
       error.value = null
     } catch (e) {
+      if (mySeq !== overviewSeq) return overview.value
       // 404 = not a member / stats hidden — treat as "no panel", never throw
       // into the dashboard.
       error.value = e instanceof Error ? e.message : 'overview failed'
@@ -333,10 +377,16 @@ export const useStatsStore = defineStore('stats', () => {
 
   /** Overlay topology for the dashboard mesh graph (member-visible). */
   async function fetchMesh(tenantId: string): Promise<MeshPayload | null> {
+    const mySeq = ++meshSeq
+    if (meshTenantId.value !== null && meshTenantId.value !== tenantId) mesh.value = null
+    meshTenantId.value = tenantId
     try {
-      mesh.value = await api.get<MeshPayload>(`/tenant/${tenantId}/stats/mesh`)
+      const resp = await api.get<MeshPayload>(`/tenant/${tenantId}/stats/mesh`)
+      if (mySeq !== meshSeq) return mesh.value
+      mesh.value = resp
       error.value = null
     } catch (e) {
+      if (mySeq !== meshSeq) return mesh.value
       // 404 = not a member / stats off — the panel just doesn't render.
       error.value = e instanceof Error ? e.message : 'mesh failed'
       mesh.value = null

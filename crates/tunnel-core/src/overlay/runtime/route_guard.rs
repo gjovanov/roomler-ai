@@ -59,12 +59,26 @@ pub(super) fn route_guard_cadence(watch_live: bool, env: Option<String>) -> Dura
 /// re-assert must stay INLINE on the select! loop — this wave runs DETACHED,
 /// and a detached task with a stale snapshot could re-install a `/1` that
 /// `teardown_exit_routing` (on that same loop) had just purged, black-holing
-/// the host's whole egress (the self-wedge the P5 design forbids).
+/// the host's whole egress (the self-wedge the P5 design forbids). The
+/// subnet arm cannot carry them in by accident: [`installable_subnets`]
+/// drops every prefix of length 0 or 1, the `/1` halves included.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Defend {
     /// An installed peer's `/32`: evict foreign competitors, then (re-)add
     /// ours at metric 1 via the overlay NIC ([`TunIo::add_peer_route`]).
     AssertPeer(Ipv4Addr),
+    /// #4279 — an installed router peer's approved subnet, as
+    /// [`OverlayRuntime::install_subnets`] routed it and the netmap still
+    /// approves it ([`defended_subnets_of`]): put our route back via the
+    /// overlay NIC when it is MISSING ([`TunIo::defend_subnet_route`]).
+    /// NEVER displaces: another interface may hold the same prefix on purpose
+    /// (a sibling org's adapter, the host's own LAN, a corp VPN's split
+    /// include), and a guard that took it back would flip it with a sibling
+    /// org's guard on every wave. Before this arm a subnet route that anything
+    /// deleted stayed missing until the next carrier install for that peer ran
+    /// `install_subnets` again — 35 minutes on a Windows host on 2026-11-21,
+    /// with the router peer reading online throughout.
+    AssertSubnet(crate::overlay::router::Cidr),
     /// Our OWN addresses — the self `/32` plus (on Windows) the derived v6
     /// `/128` and the connected ULA `/96`: EVICTION-ONLY
     /// ([`TunIo::defend_self_route`]). Re-adding our own address via the TUN
@@ -78,27 +92,124 @@ pub(super) enum Defend {
     /// traffic leaked to the CORP GATEWAY — field 2026-08-08, winhost-a), or
     /// actively retract them when the host's own uplink sits inside the block
     /// (the ISP-CGNAT self-wedge gate — decided per wave, inside the detached
-    /// task, off the select loop).
+    /// task, off the select loop). macOS has no floors: there the same gate
+    /// decides the utun's own block route on every wave (#4117).
     BlockFloor,
 }
 
+/// P5/A1 — the subnets a peer's approval may route through the generic path:
+/// every CIDR except a default route. Approving `0.0.0.0/0` on an exit node
+/// fans it into every peer's netmap `routes`; installed here it would hijack
+/// the whole fleet's egress with zero opt-in, so default routing toward a
+/// CHOSEN exit node is a separate, opt-in path (split-default `/1`s +
+/// carrier-endpoint exemptions) that never flows through this filter.
+/// [`crate::overlay::router::Cidr::is_default_route`] is `prefix <= 1`, so the
+/// split-default `/1` halves an exit peer's crypto-router entry carries while
+/// it holds our egress are dropped too.
+///
+/// ONE rule for both of its users — [`OverlayRuntime::install_subnets`] (what
+/// a peer install writes) and [`defended_routes`] (what every wave
+/// re-asserts) — so the guard can never defend a prefix the installer
+/// refused. Pure.
+pub(super) fn installable_subnets(
+    subnets: &[crate::overlay::router::Cidr],
+) -> Vec<crate::overlay::router::Cidr> {
+    subnets
+        .iter()
+        .copied()
+        .filter(|c| !c.is_default_route())
+        .collect()
+}
+
+/// #4279 — the subnets the guard defends for ONE installed peer: those
+/// [`OverlayRuntime::install_subnets`] routed to it (`installed`, its
+/// crypto-router entry right now) that the netmap STILL approves (`approved`,
+/// the peer's `routes`), through [`installable_subnets`]. Both halves, because
+/// a route approval reaches an installed peer's crypto-router only at its
+/// next carrier install, so the two can disagree for as long as a carrier
+/// lives:
+///
+/// - approved but not yet installed: no crypto-router entry, so an OS route
+///   would pull the range into the TUN and drop it there. Not defended.
+/// - installed but no longer approved: the guard must not keep a revoked
+///   route alive. Not defended; nothing here deletes it either.
+///
+/// Pure.
+pub(super) fn defended_subnets_of(
+    installed: &[crate::overlay::router::Cidr],
+    approved: &[String],
+) -> Vec<crate::overlay::router::Cidr> {
+    let approved: Vec<crate::overlay::router::Cidr> = approved
+        .iter()
+        .filter_map(|r| crate::overlay::router::Cidr::parse(r))
+        .collect();
+    installable_subnets(installed)
+        .into_iter()
+        .filter(|c| approved.contains(c))
+        .collect()
+}
+
 /// Compose the defended set from the live peer table + our own address.
-/// Peers first, self next, the block floor LAST — the peer/self shape the
-/// arms have used since rc.278, locked by
+/// Peers first, then their subnets, self next, the block floor LAST — the
+/// peer/self shape the arms have used since rc.278, locked by
 /// `route_reassert_covers_self_and_peers`. The floor entry is unconditional
 /// here: its per-wave assert-vs-retract decision (the ISP-CGNAT gate) lives
 /// in [`TunIo::defend_block_floor`] so it runs inside the DETACHED wave, not
 /// on the select loop.
+///
+/// #4279 — each installed peer's subnets come from [`defended_subnets_of`]:
+/// `installed_subnets` answers what the crypto-router holds for a public key
+/// (`WgDevice::peer_subnets`, read on the select loop), and `current_peers`
+/// is the netmap the loop holds. Each CIDR is listed once, however many
+/// routers claim it (one OS route serves them all; the crypto-router's
+/// tie-break picks the carrier).
 pub(super) fn defended_routes(
     by_node: &HashMap<ObjectId, Installed>,
+    current_peers: &HashMap<ObjectId, NetmapPeer>,
     self_v4: Ipv4Addr,
+    installed_subnets: impl Fn(&[u8; 32]) -> Vec<crate::overlay::router::Cidr>,
 ) -> Vec<Defend> {
-    by_node
+    let mut set: Vec<Defend> = by_node
         .values()
         .map(|e| Defend::AssertPeer(e.overlay_ip))
-        .chain([Defend::EvictSelf(self_v4), Defend::BlockFloor])
-        .collect()
+        .collect();
+    let mut subnets: Vec<crate::overlay::router::Cidr> = Vec::new();
+    for (id, e) in by_node {
+        let approved = current_peers
+            .get(id)
+            .map(|np| np.routes.as_slice())
+            .unwrap_or_default();
+        for c in defended_subnets_of(&installed_subnets(&e.pubkey), approved) {
+            if !subnets.contains(&c) {
+                subnets.push(c);
+            }
+        }
+    }
+    set.extend(subnets.into_iter().map(Defend::AssertSubnet));
+    set.extend([Defend::EvictSelf(self_v4), Defend::BlockFloor]);
+    set
 }
+
+/// #4279 — the subnet arm's default: ON. [`subnet_guard_enabled`] reads it
+/// unless the environment says otherwise, and the switch's cell runs a wave
+/// with it, so a default flipped to off fails that cell.
+pub(super) const SUBNET_GUARD_DEFAULT: bool = true;
+
+/// #4279 — `ROOMLERD_OVERLAY_SUBNET_GUARD=0` stops the route guard from
+/// putting a router peer's subnet routes back ([`Defend::AssertSubnet`]): a
+/// subnet route that goes missing then stays missing until the router peer's
+/// next carrier install, as before #4279. Every other arm is unchanged. For a
+/// host that deletes our route on purpose, such as a Linux host whose own LAN
+/// is the advertised subnet and that wants the LAN's route back. Read on
+/// every wave, from the daemon's environment.
+fn subnet_guard_enabled() -> bool {
+    crate::env::flag("OVERLAY_SUBNET_GUARD", SUBNET_GUARD_DEFAULT)
+}
+
+/// #4279 — the switch's INFO is said once per process, by the first wave that
+/// carries a subnet while the switch is off.
+static SUBNET_GUARD_OFF_SAID: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Execute one defense wave — the ONLY consumer of [`defended_routes`].
 /// Runs detached from the select! loop under the caller's owned re-assert
@@ -106,6 +217,20 @@ pub(super) fn defended_routes(
 /// delete-then-add on the same prefix, and awaiting it inline would stall
 /// the outbound TUN arm).
 pub(super) async fn run_defense_wave(tun: Arc<dyn TunIo>, set: Vec<Defend>) {
+    run_defense_wave_with(tun, set, subnet_guard_enabled(), &SUBNET_GUARD_OFF_SAID).await;
+}
+
+/// [`run_defense_wave`] with the subnet switch passed in
+/// ([`subnet_guard_enabled`]), so a cell sets it without touching the process
+/// environment, which the cells share while they run in parallel. The flag
+/// that says the switch's INFO once ([`SUBNET_GUARD_OFF_SAID`]) is passed in
+/// too, so a cell reads that line whatever the cells before it said.
+pub(super) async fn run_defense_wave_with(
+    tun: Arc<dyn TunIo>,
+    set: Vec<Defend>,
+    subnet_guard: bool,
+    off_said: &std::sync::atomic::AtomicBool,
+) {
     // FR-68 — the wave is the unit of work a route war multiplies: every
     // eviction is a FIB change, which feeds our own route-change subscription,
     // which arms the next wave. Waves/min far above the 30 s heartbeat means
@@ -123,6 +248,21 @@ pub(super) async fn run_defense_wave(tun: Arc<dyn TunIo>, set: Vec<Defend>) {
         match entry {
             Defend::AssertPeer(ip) => {
                 tun.add_peer_route(ip).await.ok();
+            }
+            Defend::AssertSubnet(cidr) => {
+                if subnet_guard {
+                    tun.defend_subnet_route(&cidr.to_string()).await.ok();
+                } else if !off_said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    // #4380 — on the route guard's own target, which the
+                    // daemon keeps at INFO under every `RUST_LOG`.
+                    info!(
+                        target: crate::overlay::ROUTE_GUARD_LOG,
+                        %cidr,
+                        "overlay: the route guard leaves subnet routes alone on this host \
+                         (ROOMLERD_OVERLAY_SUBNET_GUARD is off): a router peer's subnet route \
+                         that goes missing stays missing until that peer's next carrier install"
+                    );
+                }
             }
             Defend::EvictSelf(ip) => tun.defend_self_route(ip).await,
             Defend::BlockFloor => tun.defend_block_floor().await,
@@ -285,6 +425,36 @@ pub(super) fn exit_peer_allowed_ips(exit: &NetmapPeer) -> Vec<crate::overlay::ro
     cidrs
 }
 
+/// FR-97 — does a peer's current allowed-IPs set lack either v4
+/// split-default half? Pure.
+pub(super) fn split_default_missing(current: &[crate::overlay::router::Cidr]) -> bool {
+    SPLIT_DEFAULT_V4.iter().any(|half| {
+        // unwrap: both are valid /1 CIDR literals (const-correct, covered by tests).
+        let half = crate::overlay::router::Cidr::parse(half).unwrap();
+        !current.contains(&half)
+    })
+}
+
+/// #3562 — what a client says while its exit serves IPv4 only.
+pub(super) const EXIT_SERVES_V4_ONLY: &str = "the exit serves IPv4 only";
+/// S3b — what a client says while it cannot pin every v6 address of its
+/// coordination server (no v6 uplink to exempt it through).
+pub(super) const NO_V6_EXEMPTION: &str = "no v6 uplink to exempt the coordination server";
+
+/// #3562 — whether global IPv6 routes through the exit: the exit's statement
+/// × whether this client pinned every v6 exemption. An exit that says nothing
+/// (`None`) is from before #3562 and keeps today's rule. Its "no" wins over a
+/// missing pin: it is the stable reason, the one an operator can act on.
+pub(super) fn v6_egress(exit_serves_v6: Option<bool>, v6_pinned: bool) -> Result<(), &'static str> {
+    if exit_serves_v6 == Some(false) {
+        return Err(EXIT_SERVES_V4_ONLY);
+    }
+    if !v6_pinned {
+        return Err(NO_V6_EXEMPTION);
+    }
+    Ok(())
+}
+
 /// P5 — is the chosen exit peer ready to carry this node's default egress?
 /// `Ok((id, np, pubkey))` when it is present in the netmap, admin-APPROVED
 /// (`peer_is_approved_exit`), AND has a live carrier; else `Err(reason)` — the
@@ -329,10 +499,44 @@ pub(super) fn exit_node_status(
         // S3b — global IPv6 also routes through the exit only when v4 is active
         // AND v6 egress was enabled (v6 exemptions pinned). Otherwise v6 is
         // fail-closed even while v4 egress is active.
-        v6_active: state.split_default_installed && state.v6_active == Some(true),
+        // FR-97 P0c-3 — and never from a netstack node: its SOCKS5 front
+        // refuses every IPv6 destination that is not an overlay address, so
+        // no global v6 packet leaves it for the exit, whatever the router holds.
+        v6_active: state.split_default_installed
+            && state.v6_active == Some(true)
+            && state.socks5_port.is_none(),
+        // #3562 — and why IPv6 is fail-closed, while IPv4 routes through the
+        // exit. Never from a netstack node: it carries no global IPv6 at all,
+        // and its status already says so.
+        v6_withheld_reason: if state.split_default_installed
+            && state.v6_active != Some(true)
+            && state.socks5_port.is_none()
+        {
+            state.v6_withheld_reason.map(str::to_string)
+        } else {
+            None
+        },
         // S4b — DNS steered through the exit only while v4 egress is active.
         dns_steered: state.split_default_installed && state.dns_steered,
+        socks5_port: state.socks5_port,
     })
+}
+
+/// S4b — whether the exit's DNS steer may run now: only beside an installed
+/// split-default, once, and with MagicDNS on only at a live local resolver.
+///
+/// FR-97 P0c-3 — never from a netstack node. Its OS routes nothing through the
+/// exit, so a steer would only move every app on the host to the public
+/// upstream over the uplink: the Windows NRPT rule and the macOS resolver entry
+/// are host-wide, and on a managed laptop they would cut off its internal
+/// names. Only the SOCKS5 front's dials use the exit. Pure, so the gate is
+/// tested on every OS.
+pub(super) fn dns_steer_allowed(state: &ExitRoutingState) -> bool {
+    state.split_default_installed
+        && !state.dns_steered
+        && state.socks5_port.is_none()
+        && (state.dns_magic_domain.is_none() || state.dns_bound)
+        && state.dns_target.is_some()
 }
 
 /// S4 — record the split-tunnel WITHHELD reason on the state and log it ONCE per
@@ -340,13 +544,61 @@ pub(super) fn exit_node_status(
 /// exit config doesn't spam the log every reconcile while still surfacing each
 /// distinct cause. The live reason is also exposed via [`ExitNodeStatus`] for
 /// `roomler status`.
-pub(super) fn note_withheld(state: &mut ExitRoutingState, selector: &str, reason: &'static str) {
+pub(super) fn note_withheld(state: &mut ExitRoutingState, selector: &str, reason: &str) {
     if state.withheld_reason.as_deref() != Some(reason) {
         warn!(
             exit = %selector, reason,
             "overlay exit-node: default routing WITHHELD (split-tunnel safety) — egress stays on the local uplink"
         );
         state.withheld_reason = Some(reason.to_string());
+    }
+}
+
+/// FR-97 P1a — how often, at most, the pinned exemptions are re-checked
+/// against the uplink ([`TunIo::stale_host_exemptions`]). The sweep reconciles
+/// every few seconds and every carrier event reconciles too; a re-check costs
+/// a table read per family (a `netstat` on macOS, an `ip route show` on Linux,
+/// an in-memory FIB snapshot on Windows), so a burst of carrier events at
+/// startup must not multiply it. A moved uplink is still noticed within a
+/// sweep.
+pub(super) const EXEMPTION_RECHECK_EVERY: Duration = Duration::from_secs(3);
+
+/// FR-97 P1a — is a re-check of the pinned exemptions due? Pure.
+pub(super) fn exemption_recheck_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= EXEMPTION_RECHECK_EVERY)
+}
+
+/// FR-97 P1a — record that pinning `ip` failed with `err`. `true` when that
+/// is news worth a WARN: the first failure for `ip`, or a different cause.
+/// The gate retries on every reconcile, which is every few seconds, and the
+/// field Mac on 0.4.132 logged the same failure every ~5 s for as long as it
+/// was up.
+pub(super) fn note_exemption_failure(state: &mut ExitRoutingState, ip: IpAddr, err: &str) -> bool {
+    if state.exemption_failures.get(&ip).map(String::as_str) == Some(err) {
+        return false;
+    }
+    state.exemption_failures.insert(ip, err.to_string());
+    true
+}
+
+/// FR-97 P1a — the withheld reason when a v4 exemption cannot be pinned: the
+/// device's own cause for the lowest such address. Lowest, so the reason (the
+/// withhold WARN's dedup key, and what `roomler status` prints) is the same on
+/// every reconcile rather than following a hash set's order. Pure.
+pub(super) fn exemption_withheld_reason(
+    want: &HashSet<IpAddr>,
+    state: &ExitRoutingState,
+) -> String {
+    let lowest = want
+        .iter()
+        .filter(|ip| ip.is_ipv4() && !state.exemptions.contains(ip))
+        .min();
+    match lowest {
+        Some(ip) => match state.exemption_failures.get(ip) {
+            Some(err) => format!("carrier-endpoint exemption for {ip} unavailable: {err}"),
+            None => format!("carrier-endpoint exemption for {ip} unavailable"),
+        },
+        None => "carrier-endpoint exemption unavailable".to_string(),
     }
 }
 
@@ -359,6 +611,14 @@ pub(super) struct ExitRoutingState {
     /// `/32` (host) exemptions currently pinned via the original gateway — so we
     /// add only NEW ones per reconcile and revert exactly on teardown.
     pub(super) exemptions: HashSet<IpAddr>,
+    /// FR-97 P1a — the cause last logged per endpoint that would not pin, so
+    /// the WARN fires once per cause ([`note_exemption_failure`]) and the
+    /// withheld reason can name it. Cleared for an endpoint when it pins;
+    /// pruned to the endpoints still wanted.
+    pub(super) exemption_failures: HashMap<IpAddr, String>,
+    /// FR-97 P1a — when the pins were last re-checked against the uplink; see
+    /// [`EXEMPTION_RECHECK_EVERY`].
+    pub(super) exemptions_checked_at: Option<Instant>,
     /// Whether the v4 split-default (`0.0.0.0/1`+`128.0.0.0/1`) is installed.
     pub(super) split_default_installed: bool,
     /// S4 — why default routing is currently WITHHELD (the split-tunnel signal),
@@ -371,6 +631,10 @@ pub(super) struct ExitRoutingState {
     /// teardown. Independent of `split_default_installed` (v4) per BLOCKER-1 — v6
     /// never gates v4. Also the transition-log dedup key.
     pub(super) v6_active: Option<bool>,
+    /// #3562 — why v6 is fail-closed ([`v6_egress`]'s answer), for
+    /// `roomler status`. With `v6_active`, the transition-log dedup key; reset
+    /// with it on teardown.
+    pub(super) v6_withheld_reason: Option<&'static str>,
     /// S4b — exit-node DNS steering context + state. `dns_magic_domain`: `Some` =
     /// MagicDNS on (steer "." at the local resolver `dns_target` == self_v4, which
     /// forwards to the network upstream via the exit); `None` = MagicDNS off (steer
@@ -389,6 +653,12 @@ pub(super) struct ExitRoutingState {
     /// [`exit_selector_drifted`]. `None` for a hex selector (unambiguous) or
     /// before the first successful resolution.
     pub(super) pinned_exit: Option<ObjectId>,
+    /// FR-97 P0c-3 — the netstack SOCKS5 front's port, when that is this
+    /// node's device. Fixed for the runtime's life: a netstack node installs
+    /// no OS routes, so the split-default lives only in the userspace router
+    /// and the exit carries only what the front dials. Reported in
+    /// [`ExitNodeStatus::socks5_port`].
+    pub(super) socks5_port: Option<u16>,
 }
 
 /// Surface a duplicate subnet claim — NEVER silently. Two live routers approved
@@ -433,12 +703,10 @@ impl OverlayRuntime {
         // route — hijacking the whole fleet's egress with zero opt-in. Default
         // routing toward a CHOSEN exit node is a separate, opt-in path
         // (split-default `/1`s + carrier-endpoint exemptions) that never flows
-        // through this generic installer.
-        let filtered: Vec<crate::overlay::router::Cidr> = subnets
-            .iter()
-            .copied()
-            .filter(|c| !c.is_default_route())
-            .collect();
+        // through this generic installer. #4279 — the route guard re-asserts
+        // through the same filter (`installable_subnets`), so it never defends
+        // a prefix this refused.
+        let filtered = installable_subnets(subnets);
         if filtered.len() != subnets.len() {
             warn!(
                 peer = %node_id,
@@ -513,9 +781,41 @@ impl OverlayRuntime {
         }
         state.pinned_exit = Some(exit_id);
 
+        // FR-97 P1a — a pin holds only while the uplink it was made through
+        // does. A device that re-reads its uplink (macOS since P1a, Linux and
+        // Windows since P0e) names the pins that no longer hold, through the
+        // old uplink or gone from the table; each is re-pinned through the
+        // current one, and one
+        // that cannot be is DELETED before it is forgotten. A host route left
+        // on a next hop that no longer answers black-holes the very endpoint
+        // it was pinned for, the coordination server included, and once
+        // untracked no teardown would ever remove it.
+        let now = Instant::now();
+        if !state.exemptions.is_empty() && exemption_recheck_due(state.exemptions_checked_at, now) {
+            state.exemptions_checked_at = Some(now);
+            let pinned: Vec<IpAddr> = state.exemptions.iter().copied().collect();
+            for ip in tun.stale_host_exemptions(&pinned).await {
+                match tun.add_host_exemption(ip).await {
+                    Ok(()) => {
+                        state.exemption_failures.remove(&ip);
+                        info!(%ip, "overlay exit-node: re-pinned a carrier exemption through the current uplink");
+                    }
+                    Err(e) => {
+                        tun.del_host_exemption(ip).await;
+                        state.exemptions.remove(&ip);
+                        let err = e.to_string();
+                        if note_exemption_failure(state, ip, &err) {
+                            warn!(%ip, %err, "overlay exit-node: a carrier exemption stopped holding and cannot be re-pinned — removed it; that family's exit egress is withheld (v6: fail-closed) until it pins again");
+                        }
+                    }
+                }
+            }
+        }
+
         // Pin any exemptions we don't yet hold, BEFORE (re)installing the /1s —
         // the coturn set grows as relay carriers appear, so re-run on churn.
         let want = exit_exemption_set(&self.exit_server_ips, by_node);
+        state.exemption_failures.retain(|ip, _| want.contains(ip));
         for ip in &want {
             if state.exemptions.contains(ip) {
                 continue;
@@ -523,10 +823,15 @@ impl OverlayRuntime {
             match tun.add_host_exemption(*ip).await {
                 Ok(()) => {
                     state.exemptions.insert(*ip);
-                    info!(%ip, "overlay exit-node: pinned carrier-endpoint exemption via the original uplink");
+                    state.exemption_failures.remove(ip);
+                    info!(%ip, "overlay exit-node: pinned carrier-endpoint exemption via the current uplink");
                 }
                 Err(e) => {
-                    warn!(%ip, %e, "overlay exit-node: FAILED to pin a carrier exemption — withholding default routing to avoid a self-wedge");
+                    // FR-97 P1a — once per cause, not once per reconcile.
+                    let err = e.to_string();
+                    if note_exemption_failure(state, *ip, &err) {
+                        warn!(%ip, %err, "overlay exit-node: FAILED to pin a carrier exemption — withholding default routing to avoid a self-wedge");
+                    }
                 }
             }
         }
@@ -547,11 +852,9 @@ impl OverlayRuntime {
                 self.teardown_exit_routing(wg, tun, by_node, current_peers, state)
                     .await;
             }
-            note_withheld(
-                state,
-                selector,
-                "carrier-endpoint exemption unavailable (no original default route?)",
-            );
+            // FR-97 P1a — the device's own cause, not a guess at one.
+            let reason = exemption_withheld_reason(&want, state);
+            note_withheld(state, selector, &reason);
             return;
         }
 
@@ -572,6 +875,20 @@ impl OverlayRuntime {
             state.active_peer = Some(exit_id);
             state.withheld_reason = None;
             info!(peer = %exit_id, exit = %selector, "overlay exit-node: v4 default egress now routes through the exit peer");
+        } else if split_default_missing(&wg.peer_subnets(&exit_pubkey)) {
+            // FR-97 — a re-install of the exit peer (a carrier rebuilt, a
+            // netmap update) runs the generic `install_subnets`, which REPLACES
+            // its allowed-IPs with its real subnets: the `/1` halves are gone
+            // while `split_default_installed` still says they are in. The OS
+            // `/1`s keep routing into the TUN, every packet finds no peer, and
+            // all v4 egress is black-holed until a restart. Field (tart Mac
+            // exit clients, 0.4.134 and a candidate): twice, each right after
+            // `dropped advertised default route(s) … peer=<the exit>`, with
+            // `roomler status` still saying `active`. Re-asserted on every
+            // reconcile, as `v6_exit` is below (MAJOR-3).
+            let allowed = exit_peer_allowed_ips(&exit_np);
+            warn_subnet_conflicts(exit_id, &wg.set_peer_subnets(exit_pubkey, &allowed));
+            warn!(peer = %exit_id, exit = %selector, "overlay exit-node: a re-install of the exit peer had dropped its split-default — re-asserted (v4 egress was black-holed since)");
         }
 
         // S3b — global IPv6 egress, INDEPENDENT of v4 and re-asserted every
@@ -580,21 +897,28 @@ impl OverlayRuntime {
         // (the coordination server's AAAA) is pinned, so the WS-over-v6 control
         // channel stays direct (MAJOR-1). Otherwise `v6_exit=None` keeps the `::/1`
         // routes as a fail-closed blackhole — v6 never leaks, and v4 is unaffected.
-        let v6_ok = want
+        // #3562 — and only when the exit does not say it serves IPv4 only: v6
+        // sent to such an exit went nowhere, silently.
+        let v6_pinned = want
             .iter()
             .filter(|ip| ip.is_ipv6())
             .all(|ip| state.exemptions.contains(ip));
-        if v6_ok {
-            wg.set_v6_exit(Some(exit_pubkey));
-            if state.v6_active != Some(true) {
-                state.v6_active = Some(true);
-                info!(peer = %exit_id, "overlay exit-node: global IPv6 egress now routes through the exit peer");
+        match v6_egress(exit_np.exit_serves_v6, v6_pinned) {
+            Ok(()) => {
+                wg.set_v6_exit(Some(exit_pubkey));
+                state.v6_withheld_reason = None;
+                if state.v6_active != Some(true) {
+                    state.v6_active = Some(true);
+                    info!(peer = %exit_id, "overlay exit-node: global IPv6 egress now routes through the exit peer");
+                }
             }
-        } else {
-            wg.set_v6_exit(None);
-            if state.v6_active != Some(false) {
-                state.v6_active = Some(false);
-                warn!(exit = %selector, "overlay exit-node: IPv6 egress WITHHELD (no v6 uplink to exempt the coordination server) — v6 stays fail-closed while v4 routes through the exit");
+            Err(why) => {
+                wg.set_v6_exit(None);
+                if state.v6_active != Some(false) || state.v6_withheld_reason != Some(why) {
+                    state.v6_active = Some(false);
+                    state.v6_withheld_reason = Some(why);
+                    warn!(exit = %selector, "overlay exit-node: IPv6 egress WITHHELD ({why}) — v6 stays fail-closed while v4 routes through the exit");
+                }
             }
         }
 
@@ -604,9 +928,8 @@ impl OverlayRuntime {
         // before the first reconcile) — steering "." at a dead :53 would blackhole
         // ALL DNS. A not-bound resolver is left unsteered (working local DNS beats a
         // blackhole) and surfaced via `dns_steered=false` in `roomler status`.
-        if state.split_default_installed
-            && !state.dns_steered
-            && (state.dns_magic_domain.is_none() || state.dns_bound)
+        // FR-97 P0c-3 — and never from a netstack node ([`dns_steer_allowed`]).
+        if dns_steer_allowed(state)
             && let Some(target) = state.dns_target
         {
             if dns::steer_default_dns(target, state.dns_magic_domain.as_deref()).await {
@@ -679,6 +1002,7 @@ impl OverlayRuntime {
         state.split_default_installed = false;
         state.active_peer = None;
         state.v6_active = None;
+        state.v6_withheld_reason = None;
         info!("overlay exit-node: default routing torn down; egress reverted to the local uplink");
     }
 }

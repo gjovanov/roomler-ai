@@ -5,9 +5,10 @@ tags: [self-hosting, install, docker, getting-started, operations]
 order: 15
 ---
 
-Self-hosting is a first-class path, not a stripped-down one. The same image that
-runs the hosted service runs on your own box, with **no feature held back** and
-no device limit imposed by us.
+Self-hosting is a first-class path, not a stripped-down one. The same server that
+runs the hosted service runs on your own box, minus its billing, with **no feature
+held back** and no plan limits: no device or user count, no cap on remote
+sessions, no meeting length.
 
 ## What you are about to run
 
@@ -51,13 +52,19 @@ docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d
 Compose treats a service that has a `build:` section as buildable, so a missing
 image is **compiled from source instead of downloaded**. Skipping the `pull`
 costs you the twenty minutes the published image exists to save, and it does it
-silently. A measured clean-box run is about **88 seconds** with `pull`, against
-roughly **six minutes** building on a 16-core machine.
+silently. On a clean 4-vCPU VM with a data-centre connection, `pull` took
+**10 seconds**, `up -d` **21**, and `/health` answered **32 seconds** after the
+first command (measured 2026-10-12). The pull is the part a slower connection
+stretches: an earlier run over a home connection took 88 seconds in all.
+Building instead takes roughly **six minutes** on a 16-core machine.
 :::
 
-Images are published at `ghcr.io/gjovanov/roomler-ai` for **linux/amd64** and
-are anonymously pullable. On arm64 — Apple Silicon, a Raspberry Pi, an ARM VPS —
-there is no published image yet, so add `--build` and compile from source.
+Images are published at `ghcr.io/gjovanov/roomler-ai` for **linux/amd64 and
+linux/arm64** and are anonymously pullable; every other image in the file is
+published for both as well. The whole stack runs on both: an anonymous `pull`
+and `up -d` on a native arm64 machine and an x86 one, then a two-party call,
+directly and over the relay, on every proposed change to the compose file and
+once a week.
 
 Watch it come up:
 
@@ -97,12 +104,12 @@ Two settings decide it:
 | Setting | What it must be |
 |---|---|
 | The **announced IP** | The address browsers should send media to. `127.0.0.1` works only for calls made on the host itself. |
-| The **RTC port range** | 32 ports are mapped by default — enough to try it. A real deployment wants the full range. |
+| The **RTC port range** | 32 ports are mapped by default — enough to try it. A real deployment widens it. |
 
-On **Linux**, the clean answer is host networking: give the `roomler` service
-`network_mode: host` and drop its `ports:` block, and the whole range is
-reachable. That is how the hosted service runs. It is not available on Docker
-Desktop for macOS or Windows, which is why the port-mapped form is the default.
+To widen the range, change `40000-40031` in the `roomler` service's `ports:` and
+`ROOMLER__MEDIASOUP__RTC_MAX_PORT` together. Don't give the `roomler` service
+`network_mode: host` with this compose file: the service names stop resolving
+there, so the server can't reach its database and the web port answers 502.
 
 ## Optional integrations
 
@@ -117,19 +124,19 @@ All off by default; each is a block of environment variables:
 
 ## Upgrading and backups
 
-Upgrading is `pull` then `up -d`. State lives in the MongoDB and MinIO volumes —
+Upgrading is `git pull`, then `pull`, then `up -d`: the compose file names exact image
+versions, so `git pull` is what moves them. State lives in the MongoDB and MinIO volumes —
 back those up, not the container.
 
 ## Known limitations, stated plainly
 
 - **Single node.** The compose stack runs one API instance. Multi-node scale-out *is* supported by the code, but it is a Kubernetes topology rather than this file.
 - **No automatic TLS.** Deliberate — see above.
-- **arm64 builds from source.** No published arm64 image yet.
 - **The relay is optional.** A separate TURN server is not on the critical path: the built-in relay floor over the API's own port already guarantees connectivity when no direct path exists.
 
 ## Licensing
 
-The server is **AGPL-3.0**; the agent that runs on your machines is **MPL-2.0**.
+The server is **AGPL-3.0**; the daemon that runs on your machines (`roomlerd`) is **MPL-2.0**.
 Running it for yourself, your family or your company is exactly what the licence
 is for. See [`LICENSING.md`](https://github.com/gjovanov/roomler-ai/blob/master/LICENSING.md)
 for the split and what it means if you intend to offer it as a service.

@@ -3,6 +3,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { api } from '@/api/client'
+import { alreadyDeleted } from '@/utils/alreadyDeleted'
 import { useAuthStore } from './auth'
 
 interface Reaction {
@@ -44,6 +45,8 @@ interface Message {
   last_reply_user_id?: string
   created_at: string
   updated_at: string
+  /** FR-90 — the module a message belongs to; parked rows (FR-137) carry one. */
+  binding?: { module: string; ref: string }
 }
 
 export const useMessageStore = defineStore('messages', () => {
@@ -144,8 +147,14 @@ export const useMessageStore = defineStore('messages', () => {
   }
 
   async function deleteMessage(tenantId: string, roomId: string, messageId: string) {
-    await api.delete(`/tenant/${tenantId}/room/${roomId}/message/${messageId}`)
-    messages.value = messages.value.filter((m) => m.id !== messageId)
+    try {
+      await api.delete(`/tenant/${tenantId}/room/${roomId}/message/${messageId}`)
+    } catch (e) {
+      // A 404 is a message already deleted (#3327): no `message:delete` will
+      // follow, so it leaves both lists here, and no error is shown.
+      if (!alreadyDeleted(e)) throw e
+    }
+    removeMessageFromWs({ id: messageId, room_id: roomId })
   }
 
   async function addReaction(tenantId: string, roomId: string, messageId: string, emoji: string) {
@@ -236,8 +245,32 @@ export const useMessageStore = defineStore('messages', () => {
     updateList(threadMessages.value)
   }
 
+  /**
+   * Pin a message, or unpin a pinned one. The server sets the state it is
+   * told (`{ pinned }`, `toggle_pin` in crates/modules/chat/src/message.rs);
+   * a bare PUT carries no JSON, so axum refused every one with 415, and no
+   * message could be pinned from the app until 2026-10-21 (FR-116 AC6's
+   * field run found it).
+   */
   async function togglePin(tenantId: string, roomId: string, messageId: string) {
-    await api.put(`/tenant/${tenantId}/room/${roomId}/message/${messageId}/pin`)
+    const current = messages.value.find((m) => m.id === messageId) ?? threadMessages.value.find((m) => m.id === messageId)
+    const pinned = !(current?.is_pinned ?? false)
+    await api.put(`/tenant/${tenantId}/room/${roomId}/message/${messageId}/pin`, { pinned })
+    applyPin(messageId, pinned)
+  }
+
+  /** The server's `message:pin` / `message:unpin`, which every member of the
+   *  room receives: until these were applied, a pin showed nowhere but in a
+   *  reload. */
+  function pinFromWs(data: { message_id: string; pinned: boolean }) {
+    applyPin(data.message_id, data.pinned)
+  }
+
+  function applyPin(messageId: string, pinned: boolean) {
+    for (const list of [messages.value, threadMessages.value]) {
+      const m = list.find((x) => x.id === messageId)
+      if (m) m.is_pinned = pinned
+    }
   }
 
   async function fetchThread(tenantId: string, roomId: string, messageId: string) {
@@ -299,6 +332,7 @@ export const useMessageStore = defineStore('messages', () => {
     hasUserReacted,
     handleReactionFromWs,
     togglePin,
+    pinFromWs,
     fetchThread,
     addMessageFromWs,
     updateMessageFromWs,

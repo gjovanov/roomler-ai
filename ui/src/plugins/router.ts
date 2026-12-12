@@ -4,7 +4,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import { looksSignedIn } from '@/api/session'
 import { useCapabilitiesStore } from '@/stores/capabilities'
-import { useHiveStore } from '@/stores/hive'
+import { PAIR_PATH, takePendingPair } from '@/utils/pairing'
 import type { ModuleId } from '@/modules/registry'
 
 declare module 'vue-router' {
@@ -25,6 +25,11 @@ declare module 'vue-router' {
      *  new URL. Absent = today's reuse, which the views that rewrite
      *  `route.query` in place depend on — do not key by fullPath. */
     remountOn?: string
+    /** #2841 — the page holds a live session that leaving would end or
+     *  hide: a remote-control viewer, a call. A link clicked inside the app
+     *  (the bell's) opens in a new tab here, never navigating this one
+     *  away (`utils/inAppLink.ts`). */
+    liveSession?: boolean
   }
 }
 
@@ -69,6 +74,27 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/legal/ImprintView.vue'),
   },
   {
+    // #3029 — where the activation email's link lands
+    // (`crates/api/src/routes/auth.rs`, `activation_url`). The page redeems
+    // the token with `POST /api/auth/activate`; until it existed the link
+    // rendered Not Found, and no email signup could ever sign in. No
+    // `meta.auth` (there is no session yet) and no `meta.guest` (a signed-in
+    // browser may be activating another account's link, and the guest guard
+    // would bounce it to the dashboard before the token was redeemed).
+    // Every path the server builds into an email is locked by
+    // `__tests__/plugins/routerEmailLinks.spec.ts`.
+    path: '/auth/activate',
+    name: 'activate',
+    component: () => import('@/views/auth/ActivateView.vue'),
+  },
+  {
+    // #3029 — the activation-success email linked here, and the sign-in page
+    // is `/login`. Kept as an alias so the emails already sent keep working;
+    // the query and hash ride along.
+    path: '/auth/login',
+    redirect: '/login',
+  },
+  {
     path: '/oauth/callback',
     name: 'oauth-callback',
     component: () => import('@/views/auth/OAuthCallbackView.vue'),
@@ -78,6 +104,22 @@ const routes: RouteRecordRaw[] = [
     path: '/invite/:code',
     name: 'invite',
     component: () => import('@/views/invite/InviteLandingView.vue'),
+  },
+  {
+    // FR-129 A2 — where an installer sends the person: "open roomler.ai/pair
+    // and type the code on your screen". No `meta.auth`: someone with no
+    // account yet lands here, and the page itself offers sign-in and
+    // sign-up (the invite landing's shape). No `meta.guest`: a signed-in
+    // user is the one who approves. Gated on `fleet`, which owns pairing,
+    // exactly as the consent landing below is.
+    // ⚠️ No `:code` param and no query: the link never carries the code
+    // (decision 1) — a pre-filled link is what a phishing message carries,
+    // and typing the eight letters is the person saying "this is the device
+    // in front of me".
+    path: '/pair',
+    name: 'pair',
+    component: () => import('@/views/pair/PairView.vue'),
+    meta: { module: 'fleet' },
   },
   {
     // Public owner-consent landing (Phase 4). No `meta.auth` — the token in the
@@ -140,12 +182,38 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/observability/ObservabilityView.vue'),
       },
       {
+        // FR-102 P1d — the growth digest (platform operators; the server
+        // 404s everyone else, so the client gate is a courtesy).
+        path: 'observability/growth',
+        name: 'observability-growth',
+        component: () => import('@/views/observability/GrowthView.vue'),
+      },
+      {
         path: 'profile/:userId',
         name: 'profile',
         component: () => import('@/views/profile/ProfileView.vue'),
         // #1631 — loads its user once in onMounted; a profile→profile hop
         // must be a fresh view, not the previous user under the new URL.
         meta: { remountOn: 'userId' },
+      },
+      {
+        // FR-52 P4e — control a device in ANOTHER organization, with its
+        // connect code and the password its owner set on it. Outside the
+        // tenant subtree on purpose: the person using it belongs to no org the
+        // device is in, and may belong to none at all.
+        path: 'connect',
+        name: 'connect',
+        component: () => import('@/views/remote/ConnectView.vue'),
+        meta: { module: 'remote' },
+      },
+      {
+        // The viewer for the session that login opened. Reached only through
+        // `connect`, which hands it the login in memory; a reload lands back
+        // on the password, by design.
+        path: 'connect/session',
+        name: 'connect-session',
+        component: () => import('@/views/remote/RemoteControl.vue'),
+        meta: { module: 'remote', liveSession: true },
       },
       {
         path: 'tenant/:tenantId',
@@ -165,7 +233,13 @@ const routes: RouteRecordRaw[] = [
             path: 'room/:roomId/call',
             name: 'room-call',
             component: () => import('@/views/conference/ConferenceView.vue'),
-            meta: { module: 'conference' },
+            // #1637 — the app bar's Active Calls menu pushes another room's
+            // call onto this page in place, and the page runs its room in
+            // onMounted: it kept the previous room's call, chat and name
+            // under the new URL. Remounting by roomId gives every room a fresh
+            // page; leaving a call the page is in is the page's own question
+            // (onBeforeRouteUpdate). Locked by ConferenceViewRoomSwitch.spec.ts.
+            meta: { module: 'conference', liveSession: true, remountOn: 'roomId' },
           },
           {
             path: 'rooms',
@@ -215,22 +289,6 @@ const routes: RouteRecordRaw[] = [
             name: 'devices',
             component: () => import('@/views/devices/DevicesView.vue'),
             meta: { module: 'fleet' },
-          },
-          {
-            // FR-90 — your agent sessions. A session's own page is its
-            // chat room (`room/:roomId`), where the transcript is read.
-            path: 'sessions',
-            name: 'hive-sessions',
-            component: () => import('@/views/hive/HiveSessionsView.vue'),
-            meta: { module: 'hive' },
-          },
-          {
-            // FR-90 P1e — the facts people keep for the org's agent
-            // sessions (core memory).
-            path: 'memory',
-            name: 'hive-memory',
-            component: () => import('@/views/hive/HiveMemoryView.vue'),
-            meta: { module: 'hive' },
           },
           {
             // S4 pivot — the overlay/tunnel network group, promoted out
@@ -295,6 +353,7 @@ const routes: RouteRecordRaw[] = [
               { path: 'exec',         name: 'audit-exec',         props: true, meta: { module: 'fleet' },   component: () => import('@/components/admin/ExecAuditSection.vue') },
               { path: 'ssh',          name: 'audit-ssh',          props: true, meta: { module: 'network' }, component: () => import('@/components/admin/SshAuditSection.vue') },
               { path: 'ssh-activity', name: 'audit-ssh-activity', props: true, meta: { module: 'network' }, component: () => import('@/components/admin/SshActivitySection.vue') },
+              { path: 'external',     name: 'audit-external',     props: true, meta: { module: 'fleet' },   component: () => import('@/components/admin/ExternalAuditSection.vue') },
             ],
           },
           {
@@ -312,7 +371,7 @@ const routes: RouteRecordRaw[] = [
             // view down and mount a fresh one for the new agentId, never
             // re-point the mounted one (its Connect kept dialling the old
             // device). Locked by KeyedRouterView.spec.ts on this record.
-            meta: { module: 'remote', remountOn: 'agentId' },
+            meta: { module: 'remote', remountOn: 'agentId', liveSession: true },
           },
         ],
       },
@@ -366,6 +425,11 @@ router.beforeEach((to, _from, next) => {
     ) {
       sessionStorage.removeItem('pending_redirect')
       next(pendingRedirect)
+    } else if (takePendingPair()) {
+      // FR-129 A2 — a pairing is waiting for this browser (localStorage, so
+      // it survives the tab change an email activation makes). The
+      // destination is a literal, not a stored URL: nothing to validate.
+      next(PAIR_PATH)
     } else {
       next({ name: 'dashboard' })
     }
@@ -388,13 +452,6 @@ router.beforeEach(async (to) => {
   const caps = useCapabilitiesStore()
   await caps.ready()
   if (caps.has(wanted)) {
-    // FR-90 P1g — agent sessions may serve some organizations and not
-    // others: a deep link into one they do not serve goes to its dashboard.
-    const tid = to.params.tenantId
-    if (wanted === 'hive' && typeof tid === 'string' && tid !== '' && !(await useHiveStore().checkServed(tid))) {
-      console.warn(`[modules] agent sessions do not serve organization ${tid}`)
-      return { name: 'tenant-dashboard', params: { tenantId: tid } }
-    }
     return true
   }
   console.warn(

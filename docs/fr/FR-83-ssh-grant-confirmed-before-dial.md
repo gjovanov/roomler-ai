@@ -4,6 +4,8 @@
 **Field report:** [#1597](https://github.com/gjovanov/roomler-ai/issues/1597), found by the
 FR-81 stress lane ([#1546](https://github.com/gjovanov/roomler-ai/issues/1546))
 
+**Anchors:** master `bd441c3c7` (closed 2026-09-24): this spec is the record of the work, and its line anchors read at that commit.
+
 ## Goal
 
 **A caller that has been told where to dial can rely on the target holding its grant.**
@@ -62,7 +64,7 @@ ordering, and that a losable race is presented to the user as a terminal key ref
 never for others, which is the hardest shape to diagnose from a report. The grant that
 arrived 4.4 s late still had ~50 s of its 60 s life left — the window was there to use.
 
-## The mechanism, in the code (master `0b1acdb81`)
+## The mechanism, in the code (master `477ee57b7`)
 
 | step | where | what it does |
 |---|---|---|
@@ -138,7 +140,7 @@ is of `ssh-consent`, and `starts_with` would mark every `ssh` agent ack-capable 
 server would then wait 10 s on every grant to an agent that never answers.
 
 ⚠️ The server reads it from the **Hub entry** (distilled at registration,
-`crates/modules/fleet/src/socket.rs:143`, like `supports_ssh`), never from the stored
+`crates/modules/fleet/src/socket.rs:191`, like `supports_ssh`), never from the stored (2026-10-20)
 agent row. The row reflects the last hello, which after a rollback promises an ack the
 running agent never sends — every grant to that device would wait out the bound and then
 be refused.
@@ -166,20 +168,20 @@ The waiter table lives in `NetworkState` — `network` owns SSH; the Hub only ow
 socket. A guard deregisters on every exit path, as `ExecWaiterGuard` does for exec.
 
 **The 10 s bound**: 2× the worst lag observed (4.4 s); inside the originating device's own
-30 s wait for `rc:ssh.response` (`agents/roomlerd/src/localapi_state.rs:1057`), so the
+30 s wait for `rc:ssh.response` (`agents/roomlerd/src/localapi_state.rs:2059`), so the (2026-11-04)
 caller hears the server's reason rather than its own timeout; and it leaves ≥ 50 s of the
 60 s grant TTL (`ssh_limits::GRANT_TTL_SECS`) to dial in.
 
 ### 4. The agent — acknowledge after recording, and every refusal
 
-The `rc:ssh.grant` arm (`agents/roomlerd/src/signaling.rs:3532`) acknowledges **after**
+The `rc:ssh.grant` arm (`agents/roomlerd/src/signaling.rs:6034`) acknowledges **after** (2026-11-21)
 `record_grant` returns: the grant is in `GRANTS` — the table the auth path reads — before
 the frame leaves, so "confirmed" means "redeemable". `record_grant`'s `Result<(), String>`
 becomes a typed rejection so the arm can say *which* refusal it was; the log text is
 unchanged.
 
 The ack is sent unconditionally by an ack-capable build. An older server cannot parse the
-frame and drops it at `debug!` (`crates/modules/fleet/src/socket.rs:618`) — harmless, and
+frame and drops it at `debug!` (`crates/modules/fleet/src/socket.rs:742`) — harmless, and (2026-10-21)
 one small frame per grant.
 
 ### Compatibility, both directions
@@ -203,9 +205,9 @@ one small frame per grant.
 
 | phase | what | kill switch | status |
 |---|---|---|---|
-| P0 | spec + ledger row + issue | — | **merged** #1602 `a227fe62a` |
-| P1 | wire, capability, server wait, agent ack, tests, docs | promote the previous server image (`promote.yml`) — an old server never waits, and the ack is dropped at `debug!` | **merged** #1607 `1699b4310` |
-| P2 | agent release + server image promoted; field verification (AC7, AC8) | as P1 — `hosted-20260910-4114dc7` was live before | **shipped** `agent-v0.4.101` (#1609 `531fde8d3`) + `hosted-20260924-531fde8`; field-verified — see the log |
+| P0 | spec + ledger row + issue | — | **merged** #1602 `bdd9f1f60` |
+| P1 | wire, capability, server wait, agent ack, tests, docs | promote the previous server image (`promote.yml`) — an old server never waits, and the ack is dropped at `debug!` | **merged** #1607 `d8902ccdb` |
+| P2 | agent release + server image promoted; field verification (AC7, AC8) | as P1 — `hosted-20260910-4114dc7` was live before | **shipped** `agent-v0.4.101` (#1609 `ccba972f4`) + `hosted-20260924-531fde8`; field-verified — see the log |
 
 ## Acceptance criteria
 

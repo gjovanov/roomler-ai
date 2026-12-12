@@ -1,5 +1,7 @@
 # FR-21 — Retire the obsolete `roomler-agent` / `roomler-agent-tray` names
 
+**Anchors:** master `712522a03` (closed 2026-08-29): this spec is the record of the work, and its line anchors read at that commit.
+
 | | |
 |---|---|
 | **Issue** | [#809](https://github.com/gjovanov/roomler-ai/issues/809) |
@@ -48,7 +50,7 @@ the field is still on the old segment, silently, at the next update:
 | `OLD_APP = "roomler-agent"` | `crates/agent-core/src/appdirs.rs:40` | a pre-rename host's enrolled `config.toml` is orphaned — the device drops off the mesh and re-enrolls as a stranger |
 | `LEGACY_SERVICE_NAME = "RoomlerAgentService"` | `agents/roomlerd/src/win_service/mod.rs:63` | the takeover install cannot find the running service to retire; two services, or none |
 | `LEGACY_TASK_NAME = "RoomlerAgent"` | `agents/roomlerd/src/service.rs:153` | the pre-rename scheduled task survives forever → two daemons |
-| legacy log prefix `roomler-agent.log` | `crates/agent-core/src/logging.rs:245,312,440`; `agents/roomlerd/src/logs_fetch.rs:56` | `rc:logs-fetch` returns "no log file" on an upgraded host that has not rolled yet |
+| legacy log prefix `roomler-agent.log` | `crates/agent-core/src/logging.rs:331,328,456`; `agents/roomlerd/src/logs_fetch.rs:56` | `rc:logs-fetch` returns "no log file" on an upgraded host that has not rolled yet (2026-11-04) |
 | `LEGACY_INSTALL_FOLDER_NAME = "roomler-agent"` | `agents/roomlerd/src/updater.rs:369` | the vacated install dir is never swept |
 | `%h/.config/roomler-agent` in `ReadWritePaths` | `agents/roomlerd/packaging/linux/roomler.service:44` | systemd denies the daemon its own legacy tree mid-migration |
 | **the macOS `.app` bundle** — see §5, D5 | `packaging/macos/com.roomler.{agent,daemon}.plist`; `.github/workflows/ci.yml:393` | **TCC grants are voided** — every Mac silently loses Screen Recording + Accessibility until a human re-grants them |
@@ -168,13 +170,13 @@ const OLD_APP: &str = "roomler-agent";
 **The RC console's "open staging folder" affordance points at a path that does not exist on a
 fresh install.**
 
-`ui/src/views/remote/RemoteControl.vue:1673` hardcodes:
+`ui/src/views/remote/RemoteControl.vue:1732` hardcodes: (2026-10-18)
 
 ```js
 const STAGING_PATH = 'C:\\ProgramData\\roomler\\roomler-agent\\staging'
 ```
 
-But `appdirs::machine_global_dir()` (`crates/agent-core/src/appdirs.rs:73-92`) resolves
+But `appdirs::machine_global_dir()` (`crates/agent-core/src/appdirs.rs:222`) resolves (2026-11-04)
 `%PROGRAMDATA%\roomler\<segment>`, where `<segment>` is `NEW_APP = "roomler"` unless a pre-rename
 tree is present:
 
@@ -188,7 +190,7 @@ So the hardcoded path is correct **only** on a perMachine host that still carrie
 tree, and wrong on every fresh perMachine install — where the real directory is
 `C:\ProgramData\roomler\roomler\staging`.
 
-And unlike the per-user trees, `migrate_legacy_trees` (`appdirs.rs:133-175`) walks the three
+And unlike the per-user trees, `migrate_legacy_trees` (`appdirs.rs:312-367`) walks the three (2026-11-04)
 `ProjectDirs` paths **only** — it never touches the machine-global tree — so the split is
 permanent, not transitional.
 
@@ -276,7 +278,7 @@ order and it is wrong, because in a rename the docs are only wrong *after* the c
 **What P1 actually found and fixed** — the most valuable single line in the FR so far:
 
 ```rust
--#[command(name = "roomlerd", version, about, long_about = None)]   // agents/roomlerd/src/main.rs:39
+-#[command(name = "roomlerd", version, about, long_about = None)]   // agents/roomlerd/src/app.rs:40
 +#[command(name = "roomlerd",      version, about, long_about = None)]
 -#[command(name = "roomler-cli", ...)]                                // agents/roomler-cli/src/cli.rs:60
 +#[command(name = "roomler",        ...)]

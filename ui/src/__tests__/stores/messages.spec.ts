@@ -363,6 +363,44 @@ describe('useMessageStore', () => {
     })
   })
 
+  // #3327 — the server resolves a message by id as a live one only, so a
+  // delete of a message already deleted answers 404.
+  describe('deleteMessage', () => {
+    it('removes the message once the server deletes it', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1' }), makeMessage({ id: 'm2' })] as never
+      mockApi.delete.mockResolvedValueOnce({ deleted: true } as never)
+
+      await store.deleteMessage('t1', 'r1', 'm1')
+
+      expect(mockApi.delete).toHaveBeenCalledWith('/tenant/t1/room/r1/message/m1')
+      expect(store.messages.map((m) => m.id)).toEqual(['m2'])
+    })
+
+    it('a 404 is a message already deleted: it leaves both lists and nothing is thrown', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1' }), makeMessage({ id: 'm2' })] as never
+      store.threadMessages = [makeMessage({ id: 'm1' })] as never
+      mockApi.delete.mockRejectedValueOnce(Object.assign(new Error('Resource not found'), { status: 404 }))
+
+      await expect(store.deleteMessage('t1', 'r1', 'm1')).resolves.toBeUndefined()
+
+      expect(store.messages.map((m) => m.id)).toEqual(['m2'])
+      expect(store.threadMessages).toHaveLength(0)
+    })
+
+    it('any other refusal is still an error, and the message stays', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1' })] as never
+      mockApi.delete.mockRejectedValueOnce(
+        Object.assign(new Error('Only the author can delete this message'), { status: 403 }),
+      )
+
+      await expect(store.deleteMessage('t1', 'r1', 'm1')).rejects.toThrow('Only the author')
+      expect(store.messages.map((m) => m.id)).toEqual(['m1'])
+    })
+  })
+
   describe('removeMessageFromWs', () => {
     it('should remove a message by id', () => {
       const store = useMessageStore()
@@ -372,6 +410,56 @@ describe('useMessageStore', () => {
 
       expect(store.messages).toHaveLength(1)
       expect(store.messages[0].id).toBe('m2')
+    })
+  })
+
+  // A bare PUT carried no JSON and the server's `Json<TogglePinRequest>` refused
+  // it with 415: no message could be pinned from the app (FR-116 AC6's field run).
+  describe('togglePin', () => {
+    it('pins an unpinned message: says { pinned: true }, then shows it pinned', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1', is_pinned: false })] as never
+      mockApi.put.mockResolvedValueOnce(undefined as never)
+
+      await store.togglePin('t1', 'r1', 'm1')
+
+      expect(mockApi.put).toHaveBeenCalledWith('/tenant/t1/room/r1/message/m1/pin', { pinned: true })
+      expect(store.messages[0].is_pinned).toBe(true)
+    })
+
+    it('unpins a pinned one, in the thread too', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1', is_pinned: true })] as never
+      store.threadMessages = [makeMessage({ id: 'm1', is_pinned: true })] as never
+      mockApi.put.mockResolvedValueOnce(undefined as never)
+
+      await store.togglePin('t1', 'r1', 'm1')
+
+      expect(mockApi.put).toHaveBeenCalledWith('/tenant/t1/room/r1/message/m1/pin', { pinned: false })
+      expect(store.messages[0].is_pinned).toBe(false)
+      expect(store.threadMessages[0].is_pinned).toBe(false)
+    })
+
+    it('leaves the message as it was when the server refuses', async () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1', is_pinned: false })] as never
+      mockApi.put.mockRejectedValueOnce(new Error('API error 403'))
+
+      await expect(store.togglePin('t1', 'r1', 'm1')).rejects.toThrow('403')
+      expect(store.messages[0].is_pinned).toBe(false)
+    })
+  })
+
+  describe('pinFromWs', () => {
+    it("applies another member's pin and unpin", () => {
+      const store = useMessageStore()
+      store.messages = [makeMessage({ id: 'm1', is_pinned: false }), makeMessage({ id: 'm2', is_pinned: true })] as never
+
+      store.pinFromWs({ message_id: 'm1', pinned: true })
+      store.pinFromWs({ message_id: 'm2', pinned: false })
+
+      expect(store.messages[0].is_pinned).toBe(true)
+      expect(store.messages[1].is_pinned).toBe(false)
     })
   })
 })

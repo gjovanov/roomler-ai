@@ -5,7 +5,9 @@
     <v-card-title class="d-flex align-center flex-wrap ga-2">
       <span>Members</span>
       <v-spacer />
-      <!-- FR-11: server-side search over display name / email / nickname. -->
+      <!-- FR-11: server-side search over display name / email / nickname.
+           FR-116: a row of its own on a phone, where 260 px beside the
+           title left it ~100 px ("Searc"). -->
       <v-text-field
         v-model="gridSearch"
         density="compact"
@@ -13,8 +15,8 @@
         clearable
         prepend-inner-icon="mdi-magnify"
         placeholder="Search name or email"
-        style="max-width: 260px"
-        class="flex-grow-0"
+        :style="xs ? 'flex: 1 1 100%' : 'max-width: 260px'"
+        :class="xs ? 'order-last' : 'flex-grow-0'"
       />
       <v-btn
         icon="mdi-table-cog"
@@ -79,9 +81,62 @@
         :items-per-page-options="[10, 25, 50, 100]"
         density="compact"
         class="members-table"
+        :class="{ 'members-table--stacked': xs }"
         item-value="id"
+        :mobile="xs"
         @update:options="onGridOptions"
       >
+        <!-- FR-120 P4 — on a phone a member is one line, their name and roles,
+             and a tap opens the email, the join date and the actions. Every
+             column stacked made a member about 250 px. -->
+        <template v-if="xs" #item="{ item }">
+          <tr class="v-data-table__tr" :class="{ 'stack-open': isOpen(item.id) }">
+            <td class="v-data-table__td stack-row">
+              <button
+                type="button"
+                class="stack-toggle"
+                :aria-expanded="isOpen(item.id)"
+                data-testid="member-row-toggle"
+                @click="toggle(item.id)"
+              >
+                <span class="stack-toggle__text">
+                  <span class="font-weight-medium">{{ item.display_name || '(unknown)' }}</span>
+                  <span class="text-caption text-medium-emphasis">
+                    · {{ rolesOf(item).map((r) => r.name).join(', ') || 'no role' }}
+                  </span>
+                </span>
+                <v-icon size="small" class="flex-shrink-0" aria-hidden="true">
+                  {{ isOpen(item.id) ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+                </v-icon>
+              </button>
+              <div v-if="isOpen(item.id)" class="pb-2" data-testid="member-row-details">
+                <div v-if="item.nickname" class="text-caption text-medium-emphasis">{{ item.nickname }}</div>
+                <div class="text-body-2 member-email">{{ item.email || '—' }}</div>
+                <div class="text-caption text-medium-emphasis">Joined {{ joinedLabel(item.joined_at) }}</div>
+                <div class="d-flex flex-wrap align-center ga-1 mt-1">
+                  <v-btn size="small" variant="tonal" prepend-icon="mdi-shield-account" @click="openRolesDialog(item)">
+                    Roles
+                  </v-btn>
+                  <v-btn
+                    v-if="item.user_id !== ownerId"
+                    size="small"
+                    variant="text"
+                    color="error"
+                    :prepend-icon="item.user_id === myUserId ? 'mdi-exit-run' : 'mdi-account-remove'"
+                    @click="askRemove(item)"
+                  >
+                    {{ item.user_id === myUserId ? 'Leave' : 'Remove' }}
+                  </v-btn>
+                  <!-- The tooltip a desktop shows on the crown, as text. -->
+                  <span v-else class="text-caption text-medium-emphasis">
+                    <v-icon size="small" aria-hidden="true">mdi-crown</v-icon>
+                    The organization owner cannot be removed
+                  </span>
+                </div>
+              </div>
+            </td>
+          </tr>
+        </template>
         <template #item.name="{ item }">
           <div class="font-weight-medium">{{ item.display_name || '(unknown)' }}</div>
           <div v-if="item.nickname" class="text-caption text-medium-emphasis">
@@ -192,11 +247,14 @@
     @confirm="doRemove"
   />
 
-  <!-- Per-member role assignment -->
-  <v-dialog v-model="rolesDialog" max-width="500">
+  <!-- Per-member role assignment. FR-120 P3 — full screen on a phone, with
+       its own close; the title wraps, so whose roles these are stays legible. -->
+  <v-dialog v-model="rolesDialog" max-width="500" scrollable :fullscreen="fullscreen">
     <v-card>
-      <v-card-title>
-        Roles — {{ dialogMember?.display_name }}
+      <v-card-title class="d-flex align-center ga-2">
+        <span class="text-wrap" style="min-width: 0">Roles — {{ dialogMember?.display_name }}</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="rolesDialog = false" />
       </v-card-title>
       <v-card-text>
         <v-alert v-if="dialogError" type="error" variant="tonal" density="compact" class="mb-4">
@@ -253,6 +311,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 import { useMembersStore, type Member } from '@/stores/members'
 import { useRoleStore, type Role } from '@/stores/role'
 import { useTenantStore } from '@/stores/tenant'
@@ -260,6 +319,8 @@ import { useAuthStore } from '@/stores/auth'
 import { useValidation } from '@/composables/useValidation'
 import { canManageInvites } from '@/utils/permissions'
 import { useGridColumns } from '@/composables/useGridColumns'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { useOpenRows } from '@/composables/useOpenRows'
 import GridColumnPickerDialog from '@/components/common/GridColumnPickerDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
@@ -270,6 +331,14 @@ const roleStore = useRoleStore()
 const tenantStore = useTenantStore()
 const auth = useAuthStore()
 const { rules } = useValidation()
+// FR-116 — below 600 px each member is a stacked row (Vuetify's mobile
+// rows, from the same headers): the Roles column and the Roles / Remove
+// actions were behind a sideways scroll inside the table.
+const { xs } = useDisplay()
+// FR-120 P4 — on a phone a member is one line until tapped.
+const { isOpen, toggle } = useOpenRows<string>()
+// FR-120 P3 — a member's roles dialog covers the screen below 600 px.
+const { fullscreen } = useResponsiveDialog()
 
 const myUserId = computed(() => auth.user?.id)
 const ownerId = computed(() => tenantStore.current?.owner_id)
@@ -340,8 +409,8 @@ watch(gridSearch, () => {
 })
 
 // Roles for the chips — cheap and idempotent if the Roles section already
-// loaded them. (The grid itself first fetches from @update:options.)
-void roleStore.fetchRoles(props.tenantId)
+// loaded them — are fetched by the org watch at the end. (The grid itself
+// first fetches from @update:options.)
 
 const sortedRoles = computed(() =>
   [...roleStore.roles].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name)),
@@ -456,6 +525,29 @@ async function toggleRole(role: Role, on: boolean) {
     busyRoleId.value = null
   }
 }
+
+// #4257 — the people and their roles follow the page's org: a watch that runs
+// at once, not a one-shot load (a routed section gets only a new prop when the
+// org changes, and nothing fires the table's @update:options again). A change
+// closes the add, remove and roles dialogs opened under the previous org:
+// their save would go to this one. The grid goes back to a clean first page,
+// as AgentsSection's org watch does.
+watch(
+  () => props.tenantId,
+  (tenantId, previous) => {
+    void roleStore.fetchRoles(tenantId)
+    if (previous === undefined) return
+    addDialog.value = false
+    removeDialog.value = false
+    removeTarget.value = null
+    rolesDialog.value = false
+    dialogMember.value = null
+    gridSearch.value = ''
+    if (gridPage.value !== 1) gridPage.value = 1 // options handler fetches
+    else fetchGrid()
+  },
+  { immediate: true },
+)
 </script>
 
 <style scoped>
@@ -468,16 +560,26 @@ async function toggleRole(role: Role, on: boolean) {
 
 /* Never squeeze the columns into the viewport — cells keep their natural
    width and the WRAPPER scrolls horizontally (house rule: wide tables
-   scroll in their own container). */
+   scroll in their own container). FR-116: the desktop layout only — in the
+   stacked rows of a phone these rules pushed every value off the edge. */
 .members-table :deep(.v-table__wrapper) {
   overflow-x: auto;
 }
-.members-table :deep(table) {
+.members-table:not(.members-table--stacked) :deep(table) {
   width: max-content;
   min-width: 100%;
 }
-.members-table :deep(th),
-.members-table :deep(td) {
+.members-table:not(.members-table--stacked) :deep(th),
+.members-table:not(.members-table--stacked) :deep(td) {
   white-space: nowrap;
+}
+/* FR-116 — a stacked row's value can be one long unbroken token (an email,
+   a file name): it wraps rather than widening the row past the screen. */
+.members-table--stacked :deep(.v-data-table__td-value) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.member-email {
+  overflow-wrap: anywhere;
 }
 </style>

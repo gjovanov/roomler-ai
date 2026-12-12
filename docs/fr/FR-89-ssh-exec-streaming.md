@@ -1,5 +1,7 @@
 # FR-89: SSH exec output streams — no ceiling, no wall clock, the channel owns the command's life
 
+**Anchors:** master `9e29aed04` (closed 2026-10-08): this spec is the record of the work, and its line anchors read at that commit.
+
 Issue: [#1826](https://github.com/gjovanov/roomler-ai/issues/1826) · builds on
 [#1819](https://github.com/gjovanov/roomler-ai/pull/1819) (byte-exact exec output, the ceiling notice) ·
 related [#1747](https://github.com/gjovanov/roomler-ai/issues/1747) (the client's stdin reaches the command).
@@ -24,6 +26,9 @@ timeout; the command lives exactly as long as the channel does. Everything that 
 
 ## The field evidence
 
+Anchors are master `0019b4967` (#1819, 2026-10-07), the code this evidence was read on, before #1830
+changed it.
+
 | When | What |
 |---|---|
 | 2026-10-06 | `ssh <node> cat f > f` of a 4.4 MB MP4 arrived as 1.9 MB of U+FFFD noise — fixed by #1819 (bytes, not text). The same run then stopped at exactly 1 MiB: the engine's ceiling. On macOS the command died of `SIGPIPE` when the reader dropped the pipe and `ssh` exited 1 — with no word about why until #1819 added the stderr notice. |
@@ -32,15 +37,18 @@ timeout; the command lives exactly as long as the channel does. Everything that 
 
 ## The mechanism, in the code (`origin/rec-demo-ssh-bytes-mac-banner`, #1819, the branch this builds on)
 
+Anchors are master `0019b4967` (#1819, 2026-10-07), that branch as it merged, before #1830 changed it. There
+`exec.rs` has 11 lines more than on the branch, all above these anchors.
+
 | What | Where | Why it blocks streaming |
 |---|---|---|
 | The SSH exec handler hands the command to the Fleet-RPC engine with the engine's maxima | `agents/roomlerd/src/ssh.rs:1887` `run_exec` → `:1933-1934` (`timeout_ms: MAX_TIMEOUT_MS`, `max_output_bytes: MAX_OUTPUT_BYTES`) → `:1940-1942` `run_fed` | the engine returns ONE `ExecOutcome` when the process is gone |
 | The whole output is sent after the run, then the ceiling notice | `ssh.rs:1948-1955`, `:1959-1971` | nothing reaches the channel while the command runs |
-| The engine re-clamps timeout and ceiling, takes the permit, registers cancel | `agents/roomlerd/src/exec.rs:931` `run_fed`, `:944-945` | the clamps are for a wire the server bounded; SSH never needed them |
-| Both pipes are drained into a `Vec` against ONE shared budget | `exec.rs:1109-1113`, `read_capped` `:1178` | the reader stops at the budget; past it the child dies of SIGPIPE / `ERROR_NO_DATA` |
-| The process waits in a `select!` over `wait` / `sleep(timeout)` / `cancel` | `exec.rs:1118-1131` | a fixed wall clock kills a long transfer |
-| Windows `console_user`: `CreateProcessAsUserW` with three pipes, two blocking drain threads to EOF | `exec.rs:1878` `win_console::run`, `:1946-1949`; `agents/roomlerd/src/win_service/supervisor.rs:1826` `spawn_in_session_captured`, `:2026` `read_pipe_to_end` | the drain is "read everything, then return" — but the pipes are there; only the drain shape buffers |
-| The one-hour blocking `wait_for_exit` backstop | `exec.rs:1975-1977` | sized against `MAX_TIMEOUT_MS`; a command with no wall clock can outlive it |
+| The engine re-clamps timeout and ceiling, takes the permit, registers cancel | `agents/roomlerd/src/exec.rs:942` `run_fed`, `:955-956` | the clamps are for a wire the server bounded; SSH never needed them |
+| Both pipes are drained into a `Vec` against ONE shared budget | `exec.rs:1120-1124`, `read_capped` `:1189` | the reader stops at the budget; past it the child dies of SIGPIPE / `ERROR_NO_DATA` |
+| The process waits in a `select!` over `wait` / `sleep(timeout)` / `cancel` | `exec.rs:1129-1142` | a fixed wall clock kills a long transfer |
+| Windows `console_user`: `CreateProcessAsUserW` with three pipes, two blocking drain threads to EOF | `exec.rs:1889` `win_console::run`, `:1957-1960`; `agents/roomlerd/src/win_service/supervisor.rs:1826` `spawn_in_session_captured`, `:2026` `read_pipe_to_end` | the drain is "read everything, then return" — but the pipes are there; only the drain shape buffers |
+| The one-hour blocking `wait_for_exit` backstop | `exec.rs:1986-1988` | sized against `MAX_TIMEOUT_MS`; a command with no wall clock can outlive it |
 | The pty path streams with no ceiling and no timeout, and its lifetime is the channel's | `ssh.rs:1094` `start_pty_session`, the pump `:1193-1218` | the shape exec should have, minus the terminal |
 | The session deadline's doc says an exec in flight "is bounded by the engine's own wall-clock ceiling" | `ssh.rs:819-823`, `arm_session_deadline` `:850` | true today, false after this — the disconnect must cancel the command |
 | `docs/roomler-ssh.md:580-584` | "`CreateProcessAsUserW`'s streaming form currently only exists in the pty's pseudoconsole path — there is no pipes variant yet" | outdated since P5b: `spawn_in_session_captured` IS the pipes variant; it drained to EOF, and now it streams |
@@ -173,7 +181,7 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
 |---|---|---|---|
 | P0 | spec + ledger row + issue | — | **in review** [#1830](https://github.com/gjovanov/roomler-ai/pull/1830) — the row was rebased onto master beside the FR-90 claim ([#1828](https://github.com/gjovanov/roomler-ai/pull/1828)), which landed meanwhile: the ledger arbitrated a textual conflict, not a number collision |
 | P1 | `run_streamed` + `StreamRedactor` + Windows drain streaming in the engine; SSH exec on it; `channel_close`/`Drop` cancel; `ssh_exec_streaming`; tests; docs (`docs/roomler-ssh.md` §3, the sftp note, `docs/fleet-rpc.md`, `docs/README.md`) | `ssh_exec_streaming = false` (next daemon restart) | **in review** [#1830](https://github.com/gjovanov/roomler-ai/pull/1830), stacked on #1819: 87/87 `exec::` + `ssh::` tests at default concurrency, twice; the SSH suite's command-running tests now hold one of `MAX_CONCURRENT_PER_AGENT` slots (they share the process-wide `exec::shared()` engine, and a fifth overlapping test was being refused) |
-| P2 | agent release; field verification on the matrix (Linux root daemon, Windows SYSTEM, Windows `console_user` corp laptop, macOS); tick AC1–AC9; close | as P1 | **released** `agent-v0.4.117` → `88f24d91c` (#1838, 2026-10-07 11:29Z; 28 assets with `.asc`, `setup-v0.4.117` in lockstep, the MSI's ProductVersion bound to the tag by `real_published_msi`); **field-verified** 2026-10-07 — see the log: AC1–AC9 on Linux x86_64 and arm64, Windows `console_user` direct and **relay-carried**, macOS direct, D4 on all three platforms (Windows also over a relay), #1816's quic-v1 check both halves — **the whole matrix is green on 0.4.117**; the close is the operator's |
+| P2 | agent release; field verification on the matrix (Linux root daemon, Windows SYSTEM, Windows `console_user` corp laptop, macOS); tick AC1–AC9; close | as P1 | **released** `agent-v0.4.117` → `aab4e9d56` (#1838, 2026-10-07 11:29Z; 28 assets with `.asc`, `setup-v0.4.117` in lockstep, the MSI's ProductVersion bound to the tag by `real_published_msi`); **field-verified** 2026-10-07 — see the log: AC1–AC9 on Linux x86_64 and arm64, Windows `console_user` direct and **relay-carried**, macOS direct, D4 on all three platforms (Windows also over a relay), #1816's quic-v1 check both halves — **the whole matrix is green on 0.4.117**; the close is the operator's |
 
 ## Acceptance criteria
 
@@ -212,8 +220,10 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
    decided.*
 2. **Server-settable?** Recommendation: no (D5). Say if an org needs to switch a fleet back without touching
    each device. *Recommendation stands. Not yet decided.*
-3. **`sftp` as `console_user` on Windows** can now ride the same piped spawn. Follow-up FR, or a P3 here?
-   *Recommendation: a follow-up FR. Not yet decided.*
+3. ~~**`sftp` as `console_user` on Windows** can now ride the same piped spawn. Follow-up FR, or a P3 here?~~
+   **Settled as a follow-up: [FR-97](FR-97-os-feature-parity.md) P4b** ([#2082](https://github.com/gjovanov/roomler-ai/issues/2082))
+   runs `sftp-server` as the console user through this spawn, with raw (unredacted) bytes, in the person's
+   profile. `docs/roomler-ssh.md` (*File transfer*) has the mechanics.
 4. ~~**Default on for the first release**, with the switch as the fallback — or off for one release first?~~
    **Decided (Goran, 2026-10-07): default ON** — `ssh_exec_streaming = true` ships in the first release
    (0.4.117); the switch is the fallback. "Make ssh streaming default (merge, deploy, field test)."
@@ -222,7 +232,7 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
 
 - The pty path (unchanged; it already streams).
 - Streaming for Fleet RPC (`rc:rpc.exec` is a request/response wire; its audit row stores the output).
-- `sftp`/`scp` as a Windows non-daemon account (decision 3).
+- `sftp`/`scp` as a Windows non-daemon account (decision 3; `console_user` since FR-97 P4b).
 - `-R` (still deliberately not implemented).
 - Recording any session content (never).
 
@@ -231,7 +241,7 @@ cancelled, refused) is **1**. `exit-status` is sent only after the pump has deli
 | When (UTC) | Release | What | Result |
 |---|---|---|---|
 | 2026-10-07 10:30–10:49 | **0.4.116** (RED, before anything shipped) | a 2,000,000-byte single-write stream, and five lines printed one second apart, each stamped by the client on arrival — on a Linux fleet host (direct), a Windows corporate laptop as `console_user` (direct **and** relay-carried), the macOS daemon (direct) | **cut at 1,048,576 bytes on every node** (the same SHA-256 of 1 MiB of `x`), `ssh` exit 141 (SIGPIPE) on Linux/macOS and 0 on Windows, no notice (#1819's, unreleased); **all five lines arrived together ~7 s after the first**. A relay-carried Linux WSL node refuses by name (`ssh_enabled` off, gate 4) and was left as its owner set it |
-| 2026-10-07 11:13–11:29 | release | `agent-v0.4.117` on `88f24d91c`; the three Linux fleet hosts confirmed through `roomlerd self-update` (which logged "installer `.asc` verified against the pinned release signing key" on `--check-only` first); every other device on its own 4 h updater cadence | 28 assets, each installer with `.asc` + `.sha256`; `setup-v0.4.117` in lockstep; "Resolved MSI ProductVersion: 0.4.117 (from 0.4.117)"; the downloaded perMachine MSI passed `real_published_msi` (binds to its tag, refuses a forged one); hosted image not promoted |
+| 2026-10-07 11:13–11:29 | release | `agent-v0.4.117` on `aab4e9d56`; the three Linux fleet hosts confirmed through `roomlerd self-update` (which logged "installer `.asc` verified against the pinned release signing key" on `--check-only` first); every other device on its own 4 h updater cadence | 28 assets, each installer with `.asc` + `.sha256`; `setup-v0.4.117` in lockstep; "Resolved MSI ProductVersion: 0.4.117 (from 0.4.117)"; the downloaded perMachine MSI passed `real_published_msi` (binds to its tag, refuses a forged one); hosted image not promoted |
 | 2026-10-07 13:05–13:18 | **0.4.117** (GREEN) **AC1 / AC2 / AC7** | the same two runs on two Linux fleet hosts (A relay-carried at the time, 47 ms, fresh from its restart; B direct, 20 ms) and a Windows corporate laptop as `console_user` (relay-carried at the time, 52 ms) | **2,000,000 bytes, byte-exact** (SHA-256 equals the local reference), exit 0, no notice, on all three; **lines arrive one per second** (arrival deltas 0.9–1.1 s) |
 | 2026-10-07 13:07, 13:18 | 0.4.117 **AC4 (D4)** | a tree under one exec (shell → two wrapper shells → two long sleeps, a marker in the wrappers' command lines), the client SIGINT'd after 6 s, the node asked 8 s later | Linux and Windows: the tree was alive at the interrupt (rc 124, `started` seen) and **nothing of it survived** — the process-group kill and the `taskkill /T` path |
 | 2026-10-07 13:08–13:17 | 0.4.117 **AC9** | Linux host A: `config set ssh_exec_streaming false` + restart; then `true` + restart | off ⇒ **1,048,576 bytes, exit 141, the notice "output stopped at 1048576 bytes, the exec ceiling (ssh_exec_streaming is off on this device)"**, the start-up line `exec_streaming=false`; on ⇒ 2,000,000 bytes, one line per second, `exec_streaming=true` |

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container class="fill-height pa-2 pa-md-4 pa-xl-6" fluid>
+  <v-container class="fill-height pa-2 pa-md-4 pa-xl-6 page-no-sideways" fluid>
     <v-row align="center" justify="center">
       <v-col cols="12" sm="6" class="text-center">
         <v-progress-circular v-if="!error" indeterminate color="primary" size="64" />
@@ -21,8 +21,8 @@ import { ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
-import { markSignedIn, clearSignedIn } from '@/api/session'
 import { isOAuthSignup, trackGoal } from '@/utils/goals'
+import { PAIR_PATH, takePendingPair } from '@/utils/pairing'
 
 const router = useRouter()
 const route = useRoute()
@@ -61,7 +61,7 @@ onMounted(async () => {
     .catch(() => false)
   if (!sessionOk) {
     error.value = 'Failed to complete OAuth login'
-    clearSignedIn()
+    auth.forgetLocalSession()
     return
   }
 
@@ -70,8 +70,10 @@ onMounted(async () => {
   if (createdAccount) trackGoal('signup')
 
   try {
-    markSignedIn()
-    await auth.fetchMe()
+    // Through the STORE, never the bare hint: the store was created when this
+    // page loaded, signed out after a logout, and only its own flag is what
+    // the app bar's user menu and `fetchMe()` read.
+    await auth.adoptCookieSession()
     ws.connect()
     // S2: honor a protected deep-link stashed by the router guard
     // (parity with the password login path).
@@ -86,12 +88,16 @@ onMounted(async () => {
     ) {
       sessionStorage.removeItem('pending_redirect')
       router.push(pendingRedirect)
+    } else if (takePendingPair()) {
+      // FR-129 A2 — the pairing waiting in this browser (parity with the
+      // password login path). A literal path, never a stored one.
+      router.push(PAIR_PATH)
     } else {
       router.push({ name: 'dashboard' })
     }
   } catch {
     error.value = 'Failed to complete OAuth login'
-    clearSignedIn()
+    auth.forgetLocalSession()
   }
 })
 </script>

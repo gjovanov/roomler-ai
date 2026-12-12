@@ -62,7 +62,16 @@ jobs:
           OWNER="${GITHUB_REPOSITORY_OWNER}"
           PKG="${GITHUB_REPOSITORY#*/}"
           IMAGE="ghcr.io/${OWNER}/${PKG}"
-          API="/users/${OWNER}/packages/container/${PKG}/versions"
+          # A person's packages are listed under /users/<name> and an
+          # organisation's under /orgs/<name>, and GitHub answers 404 on the other
+          # one. Asked, never assumed: this repository moved from a person to an
+          # organisation on 2026-12-08, and `/users/` answered 404 from then on.
+          case "$(gh api "/users/${OWNER}" --jq .type 2>/dev/null || true)" in
+            Organization) SCOPE=orgs ;;
+            User)         SCOPE=users ;;
+            *) echo "::error::cannot read whether ${OWNER} is a person or an organisation, so not which path lists its packages"; exit 1 ;;
+          esac
+          API="/${SCOPE}/${OWNER}/packages/container/${PKG}/versions"
           echo "package ${OWNER}/${PKG}  keep=${KEEP}  dry_run=${DRY}"
           gh api --paginate "$API" > versions.json
           TOTAL="$(jq 'length' versions.json)"

@@ -2,6 +2,8 @@
 
 > **CLOSED 2026-08-27** — issue #784 is closed and its acceptance criteria are met. Any status line below is the state while the work was in flight, kept as the record.
 
+**Anchors:** master `146795beb` (closed 2026-08-27): this spec is the record of the work, and its line anchors read at that commit.
+
 **Issue:** [#784](https://github.com/gjovanov/roomler-ai/issues/784)
 **Status:** implementation in progress (P1 backend → P2 UI)
 
@@ -61,11 +63,11 @@ decision).
   address → 404 with "no account with that address — use Invites". Gate
   unchanged: `INVITE_MEMBERS` + `check_grant_roles` (`invite.rs:441`).
 - **Remove** (NEW — no route exists today, verified): `DELETE
-  /tenant/{tid}/member/{user_id}` on the member router (`lib.rs:167-172`),
+  /tenant/{tid}/member/{user_id}` on the member router (2026-08-27, `crates/api/src/lib.rs:167-172` at `1b25e3d8`),
   gated on **`KICK_MEMBERS`** (`role.rs:35` — defined, never consumed until
   now). Refusals: the tenant **owner** cannot be removed (409); self-removal
   is allowed (it is "leave"). New `TenantDao::remove_member` =
-  `members.hard_delete` (`TenantMember` has no `deleted_at`; `base.rs:341`).
+  `members.hard_delete` (`TenantMember` has no `deleted_at`; `base.rs:443`).
   Room-membership rows are left in place — tenant `is_member` is the access
   gate everywhere, so a removed user loses access structurally; cascade is a
   noted follow-up.

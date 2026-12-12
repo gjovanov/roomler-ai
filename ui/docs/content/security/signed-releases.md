@@ -5,7 +5,7 @@ tags: [security, signing, updates, verification, supply-chain]
 order: 6
 ---
 
-The agent updates itself, and it runs what it downloads **as the machine's most
+The daemon updates itself, and it runs what it downloads **as the machine's most
 privileged account** — `SYSTEM` on Windows, `root` under systemd. That makes the
 update path the most security-sensitive thing in the product, and it is built
 accordingly.
@@ -86,7 +86,7 @@ gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb --repo gjo
 
 Installers and updates are served through **your server's own origin** rather
 than from GitHub. That is not vanity: it means a corporate allow-list only has
-to trust one hostname, which is the difference between an agent that can update
+to trust one hostname, which is the difference between a daemon that can update
 itself on a managed network and one that cannot.
 
 ## No key material in CI
@@ -104,7 +104,8 @@ manifest cannot deliver anything unsigned, nor a signed older build — but the
 manifest remains the weakest link in the chain, and saying so is more useful
 than implying otherwise.
 
-Separately, the standalone tunnel CLI's own `self-update` does not yet share the
-agent's pinned-key path. On machines that also run the agent this does not apply,
-because there the CLI is a shim with nothing of its own to update.
+The standalone tunnel CLI's own `self-update` checks the same pinned key, on
+every OS, from the first tunnel release that carries the check; before it, the
+CLI checked only the manifest's hash. On machines that also run the daemon this
+does not apply, because there the CLI is a shim with nothing of its own to update.
 :::

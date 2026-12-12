@@ -2760,3 +2760,1831 @@ fn test_send_failure_run_logs_first_then_rate_limited_then_recovery() {
     assert!(run.failed(at(6_000)));
     assert_eq!(run.dropped, 1);
 }
+
+// roomler (#3755): a write cut short leaves no trace. The agent gives some
+// control notices a budget (`tokio::time::timeout`), and a `select!` arm or a
+// task's abort cuts a write the same way: its future is dropped at one of its
+// awaits. A stream's sequence number and its `buffered_amount` were taken
+// before the write waited for room in the association's pending queue, so a
+// write cut while it waited left a hole in its stream's order that the peer
+// waits on forever (RFC 4960 §6.6), and every later message of the stream
+// behind it.
+
+/// The pending queue the #3755 tests give the sending side: 8 KiB, so that a
+/// message of 5461 bytes or more is queued chunk by chunk (two thirds of the
+/// queue), the way one of 85.3 KiB is on a real association's 128 KiB.
+const SMALL_QUEUE: usize = 8 * 1024;
+
+/// Polls `fut` until it has waited `waits` times and drops it there: a cut at a
+/// chosen await, the way a timeout, a `select!` arm or a task's abort cuts
+/// one. `Some` when it finished first.
+async fn cut_at_wait<F: std::future::Future>(fut: F, waits: usize) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let mut left = waits;
+    std::future::poll_fn(move |cx| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+        std::task::Poll::Pending if left <= 1 => std::task::Poll::Ready(None),
+        std::task::Poll::Pending => {
+            left -= 1;
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// `flush_buffers` with a ceiling: an association that never drains is a
+/// finding, not a hung test.
+async fn drains_within(
+    br: &Arc<Bridge>,
+    a0: &Association,
+    a1: &Association,
+    within: Duration,
+) -> bool {
+    tokio::time::timeout(within, flush_buffers(br, a0, a1))
+        .await
+        .is_ok()
+}
+
+/// The next message `s` reads, unless none arrives `within`.
+async fn read_within(
+    s: &Stream,
+    buf: &mut [u8],
+    within: Duration,
+) -> Option<Result<(usize, PayloadProtocolIdentifier)>> {
+    tokio::time::timeout(within, s.read_sctp(buf)).await.ok()
+}
+
+/// Moves the link until `task` is done, `within` at most. False if it is not.
+async fn link_until_done<T>(
+    br: &Arc<Bridge>,
+    task: &tokio::task::JoinHandle<T>,
+    within: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while !task.is_finished() && tokio::time::Instant::now() < deadline {
+        br.tick().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    task.is_finished()
+}
+
+/// The pending queue's accounting once the association drained, as a finding
+/// unless it is at rest: all of its room back, nothing owed, nothing queued. A
+/// cut write that kept room, or returned room it never had, shows here.
+fn queue_at_rest(queue: &PendingQueue, limit: usize) -> Option<String> {
+    let (room, overdraft, bytes, chunks) = (
+        queue.room(),
+        queue.overdraft(),
+        queue.get_num_bytes(),
+        queue.len(),
+    );
+    (room != limit || overdraft != 0 || bytes != 0 || chunks != 0).then(|| {
+        format!(
+            "the drained pending queue is not at rest: room {room} of {limit}, \
+             overdraft {overdraft}, {bytes} bytes in {chunks} chunks queued"
+        )
+    })
+}
+
+/// Polls `weak` for up to five seconds: whether what it points to is gone.
+async fn gone_within_5s<T>(weak: &std::sync::Weak<T>) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while weak.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    weak.strong_count() == 0
+}
+
+/// roomler (#3755) AC1: a notice cut by its budget while the association's
+/// pending queue is full. The queue is shared by every stream of the
+/// association: the video fills it while the link holds every packet, and the
+/// notice on the ordered control stream waits for room until its budget cuts
+/// it. Once the link moves again, the next notice on the control stream must
+/// arrive, and the cut one must have left the stream's `buffered_amount` as it
+/// found it.
+#[tokio::test]
+async fn test_assoc_a_write_cut_by_its_timeout_leaves_no_gap() -> Result<()> {
+    const CONTROL: u16 = 1;
+    const VIDEO: u16 = 2;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    a0.association_internal
+        .lock()
+        .await
+        .use_pending_queue_of(SMALL_QUEUE);
+
+    let mut findings: Vec<String> = Vec::new();
+    let outcome: Result<()> = async {
+        let (control0, control1) = establish_session_pair(&br, &a0, &mut a1, CONTROL).await?;
+        let (video0, video1) = establish_session_pair(&br, &a0, &mut a1, VIDEO).await?;
+        let queue = Arc::clone(&control0.pending_queue);
+
+        // The link stalls: nothing crosses the bridge from here on, so nothing
+        // is acknowledged. The video takes what the congestion window lets go,
+        // and fills the pending queue behind it.
+        let frame = Bytes::from(vec![0xa5u8; 1000]);
+        let mut frames = 0;
+        loop {
+            if queue.room() >= frame.len() {
+                video0
+                    .write_sctp(&frame, PayloadProtocolIdentifier::Binary)
+                    .await?;
+                frames += 1;
+                continue;
+            }
+            let room = queue.room();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if queue.room() == room {
+                break;
+            }
+        }
+        let notice = Bytes::from(vec![b'n'; 1500]);
+        assert!(
+            queue.room() < notice.len(),
+            "the queue must have no room for the notice, or this proves nothing"
+        );
+        let buffered = control0.buffered_amount();
+
+        // The notice waits for room, and its budget cuts it there.
+        let cut = tokio::time::timeout(
+            Duration::from_millis(100),
+            control0.write_sctp(&notice, PayloadProtocolIdentifier::String),
+        )
+        .await;
+        assert!(
+            cut.is_err(),
+            "the notice found room, or this proves nothing"
+        );
+        let after_cut = control0.buffered_amount();
+        if after_cut != buffered {
+            findings.push(format!(
+                "the cut notice left its bytes in the control stream's buffered_amount: \
+                 {buffered} before it, {after_cut} after it"
+            ));
+        }
+
+        // The link moves again, and the next notice goes out on the same stream.
+        if !drains_within(&br, &a0, &a1, Duration::from_secs(10)).await {
+            findings.push("the association never drained once the link moved again".to_owned());
+        }
+        let next = Bytes::from_static(b"{\"type\":\"rc:notice\",\"n\":2}");
+        control0
+            .write_sctp(&next, PayloadProtocolIdentifier::String)
+            .await?;
+        if !drains_within(&br, &a0, &a1, Duration::from_secs(10)).await {
+            findings.push("the association never drained after the next notice".to_owned());
+        }
+
+        let mut buf = vec![0u8; 4096];
+        match read_within(&control1, &mut buf, Duration::from_secs(2)).await {
+            None => findings.push(
+                "the next notice never arrived: the peer waits for the cut notice's \
+                 stream sequence number"
+                    .to_owned(),
+            ),
+            Some(read) => {
+                let (n, ppi) = read?;
+                if buf[..n] != next[..] || ppi != PayloadProtocolIdentifier::String {
+                    findings.push(format!(
+                        "the control stream delivered {n} bytes ({ppi:?}) that are not the next notice"
+                    ));
+                }
+            }
+        }
+        let drained = control0.buffered_amount();
+        if drained != 0 {
+            findings.push(format!(
+                "the control stream's buffered_amount is {drained} once everything was \
+                 acknowledged, not 0"
+            ));
+        }
+
+        // The video that filled the queue arrives whole and in order.
+        for i in 0..frames {
+            match read_within(&video1, &mut buf, Duration::from_secs(2)).await {
+                Some(read) => {
+                    let (n, _) = read?;
+                    if buf[..n] != frame[..] {
+                        findings.push(format!("video frame {i} of {frames} arrived damaged"));
+                    }
+                }
+                None => {
+                    findings.push(format!("video frame {i} of {frames} never arrived"));
+                    break;
+                }
+            }
+        }
+        findings.extend(queue_at_rest(&queue, SMALL_QUEUE));
+        Ok(())
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    outcome?;
+    assert!(
+        findings.is_empty(),
+        "#3755 AC1, a write cut by its timeout:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// roomler (#3755) AC2: the fragmented variant. A message larger than the
+/// room in the queue is queued chunk by chunk (`append_large`), and it is cut
+/// part way: its first chunks queued, the next one waiting for room. The peer
+/// must never read part of a message, and the next message on the stream must
+/// arrive. A large write cut after its first chunk was queued is finished
+/// whole, in its place (its first chunks may be on the wire already), so the
+/// peer reads it whole, once, then the next message.
+#[tokio::test]
+async fn test_assoc_a_large_write_cut_part_way_is_never_read_in_part() -> Result<()> {
+    const SI: u16 = 1;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    a0.association_internal
+        .lock()
+        .await
+        .use_pending_queue_of(SMALL_QUEUE);
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut weak_queue = std::sync::Weak::new();
+    let outcome: Result<()> = async {
+        let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+        let queue = Arc::clone(&s0.pending_queue);
+        weak_queue = Arc::downgrade(&queue);
+
+        // More than the whole queue: its first chunks go in, then it waits for
+        // room, and it is cut there.
+        let big: Bytes = (0..20_000u32)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into();
+        let holders = Arc::strong_count(&queue);
+        let cut = cut_at_wait(s0.write_sctp(&big, PayloadProtocolIdentifier::Binary), 1).await;
+        assert!(
+            cut.is_none(),
+            "the large write never waited, or this proves nothing"
+        );
+        // Its rest was queued as it dropped, by nothing that outlives the drop.
+        let held = Arc::strong_count(&queue);
+        if held != holders {
+            findings.push(format!(
+                "the cut write left the pending queue with {held} holders, not {holders}"
+            ));
+        }
+        assert!(
+            queue.room() < SMALL_QUEUE,
+            "the write must be cut part way, its first chunks queued, or this proves nothing"
+        );
+
+        // The next message on the stream, on a task of its own: it may wait for
+        // room while the link moves.
+        let next = Bytes::from_static(b"the next message");
+        let writer = tokio::spawn({
+            let s0 = Arc::clone(&s0);
+            let next = next.clone();
+            async move {
+                s0.write_sctp(&next, PayloadProtocolIdentifier::Binary)
+                    .await
+            }
+        });
+        if !link_until_done(&br, &writer, Duration::from_secs(10)).await {
+            findings.push("the next write never got its turn or room in the queue".to_owned());
+        } else {
+            match writer.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => findings.push(format!("the next write failed: {err}")),
+                Err(err) => findings.push(format!("the next write's task failed: {err}")),
+            }
+        }
+        if !drains_within(&br, &a0, &a1, Duration::from_secs(10)).await {
+            findings.push("the association never drained".to_owned());
+        }
+
+        // What the peer reads: whole messages only, the next one among them.
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut read: Vec<Bytes> = Vec::new();
+        while let Some(r) = read_within(&s1, &mut buf, Duration::from_secs(2)).await {
+            let (n, _) = r?;
+            read.push(Bytes::copy_from_slice(&buf[..n]));
+            if buf[..n] == next[..] {
+                break;
+            }
+        }
+        for m in &read {
+            if m[..] != big[..] && m[..] != next[..] {
+                findings.push(format!(
+                    "the peer read {} bytes that are neither message whole",
+                    m.len()
+                ));
+            }
+        }
+        if !read.iter().any(|m| m[..] == next[..]) {
+            findings.push(
+                "the next message never arrived: the peer waits for the rest of the cut one"
+                    .to_owned(),
+            );
+        }
+        if read.len() != 2 || read[0] != big || read[1] != next {
+            findings.push(format!(
+                "the peer read messages of {:?} bytes, not the cut one whole ({}) and then the next ({})",
+                read.iter().map(|m| m.len()).collect::<Vec<_>>(),
+                big.len(),
+                next.len()
+            ));
+        }
+        let left = s0.buffered_amount();
+        if left != 0 {
+            findings.push(format!(
+                "the stream's buffered_amount is {left} once everything was acknowledged, not 0"
+            ));
+        }
+        findings.extend(queue_at_rest(&queue, SMALL_QUEUE));
+        Ok(())
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    if !gone_within_5s(&weak_queue).await {
+        findings.push(format!(
+            "the pending queue still has {} holders 5 s after its association closed",
+            weak_queue.strong_count()
+        ));
+    }
+    outcome?;
+    assert!(
+        findings.is_empty(),
+        "#3755 AC2, a large write cut part way:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// roomler (#3755): a message larger than the room in the queue, on an
+/// association with nothing else to send. Its first chunks are queued and it
+/// waits for room, which only the write loop sending them makes. The write
+/// loop is woken by an acknowledgement, a timer or the end of a write: with
+/// nothing in flight, none of them comes unless the write wakes it before it
+/// waits.
+#[tokio::test]
+async fn test_assoc_a_message_larger_than_the_queue_goes_out_on_a_quiet_association() -> Result<()>
+{
+    const SI: u16 = 1;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    a0.association_internal
+        .lock()
+        .await
+        .use_pending_queue_of(SMALL_QUEUE);
+
+    let mut findings: Vec<String> = Vec::new();
+    let outcome: Result<()> = async {
+        let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+
+        let big: Bytes = (0..20_000u32)
+            .map(|i| (i % 241) as u8)
+            .collect::<Vec<u8>>()
+            .into();
+        let writer = tokio::spawn({
+            let s0 = Arc::clone(&s0);
+            let big = big.clone();
+            async move { s0.write_sctp(&big, PayloadProtocolIdentifier::Binary).await }
+        });
+        if !link_until_done(&br, &writer, Duration::from_secs(10)).await {
+            findings.push(
+                "the write never finished: its first chunks were never sent, so no room \
+                 was ever made"
+                    .to_owned(),
+            );
+        } else if let Err(err) = writer
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            findings.push(format!("the write failed: {err}"));
+        }
+        if !drains_within(&br, &a0, &a1, Duration::from_secs(10)).await {
+            findings.push("the association never drained".to_owned());
+        }
+        let mut buf = vec![0u8; 32 * 1024];
+        match read_within(&s1, &mut buf, Duration::from_secs(2)).await {
+            Some(r) => {
+                let (n, _) = r?;
+                if buf[..n] != big[..] {
+                    findings.push(format!("the peer read {n} bytes, not the message whole"));
+                }
+            }
+            None => findings.push("the message never arrived".to_owned()),
+        }
+        Ok(())
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    outcome?;
+    assert!(
+        findings.is_empty(),
+        "#3755, a message larger than the queue on a quiet association:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// What one write of the AC3 writers came to.
+#[derive(Clone, Debug, PartialEq)]
+enum CutWrite {
+    /// It returned `Ok`: its message must be read, in its place.
+    Written,
+    /// It was cut at a wait: its message is never read, or read whole, once.
+    Cut,
+    /// It returned an error.
+    Failed(String),
+    /// It was awaited to its end and did not end within its ceiling.
+    Hung,
+}
+
+/// splitmix64: the AC3 writers' seeded choices, the same on every run.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+/// Message `i` of writer `w`, `len` bytes: the writer, the index and the length
+/// up front, then bytes that only this message carries at those offsets.
+fn cut_test_message(w: u8, i: u32, len: usize) -> Bytes {
+    let mut m = Vec::with_capacity(len);
+    m.push(w);
+    m.extend_from_slice(&i.to_le_bytes());
+    m.extend_from_slice(&(len as u32).to_le_bytes());
+    while m.len() < len {
+        let k = m.len();
+        m.push(((usize::from(w) * 31 + i as usize * 7 + k) % 251) as u8);
+    }
+    m.into()
+}
+
+/// The writer and index of a whole message of `cut_test_message`, or `None`
+/// for anything else (a part of one included).
+fn parse_cut_test_message(m: &[u8]) -> Option<(u8, u32)> {
+    if m.len() < 9 {
+        return None;
+    }
+    let w = m[0];
+    let i = u32::from_le_bytes(m[1..5].try_into().ok()?);
+    let len = u32::from_le_bytes(m[5..9].try_into().ok()?) as usize;
+    if len != m.len() {
+        return None;
+    }
+    let whole = m[9..]
+        .iter()
+        .enumerate()
+        .all(|(j, &b)| b == ((usize::from(w) * 31 + i as usize * 7 + 9 + j) % 251) as u8);
+    whole.then_some((w, i))
+}
+
+/// The AC3 property over what the writers logged and what the peer read.
+/// `returned_order`: the log is in the order the writes were queued, as on a
+/// runtime of one thread, so the writes that returned `Ok` are read in it.
+fn check_cut_writes(
+    log: &[(u8, u32, CutWrite)],
+    read: &[Vec<u8>],
+    returned_order: bool,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut last_of: HashMap<u8, u32> = HashMap::new();
+    let mut read_ids = Vec::new();
+    for (k, m) in read.iter().enumerate() {
+        let Some((w, i)) = parse_cut_test_message(m) else {
+            findings.push(format!(
+                "read #{k} ({} bytes) is not a whole message",
+                m.len()
+            ));
+            continue;
+        };
+        if !seen.insert((w, i)) {
+            findings.push(format!("message {w}/{i} was read twice"));
+        }
+        if let Some(&last) = last_of.get(&w) {
+            if i <= last {
+                findings.push(format!(
+                    "writer {w}'s message {i} was read after its message {last}"
+                ));
+            }
+        }
+        last_of.insert(w, i);
+        read_ids.push((w, i));
+    }
+
+    let written: Vec<(u8, u32)> = log
+        .iter()
+        .filter(|(_, _, o)| *o == CutWrite::Written)
+        .map(|(w, i, _)| (*w, *i))
+        .collect();
+    let missing: Vec<&(u8, u32)> = written.iter().filter(|id| !seen.contains(*id)).collect();
+    if let Some(first) = missing.first() {
+        findings.push(format!(
+            "{} of the {} writes that returned Ok were never read, the first {}/{}",
+            missing.len(),
+            written.len(),
+            first.0,
+            first.1
+        ));
+    } else if returned_order {
+        let read_written: Vec<(u8, u32)> = read_ids
+            .iter()
+            .filter(|id| written.contains(id))
+            .copied()
+            .collect();
+        if read_written != written {
+            findings.push(
+                "the writes that returned Ok were read in another order than they returned"
+                    .to_owned(),
+            );
+        }
+    }
+    for (w, i, o) in log {
+        match o {
+            CutWrite::Failed(err) => findings.push(format!("write {w}/{i} failed: {err}")),
+            CutWrite::Hung => findings.push(format!(
+                "write {w}/{i} was awaited and never ended within its ceiling"
+            )),
+            CutWrite::Written | CutWrite::Cut => {}
+        }
+    }
+    findings
+}
+
+/// One round of AC3 with `seed`: the findings, none when the stream stayed
+/// whole.
+///
+/// The pending queue's overdraft is sampled while the writers run, and must
+/// stay within its bound at every sample: (1 + the large messages that began
+/// while something was owed) times the largest message, as the queue counts
+/// them (`PendingQueue::began_while_owed`). Each of those needs a `pop` that
+/// raced a drop (`BegunMessage`), which a runtime of one thread never runs
+/// (`one_thread`: the count must stay 0). Once the association drained, its
+/// accounting must be at rest.
+async fn cut_writes_round(seed: u64, one_thread: bool) -> Result<Vec<String>> {
+    const SI: u16 = 1;
+    const WRITERS: u8 = 3;
+    const WRITES: u32 = 20;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    a0.association_internal
+        .lock()
+        .await
+        .use_pending_queue_of(SMALL_QUEUE);
+
+    let mut findings: Vec<String> = Vec::new();
+    let outcome: Result<()> = async {
+        let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+        let queue = Arc::clone(&s0.pending_queue);
+
+        // The queue's room and overdraft, sampled while the writers run: the
+        // most room seen, and the first overdraft past its bound. The count is
+        // read after the overdraft: a message is counted as it begins, before
+        // its drop can add its rest, and the count only grows, so the bound
+        // read is never older than the overdraft it checks.
+        let sampling = Arc::new(AtomicBool::new(true));
+        let sampler = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            let sampling = Arc::clone(&sampling);
+            async move {
+                let (mut room, mut past) = (0, None);
+                while sampling.load(Ordering::SeqCst) {
+                    room = queue.room().max(room);
+                    let owed = queue.overdraft();
+                    let bound = (1 + queue.began_while_owed()) * LARGEST_CUT_TEST_MESSAGE;
+                    if owed > bound && past.is_none() {
+                        past = Some((owed, bound));
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                (room, past)
+            }
+        });
+
+        // The link moves all along.
+        let link_up = Arc::new(AtomicBool::new(true));
+        let link = tokio::spawn({
+            let br = Arc::clone(&br);
+            let link_up = Arc::clone(&link_up);
+            async move {
+                while link_up.load(Ordering::SeqCst) {
+                    br.tick().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+
+        // What each write came to, logged in the poll it ended in: on this
+        // one-thread runtime, the order the writes that returned `Ok` were
+        // queued in.
+        let log: Arc<std::sync::Mutex<Vec<(u8, u32, CutWrite)>>> = Arc::default();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let s0 = Arc::clone(&s0);
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut rng = SplitMix64(seed ^ (u64::from(w) << 32));
+                    for i in 0..WRITES {
+                        // One in four is large: queued chunk by chunk, and
+                        // most of them larger than the whole queue.
+                        let len = if rng.below(4) == 0 {
+                            5_500 + rng.below(14_500)
+                        } else {
+                            16 + rng.below(1_600)
+                        } as usize;
+                        let msg = cut_test_message(w, i, len);
+                        let waits = if rng.below(2) == 0 {
+                            0
+                        } else {
+                            1 + rng.below(3) as usize
+                        };
+                        let write = s0.write_sctp(&msg, PayloadProtocolIdentifier::Binary);
+                        let came_to = if waits == 0 {
+                            match tokio::time::timeout(Duration::from_secs(5), write).await {
+                                Ok(Ok(_)) => CutWrite::Written,
+                                Ok(Err(err)) => CutWrite::Failed(err.to_string()),
+                                Err(_) => CutWrite::Hung,
+                            }
+                        } else {
+                            match cut_at_wait(write, waits).await {
+                                Some(Ok(_)) => CutWrite::Written,
+                                Some(Err(err)) => CutWrite::Failed(err.to_string()),
+                                None => CutWrite::Cut,
+                            }
+                        };
+                        log.lock().unwrap().push((w, i, came_to));
+                    }
+                })
+            })
+            .collect();
+
+        // roomler (#3755): how every task of the round ended. A writer, the
+        // sampler or the link that panicked is a finding: a panic in the write
+        // path must fail the round, not leave its writes unlogged. A writer
+        // still running at the ceiling is a finding too, and is aborted then,
+        // the only abort the round makes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        for (w, mut writer) in (0..WRITERS).zip(writers) {
+            match tokio::time::timeout_at(deadline, &mut writer).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => findings.push(format!("writer {w} ended in: {err}")),
+                Err(_) => {
+                    writer.abort();
+                    findings.push(format!("writer {w} did not finish within 40 s"));
+                }
+            }
+        }
+        sampling.store(false, Ordering::SeqCst);
+        match sampler.await {
+            Ok((room, past)) => {
+                if room > SMALL_QUEUE {
+                    findings.push(format!(
+                        "the queue had room {room} while the writers ran, more than its {SMALL_QUEUE}"
+                    ));
+                }
+                if let Some((owed, bound)) = past {
+                    findings.push(format!(
+                        "the queue owed {owed} bytes while the writers ran, more than its bound {bound}"
+                    ));
+                }
+            }
+            Err(err) => findings.push(format!("the sampler ended in: {err}")),
+        }
+        // roomler (#3755): on one thread no `pop` runs during a drop, so no
+        // large message begins while anything is owed.
+        let begun_owing = queue.began_while_owed();
+        if one_thread && begun_owing > 0 {
+            findings.push(format!(
+                "{begun_owing} large message(s) began while a cut one was owed, on one thread"
+            ));
+        }
+        link_up.store(false, Ordering::SeqCst);
+        if let Err(err) = link.await {
+            findings.push(format!("the link ended in: {err}"));
+        }
+        if !drains_within(&br, &a0, &a1, Duration::from_secs(10)).await {
+            findings.push("the association never drained".to_owned());
+        }
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut read = Vec::new();
+        while let Some(r) = read_within(&s1, &mut buf, Duration::from_millis(500)).await {
+            let (n, _) = r?;
+            read.push(buf[..n].to_vec());
+        }
+        let log = log.lock().unwrap().clone();
+        // roomler (#3755): every write was logged, so none escaped the check.
+        let writes = usize::from(WRITERS) * WRITES as usize;
+        if log.len() != writes {
+            findings.push(format!(
+                "the writers logged {} of their {writes} writes",
+                log.len()
+            ));
+        }
+        findings.extend(check_cut_writes(&log, &read, one_thread));
+        let left = s0.buffered_amount();
+        if left != 0 {
+            findings.push(format!(
+                "the stream's buffered_amount is {left} once everything was acknowledged, not 0"
+            ));
+        }
+        findings.extend(queue_at_rest(&queue, SMALL_QUEUE));
+        Ok(())
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    outcome?;
+    Ok(findings)
+}
+
+/// roomler (#3755) AC3: the class. Writers share one ordered stream, and each
+/// of their writes is either awaited to its end or cut at a seeded wait: for
+/// the stream's turn, for the queue's lock, for room for a small message, for
+/// room for the next chunk of a large one. The link moves all along. The peer
+/// must read only whole messages, each writer's in the order written, none
+/// twice, and every write that returned `Ok`, in the order they returned. A
+/// cut write is never read, or read whole and once, in its place.
+///
+/// No room is free while a cut message is owed, so no large message begins
+/// while one is: the overdraft is at most the rest of one message, under the
+/// largest a round writes.
+#[tokio::test(flavor = "current_thread")]
+async fn test_assoc_writes_cut_at_any_wait_keep_the_stream_whole() -> Result<()> {
+    let mut findings = Vec::new();
+    for seed in [0x3755_u64, 1, 2, 3] {
+        for finding in cut_writes_round(seed, true).await? {
+            findings.push(format!("seed {seed:#x}: {finding}"));
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "#3755 AC3, writes cut at any wait:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// The largest message an AC3 round writes, in bytes.
+const LARGEST_CUT_TEST_MESSAGE: usize = 5_500 + 14_500;
+
+/// roomler (#3755): AC3 on a runtime of two threads, where the write loop's
+/// `pop` runs on one thread while a cut write queues the rest of its message
+/// on the other. The same property, but for the order the writes returned in,
+/// which the writers can no longer log in the order they were queued; and the
+/// pending queue's accounting, at rest once drained. A `pop` that decides
+/// during a cut write's drop pays the debt the drop has already recorded; one
+/// that decided before can leave its chunk free while the rest is owed, and a
+/// large message that begins on it adds its own rest (`BegunMessage`). So the
+/// overdraft sampled while the writers run stays under (1 + those messages)
+/// times the largest message: one largest message when no `pop` raced a drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_assoc_writes_cut_on_two_threads_keep_the_queue_accounting() -> Result<()> {
+    let mut findings = Vec::new();
+    for seed in [0x3755_u64, 4, 5] {
+        for finding in cut_writes_round(seed, false).await? {
+            findings.push(format!("seed {seed:#x}: {finding}"));
+        }
+    }
+    assert!(
+        findings.is_empty(),
+        "#3755, writes cut on two threads:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// roomler (#4033): how long a lone packet's SACK may take, from its write.
+/// The receiver holds it one `ACK_INTERVAL` (200 ms), and the bridge's ticks
+/// and the scheduler add the rest: 277 to 296 ms on a Windows box, alone and
+/// in the whole suite, so this is 2.7 times the most (FR-148 D44). A lone
+/// packet whose ack timer was never armed is acknowledged only when the
+/// sender's T3-rtx retransmits it, at RTO.min (1 s) at the earliest, so a
+/// slow runner only takes that further over this.
+const LONE_PACKET_SACK_WITHIN: Duration = ACK_INTERVAL.saturating_add(Duration::from_millis(600));
+
+/// roomler (#4033): each lone packet is acknowledged within the delayed
+/// acknowledgement interval. `AckTimer::start` arms a timer only while the
+/// handle that `stop` empties is empty, and a timer that fired left it set, so
+/// after the first delayed acknowledgement the next lone packet armed none.
+/// Its SACK waited for another packet or for the sender's T3-rtx, which also
+/// cut the sender's congestion window to one packet (RFC 4960 §7.2.3). The
+/// session's first message is acknowledged by the timer; then two lone
+/// packets, each sent more than an interval after the last SACK, so that one
+/// of them meets a timer that fired however the one before it was
+/// acknowledged.
+#[tokio::test]
+async fn test_assoc_each_lone_packet_is_acknowledged_within_the_ack_interval() -> Result<()> {
+    const SI: u16 = 1;
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::Normal, 0).await?;
+
+    let mut findings: Vec<String> = Vec::new();
+    let outcome: Result<()> = async {
+        let (s0, _s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+        for i in 1..=2 {
+            tokio::time::sleep(ACK_INTERVAL + Duration::from_millis(100)).await;
+            let msg = Bytes::from(format!("lone packet {i}"));
+            let sent = tokio::time::Instant::now();
+            s0.write_sctp(&msg, PayloadProtocolIdentifier::Binary)
+                .await?;
+            while s0.buffered_amount() > 0 && sent.elapsed() < Duration::from_secs(5) {
+                br.tick().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let took = sent.elapsed();
+            println!(
+                "#4033: lone packet {i} acknowledged in {} ms",
+                took.as_millis()
+            );
+            if s0.buffered_amount() > 0 {
+                findings.push(format!("lone packet {i} was not acknowledged within 5 s"));
+            } else if took > LONE_PACKET_SACK_WITHIN {
+                findings.push(format!(
+                    "lone packet {i} was acknowledged in {} ms, over {} ms",
+                    took.as_millis(),
+                    LONE_PACKET_SACK_WITHIN.as_millis()
+                ));
+            }
+        }
+        let t3 = a0
+            .association_internal
+            .lock()
+            .await
+            .stats
+            .get_num_t3timeouts();
+        if t3 > 0 {
+            findings.push(format!(
+                "the sender's T3-rtx expired {t3} time(s), retransmitting a lone packet \
+                 and cutting its congestion window to one packet"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    outcome?;
+    assert!(
+        findings.is_empty(),
+        "#4033, a lone packet's SACK:\n  - {}",
+        findings.join("\n  - ")
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D43): the pacer in the association's own write loop.
+/// The other pacer tests call the send path directly; this one runs the write
+/// loop, whose wait wakes when the chunk the pacer held may leave
+/// (`pacer::until`). The pacer takes its round trip from the SACK of a message
+/// the bridge holds for 150 ms, so it lets out the congestion window of 4,380
+/// bytes over 150 ms or more: a chunk of 1,200 bytes takes 41 ms or more of
+/// its tokens. Then four messages are written at once and the bridge delivers
+/// nothing more, so no SACK comes and nothing else is written: only the
+/// pacer's own wake can let out the second and the third, and the window holds
+/// the fourth. T3-rtx would send again only at RTO.min, 1 s.
+#[tokio::test]
+async fn test_assoc_pacer_the_write_loop_wakes_for_the_chunk_it_held() -> Result<()> {
+    const SI: u16 = 1;
+    const HELD: Duration = Duration::from_millis(150);
+    const WITHIN: Duration = Duration::from_millis(700);
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+
+    let outcome: Result<(usize, Duration)> = async {
+        let (s0, _s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+        let message = Bytes::from(vec![0u8; 1200]);
+        a0.pacer().set(true);
+        s0.write_sctp(&message, PayloadProtocolIdentifier::Binary)
+            .await?;
+        tokio::time::sleep(HELD).await;
+        flush_buffers(&br, &a0, &a1).await;
+
+        for _ in 0..4 {
+            s0.write_sctp(&message, PayloadProtocolIdentifier::Binary)
+                .await?;
+        }
+        let written = tokio::time::Instant::now();
+        while br.len(0).await < 3 && written.elapsed() < WITHIN {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok((br.len(0).await, written.elapsed()))
+    }
+    .await;
+
+    close_association_pair(&br, a0, a1).await;
+    let (sent, took) = outcome?;
+    println!(
+        "FR-148 D43: {sent} of 4 chunks sent in {} ms, with no SACK",
+        took.as_millis()
+    );
+    assert!(
+        sent >= 3,
+        "the write loop let out {sent} chunk(s) in {} ms with no SACK: it never woke for the \
+         chunk the pacer held",
+        took.as_millis()
+    );
+    Ok(())
+}
+
+// roomler (FR-148 P0, D35): the window snapshot, its gated restore and the
+// lowering (`windows.rs`), on the pair harness above: two associations joined
+// by a bridge that moves a packet only when the cell ticks it, so a flight
+// stays in flight, and nothing is acknowledged, until the cell says.
+
+use super::windows::{Lowered, RestoreRefusal, Windows};
+
+/// A message of one chunk, which fills a packet: the MTU of 1,228 bytes less
+/// the common header and the chunk's.
+const ONE_CHUNK: usize = 1_200;
+
+/// The windows the cells set before a snapshot, so that no constant passes
+/// for the snapshot's.
+const SET: Windows = Windows {
+    cwnd: 7_777,
+    ssthresh: 55_555,
+    partial_bytes_acked: 1_234,
+};
+
+/// Where the restore cells move the windows after the snapshot.
+const MOVED: Windows = Windows {
+    cwnd: 64_000,
+    ssthresh: 9_000,
+    partial_bytes_acked: 4_321,
+};
+
+/// An established pair for the windows cells, a stream open on it, the
+/// bridge empty and both loops at rest.
+async fn windows_pair() -> Result<(Arc<Bridge>, Association, Association, Arc<Stream>)> {
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    let (s0, _s1) = establish_session_pair(&br, &a0, &mut a1, 1).await?;
+    settle().await;
+    Ok((br, a0, a1, s0))
+}
+
+/// Lets both associations' loops run to rest: what they woke for is done,
+/// and their lock is free.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// The three values as `a` holds them, read under its lock.
+async fn windows_of(a: &Association) -> Windows {
+    let ai = a.association_internal.lock().await;
+    Windows {
+        cwnd: ai.cwnd,
+        ssthresh: ai.ssthresh,
+        partial_bytes_acked: ai.partial_bytes_acked,
+    }
+}
+
+/// Sets the three values under `a`'s lock. Unlike the association's own
+/// window writes, it stores no gauge and wakes nothing.
+async fn set_windows(a: &Association, w: Windows) {
+    let mut ai = a.association_internal.lock().await;
+    ai.cwnd = w.cwnd;
+    ai.ssthresh = w.ssthresh;
+    ai.partial_bytes_acked = w.partial_bytes_acked;
+}
+
+/// Writes `n` messages of one chunk each on `s`.
+async fn write_chunks(s: &Stream, n: usize) -> Result<()> {
+    let message = Bytes::from(vec![0u8; ONE_CHUNK]);
+    for _ in 0..n {
+        s.write_sctp(&message, PayloadProtocolIdentifier::Binary)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Waits, a second at most, until `a`'s gauges read `inflight` bytes in flight
+/// and `pending` waiting, then lets its loops settle. False if they never do.
+async fn until_held(a: &Association, inflight: u64, pending: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let g = a.gauges().peek();
+        if (g.inflight_bytes, g.pending_bytes) == (inflight, pending) {
+            settle().await;
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// `call`, asked again each millisecond, a second at most, while it answers
+/// `Busy`: the association's own loops hold the lock for an instant when they
+/// handle or gather a packet, which is not what the cells that use this test
+/// (`test_windows_a_held_lock_is_busy_and_never_waited_for` is).
+async fn past_busy<T>(
+    mut call: impl FnMut() -> std::result::Result<T, RestoreRefusal>,
+) -> std::result::Result<T, RestoreRefusal> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match call() {
+            Err(RestoreRefusal::Busy) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// The DATA bytes `packets` carry.
+fn data_bytes(packets: &[Packet]) -> usize {
+    packets
+        .iter()
+        .flat_map(|p| p.chunks.iter())
+        .filter_map(|c| c.as_any().downcast_ref::<ChunkPayloadData>())
+        .map(|c| c.user_data.len())
+        .sum()
+}
+
+/// roomler (FR-148 P0, D35): a restore writes back the three values the
+/// snapshot took, never constants: the cell sets them before the snapshot and
+/// moves them after it.
+#[tokio::test]
+async fn test_windows_a_restore_writes_the_snapshot_back() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await;
+    set_windows(&a0, MOVED).await;
+    let restored = match &snapshot {
+        Some(snapshot) => past_busy(|| handle.try_restore(snapshot, || true)).await,
+        None => Err(RestoreRefusal::Gone),
+    };
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(
+        snapshot,
+        Some(SET),
+        "the snapshot took what the association held"
+    );
+    assert_eq!(restored, Ok(()));
+    assert_eq!(
+        now, SET,
+        "the restore wrote the snapshot's three values back"
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a restore refuses while a chunk of any stream
+/// waits in the pending queue. It writes nothing, and never asks the gate,
+/// which comes last.
+#[tokio::test]
+async fn test_windows_a_restore_refuses_while_anything_is_pending() -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    // A window of one chunk: one leaves, one waits.
+    let moved = Windows {
+        cwnd: ONE_CHUNK as u32,
+        ..MOVED
+    };
+    set_windows(&a0, moved).await;
+    let outcome: Result<(bool, std::result::Result<(), RestoreRefusal>, bool)> = async {
+        write_chunks(&s0, 2).await?;
+        let held = until_held(&a0, ONE_CHUNK as u64, ONE_CHUNK as u64).await;
+        let asked = std::cell::Cell::new(false);
+        let refused = past_busy(|| {
+            handle.try_restore(&snapshot, || {
+                asked.set(true);
+                true
+            })
+        })
+        .await;
+        Ok((held, refused, asked.get()))
+    }
+    .await;
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    let (held, refused, asked) = outcome?;
+    assert!(held, "one chunk in flight and one waiting");
+    assert_eq!(refused, Err(RestoreRefusal::Pending));
+    assert!(!asked, "the gate was asked");
+    assert_eq!(now, moved, "a refused restore wrote");
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a restore refuses while a chunk is in flight,
+/// nothing waiting. It writes nothing, and never asks the gate.
+#[tokio::test]
+async fn test_windows_a_restore_refuses_while_anything_is_in_flight() -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(&a0, MOVED).await;
+    let outcome: Result<(bool, std::result::Result<(), RestoreRefusal>, bool)> = async {
+        write_chunks(&s0, 1).await?;
+        let held = until_held(&a0, ONE_CHUNK as u64, 0).await;
+        let asked = std::cell::Cell::new(false);
+        let refused = past_busy(|| {
+            handle.try_restore(&snapshot, || {
+                asked.set(true);
+                true
+            })
+        })
+        .await;
+        Ok((held, refused, asked.get()))
+    }
+    .await;
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    let (held, refused, asked) = outcome?;
+    assert!(held, "one chunk in flight and none waiting");
+    assert_eq!(refused, Err(RestoreRefusal::InFlight));
+    assert!(!asked, "the gate was asked");
+    assert_eq!(now, MOVED, "a refused restore wrote");
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a restore refuses in fast recovery, whose loss
+/// response owns the window. It writes nothing, and never asks the gate.
+#[tokio::test]
+async fn test_windows_a_restore_refuses_while_in_fast_recovery() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(&a0, MOVED).await;
+    a0.association_internal.lock().await.in_fast_recovery = true;
+    let asked = std::cell::Cell::new(false);
+    let refused = past_busy(|| {
+        handle.try_restore(&snapshot, || {
+            asked.set(true);
+            true
+        })
+    })
+    .await;
+    let now = windows_of(&a0).await;
+    a0.association_internal.lock().await.in_fast_recovery = false;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(refused, Err(RestoreRefusal::FastRecovery));
+    assert!(!asked.get(), "the gate was asked");
+    assert_eq!(now, MOVED, "a refused restore wrote");
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a restore refuses when the caller's gate says
+/// no, and writes nothing.
+#[tokio::test]
+async fn test_windows_a_restore_refuses_when_the_gate_says_no() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(&a0, MOVED).await;
+    let refused = past_busy(|| handle.try_restore(&snapshot, || false)).await;
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(refused, Err(RestoreRefusal::Gate));
+    assert_eq!(now, MOVED, "a refused restore wrote");
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): with the association's lock held, the restore and
+/// the lowering both answer `Busy`, five times each, and the fastest of each
+/// five takes under a millisecond: neither ever waits for the lock. Five,
+/// because a loaded runner can deschedule one call for a time slice mid-call:
+/// a call that waits or spins for the lock is slow all five times, and one
+/// preemption slows one.
+#[tokio::test]
+async fn test_windows_a_held_lock_is_busy_and_never_waited_for() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    let (restores, lowers) = {
+        let _held = a0.association_internal.lock().await;
+        let mut restores = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let answer = handle.try_restore(&snapshot, || true);
+            restores.push((answer, t.elapsed()));
+        }
+        let mut lowers = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let answer = handle.try_lower(&snapshot);
+            lowers.push((answer, t.elapsed()));
+        }
+        (restores, lowers)
+    };
+    close_association_pair(&br, a0, a1).await;
+    let restore_took: Vec<Duration> = restores.iter().map(|&(_, took)| took).collect();
+    let lower_took: Vec<Duration> = lowers.iter().map(|&(_, took)| took).collect();
+    println!(
+        "FR-148 D35: with the lock held, five restores took {restore_took:?}, five lowerings \
+         {lower_took:?}"
+    );
+    let restore_answers: Vec<_> = restores.iter().map(|&(answer, _)| answer).collect();
+    let lower_answers: Vec<_> = lowers.iter().map(|&(answer, _)| answer).collect();
+    assert_eq!(restore_answers, [Err(RestoreRefusal::Busy); 5]);
+    assert_eq!(lower_answers, [Err(RestoreRefusal::Busy); 5]);
+    let fastest = |took: &[Duration]| *took.iter().min().expect("five calls");
+    assert!(
+        fastest(&restore_took) < Duration::from_millis(1),
+        "the fastest of five restores took {:?}: {restore_took:?}",
+        fastest(&restore_took)
+    );
+    assert!(
+        fastest(&lower_took) < Duration::from_millis(1),
+        "the fastest of five lowerings took {:?}: {lower_took:?}",
+        fastest(&lower_took)
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): the caller's gate runs once, under the
+/// association's lock, and its yes lets the restore write.
+#[tokio::test]
+async fn test_windows_the_gate_runs_under_the_lock() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(&a0, MOVED).await;
+    let held_when_asked = std::cell::RefCell::new(Vec::new());
+    let restored = past_busy(|| {
+        handle.try_restore(&snapshot, || {
+            held_when_asked
+                .borrow_mut()
+                .push(a0.association_internal.try_lock().is_err());
+            true
+        })
+    })
+    .await;
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(restored, Ok(()));
+    assert_eq!(
+        held_when_asked.into_inner(),
+        [true],
+        "the gate ran once, with the lock held"
+    );
+    assert_eq!(now, SET);
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): once the association and its loops are gone, a
+/// snapshot answers `None`, and the restore and the lowering `Gone`.
+#[tokio::test]
+async fn test_windows_a_gone_association_answers_gone() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    let state = Arc::downgrade(&a0.association_internal);
+    close_association_pair(&br, a0, a1).await;
+    assert!(
+        gone_within_5s(&state).await,
+        "the association's state outlived it"
+    );
+    assert_eq!(handle.snapshot().await, None);
+    assert_eq!(
+        handle.try_restore(&snapshot, || true),
+        Err(RestoreRefusal::Gone)
+    );
+    assert_eq!(handle.try_lower(&snapshot), Err(RestoreRefusal::Gone));
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): after a restore the association sends from the
+/// restored window. With 32 KB written under its lock, the first gather's
+/// DATA is at most the restored window and one MTU.
+#[tokio::test]
+async fn test_windows_after_a_restore_the_first_flight_is_the_restored_window() -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    let handle = a0.windows();
+    let small = Windows {
+        cwnd: 6_000,
+        ssthresh: 1 << 20,
+        partial_bytes_acked: 0,
+    };
+    set_windows(&a0, small).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(
+        &a0,
+        Windows {
+            cwnd: 64_000,
+            ..small
+        },
+    )
+    .await;
+    let restored = past_busy(|| handle.try_restore(&snapshot, || true)).await;
+    let outcome: Result<(usize, usize)> = async {
+        // A write enters the pending queue without the lock, so the gather
+        // below is the first to see these.
+        let mut ai = a0.association_internal.lock().await;
+        write_chunks(&s0, 27).await?;
+        let (packets, _) = ai.gather_outbound().await;
+        Ok((data_bytes(&packets), ai.mtu as usize))
+    }
+    .await;
+    close_association_pair(&br, a0, a1).await;
+    let (data, mtu) = outcome?;
+    assert_eq!(restored, Ok(()));
+    assert!(data > 0, "the first gather sent nothing");
+    assert!(
+        data <= small.cwnd as usize + mtu,
+        "the first gather sent {data} bytes of DATA, over the restored window of {} and one \
+         MTU of {mtu}",
+        small.cwnd
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a window handle, and a snapshot taken through
+/// it, keep nothing of the association alive: its state goes with it while
+/// the handle is still held.
+#[tokio::test]
+async fn test_windows_the_handle_keeps_nothing_alive() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    let _snapshot = handle.snapshot().await;
+    let state = Arc::downgrade(&a0.association_internal);
+    close_association_pair(&br, a0, a1).await;
+    let gone = gone_within_5s(&state).await;
+    drop(handle);
+    assert!(
+        gone,
+        "the association's state outlived it while a window handle was held"
+    );
+    Ok(())
+}
+
+/// Writes `chunks` messages of one chunk on `s0` with `a0`'s window at 64,000,
+/// waits until all are in flight, then lowers toward a snapshot whose window
+/// is `to`. Whether they were all in flight, and the lowering's answer.
+async fn lower_with_in_flight(
+    a0: &Association,
+    s0: &Stream,
+    chunks: usize,
+    to: u32,
+) -> Result<(bool, std::result::Result<Lowered, RestoreRefusal>)> {
+    set_windows(
+        a0,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+    )
+    .await;
+    write_chunks(s0, chunks).await?;
+    let held = until_held(a0, (chunks * ONE_CHUNK) as u64, 0).await;
+    let handle = a0.windows();
+    let lowered = past_busy(|| handle.try_lower(&Windows { cwnd: to, ..SET })).await;
+    Ok((held, lowered))
+}
+
+/// roomler (FR-148 P0, D35): a lowering sets the window to the snapshot's, or
+/// to what is in flight where that is more: 12,000 in flight over a
+/// snapshot's 2,400, then 6,000 in flight under a snapshot's 20,000.
+#[tokio::test]
+async fn test_windows_a_lowering_sets_cwnd_to_the_larger_of_the_snapshot_and_in_flight(
+) -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    type Lowering = (bool, std::result::Result<Lowered, RestoreRefusal>);
+    let outcome: Result<(Lowering, u32, bool, Lowering, u32)> = async {
+        let above = lower_with_in_flight(&a0, &s0, 10, 2_400).await?;
+        let above_cwnd = windows_of(&a0).await.cwnd;
+        let drained = drains_within(&br, &a0, &a1, Duration::from_secs(5)).await;
+        let below = lower_with_in_flight(&a0, &s0, 5, 20_000).await?;
+        let below_cwnd = windows_of(&a0).await.cwnd;
+        Ok((above, above_cwnd, drained, below, below_cwnd))
+    }
+    .await;
+    close_association_pair(&br, a0, a1).await;
+    let ((held_above, above), above_cwnd, drained, (held_below, below), below_cwnd) = outcome?;
+    assert!(
+        held_above && held_below,
+        "the chunks were not all in flight"
+    );
+    assert!(drained, "the first flight never drained");
+    assert_eq!(
+        above,
+        Ok(Lowered {
+            before: 64_000,
+            after: 12_000
+        }),
+        "in flight above the snapshot's window: down to what is in flight"
+    );
+    assert_eq!(above_cwnd, 12_000);
+    assert_eq!(
+        below,
+        Ok(Lowered {
+            before: 64_000,
+            after: 20_000
+        }),
+        "in flight below the snapshot's window: down to the snapshot's"
+    );
+    assert_eq!(below_cwnd, 20_000);
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a lowering never raises the window. A window
+/// under the snapshot's, nothing in flight, stays; so does a window of one
+/// packet with 6,000 bytes in flight, as a T3-rtx expiry leaves it. Each
+/// answers `Ok` with the window the same before and after.
+#[tokio::test]
+async fn test_windows_a_lowering_never_raises_the_window() -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    type Lowering = std::result::Result<Lowered, RestoreRefusal>;
+    let outcome: Result<(Lowering, u32, bool, Lowering, u32)> = async {
+        let handle = a0.windows();
+        set_windows(&a0, Windows { cwnd: 3_000, ..SET }).await;
+        let under_snapshot = past_busy(|| {
+            handle.try_lower(&Windows {
+                cwnd: 20_000,
+                ..SET
+            })
+        })
+        .await;
+        let first = windows_of(&a0).await.cwnd;
+
+        set_windows(
+            &a0,
+            Windows {
+                cwnd: 64_000,
+                ..SET
+            },
+        )
+        .await;
+        write_chunks(&s0, 5).await?;
+        let held = until_held(&a0, 5 * ONE_CHUNK as u64, 0).await;
+        set_windows(&a0, Windows { cwnd: 1_228, ..SET }).await;
+        let under_in_flight = past_busy(|| handle.try_lower(&Windows { cwnd: 1_000, ..SET })).await;
+        let second = windows_of(&a0).await.cwnd;
+        Ok((under_snapshot, first, held, under_in_flight, second))
+    }
+    .await;
+    close_association_pair(&br, a0, a1).await;
+    let (under_snapshot, first, held, under_in_flight, second) = outcome?;
+    assert_eq!(
+        under_snapshot,
+        Ok(Lowered {
+            before: 3_000,
+            after: 3_000
+        })
+    );
+    assert_eq!(
+        first, 3_000,
+        "a lowering raised the window to the snapshot's"
+    );
+    assert!(held, "the chunks were not all in flight");
+    assert_eq!(
+        under_in_flight,
+        Ok(Lowered {
+            before: 1_228,
+            after: 1_228
+        })
+    );
+    assert_eq!(
+        second, 1_228,
+        "a lowering raised the window toward what is in flight"
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a lowering writes the window alone: the slow
+/// start threshold and `partial_bytes_acked` stay as they were, not the
+/// snapshot's.
+#[tokio::test]
+async fn test_windows_a_lowering_leaves_ssthresh_and_partial_bytes_acked_alone() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(
+        &a0,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+    )
+    .await;
+    let lowered = past_busy(|| {
+        handle.try_lower(&Windows {
+            cwnd: 4_000,
+            ssthresh: 9,
+            partial_bytes_acked: 99,
+        })
+    })
+    .await;
+    let now = windows_of(&a0).await;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(
+        lowered,
+        Ok(Lowered {
+            before: 64_000,
+            after: 4_000
+        })
+    );
+    assert_eq!(now, Windows { cwnd: 4_000, ..SET });
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a lowering refuses in fast recovery, whose loss
+/// response owns the window, and writes nothing.
+#[tokio::test]
+async fn test_windows_a_lowering_refuses_in_fast_recovery() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(
+        &a0,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+    )
+    .await;
+    a0.association_internal.lock().await.in_fast_recovery = true;
+    let lowered = past_busy(|| handle.try_lower(&Windows { cwnd: 4_000, ..SET })).await;
+    let now = windows_of(&a0).await;
+    a0.association_internal.lock().await.in_fast_recovery = false;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(lowered, Err(RestoreRefusal::FastRecovery));
+    assert_eq!(
+        now,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+        "a refused lowering wrote"
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35, C4): the train's end, as 4b runs it. The window
+/// has grown far past the flight the pacer's cap holds, and chunks wait. The
+/// window is lowered first, and only then is the pacer turned off, which
+/// wakes the write loop. Nothing waiting leaves at once: the next gather
+/// releases no DATA. Then a SACK that acknowledges k bytes releases at most
+/// 2k, slow start's own growth, ack-clocked.
+#[tokio::test]
+async fn test_windows_after_a_lowering_nothing_waiting_leaves_at_once() -> Result<()> {
+    let (br, a0, a1, s0) = windows_pair().await?;
+    let train = Windows {
+        cwnd: 64_000,
+        ssthresh: 1 << 20,
+        partial_bytes_acked: 0,
+    };
+    type Outcome = (
+        bool,
+        usize,
+        std::result::Result<Lowered, RestoreRefusal>,
+        (gauges::Gauges, usize),
+        usize,
+        gauges::Gauges,
+        gauges::Gauges,
+    );
+    let outcome: Result<Outcome> = async {
+        // The pacer takes its round trip from a first chunk's SACK.
+        a0.pacer().set(true);
+        write_chunks(&s0, 1).await?;
+        flush_buffers(&br, &a0, &a1).await;
+        // 10 chunks in flight, which the cap holds, and 10 waiting, under the
+        // train's window.
+        set_windows(&a0, train).await;
+        a0.pacer().steer(pacer::WHOLE, Some(12_000));
+        write_chunks(&s0, 20).await?;
+        let held = until_held(&a0, 12_000, 12_000).await;
+        // The write loop sends a gather's packets once it has let the lock
+        // go, and the bridge takes each after a wait (15.6 ms on Windows'
+        // default timer): the 10 out are all on the bridge before the cell
+        // counts what a wake adds to them.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while br.len(0).await < 10 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued = br.len(0).await;
+
+        // Lowered toward the snapshot's window, which is under what is in
+        // flight; then the pacer goes off.
+        let handle = a0.windows();
+        let lowered = past_busy(|| {
+            handle.try_lower(&Windows {
+                cwnd: 4_380,
+                ..train
+            })
+        })
+        .await;
+        a0.pacer().set(false);
+        settle().await;
+        let woke = (a0.gauges().peek(), br.len(0).await);
+        let next_gather = {
+            let mut ai = a0.association_internal.lock().await;
+            let (packets, _) = ai.gather_outbound().await;
+            data_bytes(&packets)
+        };
+
+        // The bridge moves the first chunk to the peer, then its SACK back.
+        let before = a0.gauges().peek();
+        br.tick().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while br.len(1).await == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        br.tick().await;
+        while a0.gauges().peek().pending_bytes == before.pending_bytes
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        settle().await;
+        let after = a0.gauges().peek();
+        Ok((held, queued, lowered, woke, next_gather, before, after))
+    }
+    .await;
+    close_association_pair(&br, a0, a1).await;
+    let (held, queued, lowered, (woke, woke_queued), next_gather, before, after) = outcome?;
+    assert!(
+        held,
+        "the cap did not hold 10 chunks in flight with 10 waiting"
+    );
+    assert_eq!(
+        queued, 10,
+        "the 10 chunks in flight never all reached the bridge"
+    );
+    assert_eq!(
+        lowered,
+        Ok(Lowered {
+            before: 64_000,
+            after: 12_000
+        }),
+        "the window lowered to what is in flight"
+    );
+    assert_eq!(
+        (woke.inflight_bytes, woke.pending_bytes, woke_queued),
+        (12_000, 12_000, queued),
+        "the pacer's wake released DATA"
+    );
+    assert_eq!(next_gather, 0, "the next gather released DATA");
+    let released = before.pending_bytes - after.pending_bytes;
+    let acked = before.inflight_bytes + released - after.inflight_bytes;
+    println!("FR-148 D35: after the lowering, a SACK of {acked} bytes released {released}");
+    assert!(acked > 0, "no SACK acknowledged anything");
+    assert!(
+        released <= 2 * acked,
+        "a SACK of {acked} bytes released {released}, over twice what it acknowledged"
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): the restore and the lowering store the gauges,
+/// as every window write of the association does: `GaugeReader::peek` reads
+/// the restored window and threshold, then the lowered window.
+#[tokio::test]
+async fn test_windows_both_writes_store_the_gauges() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let snapshot = handle.snapshot().await.expect("the association is there");
+    set_windows(&a0, MOVED).await;
+    let before = a0.gauges().peek();
+    let restored = past_busy(|| handle.try_restore(&snapshot, || true)).await;
+    let after_restore = a0.gauges().peek();
+    set_windows(
+        &a0,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+    )
+    .await;
+    let lowered = past_busy(|| handle.try_lower(&Windows { cwnd: 5_000, ..SET })).await;
+    let after_lowering = a0.gauges().peek();
+    close_association_pair(&br, a0, a1).await;
+    assert_ne!(
+        before.cwnd, SET.cwnd,
+        "the cell's own writes store no gauge"
+    );
+    assert_eq!(restored, Ok(()));
+    assert_eq!(
+        (after_restore.cwnd, after_restore.ssthresh),
+        (SET.cwnd, SET.ssthresh)
+    );
+    assert_eq!(
+        lowered,
+        Ok(Lowered {
+            before: 64_000,
+            after: 5_000
+        })
+    );
+    assert_eq!(
+        (after_lowering.cwnd, after_lowering.ssthresh),
+        (5_000, SET.ssthresh)
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a lowering never leaves the window below one
+/// MTU, the association's own floor, the one a T3-rtx expiry keeps: slow
+/// start grows a window by `min(acked, cwnd)`, so a window of 0 would never
+/// grow back. With a window of 64,000 and nothing in flight, a lowering toward
+/// a window of 0 leaves one MTU.
+#[tokio::test]
+async fn test_windows_a_lowering_never_leaves_the_window_below_one_mtu() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(
+        &a0,
+        Windows {
+            cwnd: 64_000,
+            ..SET
+        },
+    )
+    .await;
+    let lowered = past_busy(|| handle.try_lower(&Windows { cwnd: 0, ..SET })).await;
+    let (now, mtu, in_flight) = {
+        let ai = a0.association_internal.lock().await;
+        (ai.cwnd, ai.mtu, ai.inflight_bytes())
+    };
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(in_flight, 0, "a chunk was in flight");
+    assert_eq!(
+        lowered,
+        Ok(Lowered {
+            before: 64_000,
+            after: mtu
+        })
+    );
+    assert_eq!(now, mtu, "the lowering left the window below one MTU");
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): a restore never leaves the window below one MTU
+/// either. A restore of a window of 0, with nothing pending or in flight,
+/// writes one MTU, and the slow start threshold and `partial_bytes_acked` as
+/// given. The three start at `SET`, so each of them moves.
+#[tokio::test]
+async fn test_windows_a_restore_never_leaves_the_window_below_one_mtu() -> Result<()> {
+    let (br, a0, a1, _s0) = windows_pair().await?;
+    let handle = a0.windows();
+    set_windows(&a0, SET).await;
+    let zero = Windows {
+        cwnd: 0,
+        ssthresh: 9_000,
+        partial_bytes_acked: 0,
+    };
+    let restored = past_busy(|| handle.try_restore(&zero, || true)).await;
+    let now = windows_of(&a0).await;
+    let mtu = a0.association_internal.lock().await.mtu;
+    close_association_pair(&br, a0, a1).await;
+    assert_eq!(restored, Ok(()));
+    assert_eq!(
+        now,
+        Windows {
+            cwnd: mtu,
+            ssthresh: 9_000,
+            partial_bytes_acked: 0
+        },
+        "the restore left the window below one MTU"
+    );
+    Ok(())
+}
+
+/// roomler (FR-148 P0, D35): `Windows` has no `Default`, so zeros never pass
+/// for a snapshot. Checked when the tests build, with the ambiguity that
+/// `static_assertions::assert_not_impl_any!` uses: every type takes
+/// `AmbiguousIfDefault<()>`, and a type with `Default` takes
+/// `AmbiguousIfDefault<HasDefault>` too. Without `Default` the `_` below has
+/// one answer; with it, two, and the build stops (E0283). The body runs
+/// nothing.
+#[test]
+fn windows_has_no_default() {
+    trait AmbiguousIfDefault<A> {
+        fn some_item() {}
+    }
+    impl<T> AmbiguousIfDefault<()> for T {}
+    #[allow(dead_code)]
+    struct HasDefault;
+    impl<T: Default> AmbiguousIfDefault<HasDefault> for T {}
+    let _ = <Windows as AmbiguousIfDefault<_>>::some_item;
+}

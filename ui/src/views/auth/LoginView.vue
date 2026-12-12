@@ -1,22 +1,30 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-container class="fill-height pa-2 pa-md-4 pa-xl-6" fluid>
+  <v-container class="fill-height pa-2 pa-md-4 pa-xl-6 page-no-sideways" fluid>
     <v-row align="center" justify="center">
       <v-col cols="12" sm="8" md="4">
         <v-card class="pa-3 pa-md-4">
           <v-card-title class="text-center text-h5 mb-4">
-            <v-icon color="primary" class="mr-2">mdi-forum</v-icon>
+            <img :src="brandMark" alt="" width="28" height="28" class="mr-2" style="vertical-align: middle" />
             {{ $t('auth.login') }}
           </v-card-title>
 
           <v-form ref="formRef" @submit.prevent="handleLogin">
+            <!-- No auto-capitalisation, no autocorrect: iOS capitalises the first
+                 letter of a text field by default, and the server matches the
+                 username exactly — "goran" typed on an iPhone arrived as
+                 "Goran" and was refused as invalid credentials. -->
             <v-text-field
               v-model="username"
-              :label="$t('auth.username')"
+              :label="$t('auth.usernameOrEmail')"
               prepend-inner-icon="mdi-account"
               :rules="[rules.required]"
               autofocus
+              autocomplete="username"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
             />
             <v-text-field
               v-model="password"
@@ -25,6 +33,7 @@
               :type="showPassword ? 'text' : 'password'"
               :append-inner-icon="showPassword ? 'mdi-eye-off' : 'mdi-eye'"
               :rules="[rules.required]"
+              autocomplete="current-password"
               @click:append-inner="showPassword = !showPassword"
             />
 
@@ -54,7 +63,7 @@
               @click="oauthLogin(p.name)"
               :color="p.color"
               variant="outlined"
-              size="small"
+              :size="xs ? 'default' : 'small'"
             >
               <v-icon start>{{ p.icon }}</v-icon>
               {{ p.label }}
@@ -64,6 +73,10 @@
           <v-card-text class="text-center">
             {{ $t('auth.noAccount') }}
             <router-link :to="{ path: '/register', query: onward }">{{ $t('auth.register') }}</router-link>
+            <div class="mt-2">
+              {{ $t('auth.activationHelp') }}
+              <router-link to="/auth/activate" data-test="login-activation-help">{{ $t('auth.activationHelpLink') }}</router-link>
+            </div>
           </v-card-text>
         </v-card>
       </v-col>
@@ -74,16 +87,22 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
 import { useValidation } from '@/composables/useValidation'
+import { useBrand } from '@/composables/useBrand'
 import { carriedQuery, signupAttribution, startOAuth, type Landing } from '@/utils/attribution'
+import { PAIR_PATH, takePendingPair } from '@/utils/pairing'
 
 const auth = useAuthStore()
+// Provider buttons are a real touch target on a phone (28 px at `small`).
+const { xs } = useDisplay()
 const ws = useWsStore()
 const router = useRouter()
 const route = useRoute()
 const { rules } = useValidation()
+const { mark: brandMark } = useBrand()
 
 const formRef = ref()
 const username = ref('')
@@ -135,6 +154,11 @@ async function handleLogin() {
     ) {
       sessionStorage.removeItem('pending_redirect')
       router.push(pendingRedirect)
+    } else if (takePendingPair()) {
+      // FR-129 A2 — a pairing started in this browser is waiting; this is
+      // the tab an email activation came back in, where sessionStorage
+      // carried nothing. A literal path, never a stored one.
+      router.push(PAIR_PATH)
     } else {
       router.push({ name: 'dashboard' })
     }

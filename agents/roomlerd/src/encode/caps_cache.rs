@@ -14,6 +14,9 @@
 //!   no-hardware answer is the cheap case anyway (every open fails fast), and
 //!   it is the answer a boot-time driver race produces — a service that starts
 //!   before the display driver is up — which must not be frozen for a week.
+//! - **Nor one a `444` or `gpu` child left no answer on (#3273), unless a fault
+//!   ended it (#3280).** Those forms are missing for want of an answer, and a hit
+//!   would not ask again.
 //! - **Only the driver-derived fields come from the cache** (`hw_encoders`,
 //!   `codecs`, `transports`, `hevc_chroma`, `vp9_chroma`, `video_cells`, the
 //!   vp9_qsv IDR verdict). Permissions, the GUI-session state, the file /
@@ -27,6 +30,11 @@
 //!   in clear — an env block can carry a token.
 //! - **`ROOMLERD_CAPS_CACHE=0`** (config `caps_cache = false`) disables the
 //!   read AND the write; the `caps-probe` child never touches the file.
+//! - **A cell the probe learned to deny (#3267) lives here and nowhere else**,
+//!   and only when two faults confirmed it. It goes with the file: a driver
+//!   update, a new build, any knob change or a day's age is a miss, the next
+//!   probe starts with nothing denied, and the cell is tested again. That is
+//!   the whole of the healing: nobody has to act when a vendor ships a fix.
 
 use roomler_ai_remote_control::models::AgentCaps;
 use serde::{Deserialize, Serialize};
@@ -37,6 +45,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// A probe older than this is repeated even under an unchanged key: the
 /// safety net for a dependency the key does not model.
 pub(crate) const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+/// #3267 — how long an answer that learned to deny a cell stands under an
+/// unchanged key. Two faults in a row are good evidence and not proof: a GPU
+/// reset can land on both. A day bounds what such a pair can cost a host, and
+/// a host where the cell really faults pays two child deaths at most once a
+/// day, and only if its daemon restarts.
+pub(crate) const MAX_AGE_LEARNED_SECS: u64 = 24 * 3600;
 pub(crate) const FILE_NAME: &str = "caps-cache.json";
 /// Bumped when the file's meaning changes; an older file is a miss, not an
 /// error.
@@ -62,6 +76,17 @@ pub(crate) struct CacheFile {
     pub caps: AgentCaps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vp9_qsv_idr: Option<(bool, bool)>,
+    /// FR-118 P2-3 — the encoders whose GPU-input form the probe opened. Not a
+    /// wire capability: it decides whether a session on THIS host may open
+    /// that form. A file without it reads as "none proven".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_input: Vec<String>,
+    /// #3267 — the cells this probe had to deny to get an answer. `caps` was
+    /// computed without them, so a hit that installs this list keeps a session
+    /// out of what the matrix already leaves out. A key mismatch throws it away
+    /// with the rest of the file, which is what tests the cell again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned_deny: Vec<super::cells::LearnedDeny>,
 }
 
 impl CacheFile {
@@ -79,7 +104,24 @@ impl CacheFile {
             probe_ms,
             caps,
             vp9_qsv_idr,
+            gpu_input: Vec::new(),
+            learned_deny: Vec::new(),
         }
+    }
+
+    /// FR-118 P2-3 — with the GPU-input forms the probe proved.
+    pub(crate) fn with_gpu_input(mut self, gpu_input: Vec<String>) -> Self {
+        self.gpu_input = gpu_input;
+        self
+    }
+
+    /// #3267 — with the cells the probe learned to deny.
+    pub(crate) fn with_learned_deny(
+        mut self,
+        learned_deny: Vec<super::cells::LearnedDeny>,
+    ) -> Self {
+        self.learned_deny = learned_deny;
+        self
     }
 }
 
@@ -93,7 +135,13 @@ pub(crate) enum Miss {
     Build,
     Hardware,
     Knobs,
-    Stale { age_secs: u64 },
+    Stale {
+        age_secs: u64,
+    },
+    /// #3267 — it carries learned denies and is older than a day.
+    StaleLearned {
+        age_secs: u64,
+    },
 }
 
 impl Miss {
@@ -110,6 +158,10 @@ impl Miss {
             Miss::Stale { age_secs } => {
                 format!("cached probe is {age_secs} s old (max {MAX_AGE_SECS})")
             }
+            Miss::StaleLearned { age_secs } => format!(
+                "cached probe learned to deny a cell and is {age_secs} s old (max \
+                 {MAX_AGE_LEARNED_SECS}): testing that cell again"
+            ),
         }
     }
 }
@@ -144,7 +196,9 @@ pub(crate) fn current_key() -> Option<CacheKey> {
     })
 }
 
-fn build_identity() -> String {
+/// The build: the crate version and the binary's length and mtime. FR-135 R17's
+/// `gpu-cross.json` keys on it too.
+pub(crate) fn build_identity() -> String {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -229,7 +283,7 @@ pub(crate) fn now_unix() -> u64 {
 
 /// Read the file and accept it only under `key`, fresh enough.
 pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Result<CacheFile, Miss> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_text(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Miss::NoFile),
         Err(e) => return Err(Miss::Unreadable(e.to_string())),
@@ -253,16 +307,64 @@ pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Resul
     if age_secs > MAX_AGE_SECS {
         return Err(Miss::Stale { age_secs });
     }
+    if !file.learned_deny.is_empty() && age_secs > MAX_AGE_LEARNED_SECS {
+        return Err(Miss::StaleLearned { age_secs });
+    }
     Ok(file)
 }
 
+/// The cache's text, or FR-135 R17's `gpu-cross.json` beside it. FR-145 P2: in
+/// a process that holds its `service-logs`, read below the held folder, never
+/// through a link nor from a file of more than one name; by path elsewhere.
+pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
+        let bytes = held
+            .read_file(name, MAX_HELD_READ)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        return String::from_utf8(bytes).map_err(std::io::Error::other);
+    }
+    std::fs::read_to_string(path)
+}
+
+/// The most of the cache a read below the held folder takes: far above any
+/// real one.
+#[cfg(windows)]
+const MAX_HELD_READ: u64 = 4 * 1024 * 1024;
+
 /// Atomic: write a sibling temp file, then rename over the target, so a crash
 /// mid-write leaves the previous cache (or none) rather than half a file.
+/// FR-145 P2: in a process that holds its `service-logs`, the same by handle:
+/// a fresh file below the held folder, renamed onto the name.
 pub(crate) fn store(path: &Path, file: &CacheFile) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
+    write_atomic(path, &json)
+}
+
+/// [`store`]'s write, for the cache or a file beside it (FR-135 R17's
+/// `gpu-cross.json`). FR-145 P3b-2: with the switch on, a file under the
+/// machine's `ProgramData` that no hold covers, in the machine folder or not,
+/// is not written by path, an error its callers take as any failed write
+/// (`logging::held_logs::not_by_path`).
+pub(crate) fn write_atomic(path: &Path, json: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
+        return held.write_file(name, json);
+    }
+    #[cfg(windows)]
+    if crate::logging::held_logs::not_by_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: under ProgramData, and no hold of this process covers it, so it is not \
+                 written by path",
+                path.display()
+            ),
+        ));
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
@@ -371,6 +473,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    fn learned_vulkan() -> Vec<crate::encode::cells::LearnedDeny> {
+        vec![crate::encode::cells::LearnedDeny {
+            cell: "hevc_vulkan:yuv420".into(),
+            why: "exit code: 0xc0000005".into(),
+            confirmed: true,
+            timed_out: false,
+        }]
+    }
+
+    /// #3280 — the file a confirmed deny is written to reads the same as before
+    /// the flag, for an older agent and for the diff of a host's own file.
+    #[test]
+    fn a_confirmed_deny_leaves_the_files_bytes_alone() {
+        let json = serde_json::to_string(&learned_vulkan()).unwrap();
+        assert!(!json.contains("timed_out"), "{json}");
+        let older = r#"[{"cell":"hevc_vulkan:yuv420","why":"x","confirmed":true}]"#;
+        let read: Vec<crate::encode::cells::LearnedDeny> = serde_json::from_str(older).unwrap();
+        assert!(!read[0].timed_out, "a file from before the flag");
+    }
+
+    /// #3267 — a learned deny rides the cache with the caps it produced, so a
+    /// restart under the same key neither re-pays the deaths nor lets a session
+    /// open what the matrix leaves out.
+    #[test]
+    fn a_learned_deny_round_trips_with_the_caps() {
+        let path = tmp_path("learned-rt");
+        let file = CacheFile::new(key(), 1_000, 15_000, hw_caps(), None)
+            .with_learned_deny(learned_vulkan());
+        store(&path, &file).unwrap();
+        let back = load_matching(&path, &key(), 1_000 + 60).expect("hit");
+        assert_eq!(back.learned_deny, learned_vulkan());
+        assert_eq!(back.caps.video_cells, hw_caps().video_cells);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #3267 — the healing. A driver update, a new build or any knob change is
+    /// a miss, and with the file goes the list: the next probe starts with
+    /// nothing denied and tests the cell again, with nobody acting. The driver
+    /// is the one that matters: AMD ships a fix, this host takes it, and the
+    /// cell comes back by itself.
+    #[test]
+    fn a_learned_deny_does_not_survive_a_changed_key() {
+        let path = tmp_path("learned-heal");
+        store(
+            &path,
+            &CacheFile::new(key(), 1_000, 1, hw_caps(), None).with_learned_deny(learned_vulkan()),
+        )
+        .unwrap();
+        assert!(load_matching(&path, &key(), 1_001).is_ok(), "the control");
+        let mut k = key();
+        k.hardware = "windows;os=26100.1;hw=AMD|32.0.99999.1|PCI\\VEN_1002".into();
+        assert_eq!(load_matching(&path, &k, 1_001).unwrap_err(), Miss::Hardware);
+        let mut k = key();
+        k.build = "0.4.196/1/1".into();
+        assert_eq!(load_matching(&path, &k, 1_001).unwrap_err(), Miss::Build);
+        let mut k = key();
+        k.knobs = "encoder_cells_deny cleared".into();
+        assert_eq!(load_matching(&path, &k, 1_001).unwrap_err(), Miss::Knobs);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #3267 — two faults are good evidence and not proof, so an answer that
+    /// learned a deny stands for a day where a clean one stands for a week. A
+    /// GPU reset that landed on both runs costs a cell for a day at most.
+    #[test]
+    fn an_answer_with_a_learned_deny_stands_for_a_day() {
+        let path = tmp_path("learned-age");
+        store(
+            &path,
+            &CacheFile::new(key(), 1_000, 1, hw_caps(), None).with_learned_deny(learned_vulkan()),
+        )
+        .unwrap();
+        assert!(load_matching(&path, &key(), 1_000 + MAX_AGE_LEARNED_SECS).is_ok());
+        assert_eq!(
+            load_matching(&path, &key(), 1_000 + MAX_AGE_LEARNED_SECS + 1).unwrap_err(),
+            Miss::StaleLearned {
+                age_secs: MAX_AGE_LEARNED_SECS + 1
+            }
+        );
+        // A clean answer keeps its week.
+        store(&path, &CacheFile::new(key(), 1_000, 1, hw_caps(), None)).unwrap();
+        assert!(load_matching(&path, &key(), 1_000 + MAX_AGE_SECS).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #3267 — a file written before the field existed reads as nothing learned.
+    #[test]
+    fn a_file_without_the_field_learned_nothing() {
+        let path = tmp_path("learned-old");
+        store(&path, &CacheFile::new(key(), 1_000, 1, hw_caps(), None)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("learned_deny"),
+            "an empty list is not written: {text}"
+        );
+        let back = load_matching(&path, &key(), 1_001).expect("hit");
+        assert!(back.learned_deny.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn a_missing_garbled_or_older_format_file_is_a_miss_not_an_error() {
         let path = tmp_path("miss");
@@ -440,5 +642,146 @@ mod tests {
         }
         unsafe { tunnel_core::env::test_env::set("CAPS_CACHE", "1") };
         assert!(enabled());
+    }
+
+    /// FR-145 P2 (AC3) — a process that holds its `service-logs` writes the
+    /// cache and reads it below that folder by handle. With the folder swapped
+    /// for a junction, the store lands in a sealed `service-logs` made again
+    /// and nothing where the junction leads; a cache where a junction leads is
+    /// never read. At its seam the cache goes by path. In a child, elevated.
+    #[cfg(windows)]
+    #[test]
+    fn the_cache_goes_by_handle_below_the_held_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, parent, swap_for_junction,
+        };
+        let Some(Case { dir, elsewhere, .. }) = child(true) else {
+            let root = tempfile::tempdir().unwrap();
+            let case = "the_cache_goes_by_handle_below_the_held_folder";
+            return parent(module_path!(), case, root.path());
+        };
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        let at = path().expect("the held folder");
+        assert_eq!(at, dir.join(FILE_NAME));
+        let file = CacheFile::new(key(), 1_000, 3986, hw_caps(), None);
+        swap_for_junction(&dir, &elsewhere);
+        store(&at, &file).unwrap();
+        assert!(empty(&elsewhere), "stored where the junction leads");
+        assert!(load_matching(&at, &key(), 1_060).is_ok(), "read back");
+
+        swap_for_junction(&dir, &elsewhere);
+        std::fs::write(
+            elsewhere.join(FILE_NAME),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(load_matching(&at, &key(), 1_060), Err(Miss::NoFile)),
+            "read where the junction leads"
+        );
+        println!("{CHECKED}");
+    }
+
+    /// FR-145 P3b-2 — with the switch on, a process that holds no
+    /// `service-logs` never writes in the machine folder by path through
+    /// the cache's write, which `gpu-cross.json` and the rate-class verdicts
+    /// share. Here a process with a service role names the cache in a
+    /// stand-in machine folder's `service-logs` and holds none: the write
+    /// fails, and makes no folder, writes nothing in one and nothing where a
+    /// junction at its name leads; the process says so in one line, once,
+    /// naming the cache and that it is under `ProgramData`. A file under
+    /// `ProgramData` outside the machine folder is refused the same way. Not
+    /// under `ProgramData`, and with the switch at 0, the cache goes by path,
+    /// as before. In a child; no elevation.
+    #[cfg(windows)]
+    #[test]
+    fn with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, run_in_child, test_path,
+        };
+        const CASE: &str = "with_no_hold_the_cache_never_goes_by_path_in_the_machine_folder";
+        let Some(Case {
+            root,
+            dir,
+            elsewhere,
+        }) = child(false)
+        else {
+            let test = test_path(module_path!(), CASE);
+            for env in [&[][..], &[("ROOMLERD_MACHINE_TREE_HELD", "0")][..]] {
+                let root = tempfile::tempdir().unwrap();
+                run_in_child(root.path(), &test, env);
+            }
+            return;
+        };
+        crate::logging::set_service_logging(crate::logging::ServiceLogRole::Worker);
+        // The stand-in machine folder's `service-logs`, with no hold. A child
+        // with no role would name its profile's folder instead, so this comes
+        // before any write.
+        let at = path().expect("service-logs in the machine folder");
+        assert_eq!(at, dir.join(FILE_NAME));
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        // The switch as the code reads it: its alias and its off words too.
+        let switch_off = roomler_node_core::machine_tree::held_switch_turned_off_by().is_some();
+        let file = CacheFile::new(key(), 1_000, 3986, hw_caps(), None);
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
+            .with_target(false)
+            .without_time()
+            .finish();
+        // Under `ProgramData`, outside the machine folder, as a by-hand
+        // `gpu-cross-smoke --write` may name.
+        let other = roomler_node_core::appdirs::machine_program_data()
+            .join("other")
+            .join(FILE_NAME);
+        roomler_log_capture::with_default(subscriber, || {
+            if switch_off {
+                store(&at, &file).unwrap();
+                assert!(at.is_file(), "by path, as before");
+                write_atomic(&other, b"{}").unwrap();
+                assert!(other.is_file(), "under ProgramData, by path as before");
+                return;
+            }
+            assert!(store(&at, &file).is_err(), "stored by path");
+            assert!(
+                !dir.exists(),
+                "service-logs made by path in the machine folder"
+            );
+            std::fs::create_dir(&dir).unwrap();
+            assert!(write_atomic(&at, b"{}").is_err(), "written by path");
+            assert!(empty(&dir), "written by path in the machine folder");
+            std::fs::remove_dir(&dir).unwrap();
+            roomler_node_core::machine_tree::test_support::junction(&dir, &elsewhere);
+            assert!(write_atomic(&at, b"{}").is_err(), "written by path");
+            assert!(empty(&elsewhere), "written where the junction leads");
+            assert!(
+                write_atomic(&other, b"{}").is_err(),
+                "written by path under ProgramData"
+            );
+            assert!(
+                !other.parent().unwrap().exists(),
+                "made by path under ProgramData"
+            );
+            let outside = root.join("profile").join(FILE_NAME);
+            store(&outside, &file).unwrap();
+            assert!(
+                outside.is_file(),
+                "not under ProgramData, by path as before"
+            );
+        });
+        let text = log.text();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        if switch_off {
+            assert!(warned.is_empty(), "{text}");
+        } else {
+            let cache = at.display().to_string();
+            assert!(
+                matches!(warned[..], [line] if line.contains(&cache) && line.contains(
+                    "this file is under ProgramData, and no hold of this process covers it, so \
+                     it is not written, renamed or removed by path"
+                )),
+                "one line, naming the file, once: {text}"
+            );
+        }
+        println!("{CHECKED}");
     }
 }

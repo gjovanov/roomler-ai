@@ -2,6 +2,8 @@
 
 > **CLOSED 2026-09-01** — issue #967 is closed and its acceptance criteria are met. Any status line below is the state while the work was in flight, kept as the record.
 
+**Anchors:** master `f8fb8c694` (closed 2026-09-01): this spec is the record of the work, and its line anchors read at that commit.
+
 Status: **P0 in progress** (2026-08-30). Tracking issue: `FR-42` (#967).
 Child of FR-39 (#951), which shipped `docker-compose.selfhost.yml` and
 `docs/self-hosting.md` **without anyone ever running them end to end**.
@@ -85,7 +87,10 @@ is what counts as a pass:
       appears online — **enrolment proven, "online" not** (see the log: this host
       already runs a daemon, and one machine serves one)
 - [x] every deviation between the document and reality is either fixed or written down
-- [ ] `docker compose down -v` leaves the machine clean
+- [x] `docker compose down -v` leaves the machine clean
+      *0 containers, 0 volumes, 0 networks, port released — run twice
+      ([#967 — Result, 2026-09-01](https://github.com/gjovanov/roomler-ai/issues/967#issuecomment-5493250899)).
+      Ticked 2026-11-02: verified then, never ticked here.*
 
 ## Open decisions
 

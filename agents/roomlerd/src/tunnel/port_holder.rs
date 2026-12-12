@@ -9,7 +9,9 @@
 //! inherited the sockets from that dead daemon. This names the holder in the
 //! log once a route has been refused its port for [`STUCK_AFTER`], and again
 //! every [`EVERY`] while it stays stuck: this daemon itself, the companion, a
-//! foreign process, or a process that is gone.
+//! foreign process, or a process that is gone. When it is this daemon, the
+//! route reconciler names the tunnel flow on the port and what it is to the
+//! routes ([`describe_flow`]).
 //!
 //! Diagnostics only: nothing here kills, frees or changes anything.
 
@@ -131,8 +133,47 @@ pub fn describe(h: &Holder) -> String {
     }
 }
 
+/// #1035 — a flow of this daemon's tunnel hub that holds the port, and what
+/// it is to the declared routes. [`Holder::ThisDaemon`] alone cannot tell
+/// these apart, and its line ("a listener no flow owns") misnamed the field
+/// case: a flow did own the listener, and its route had lost the flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortFlow {
+    /// A route's flow that the route's entry no longer holds.
+    Lost { flow: String, route: String },
+    /// A route's flow that its route holds: another enabled route declares
+    /// the same port.
+    Serving { flow: String, route: String },
+    /// A flow no route declares (`roomler forward` / `roomler socks5`).
+    AdHoc { flow: String },
+}
+
+/// [`describe`], naming the hub flow on the port when this daemon holds it.
+/// Any other holder, or this daemon with no flow on the port, reads as
+/// [`describe`] does.
+pub fn describe_flow(h: &Holder, flow: Option<&PortFlow>) -> String {
+    let (Holder::ThisDaemon { pid }, Some(flow)) = (h, flow) else {
+        return describe(h);
+    };
+    match flow {
+        PortFlow::Lost { flow, route } => format!(
+            "held by this daemon (pid {pid}): flow {flow} of route {route}, which the route \
+             lost — the next reconcile pass adopts or stops it (#1035)"
+        ),
+        PortFlow::Serving { flow, route } => format!(
+            "held by this daemon (pid {pid}): flow {flow}, which serves route {route} — two \
+             enabled routes declare this port; disable or edit one"
+        ),
+        PortFlow::AdHoc { flow } => format!(
+            "held by this daemon (pid {pid}): flow {flow}, which no route declares — an ad-hoc \
+             forward or SOCKS5 listener; `roomler kill {flow}` stops it"
+        ),
+    }
+}
+
 /// Look the holder of `port` up. Blocking (a table read, a process open, on
-/// Linux a `/proc` walk): call it off the async runtime.
+/// Linux a `/proc` walk, on macOS an `lsof` run of at most 5 s): call it off
+/// the async runtime.
 pub fn lookup(port: u16) -> Holder {
     let pid = listener_pid(port);
     let Some(pid) = pid else {
@@ -311,14 +352,76 @@ fn process_state(pid: u32) -> Holder {
     }
 }
 
+// ─── macOS: `lsof` names the listening process ─────────────────────────────
+
+/// The listener's PID from `lsof`, which every macOS ships at this path.
+/// The native route, libproc's socket-info flavour, needs `socket_fdinfo`
+/// and its unions, which `libc` does not declare, and a hand-copied xnu
+/// layout that is off by a field reads as a confident wrong PID. The root
+/// daemon sees every process; a per-user one sees only its own user's, so a
+/// foreign holder is `Unknown` there, as before. `lsof` lists the processes
+/// that hold the socket now, so an inheritor is named itself (never
+/// [`Holder::Gone`]). Bounded at 5 s: a lookup must never hold its thread.
+#[cfg(target_os = "macos")]
+fn listener_pid(port: u16) -> Option<u32> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let mut child = std::process::Command::new("/usr/sbin/lsof")
+        // -n -P: no DNS, no port names; -b: never block in the kernel;
+        // -w: no warnings; -t: PIDs only, one per line.
+        .args(["-nP", "-b", "-w", "-t", "-sTCP:LISTEN"])
+        .arg(format!("-iTCP:{port}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    first_pid(&out)
+}
+
+/// The first PID in `lsof -t` output, which is one PID per line.
+#[cfg(any(target_os = "macos", test))]
+fn first_pid(lsof_terse: &str) -> Option<u32> {
+    lsof_terse.lines().find_map(|l| l.trim().parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn process_state(pid: u32) -> Holder {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` holds the size passed, and the call writes at most that.
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    let image = (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+    Holder::Alive { pid, image }
+}
+
 // ─── elsewhere: no cheap, reliable answer ──────────────────────────────────
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn listener_pid(_port: u16) -> Option<u32> {
     None
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn process_state(pid: u32) -> Holder {
     Holder::Alive { pid, image: None }
 }
@@ -395,6 +498,14 @@ mod tests {
             image: Some(r"C:\Program Files\Roomler\roomler-desktop.exe".into()),
         });
         assert!(companion.contains("quitting the companion"), "{companion}");
+        let mac_companion = describe(&Holder::Alive {
+            pid: 10,
+            image: Some("/Applications/Roomler.app/Contents/MacOS/roomler-desktop".into()),
+        });
+        assert!(
+            mac_companion.contains("quitting the companion"),
+            "{mac_companion}"
+        );
         let foreign = describe(&Holder::Alive {
             pid: 11,
             image: Some(r"C:\Program Files\Proxy\proxy.exe".into()),
@@ -403,9 +514,65 @@ mod tests {
         assert!(describe(&Holder::Gone { pid: 52404 }).contains("no longer exists"));
     }
 
+    /// #1035 — this daemon's flow on the port is named with what it is to
+    /// the routes; with no flow on the port, or another holder, the line is
+    /// `describe`'s.
+    #[test]
+    fn a_flow_of_this_daemon_is_named_with_what_it_is_to_the_routes() {
+        let me = Holder::ThisDaemon { pid: 7 };
+        let lost = describe_flow(
+            &me,
+            Some(&PortFlow::Lost {
+                flow: "fl-3".into(),
+                route: "corp-socks".into(),
+            }),
+        );
+        assert!(
+            lost.contains("flow fl-3 of route corp-socks") && lost.contains("lost"),
+            "{lost}"
+        );
+        assert!(!lost.contains("no flow owns"), "{lost}");
+        let serving = describe_flow(
+            &me,
+            Some(&PortFlow::Serving {
+                flow: "fl-4".into(),
+                route: "pg".into(),
+            }),
+        );
+        assert!(serving.contains("fl-4, which serves route pg"), "{serving}");
+        let ad_hoc = describe_flow(
+            &me,
+            Some(&PortFlow::AdHoc {
+                flow: "fl-5".into(),
+            }),
+        );
+        assert!(ad_hoc.contains("kill fl-5"), "{ad_hoc}");
+        assert_eq!(describe_flow(&me, None), describe(&me));
+        let foreign = Holder::Gone { pid: 9 };
+        assert_eq!(
+            describe_flow(
+                &foreign,
+                Some(&PortFlow::AdHoc {
+                    flow: "fl-5".into()
+                })
+            ),
+            describe(&foreign)
+        );
+    }
+
+    /// `lsof -t` (macOS): one PID per line, and the first names the holder.
+    #[test]
+    fn lsof_terse_output_names_the_first_pid() {
+        assert_eq!(first_pid("4321\n4400\n"), Some(4321));
+        assert_eq!(first_pid(" 512 \n"), Some(512));
+        assert_eq!(first_pid(""), None, "no listener: lsof prints nothing");
+        assert_eq!(first_pid("lsof: WARNING\n77\n"), Some(77));
+    }
+
     /// The lookup against a REAL listener this test binds: it must name this
-    /// very process — the one-process shape of #1035's first report.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    /// very process — the one-process shape of #1035's first report. (CI
+    /// runs it on Windows and Linux; no lane runs roomlerd's tests on macOS.)
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn lookup_names_this_process_for_its_own_listener() {
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

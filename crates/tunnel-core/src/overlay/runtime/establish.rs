@@ -19,6 +19,48 @@ use super::*;
 const REINIT_WINDOW: Duration = Duration::from_secs(60);
 const REINIT_PRESSURE_MIN: u32 = 5;
 
+/// #3530 — how quiet an established carrier, direct or relay, gets while the
+/// runtime runs: the peer's WireGuard keepalive (25 s, `wg::KEEPALIVE_SECS`)
+/// and two sweep ticks, the granularity of `last_rx_at`. An rx-stale silence
+/// that the last tick's lateness (the runtime's `tick_late_ms`) covers but for
+/// this slack is the agent's own pause ([`crate::frozen::did_not_run_for`]).
+/// Wording only.
+const CARRIER_QUIET_WHILE_RUNNING: Duration = Duration::from_secs(25 + 2 * FALLBACK_TICK.as_secs());
+
+/// #2820 — the `/derp` probe's handshake leaves this long after its nudge, so
+/// a peer that follows us onto `/derp` on hearing the nudge (its demote-follow
+/// runs on its own event loop, in milliseconds) has registered its DERP
+/// carrier by the time the initiation arrives. Sent earlier, the initiation
+/// is dropped there, and the handshake waits out boringtun's 5 s retransmit.
+const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
+
+/// #2820 — how long the `/derp` probe waits for the peer's handshake before
+/// the pair stays on TURN: two retransmits past the initiation, so one lost
+/// initiation is not a verdict.
+const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
+
+/// #2952 — what ran [`OverlayRuntime::sweep_upgrade_probes`], logged as `via`
+/// on every promotion. A tick that happens to fall just after a latch looks
+/// like a latch promotion by its timing alone, so the field log could not
+/// otherwise tell the wake path from luck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SweepCause {
+    /// The 5 s fallback tick, which sweeps whatever the latch did.
+    Tick,
+    /// A probe's handshake latched and woke the runtime
+    /// (`PeerStats::latch_wake`).
+    Latch,
+}
+
+impl SweepCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tick => "tick",
+            Self::Latch => "latch",
+        }
+    }
+}
+
 /// rc.131/132/143 — direct LAN carrier context: one UDP socket per LAN
 /// interface (each bound to that interface IP — rc.143), this node's LAN IPs
 /// across ALL interfaces (for the same-subnet test), and the `IP:port`
@@ -560,6 +602,11 @@ impl OverlayRuntime {
                 }
             }
         }
+        // #3530 — how late the last sweep tick came (a net-change sweep reads
+        // the value of the tick before it): for that long the whole process
+        // did not run. It words the rx-stale lines below, and nothing else.
+        let tick_late =
+            Duration::from_millis(self.tick_late_ms.load(std::sync::atomic::Ordering::Relaxed));
         for (nid, tier, reason) in dead {
             let Some(e) = by_node.remove(&nid) else {
                 continue;
@@ -581,6 +628,10 @@ impl OverlayRuntime {
                     s.assert_ineligible(&nid, tier, now);
                 }
             });
+            // #3528 — read before the session goes. A carrier that boringtun's
+            // own handshake expiry marked dead had no send error at all, and
+            // the rebuild lines below must not claim one.
+            let expired = wg.peer_handshake_expired(&e.pubkey).unwrap_or(false);
             wg.remove_peer(&e.pubkey).await;
             // A carrier REPAIR, not an eviction (the relay is re-requested
             // below), so it deliberately does NOT go through `evict_peer` —
@@ -633,9 +684,33 @@ impl OverlayRuntime {
                     // once the cooldown clears; the fail count usually clears on
                     // the first receiving sweep after that, so a one-off death
                     // doesn't march toward the sticky pin.
+                    //
+                    // #3530 — after a freeze the silence is the agent's own,
+                    // as on the relay line below. Only the sentence changes:
+                    // the strike, the penalty and the rebuild stay as they are.
+                    let silent = now.saturating_duration_since(e.last_rx_at);
+                    match crate::frozen::did_not_run_for(
+                        silent,
+                        tick_late,
+                        CARRIER_QUIET_WHILE_RUNNING,
+                    ) {
+                        Some(paused) => warn!(
+                            peer = %nid, tier = tier_name,
+                            silent_s = silent.as_secs(), paused_s = paused.as_secs(),
+                            "overlay: established direct carrier went silent while this agent did not run for ~{} s (frozen or suspended): the silence is its own, not the path's — rebuilding via relay",
+                            paused.as_secs()
+                        ),
+                        None => warn!(
+                            peer = %nid, tier = tier_name,
+                            "overlay: established direct carrier went silent (no keepalive within the rx-stale deadline — peer roamed / NAT rebind / path died) — rebuilding via relay"
+                        ),
+                    }
+                } else if reason == DeathReason::HardDead && expired {
+                    // #3528 — boringtun gave up on the session's handshake, as
+                    // on the relay line below.
                     warn!(
                         peer = %nid, tier = tier_name,
-                        "overlay: established direct carrier went silent (no keepalive within the rx-stale deadline — peer roamed / NAT rebind / path died) — rebuilding via relay"
+                        "overlay: direct carrier's WireGuard handshake expired (its own initiation went unanswered for 90 s: the peer refused it, or the path dropped it) — rebuilding via relay"
                     );
                 } else {
                     warn!(
@@ -663,7 +738,18 @@ impl OverlayRuntime {
                 } else {
                     "re-allocating"
                 };
-                if reason == DeathReason::HardDead {
+                if reason == DeathReason::HardDead && expired {
+                    // #3528 — boringtun gave up on the session's handshake
+                    // (REKEY_ATTEMPT_TIME: 90 s without an answer) and the
+                    // timer marked the carrier dead; nothing hard-errored.
+                    // Field 2026-11-07: a peer refusing a stepped-back device's
+                    // initiations as replays read as "/derp WS closed under
+                    // it", on a WS that never closed.
+                    warn!(
+                        peer = %nid, kind = ?e.relay_kind,
+                        "overlay: relay carrier's WireGuard handshake expired (its own initiation went unanswered for 90 s: the peer refused it, or the path dropped it) — {rebuild}"
+                    );
+                } else if reason == DeathReason::HardDead {
                     let cause = if is_derp {
                         "/derp WS closed under it"
                     } else {
@@ -699,10 +785,27 @@ impl OverlayRuntime {
                     } else {
                         "coturn allocation dropped?"
                     };
-                    warn!(
-                        peer = %nid, kind = ?e.relay_kind,
-                        "overlay: relay carrier went silent (no keepalive within the rx-stale deadline — {cause}) — {rebuild}"
-                    );
+                    // #3530 — after a freeze the silence is the agent's own:
+                    // the tick that found it came late by about as long. The
+                    // verdict and the rebuild stay as they are; only the
+                    // sentence changes.
+                    let silent = now.saturating_duration_since(e.last_rx_at);
+                    match crate::frozen::did_not_run_for(
+                        silent,
+                        tick_late,
+                        CARRIER_QUIET_WHILE_RUNNING,
+                    ) {
+                        Some(paused) => warn!(
+                            peer = %nid, kind = ?e.relay_kind,
+                            silent_s = silent.as_secs(), paused_s = paused.as_secs(),
+                            "overlay: relay carrier went silent while this agent did not run for ~{} s (frozen or suspended): the silence is its own, not the relay's — {rebuild}",
+                            paused.as_secs()
+                        ),
+                        None => warn!(
+                            peer = %nid, kind = ?e.relay_kind,
+                            "overlay: relay carrier went silent (no keepalive within the rx-stale deadline — {cause}) — {rebuild}"
+                        ),
+                    }
                 } else {
                     // #28 — the one-way class is where the wrong sentence hurt
                     // most, because on DERP it has a completely different
@@ -942,6 +1045,91 @@ impl OverlayRuntime {
             wg.drop_direct_probe(&pr.pubkey).await;
         }
         removed
+    }
+
+    /// #2820 — probe `/derp` for a peer on an installed **TURN** carrier once
+    /// the server stamps its pair DERP; [`Self::sweep_upgrade_probes`] moves
+    /// the pair only when the probe handshakes. FR-115 P4c-1 re-stamps an
+    /// org's pairs DERP when the org crosses its relay allowance, and TURN is
+    /// not throttled, so a pair left on TURN kept the unmetered tier until it
+    /// happened to churn.
+    ///
+    /// The mirror of [`Self::maybe_regrade_derp`] (DERP → TURN), called from
+    /// the same keep-the-relay paths of [`Self::install_peers`], so a direct
+    /// upgrade always wins first. It is **make-before-break for the pair**,
+    /// not just for this end: the DERP carrier waits in the probe slot while
+    /// TURN keeps the traffic, and a peer that cannot be reached over `/derp`
+    /// keeps the pair on TURN. ⚠️ Field 2026-10-26: installing the DERP carrier
+    /// straight over TURN released the allocation the peer was dialing, and a
+    /// peer whose `/derp` had never opened was left with no carrier for 12
+    /// minutes. The nudge (the one-byte frame `install_ready` sends to open a
+    /// relay permission) reaches the peer over `/derp` first, so a peer that
+    /// follows us there (demote-follow, any agent) has its DERP carrier up when
+    /// the handshake arrives [`STAMP_PROBE_INITIATE_AFTER`] later.
+    /// `RelayCoordinator::stamp_to_derp` owns the decision.
+    ///
+    /// Returns whether a probe started.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn maybe_probe_stamp_to_derp(
+        &self,
+        node_id: ObjectId,
+        cfg: &PeerConfig,
+        pk: &[u8; 32],
+        wg: &mut WgDevice,
+        by_node: &HashMap<ObjectId, Installed>,
+        relay: &mut Option<RelayCoordinator>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+        now: Instant,
+    ) -> bool {
+        // Only an installed TURN carrier is in scope (DERP is the target,
+        // direct beats both, an org relay is the tenant's own and unmetered),
+        // and never beside another probe: a direct one may be about to retire
+        // the relay altogether, and a DERP one is this, already in flight.
+        if by_node.get(&node_id).and_then(|e| e.relay_kind)
+            != Some(crate::overlay::relay_link::RelayKind::Turn)
+            || upgrade_probes.contains_key(&node_id)
+            || wg.has_direct_probe(pk)
+        {
+            return false;
+        }
+        let Some(link) = relay
+            .as_mut()
+            .and_then(|r| r.stamp_to_derp(node_id, cfg.clone(), now))
+        else {
+            return false;
+        };
+        let (local, dst) = match &link.relay_parts {
+            Some((conn, dst)) => {
+                let _ =
+                    crate::overlay::wg::assert_relay_permission(conn, *dst, "stamp-probe").await;
+                (conn.local_addr().ok(), *dst)
+            }
+            None => (None, std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
+        };
+        wg.start_relay_probe(
+            link.public_key,
+            link.overlay_ip,
+            link.carrier.clone(),
+            STAMP_PROBE_INITIATE_AFTER,
+        )
+        .await;
+        upgrade_probes.insert(
+            node_id,
+            UpgradeProbe {
+                pubkey: link.public_key,
+                overlay_ip: link.overlay_ip,
+                dst,
+                tier: DirectTier::Relay,
+                since: now,
+                initiated: true,
+                local,
+            },
+        );
+        info!(
+            peer = %node_id,
+            "overlay relay: the server now stamps this pair DERP (an org past its relay allowance leaves unmetered TURN) — probing /derp; the live TURN carrier moves only if the peer answers there"
+        );
+        true
     }
 
     /// Re-establish a peer stuck on an **established DERP** carrier whose
@@ -1517,22 +1705,39 @@ impl OverlayRuntime {
                             // the relay; record the decision.
                             record("install_peers:upgrade", path::PathAction::Keep);
                             // …but "keep the relay" must not mean "keep the
-                            // WRONG relay tier": a DERP carrier built while the
-                            // pair looked both-UDP-blocked is re-graded here
-                            // once srflx says otherwise.
-                            self.maybe_regrade_derp(
-                                np.node_id,
-                                &cfg,
-                                &pk,
-                                wg,
-                                by_node,
-                                tun,
-                                relay,
-                                relay_bq,
-                                upgrade_probes,
-                                now,
-                            )
-                            .await;
+                            // WRONG relay tier": a TURN carrier the server now
+                            // stamps DERP moves onto DERP (#2820), and a DERP
+                            // carrier built while the pair looked
+                            // both-UDP-blocked is re-graded here once srflx
+                            // says otherwise. Different carrier kinds, so at
+                            // most one of the two acts.
+                            if !self
+                                .maybe_probe_stamp_to_derp(
+                                    np.node_id,
+                                    &cfg,
+                                    &pk,
+                                    wg,
+                                    by_node,
+                                    relay,
+                                    upgrade_probes,
+                                    now,
+                                )
+                                .await
+                            {
+                                self.maybe_regrade_derp(
+                                    np.node_id,
+                                    &cfg,
+                                    &pk,
+                                    wg,
+                                    by_node,
+                                    tun,
+                                    relay,
+                                    relay_bq,
+                                    upgrade_probes,
+                                    now,
+                                )
+                                .await;
+                            }
                         }
                         continue;
                     }
@@ -1590,19 +1795,33 @@ impl OverlayRuntime {
                         // the make-before-break arm above — the relay staying
                         // still leaves the DERP-vs-TURN question to re-ask.
                         record("install_peers:upgrade", path::PathAction::Keep);
-                        self.maybe_regrade_derp(
-                            np.node_id,
-                            &cfg,
-                            &pk,
-                            wg,
-                            by_node,
-                            tun,
-                            relay,
-                            relay_bq,
-                            upgrade_probes,
-                            now,
-                        )
-                        .await;
+                        if !self
+                            .maybe_probe_stamp_to_derp(
+                                np.node_id,
+                                &cfg,
+                                &pk,
+                                wg,
+                                by_node,
+                                relay,
+                                upgrade_probes,
+                                now,
+                            )
+                            .await
+                        {
+                            self.maybe_regrade_derp(
+                                np.node_id,
+                                &cfg,
+                                &pk,
+                                wg,
+                                by_node,
+                                tun,
+                                relay,
+                                relay_bq,
+                                upgrade_probes,
+                                now,
+                            )
+                            .await;
+                        }
                     }
                     continue;
                 }
@@ -1950,6 +2169,7 @@ impl OverlayRuntime {
         tun: &Arc<dyn TunIo>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
+        cause: SweepCause,
     ) {
         if upgrade_probes.is_empty() {
             return;
@@ -1959,6 +2179,62 @@ impl OverlayRuntime {
         let mbb = crate::overlay::direct::make_before_break_enabled();
         let mut settled: Vec<ObjectId> = Vec::new();
         for (nid, p) in upgrade_probes.iter() {
+            // #2820 — a `/derp` probe (the server's DERP stamp on a live TURN
+            // pair, `maybe_probe_stamp_to_derp`): promoted over the TURN carrier
+            // on a latched handshake, dropped at its own deadline with the pair
+            // left on TURN. Never a direct tier's bookkeeping (no monitor
+            // verdict, no tier strike): the pair stays relayed, and
+            // `commit_stamp_derp` forgets its TURN-era relay state, including
+            // the re-request a same-tick health sweep left behind.
+            if p.tier == DirectTier::Relay {
+                if wg.probe_handshake_done(&p.pubkey) == Some(true) {
+                    if wg.promote_direct_probe(&p.pubkey) {
+                        // Any QUIC build still in flight was for the TURN link.
+                        relay_bq.invalidate(nid);
+                        if let Some(r) = relay.as_mut() {
+                            r.commit_stamp_derp(*nid);
+                        }
+                        if matches!(self.mode, CarrierMode::Relay) {
+                            self.shadow(|s| s.mon.on_installed(nid, DirectTier::Relay, now));
+                        }
+                        // As `install_built` records a DERP link.
+                        by_node.insert(
+                            *nid,
+                            Installed {
+                                initiated: true,
+                                hs_done: true,
+                                carrier_local: p.local,
+                                carrier_dst: Some(p.dst),
+                                relay_kind: Some(crate::overlay::relay_link::RelayKind::Derp),
+                                relay_local: p.local,
+                                relay_dst: Some(p.dst),
+                                ..Installed::base(p.pubkey, p.overlay_ip, DirectTier::Relay, now)
+                            },
+                        );
+                        tun.add_peer_route(p.overlay_ip).await.ok();
+                        info!(
+                            peer = %nid,
+                            probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
+                            via = cause.as_str(),
+                            "overlay relay: the peer answered over /derp — the pair moved off its live TURN carrier onto DERP (make-before-break: TURN carried it until now)"
+                        );
+                    }
+                    settled.push(*nid);
+                } else if now.saturating_duration_since(p.since) >= STAMP_PROBE_DEADLINE {
+                    let saw_inbound = wg.probe_saw_inbound(&p.pubkey);
+                    wg.drop_direct_probe(&p.pubkey).await;
+                    if let Some(r) = relay.as_mut() {
+                        r.note_stamp_probe_failed(*nid, now);
+                    }
+                    warn!(
+                        peer = %nid, saw_inbound,
+                        backoff_s = crate::overlay::relay_link::STAMP_PROBE_BACKOFF.as_secs(),
+                        "overlay relay: the peer did not answer over /derp — the pair stays on its live TURN carrier (the peer's /derp is down or never opened)"
+                    );
+                    settled.push(*nid);
+                }
+                continue;
+            }
             // P2 — the promote/expire/wait decision is the pure
             // `lifecycle::probe_tick`; this loop executes the disposition.
             let verdict = probe_tick(
@@ -2022,6 +2298,7 @@ impl OverlayRuntime {
                     info!(
                         peer = %nid, overlay_ip = %p.overlay_ip, tier = ?p.tier,
                         probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
+                        via = cause.as_str(),
                         "overlay: make-before-break — direct carrier promoted (relay held throughout; zero stall)"
                     );
                 } else {
@@ -3160,5 +3437,58 @@ mod tests {
             CandidateRotation::default(),
         );
         assert!(off_link.lan.is_none());
+    }
+
+    /// #3530 — the slack covers every rx-stale silence a freeze makes, on both
+    /// tiers' deadlines. The model: the last sweep tick before the freeze runs
+    /// at 0 s, and the last sweep that heard the peer at −h s. The peer sends at
+    /// least once per keepalive, so h stays under one keepalive period; the
+    /// walk takes it a tick past that. The freeze begins φ s after the tick and
+    /// lasts F s. The tick after the thaw then comes back φ + F − tick late,
+    /// to a silence of h + φ + F, so the silence outruns the lateness by
+    /// h + tick at most.
+    #[test]
+    fn the_carrier_slack_covers_every_silence_a_freeze_makes() {
+        use crate::frozen::{LATE_MIN, did_not_run_for};
+        use crate::overlay::lifecycle::{DIRECT_RX_STALE_DEADLINE, RELAY_RX_STALE_DEADLINE};
+        const KEEPALIVE: Duration = Duration::from_secs(25); // wg::KEEPALIVE_SECS
+        let tick = FALLBACK_TICK;
+        for deadline in [DIRECT_RX_STALE_DEADLINE, RELAY_RX_STALE_DEADLINE] {
+            let mut convicted = 0u32;
+            for h in (0..=(KEEPALIVE + tick).as_secs()).map(Duration::from_secs) {
+                for phi in (0..tick.as_millis() as u64)
+                    .step_by(250)
+                    .map(Duration::from_millis)
+                {
+                    for f in (0..=600).map(Duration::from_secs) {
+                        // A freeze that ends before the tick is due leaves it on time.
+                        let (late, silent) = if phi + f <= tick {
+                            (Duration::ZERO, h + tick)
+                        } else {
+                            (phi + f - tick, h + phi + f)
+                        };
+                        if silent <= deadline {
+                            continue; // the carrier is not convicted
+                        }
+                        convicted += 1;
+                        assert!(late >= LATE_MIN, "h={h:?} phi={phi:?} f={f:?}");
+                        assert_eq!(
+                            did_not_run_for(silent, late, CARRIER_QUIET_WHILE_RUNNING),
+                            Some(late),
+                            "deadline={deadline:?} h={h:?} phi={phi:?} f={f:?}: the pause made this silence"
+                        );
+                    }
+                }
+            }
+            assert!(convicted > 0, "the walk reaches {deadline:?}");
+            // A carrier that went silent while the agent ran was found by a
+            // tick on time, whatever the silence: today's verdict stands.
+            for silent in [deadline + Duration::from_secs(1), deadline * 10] {
+                assert_eq!(
+                    did_not_run_for(silent, Duration::ZERO, CARRIER_QUIET_WHILE_RUNNING),
+                    None
+                );
+            }
+        }
     }
 }

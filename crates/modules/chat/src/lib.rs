@@ -31,17 +31,24 @@ use roomler_ai_config::Settings;
 use roomler_ai_db::indexes::{IndexSet, index, index_text, index_unique, index_unique_sparse};
 use roomler_ai_services::{
     GiphyService,
-    dao::{file::FileDao, message::MessageDao, reaction::ReactionDao, room::RoomDao},
+    dao::{
+        file::FileDao, message::MessageDao, reaction::ReactionDao, room::RoomDao,
+        room_member_count, room_message_count,
+    },
 };
-use roomler_core::{Capabilities, Core, Module, Role, TenantCtx, WsHandlerSpec, WsRegistration};
+use roomler_core::{
+    Capabilities, Core, Job, Module, Role, TenantCtx, WsHandlerSpec, WsRegistration,
+};
 
-pub mod bound;
 pub mod export;
 pub mod file;
 pub mod giphy;
 pub mod guards;
 pub mod media_type;
+pub mod member_count;
+pub mod membership;
 pub mod message;
+pub mod message_count;
 pub mod reaction;
 pub mod room;
 pub mod search;
@@ -176,7 +183,60 @@ impl Module for ChatState {
             // it counts messages. A static segment, so it wins over the host's
             // `/user/{user_id}` capture.
             .route("/user/unread-summary", get(user_unread::unread_summary))
+            // Platform operators: end the room memberships that outlived an
+            // org membership (a dry run unless asked).
+            .route("/admin/room-members/prune", post(membership::prune))
             .with_state(self.clone())
+    }
+
+    /// A room membership ends with the org membership under it.
+    fn hooks(&self) -> roomler_core::Hooks {
+        membership::hooks(self)
+    }
+
+    /// #4409: each boot sets a room's stored member count to its member rows
+    /// ([`member_count`]). Not leader-gated: every write compares the count
+    /// it read, so a pass is right beside a live pod's joins and leaves and
+    /// beside another pass, and a roll's last pod to boot passes after the
+    /// old code is gone. #4609: a periodic job on every pod finishes a member
+    /// sweep a pass's cap or budget stopped, and begins one again each day, so
+    /// the count converges with no boot. #4448: a room's message count, set to
+    /// its live messages ([`message_count`]) on the same grounds, begins a
+    /// sweep at each boot, and a periodic job on every pod finishes it and
+    /// begins one again each day.
+    fn jobs(&self) -> Vec<Job> {
+        let members = self.clone();
+        let members_sweep = self.clone();
+        let at_boot = self.clone();
+        let sweep = self.clone();
+        vec![
+            Job::at_startup(member_count::JOB, false, move || {
+                let state = members.clone();
+                async move { member_count::repair(&state).await }
+            }),
+            Job::every(
+                member_count::SWEEP_JOB,
+                room_member_count::TICK,
+                false,
+                move || {
+                    let state = members_sweep.clone();
+                    async move { member_count::tick(&state).await }
+                },
+            ),
+            Job::at_startup(message_count::JOB, false, move || {
+                let state = at_boot.clone();
+                async move { message_count::at_boot(&state).await }
+            }),
+            Job::every(
+                message_count::SWEEP_JOB,
+                room_message_count::TICK,
+                false,
+                move || {
+                    let state = sweep.clone();
+                    async move { message_count::tick(&state).await }
+                },
+            ),
+        ]
     }
 
     /// `typing:start` / `typing:stop` on the user socket.
@@ -226,6 +286,9 @@ impl Module for ChatState {
                     index(bson::doc! { "tenant_id": 1, "author_id": 1, "created_at": -1 }),
                     index(bson::doc! { "room_id": 1, "is_pinned": 1 }),
                     index(bson::doc! { "mentions.users": 1 }),
+                    // #4448 — what the message-count repair counts a room's live
+                    // messages through (`room_message_count::LIVE_INDEX`, its name).
+                    index(bson::doc! { "room_id": 1, "deleted_at": 1 }),
                     index_text(bson::doc! { "content": "text" }),
                 ],
             },

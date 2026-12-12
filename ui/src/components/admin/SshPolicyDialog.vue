@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog v-model="open" max-width="720" scrollable>
+  <v-dialog v-model="open" max-width="720" scrollable :fullscreen="fullscreen">
     <v-card>
       <v-card-title class="d-flex align-center">
         <v-icon icon="mdi-console-network-outline" color="primary" class="mr-2" />
-        <span>SSH policy — {{ agent?.name }}</span>
+        <!-- The span shrinks with an ellipsis (min-width: 0), so the title's own
+             buttons stay on screen: a title never wraps, and a long device name
+             used to push Close or Refresh past the edge on a phone. -->
+        <span class="text-truncate" style="min-width: 0">SSH policy — {{ deviceLabel(agent) }}</span>
       </v-card-title>
 
       <v-card-text>
@@ -62,21 +65,43 @@
           density="compact"
           class="mt-2"
         >
-          This device had been set to <strong>the signed-in user</strong>, which only exists
-          on Windows — the agent refuses it here, so every session was failing at connect
-          time. Pick an account and save to fix it.
+          This device had been set to <strong>the signed-in user</strong>, which its daemon
+          cannot do — it refuses it, so every session was failing at connect time. Update
+          roomlerd, or pick an account and save to fix it.
         </v-alert>
-        <div v-if="isWindows" class="text-caption text-medium-emphasis mb-4">
-          <strong>The signed-in user</strong> is the least surprising choice on
-          a workstation. <strong>The daemon account</strong> means
-          <strong>SYSTEM</strong> on Windows and <strong>root</strong> under
-          systemd — choosing it grants root on this device.
+        <div
+          v-if="isWindows && servedBySystem"
+          class="text-caption text-medium-emphasis mb-4"
+          data-test="ssh-identity-service"
+        >
+          This device serves SSH through its <strong>SYSTEM service</strong>.
+          <strong>The signed-in user</strong> is whoever is at its console, and a
+          session is refused while nobody is; it is the least surprising choice on
+          a workstation. <strong>The daemon account</strong> is
+          <strong>SYSTEM</strong>: choosing it grants full control of this device.
         </div>
-        <div v-else class="text-caption text-medium-emphasis mb-4">
-          <strong>A named account</strong> is the least surprising choice here.
-          <strong>The daemon account</strong> means <strong>root</strong> under
-          systemd — choosing it grants root on this device. "The signed-in user"
-          is not offered: it needs a Windows console session token.
+        <div
+          v-else-if="isWindows"
+          class="text-caption text-medium-emphasis mb-4"
+          data-test="ssh-identity-agent"
+        >
+          <strong>The daemon account</strong> is roomlerd's own: <strong>SYSTEM</strong>
+          on a service install, but <strong>the signed-in user</strong> on an attended
+          one. <strong>The signed-in user</strong> works on a service install; an
+          attended install serves it only through the device's SYSTEM service, which
+          an administrator turns on there with <code>roomlerd anchor ssh system</code>.
+        </div>
+        <div v-else class="text-caption text-medium-emphasis mb-4" data-test="ssh-identity-unix">
+          <strong>A named account</strong> is the least surprising choice on a server.
+          <template v-if="offersConsoleUser">
+            <strong>The person at the device's screen</strong> is whoever is signed in
+            at its own screen, and a session is refused while nobody is.
+          </template>
+          <strong>The daemon account</strong> means <strong>root</strong> — choosing it
+          grants root on this device.
+          <template v-if="!offersConsoleUser">
+            "The person at the device's screen" needs a newer roomlerd on this device.
+          </template>
         </div>
 
         <v-text-field
@@ -166,7 +191,10 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type SshPolicy } from '@/stores/agents'
+import { dropsToConsoleUser, servesSshAsSystem } from '@/utils/sshIdentity'
 
 const props = defineProps<{
   modelValue: boolean
@@ -179,6 +207,7 @@ const emit = defineEmits<{
   (e: 'saved'): void
 }>()
 
+const { fullscreen } = useResponsiveDialog()
 const open = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v),
@@ -190,13 +219,25 @@ const error = ref('')
 const agent = computed(() => props.agent)
 const orgDisabled = computed(() => agentStore.orgSshEnabled === false)
 
-/** `console_user` is a WINDOWS concept — it is `WTSQueryUserToken` +
- *  `CreateProcessAsUserW`, and the agent refuses it outright on Unix
- *  (`agents/roomlerd/src/exec.rs`, `pty/unix.rs`). Offering it on a Linux or
- *  macOS device produces a policy no agent can ever honour, and the failure
- *  surfaces at CONNECT time with "name a local account instead" — at a shell
- *  prompt, about a field that lives in this dialog. */
 const isWindows = computed(() => agent.value?.os === 'windows')
+
+/** `console_user` is the person at the device's screen: on Windows by their
+ *  session token (`WTSQueryUserToken` + `CreateProcessAsUserW`), and on Linux
+ *  and macOS (FR-97 P5a) by the agent's own drop to them, which only an agent
+ *  saying `console-user` makes — an older one refuses it outright
+ *  (`agents/roomlerd/src/exec.rs`, `pty/unix.rs`). Offering it there produces
+ *  a policy that agent can never honour, and the failure surfaces at CONNECT
+ *  time — at a shell prompt, about a field that lives in this dialog. The
+ *  server refuses to store it too. */
+const offersConsoleUser = computed(
+  () => isWindows.value || dropsToConsoleUser(agent.value?.capabilities?.rpc),
+)
+
+/** FR-105 — does this device serve SSH through its SYSTEM service now? Then
+ *  both Windows identities are definite: SYSTEM, and the person at the
+ *  console. Without it, `daemon` is whatever the agent runs as, which on an
+ *  attended install is the signed-in user, not SYSTEM. */
+const servedBySystem = computed(() => servesSshAsSystem(agent.value?.capabilities?.rpc))
 
 /** A closed default, so a dialog opened on a device with no policy row can
  *  only ever be saved MORE permissive by an explicit click. On Windows that is
@@ -240,10 +281,24 @@ const namedAccount = computed({
 })
 
 const accountOptions = computed(() => [
-  ...(isWindows.value
-    ? [{ title: 'The signed-in user at the device', value: 'console_user' }]
+  ...(offersConsoleUser.value
+    ? [
+        {
+          title: isWindows.value
+            ? 'The signed-in user at the device'
+            : "The person at the device's screen",
+          value: 'console_user',
+        },
+      ]
     : []),
-  { title: 'The daemon account (SYSTEM / root)', value: 'daemon' },
+  {
+    title: !isWindows.value
+      ? 'The daemon account (root)'
+      : servedBySystem.value
+        ? 'The daemon account (SYSTEM)'
+        : "The daemon account (roomlerd's own)",
+    value: 'daemon',
+  },
   { title: 'A named Unix account…', value: 'named' },
 ])
 
@@ -259,6 +314,12 @@ const memberOptions = computed(() =>
   })),
 )
 
+/** Fill the draft from the device's stored policy on every open. Immediate
+ *  (#3156): AgentsSection mounts this dialog with `v-if` and opens it in the
+ *  same tick, so the first open MOUNTS it open and a lazy watch never fired:
+ *  the draft stayed `emptyPolicy(false)` (a named account, even on Windows)
+ *  and Save wrote it over the stored policy. It runs during setup, so it must
+ *  stay below everything it reads. */
 watch(
   () => props.modelValue,
   (v) => {
@@ -267,19 +328,21 @@ watch(
     coercedFromConsoleUser.value = false
     draft.value = { ...emptyPolicy(isWindows.value), ...(agent.value?.ssh_policy ?? {}) }
     // A policy stored before this gate existed can still say `console_user` on a Unix
-    // device. Show the corrected value with the reason rather than a select with no
-    // matching option — the dialog is where it gets fixed, so it should present the fix.
-    if (!isWindows.value && draft.value.account_mode === 'console_user') {
+    // device whose agent cannot honour it. Show the corrected value with the reason
+    // rather than a select with no matching option — the dialog is where it gets
+    // fixed, so it should present the fix.
+    if (!offersConsoleUser.value && draft.value.account_mode === 'console_user') {
       draft.value.account_mode = 'named'
       coercedFromConsoleUser.value = true
     }
-    if (!agentStore.tenantMembers.length) {
-      void agentStore.fetchTenantMembers(props.tenantId)
-    }
-    if (agentStore.orgSshEnabled === null) {
-      void agentStore.fetchOrgSshEnabled(props.tenantId)
-    }
+    // #4257 — this org's people, not any: a list that holds another org's
+    // members is not empty.
+    void agentStore.ensureTenantMembers(props.tenantId)
+    // #4332 — this org's switch, not any: a switch that holds another org's
+    // value is not unset.
+    void agentStore.ensureOrgSshEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 
 async function save() {

@@ -1,5 +1,7 @@
 # FR-7: Signed releases — Windows Authenticode (Azure), Linux GPG + provenance, macOS identity
 
+**Anchors:** master `860fc2c13` (closed 2026-08-27): this spec is the record of the work, and its line anchors read at that commit.
+
 **Status: SHIPPED + field-verified** (retroactive FR per the CLAUDE.md standing rule —
 the program ran 2026-08-15 → 2026-08-26; this spec records what was required, what was
 built, and how each requirement was proven. Tracking issue: gjovanov/roomler-ai#778. Renumbered FR-3→FR-7 per the lower-issue-id tie-break after the day-one mint races.)
@@ -147,6 +149,9 @@ keys for publicly-trusted code signing since June 2023, so no CA issues a PFX.
   ⚠️ *(2026-09-25) For the **MSI** only: a `.pkg` or `.deb` is authenticated by
   its pinned-key `.asc` but has no version binding, so the downgrade stays open
   on Linux/macOS — `docs/code-signing.md` §7b.*
+  *(2026-10-18) Closed there too by FR-97 P6a: the `.deb`, `.pkg` and tarball
+  each carry their version inside the signed bytes, and the updater binds it to
+  the tag (`docs/code-signing.md` §7b).*
 - EV/SmartScreen instant reputation — does not exist anymore (removed 2024);
   reputation accrues per publisher across releases.
 

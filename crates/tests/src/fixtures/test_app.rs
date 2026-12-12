@@ -9,6 +9,9 @@ use tokio::net::TcpListener;
 
 /// A running test application with its own MongoDB database.
 pub struct TestApp {
+    /// First, so the database goes before the rest of the app is dropped (the
+    /// order the old `impl Drop for TestApp` had).
+    _drop_db: DropDatabase,
     pub addr: SocketAddr,
     pub base_url: String,
     pub db: Database,
@@ -52,7 +55,7 @@ pub struct TestApp {
 /// 5 166 files for 21 databases is ~246 WiredTiger files per database (one
 /// per collection AND per index), so `fds ≈ 26 + 246 × databases` and the
 /// 64 000 `nofile` ceiling arrives at ~260 databases — mid-suite. The cause
-/// is the teardown that never ran; see `impl Drop for TestApp`.
+/// is the teardown that never ran; see `DropDatabase`.
 ///
 /// The cap stays because it is genuinely free: a test needs ~1 connection at
 /// a time, so 2 is generous. It is not a fix for anything.
@@ -61,6 +64,10 @@ fn cap_pool(opts: &mut ClientOptions) {
     opts.min_pool_size = Some(0);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the integration tests' log, into the test writer: not a shipped console (root clippy.toml, #3938)"
+)]
 fn init_tracing() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -94,7 +101,16 @@ impl TestApp {
         if let Ok(url) = std::env::var("ROOMLER__DATABASE__URL") {
             settings.database.url = url;
         }
+        // FR-127 P1 — Redis too: a dev box whose `:6379` is another project's
+        // password-protected instance runs the cluster tests against a
+        // throwaway one on another port (`NOAUTH` on the directory read made
+        // every two-pod media test build a second island). CI sets neither.
+        if let Ok(url) = std::env::var("ROOMLER__REDIS__URL") {
+            settings.redis.url = url;
+        }
         settings.database.name = db_name.clone();
+        // Armed before the first write, so a panic anywhere below still drops it.
+        let drop_db = DropDatabase::new(&settings.database.url, &db_name);
 
         let mut client_options = ClientOptions::parse(&settings.database.url)
             .await
@@ -144,6 +160,7 @@ impl TestApp {
             .expect("Failed to build HTTP client");
 
         Self {
+            _drop_db: drop_db,
             addr,
             base_url,
             db,
@@ -161,18 +178,20 @@ impl TestApp {
     /// one shared Redis at :6379), each with its own pod-local in-memory
     /// state (rc-hub, room manager, …). The second app shortens nothing;
     /// pass a `mutator` applied to BOTH apps' settings for e.g. short
-    /// liveness deadlines.
-    pub async fn spawn_pair(mutator: fn(&mut Settings)) -> (Self, Self) {
+    /// liveness deadlines. A closure works too (FR-115 P4b-2's PoP test hands
+    /// both pods the address of a fake PoP it has just bound).
+    pub async fn spawn_pair(mutator: impl Fn(&mut Settings) + Clone) -> (Self, Self) {
         init_tracing();
         let shared_db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
         let run = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let (db1, pod1) = (shared_db.clone(), format!("testpod1-{run}"));
+        let first = mutator.clone();
         let app1 = Self::spawn_with_settings(move |s| {
             s.database.name = db1.clone();
             // C-1: distinct stable pod identities per in-process app (env
             // vars are process-global, so identity must ride Settings).
             s.app.pod_id = Some(pod1.clone());
-            mutator(s);
+            first(s);
         })
         .await;
         let (db2, pod2) = (shared_db.clone(), format!("testpod2-{run}"));
@@ -197,10 +216,20 @@ impl TestApp {
         if let Ok(url) = std::env::var("ROOMLER__DATABASE__URL") {
             settings.database.url = url;
         }
+        // FR-127 P1 — Redis too: a dev box whose `:6379` is another project's
+        // password-protected instance runs the cluster tests against a
+        // throwaway one on another port (`NOAUTH` on the directory read made
+        // every two-pod media test build a second island). CI sets neither.
+        if let Ok(url) = std::env::var("ROOMLER__REDIS__URL") {
+            settings.redis.url = url;
+        }
         settings.database.name = db_name.clone();
 
         // Apply caller's customizations
         mutator(&mut settings);
+        // After the mutator, which may point this app at another database
+        // (`spawn_pair`), and before the first write to it.
+        let drop_db = DropDatabase::new(&settings.database.url, &settings.database.name);
 
         let mut client_options = ClientOptions::parse(&settings.database.url)
             .await
@@ -254,6 +283,7 @@ impl TestApp {
             .expect("Failed to build HTTP client");
 
         Self {
+            _drop_db: drop_db,
             addr,
             base_url,
             db,
@@ -273,7 +303,16 @@ impl TestApp {
         if let Ok(url) = std::env::var("ROOMLER__DATABASE__URL") {
             settings.database.url = url;
         }
+        // FR-127 P1 — Redis too: a dev box whose `:6379` is another project's
+        // password-protected instance runs the cluster tests against a
+        // throwaway one on another port (`NOAUTH` on the directory read made
+        // every two-pod media test build a second island). CI sets neither.
+        if let Ok(url) = std::env::var("ROOMLER__REDIS__URL") {
+            settings.redis.url = url;
+        }
         settings.database.name = db_name.clone();
+        // Armed before the first write, so a panic anywhere below still drops it.
+        let drop_db = DropDatabase::new(&settings.database.url, &db_name);
 
         // Configure fake OAuth provider credentials
         settings.oauth.base_url = "http://localhost:5001".to_string();
@@ -338,6 +377,7 @@ impl TestApp {
             .expect("Failed to build HTTP client");
 
         Self {
+            _drop_db: drop_db,
             addr,
             base_url,
             db,
@@ -363,8 +403,35 @@ impl TestApp {
     }
 }
 
-impl Drop for TestApp {
-    /// Drop this test's database — **synchronously**.
+/// Drops one test database when it goes out of scope.
+///
+/// Every `spawn*` arms one as soon as its database's name is final, BEFORE the
+/// first write to it, and hands it to the `TestApp` it builds. So the database
+/// goes when its `TestApp` is dropped, and ALSO when `spawn*` panics part-way:
+/// `ensure_indexes`, `AppState::new` or a module's index plan failing used to
+/// leave a database behind that no `TestApp` existed yet to drop. Measured: a
+/// module run whose mongod stalled mid-setup failed four tests at
+/// `ensure_indexes(..).expect(..)` and left four databases of empty
+/// collections, each one more set of WiredTiger files for every later run.
+///
+/// `spawn_pair`'s two apps each hold one for the SAME database; the second
+/// drop finds nothing to drop, which is fine.
+pub(crate) struct DropDatabase {
+    uri: String,
+    name: String,
+}
+
+impl DropDatabase {
+    pub(crate) fn new(uri: &str, name: &str) -> Self {
+        Self {
+            uri: uri.to_string(),
+            name: name.to_string(),
+        }
+    }
+}
+
+impl Drop for DropDatabase {
+    /// Drop the database — **synchronously**.
     ///
     /// This used to be a detached `tokio::spawn`, which **never ran**. Every
     /// test here is a plain `#[tokio::test]` (all 291 of them), so the body is
@@ -381,14 +448,14 @@ impl Drop for TestApp {
     /// on fatal assertion 50853 — which surfaced as dozens of unrelated-looking
     /// tests failing on `Connection refused`.
     ///
-    /// ⚠️ The new client is **not** redundant with `self.db`, and reusing the
-    /// existing one deadlocks. We block this thread on `join()`, so the test's
-    /// runtime stops driving its IO driver — and `self.db`'s sockets are
+    /// ⚠️ The new client is **not** redundant with `TestApp::db`, and reusing
+    /// that one deadlocks. We block this thread on `join()`, so the test's
+    /// runtime stops driving its IO driver — and `TestApp::db`'s sockets are
     /// registered with exactly that driver, so their readiness would never be
     /// delivered. The cleanup must own every part of its own I/O.
     fn drop(&mut self) {
-        let uri = self.settings.database.url.clone();
-        let name = self.db.name().to_string();
+        let uri = self.uri.clone();
+        let name = self.name.clone();
         let _ = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -451,6 +518,9 @@ fn test_settings() -> Settings {
         },
         redis: roomler_ai_config::RedisSettings {
             url: "redis://127.0.0.1:6379".to_string(),
+            response_timeout_ms: 3000,
+            connection_timeout_ms: 3000,
+            subscriber_probe_ms: 15_000,
         },
         s3: roomler_ai_config::S3Settings {
             // Tests run on the local-disk backend — the file_tests suite
@@ -485,16 +555,33 @@ fn test_settings() -> Settings {
         // exercise the real write path; platform_admins is set per-test
         // via `spawn_with_settings`.
         stats: roomler_ai_config::StatsSettings::default(),
+        // FR-102 — the growth routes on, the digest OFF (the shipped
+        // default); a digest test drives the job directly.
+        growth: roomler_ai_config::GrowthSettings::default(),
         // FR-20 P5 - no prices configured, which is what a test deployment
         // (and any deployment without the toml) actually looks like. Every
         // cost therefore reads "not priced" rather than 0.00.
         relay_costs: roomler_ai_config::RelayCosts::default(),
         modules: roomler_ai_config::ModulesSettings::default(),
-        // FR-90 P1g — every organization, as a deployment without `[hive]`.
-        hive: roomler_ai_config::HiveSettings::default(),
         // #1731 — inert here: the stall watchdog is armed by the binary's
         // `main`, which these in-process servers never run.
         diag: roomler_ai_config::DiagSettings::default(),
+        // FR-115 P5 — the meeting cap ON, as a deployment without
+        // `[meetings]`; the tests drive its sweep by hand.
+        meetings: roomler_ai_config::MeetingsSettings::default(),
+        // FR-115 P4a — the relay allowance OFF, as a deployment without
+        // `[relay_allowance]`; its tests switch it on and drive the job by hand.
+        relay_allowance: roomler_ai_config::RelayAllowanceSettings::default(),
+        // FR-129 A1 — device pairing ON with its defaults, as a deployment
+        // without `[pairing]`; `pairing_tests` shortens the clocks per test.
+        pairing: roomler_ai_config::PairingSettings::default(),
+        // FR-129 B1-s — the setup switches OFF, as a deployment without
+        // `[setup]`; `setup_features_tests` flips them per test.
+        setup: roomler_ai_config::SetupSettings::default(),
+        // FR-162 — the socket budget as a deployment without `[ws]`: sockets
+        // are counted and none is ended. `socket_budget_tests` sets the
+        // level per test.
+        ws: roomler_ai_config::WsSettings::default(),
         // P2b — blocks OFF by default, exactly like a fresh deployment. The
         // renumber tests carve explicitly; the block-carve test flips the
         // flag via `spawn_with_settings`.
@@ -527,6 +614,11 @@ fn test_settings() -> Settings {
             webhook_secret: String::new(),
             price_pro: String::new(),
             price_business: String::new(),
+            // FR-115 — annual off, real Stripe, and the seat sync as the
+            // config default has it (on); a test that needs a fake Stripe
+            // or annual prices sets them.
+            seat_sync: true,
+            ..Default::default()
         },
         giphy: roomler_ai_config::GiphySettings {
             api_key: String::new(),

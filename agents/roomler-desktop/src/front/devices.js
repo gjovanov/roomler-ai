@@ -55,6 +55,8 @@
   const SEARCH_DEBOUNCE_MS = 300;
   const PRIMARY = 'primary';
   const PREF_PAGE_SIZE = 'roomler-desktop:devices-per-page';
+  // The View screen button's own tooltip, put back after a success (#2729).
+  const VIEW_SCREEN_TITLE = 'Open the remote-control viewer in your browser (sign-in required)';
   // The two causes that mean "this cannot work until something is updated":
   // fall back to the peers table and name what to update.
   const LEGACY = { unsupported_daemon: 'device service', unsupported_server: 'server' };
@@ -248,12 +250,15 @@
         const s = { agentId: null };
         const btn = el('button', 'sm', 'View screen');
         btn.type = 'button';
-        btn.title = 'Open the remote-control viewer in your browser (sign-in required)';
+        btn.title = VIEW_SCREEN_TITLE;
         btn.addEventListener('click', async () => {
           if (!s.agentId) return;
           btn.disabled = true;
           try {
             await invoke('cmd_open_remote', { agentId: s.agentId, org: orgArg() });
+            // #2729 — the error was the tooltip; a success takes it back, or
+            // "No web browser is set up…" outlives every later open.
+            btn.title = VIEW_SCREEN_TITLE;
             btn.classList.remove('is-error');
           } catch (err) {
             btn.title = String(err);
@@ -299,6 +304,17 @@
         if (row.is_self) {
           cls = ctx.selfConnected ? 'dot dot-on' : 'dot dot-warn';
           tip = ctx.selfConnected ? 'connected to the server' : 'not connected to the server';
+        } else if (peer && peer.control_down) {
+          // #4367: this device's control socket for the peer's org is down;
+          // the mesh still holds the peer, but `online` is the server's
+          // word from before the outage, so the dot is amber, never green.
+          const since = peer.control_down.since_ms;
+          cls = peer.online ? 'dot dot-warn' : 'dot dot-off';
+          tip =
+            (peer.online ? 'reachable on the private network' : 'not reachable') +
+            ' when this device last heard the server' +
+            (since ? ' (' + agoText(since) + ')' : '') +
+            '; the Connection column is live';
         } else if (peer) {
           cls = peer.online ? 'dot dot-on' : 'dot dot-off';
           tip = peer.online ? 'reachable on the private network' : 'not reachable right now';
@@ -611,7 +627,9 @@
         display_name: null,
         os: '',
         version: '',
-        presence: p.online ? 'online' : 'offline',
+        // #4367: a kept peer's `online` is the server's last word from
+        // before this device lost its control socket: `stale`, not `online`.
+        presence: p.online ? (p.control_down ? 'stale' : 'online') : 'offline',
         last_seen_at: p.last_seen_ms ? new Date(p.last_seen_ms).toISOString() : '',
         overlay_ip: p.overlay_ip || null,
         overlay_node_id: p.node_id,
@@ -768,10 +786,16 @@
         '. Showing the devices this one reaches directly' +
         retryText();
     }
+    // #4019 — the two lines share a slot of fixed height (`.dv-notes`), so
+    // showing or hiding either moves no row. A line cut short in it reads
+    // whole on hover.
     setText(status, note || '');
+    status.title = note || '';
     status.hidden = !note;
     setText(error, warn || '');
+    error.title = warn || '';
     error.hidden = !warn;
+    $('dv-notes').classList.toggle('both', !!note && !!warn);
   }
 
   function retryText() {
@@ -1057,4 +1081,7 @@
       else scheduleMesh();
     });
   });
+
+  // For the jsdom tests (ui/src/__tests__/companion/devices.spec.ts).
+  window.RoomlerDevices = { COLUMNS };
 })();

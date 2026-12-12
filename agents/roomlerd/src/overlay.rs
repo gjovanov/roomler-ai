@@ -110,6 +110,23 @@ struct RuntimeSlot {
 static RUNTIME_SLOTS: std::sync::Mutex<std::collections::BTreeMap<String, RuntimeSlot>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// #4367 — does this tenant's overlay runtime still run? The LocalAPI's
+/// `peers` answer asks it for an org whose control socket is down, before it
+/// lists what that org's mesh holds: the runtime outlives the socket, but its
+/// view (a watch) keeps the last list it published after the runtime ends, so
+/// "the view has peers" is no proof that the data plane still holds them.
+///
+/// No slot: the overlay is off for the tenant ([`maybe_start`] removed it) or
+/// never started in this process. A closed channel: the runtime ended (its
+/// receiver dropped), whatever ended it.
+pub fn runtime_alive(tenant: &str) -> bool {
+    RUNTIME_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tenant)
+        .is_some_and(|s| !s.evt_tx.is_closed())
+}
+
 /// R4 — the per-tenant CENTRAL DERP mux, exposed to the tunnel plane for the
 /// `quic-derp-v1` flavor. `Weak` so a mux that died with its runtime reads
 /// as absent instead of leaking; the stored hex is the node's own pubkey
@@ -192,6 +209,10 @@ fn shared_carrier_plane()
 /// `main`, so a missing one here means a misconfiguration).
 pub async fn maybe_start(
     cfg: &AgentConfig,
+    // FR-103 — this enrollment's LIVE token. The DERP dialer below outlives
+    // the connection that built it (the runtime persists across reconnects),
+    // so it reads this per dial rather than keeping a copy.
+    token: crate::token_slot::TokenSlot,
     outbound: mpsc::Sender<ClientMsg>,
     peer_view: watch::Sender<OverlayView>,
     derp_ticket_slot: crate::relay_probe::DerpTicketSlot,
@@ -295,16 +316,20 @@ pub async fn maybe_start(
     // Either surface can be absent at build time; the helper warns + `None`s,
     // and `?` aborts the (mis)configured start.
     //
-    // Multi-org P2c: with `overlay_multi_org` on, EVERY org (primary
-    // included) goes through the process-wide shared-TUN mux, keyed by its
-    // tenant id — and netstack mode is overridden (its SOCKS front and
-    // handle channel are process-global singletons; N netstack orgs would
-    // fight over them).
-    let tun_factory: TunFactory = if cfg.overlay_multi_org {
-        if netstack_socks_port(cfg).is_some() {
+    // Multi-org P2c: with `overlay_multi_org` on, every `tun` org (primary
+    // included) gets its OWN OS TUN adapter, keyed by its tenant id (below;
+    // it replaced the shared-TUN mux W7c deleted). A secondary in `netstack`
+    // mode (#2493, `derived_netstack`) takes its own stack and SOCKS front on
+    // the port its `[[orgs]]` entry names instead: the flag is device-wide,
+    // and it used to send such an org down the TUN path, where `for_org` had
+    // already switched it off. The PRIMARY's env-key netstack still yields to
+    // the flag, as before. The warning is about that env key, so a `tun`
+    // secondary keeping the port it had in netstack mode stays quiet.
+    let tun_factory: TunFactory = if cfg.overlay_multi_org && !cfg.derived_netstack {
+        if !cfg.derived_org && netstack_socks_port(cfg).is_some() {
             warn!(
                 "overlay: OVERLAY_NETSTACK_SOCKS is set but overlay_multi_org is on — \
-                 netstack mode is single-org; using the shared OS TUN instead"
+                 the primary's netstack yields to that flag; using its own OS TUN instead"
             );
         }
         // Multi-org v2 — per-org adapters: each org gets its OWN device
@@ -348,12 +373,11 @@ pub async fn maybe_start(
     // OUT over TCP/TLS-443), and returns the mux. Default-ON since rc.203.
     let derp_factory: Option<DerpMuxFactory> = if tunnel_core::overlay::direct::derp_enabled() {
         let ws_url = cfg.ws_url();
-        let token = cfg.agent_token.clone();
         let tenant = cfg.tenant_id.clone();
         let pubkey = keypair.public.to_bytes();
         Some(Box::new(move || {
             let (mux, outbound_rx) = tunnel_core::transport::derp::DerpMux::new(pubkey);
-            crate::derp::spawn(&ws_url, &token, &tenant, &mux, outbound_rx);
+            crate::derp::spawn(&ws_url, token.clone(), &tenant, &mux, outbound_rx);
             // R4 — expose this tenant's central mux to the tunnel plane
             // (the quic-derp-v1 flavor multiplexes over it).
             register_derp_tunnel_mux(&tenant, &mux);
@@ -399,6 +423,15 @@ pub async fn maybe_start(
         // P5 — route THIS node's default egress through a chosen exit peer (with
         // carrier-endpoint exemptions), when `overlay_exit_node` is set.
         .with_exit_node(cfg.overlay_exit_node.clone(), exit_server_ips)
+        // FR-97 P0c-3 — the netstack front, when that is the device chosen
+        // above (under multi-org, only for a netstack secondary, #2493): an
+        // exit then carries only what the front dials, and the host's DNS is
+        // left alone.
+        .with_netstack_socks(
+            (!cfg.overlay_multi_org || cfg.derived_netstack)
+                .then(|| netstack_socks_port(cfg))
+                .flatten(),
+        )
         // Phase D — LAZY `/derp`: the runtime opens the WS via this factory only
         // if the node is itself UDP-blocked (else no idle WS).
         .with_derp_mux_factory(derp_factory)
@@ -442,7 +475,6 @@ pub async fn maybe_start(
 async fn resolve_server_ips(server_url: &str) -> Vec<std::net::IpAddr> {
     use std::collections::HashSet;
     use std::net::IpAddr;
-    use std::time::Duration;
 
     // Host out of `scheme://host[:port][/path]` (server_url is never a v6 literal).
     let authority = server_url
@@ -460,34 +492,28 @@ async fn resolve_server_ips(server_url: &str) -> Vec<std::net::IpAddr> {
     if host.is_empty() {
         return Vec::new();
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host, 443u16)),
-    )
-    .await
-    {
-        Ok(Ok(addrs)) => {
-            let ips: Vec<IpAddr> = addrs
-                .map(|s| s.ip())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            info!(
-                %host,
-                count = ips.len(),
-                "overlay exit-node: resolved coordination-server IPs for carrier exemption"
-            );
-            ips
-        }
-        Ok(Err(e)) => {
-            warn!(%host, %e, "overlay exit-node: coordination-server DNS resolve failed; exit routing withholds until exemptions are known");
-            Vec::new()
-        }
-        Err(_) => {
-            warn!(%host, "overlay exit-node: coordination-server DNS resolve timed out; exit routing withholds");
-            Vec::new()
-        }
+    // #2187 — through `ctl_dns`: the control WS resolves the server the same
+    // way, so the exemption pins and the connection agree on the addresses, and
+    // a name resolved before never waits on a dead resolver. A first lookup is
+    // bounded at `ctl_dns::FIRST_LOOKUP_BOUND` (5 s, as before).
+    let ips: Vec<IpAddr> =
+        tunnel_core::ctl_dns::resolve(&tunnel_core::ctl_dns::hostport(host, 443))
+            .await
+            .into_iter()
+            .map(|s| s.ip())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+    if ips.is_empty() {
+        warn!(%host, "overlay exit-node: coordination-server DNS resolve failed; exit routing withholds until exemptions are known");
+        return ips;
     }
+    info!(
+        %host,
+        count = ips.len(),
+        "overlay exit-node: resolved coordination-server IPs for carrier exemption"
+    );
+    ips
 }
 
 /// This org's loopback SOCKS5 port for **netstack mode**. `None` (the
@@ -688,7 +714,7 @@ fn per_org_systun_factory(org_key: String, is_primary: bool) -> Option<TunFactor
 }
 #[cfg(not(feature = "overlay-l3"))]
 fn per_org_systun_factory(_org_key: String, _is_primary: bool) -> Option<TunFactory> {
-    warn!("overlay: overlay_tun_per_org requires an `overlay-l3` build; not joining");
+    warn!("overlay: a per-org adapter requires an `overlay-l3` build; not joining");
     None
 }
 
@@ -779,7 +805,6 @@ fn netstack_tun_factory(
     view_rx: watch::Receiver<OverlayView>,
     org_key: &str,
 ) -> Option<TunFactory> {
-    use std::net::Ipv4Addr;
     use tunnel_core::overlay::netstack::Netstack;
     use tunnel_core::overlay::netstack_socks::serve_socks5;
 
@@ -788,8 +813,8 @@ fn netstack_tun_factory(
             org = %org_key, port = socks_port,
             "overlay netstack: another organization already serves this loopback SOCKS \
              port. This org joins no mesh until it gets its own — set \
-             `netstack_socks_port` on its [[orgs]] entry, or put both orgs on the \
-             shared OS TUN with `overlay_multi_org`."
+             `netstack_socks_port` on its [[orgs]] entry, or give both orgs an OS \
+             TUN of their own with `overlay_multi_org`."
         );
         return None;
     }
@@ -809,19 +834,9 @@ fn netstack_tun_factory(
         let handle_rx = handle_tx.subscribe();
         let org = org_key.to_string();
         tokio::spawn(async move {
-            match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, socks_port)).await {
-                Ok(l) => {
-                    info!(
-                        port = socks_port, %org,
-                        "overlay netstack: SOCKS5 front on 127.0.0.1"
-                    );
-                    serve_socks5(handle_rx, view_rx, l).await;
-                }
-                Err(e) => {
-                    warn!(port = socks_port, %org, error = %e,
-                        "overlay netstack: SOCKS bind failed")
-                }
-            }
+            let l = bind_socks_front(socks_port, &org, SOCKS_BIND_FIRST_WAIT, SOCKS_BIND_MAX_WAIT)
+                .await;
+            serve_socks5(handle_rx, view_rx, l).await;
         });
     }
 
@@ -829,15 +844,104 @@ fn netstack_tun_factory(
     Some(Box::new(move |ip, nm, mtu| {
         let ns = Netstack::start(ip, netmask_to_prefix(nm), mtu);
         let _ = handle_tx.send(Some(ns.handle.clone()));
-        info!(%ip, socks_port, %org, "overlay netstack: userspace stack up (OS-free)");
+        let socks_front = if socks_front_listening(socks_port) {
+            "listening"
+        } else {
+            "not bound yet"
+        };
+        info!(%ip, socks_port, socks_front, %org, "overlay netstack: userspace stack up (OS-free)");
         Ok(ns.tun as Arc<dyn TunIo>)
     }))
 }
 
-/// Ports whose SOCKS front task is already running.
+/// Ports whose SOCKS front task is already running — from its first bind
+/// attempt on, so a reconnect never starts a second one.
 #[cfg(feature = "overlay-netstack")]
 static SOCKS_BOUND: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
     std::sync::Mutex::new(None);
+
+/// Ports whose SOCKS front is LISTENING. [`SOCKS_BOUND`] holds a port from
+/// the moment its task starts trying; this one only once the bind succeeded.
+#[cfg(feature = "overlay-netstack")]
+static SOCKS_LISTENING: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "overlay-netstack")]
+fn socks_front_listening(port: u16) -> bool {
+    let set = SOCKS_LISTENING.lock().unwrap_or_else(|e| e.into_inner());
+    set.as_ref().is_some_and(|s| s.contains(&port))
+}
+
+/// #2836 — the SOCKS front's wait after a failed bind, doubling up to
+/// [`SOCKS_BIND_MAX_WAIT`].
+#[cfg(feature = "overlay-netstack")]
+const SOCKS_BIND_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(feature = "overlay-netstack")]
+const SOCKS_BIND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// At the cap, a WARN every 10 attempts is one every 5 minutes.
+#[cfg(feature = "overlay-netstack")]
+const SOCKS_BIND_WARN_EVERY: u32 = 10;
+
+/// #2836 — bind an org's loopback SOCKS front, waiting out a busy port.
+///
+/// A front is bound once per port for the life of the process, so this used
+/// to be ONE attempt: a busy port left the org with no front until the next
+/// daemon restart, while every reconnect skipped the bind and the stack
+/// logged itself up on a port nothing listened on.
+///
+/// A busy port is usually transient. Measured on a Windows laptop across a
+/// self-update: the post-install watcher, spawned by the old daemon and
+/// outliving it by design, held the old front's socket 0.8 s past the new
+/// daemon's one attempt. It had inherited that socket — mio before 1.2.1
+/// created inheritable sockets on Windows — so this retry is the second
+/// half of that fix, and covers whatever else holds a port for a while.
+#[cfg(feature = "overlay-netstack")]
+async fn bind_socks_front(
+    port: u16,
+    org: &str,
+    first_wait: std::time::Duration,
+    max_wait: std::time::Duration,
+) -> tokio::net::TcpListener {
+    let mut wait = first_wait;
+    let mut attempt: u32 = 1;
+    loop {
+        match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+            Ok(l) => {
+                if attempt == 1 {
+                    info!(port, %org, "overlay netstack: SOCKS5 front on 127.0.0.1");
+                } else {
+                    info!(
+                        port, %org, attempt,
+                        "overlay netstack: SOCKS5 front on 127.0.0.1 (the port came free)"
+                    );
+                }
+                SOCKS_LISTENING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert(port);
+                return l;
+            }
+            Err(e) => {
+                if attempt == 1 || attempt.is_multiple_of(SOCKS_BIND_WARN_EVERY) {
+                    warn!(
+                        port, %org, attempt, error = %e, retry_in_ms = wait.as_millis() as u64,
+                        "overlay netstack: SOCKS bind failed; the org has no SOCKS front \
+                         until it binds, retrying"
+                    );
+                } else {
+                    tracing::debug!(
+                        port, %org, attempt, error = %e,
+                        "overlay netstack: SOCKS bind failed, retrying"
+                    );
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(max_wait);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
 
 /// The netstack ICMP backend for the `roomler ping` LocalAPI verb, watching the
 /// shared handle channel. `None` unless this node is in netstack mode
@@ -1198,6 +1302,205 @@ mod netstack_claim_tests {
     }
 }
 
+#[cfg(all(test, feature = "overlay-netstack"))]
+mod netstack_front_bind_tests {
+    use super::{bind_socks_front, socks_front_listening};
+    use std::time::Duration;
+
+    /// #2836 — a busy port is waited out, not given up on.
+    ///
+    /// The front used to make ONE bind attempt for the life of the process,
+    /// so a port that something else still held for a second at daemon start
+    /// left the org with no SOCKS front until the next restart.
+    #[tokio::test]
+    async fn a_busy_port_is_waited_out_not_given_up_on() {
+        // Hold a port the way the old daemon's inherited socket did.
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a holder");
+        let port = holder.local_addr().expect("the holder's address").port();
+
+        let front = tokio::spawn(bind_socks_front(
+            port,
+            "org-2836",
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !front.is_finished(),
+            "the front must still be trying while the port is held"
+        );
+        assert!(
+            !socks_front_listening(port),
+            "and must not claim to listen while it is held"
+        );
+
+        drop(holder);
+        let l = tokio::time::timeout(Duration::from_secs(5), front)
+            .await
+            .expect("the front binds within a few retries of the port coming free")
+            .expect("the bind task does not panic");
+        assert_eq!(l.local_addr().expect("the front's address").port(), port);
+        assert!(socks_front_listening(port), "and then says it is listening");
+    }
+}
+
+/// #2836 — a child process never holds a socket this daemon opened.
+///
+/// mio before 1.2.1 created Windows sockets with a plain `socket()`, which is
+/// inheritable, and std's `Command` always spawns with `bInheritHandles =
+/// TRUE`: every child got a copy of every socket open at spawn time, and with
+/// it the port. The post-install watcher outlives the daemon by design, so it
+/// held the old SOCKS front's port into the new daemon's start. mio 1.2.1 sets
+/// `WSA_FLAG_NO_HANDLE_INHERIT`. This locks the flag on what the daemon opens
+/// (tokio TCP and UDP), and the behaviour that matters: with a child alive, a
+/// port the daemon closed is free again.
+#[cfg(all(test, windows))]
+mod socket_inherit_tests {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+    #[tokio::test]
+    async fn a_child_never_holds_a_daemon_socket() {
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a tokio TCP listener");
+        let udp = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind a tokio UDP socket");
+        for (what, raw) in [
+            ("a tokio TCP listener", tcp.as_raw_socket()),
+            ("a tokio UDP socket", udp.as_raw_socket()),
+        ] {
+            let mut flags = 0u32;
+            // SAFETY: `raw` is a socket this test owns and keeps open across
+            // the call; a SOCKET is a kernel handle.
+            let ok = unsafe { GetHandleInformation(raw as HANDLE, &mut flags) };
+            assert_ne!(ok, 0, "GetHandleInformation failed for {what}");
+            assert_eq!(
+                flags & HANDLE_FLAG_INHERIT,
+                0,
+                "{what} is inheritable: every child spawned while it is open holds its port"
+            );
+        }
+
+        let port = tcp.local_addr().expect("the listener's address").port();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "5", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a child while the listener is open");
+        drop(tcp);
+        let rebind = std::net::TcpListener::bind(("127.0.0.1", port));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            rebind.is_ok(),
+            "a child spawned while the daemon listened still holds the port: {:?}",
+            rebind.err()
+        );
+    }
+}
+
+/// The overlay TUN against a real Linux kernel: a device the daemon brings
+/// up is close-on-exec, so no program the daemon starts holds it.
+///
+/// Creating a TUN needs `CAP_NET_ADMIN`, hence root and the
+/// `ROOMLER_TUN_KERNEL_TEST=1` opt-in (CI's "Overlay TUN against real kernel
+/// networking" step). Anywhere else the test says by name that it skipped.
+#[cfg(all(test, target_os = "linux", feature = "overlay-l3"))]
+mod tun_kernel_tests {
+    use std::net::Ipv4Addr;
+    use std::os::fd::RawFd;
+    use tunnel_core::overlay::tun::{SystemTun, TunOptions};
+
+    const NAME: &str = "tun_kernel_tests::the_overlay_tun_reaches_no_child";
+
+    /// The descriptors `pid` holds on the TUN clone device.
+    fn tun_fds(pid: &str) -> Vec<RawFd> {
+        let dir = format!("/proc/{pid}/fd");
+        let mut fds = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+            let entry = entry.expect("a /proc fd entry");
+            let is_tun = std::fs::read_link(entry.path())
+                .map(|t| t == std::path::Path::new("/dev/net/tun"))
+                .unwrap_or(false);
+            if is_tun && let Ok(fd) = entry.file_name().to_string_lossy().parse() {
+                fds.push(fd);
+            }
+        }
+        fds
+    }
+
+    #[tokio::test]
+    async fn the_overlay_tun_reaches_no_child() {
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED {NAME}: set ROOMLER_TUN_KERNEL_TEST=1 and run as root");
+            return;
+        }
+        let mut opts = TunOptions::legacy(
+            Ipv4Addr::new(100, 127, 250, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+            1280,
+        );
+        opts.name = "rltest-cloexec".into();
+        let tun = match SystemTun::up_with(opts) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("SKIPPED {NAME}: no TUN can be created here ({e})");
+                return;
+            }
+        };
+
+        let ours = tun_fds("self");
+        assert!(!ours.is_empty(), "the bring-up holds no /dev/net/tun");
+        for fd in &ours {
+            // SAFETY: F_GETFD on a descriptor the device owns.
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+            assert!(
+                flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+                "TUN fd {fd} is not close-on-exec (flags {flags:#x})"
+            );
+        }
+
+        // A program started with no sweep of its own.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a plain child");
+        let held = tun_fds(&child.id().to_string());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(held.is_empty(), "a plain child holds the TUN at {held:?}");
+
+        // A command through the exec engine, as Fleet RPC and SSH run one.
+        let req = crate::exec::ExecRequest {
+            request_id: "tun-kernel".into(),
+            shell: String::new(),
+            command: "ls -l /proc/self/fd".into(),
+            timeout_ms: 30_000,
+            max_output_bytes: 0,
+            cwd: None,
+            caller: "test".into(),
+            run_as: crate::exec::RunAs::Daemon,
+            start_in_home: false,
+            session_owned: false,
+        };
+        let out = crate::exec::ExecEngine::new()
+            .run(req, &crate::exec::Redactor::default())
+            .await;
+        assert_eq!(out.error, None, "stderr was: {}", out.stderr);
+        assert!(
+            !out.stdout.contains("/dev/net/tun"),
+            "a command holds the TUN:\n{}",
+            out.stdout
+        );
+        drop(tun);
+    }
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // FR-47 — the last join the server refused
 // ───────────────────────────────────────────────────────────────────────────
@@ -1235,4 +1538,53 @@ pub fn record_join_refusal(reason: signaling::OverlayJoinRefusal, detail: &str) 
 /// The last refusal, if this daemon has seen one.
 pub fn last_join_refusal() -> Option<localapi::JoinRefusalStatus> {
     LAST_JOIN_REFUSAL.lock().ok().and_then(|s| s.clone())
+}
+
+#[cfg(test)]
+mod runtime_alive_tests {
+    use super::*;
+
+    /// #4367 — the probe the LocalAPI's `peers` answer asks before it lists
+    /// what an org's mesh holds while that org's control socket is down: no
+    /// slot is no runtime (the overlay is off or never started), and a slot
+    /// whose runtime ended (its receiver dropped) is no runtime either, though
+    /// the runtime's view keeps its last list.
+    #[test]
+    fn a_runtime_is_alive_only_while_its_slot_holds_an_open_channel() {
+        // A tenant no other test uses: the slots are process-global.
+        let tenant = "t-4367-runtime-alive";
+        assert!(!runtime_alive(tenant), "no slot: the overlay never started");
+
+        let (evt_tx, evt_rx) = mpsc::channel::<OverlayEvent>(1);
+        RUNTIME_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                tenant.to_string(),
+                RuntimeSlot {
+                    fingerprint: RuntimeFingerprint {
+                        wg_public_key: "pk".into(),
+                        netstack_port: None,
+                        advertised_routes: Vec::new(),
+                        exit_node: None,
+                        tenant_id: tenant.into(),
+                        server_url: "https://example.invalid".into(),
+                        lan_ips: Vec::new(),
+                    },
+                    evt_tx,
+                },
+            );
+        assert!(runtime_alive(tenant), "the runtime runs");
+        assert!(!runtime_alive("t-4367-another-tenant"), "per tenant");
+
+        // The runtime ends: its loop returns and drops the receiver.
+        drop(evt_rx);
+        assert!(!runtime_alive(tenant), "the runtime ended");
+
+        RUNTIME_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tenant);
+        assert!(!runtime_alive(tenant), "the overlay was turned off");
+    }
 }

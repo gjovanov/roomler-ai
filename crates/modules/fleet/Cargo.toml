@@ -25,6 +25,8 @@ roomler-ai-remote-control = { path = "../../remote_control" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+# FR-129 A1 — the device code on the wire (base64url of 32 CSPRNG bytes).
+base64.workspace = true
 bson.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
@@ -33,12 +35,21 @@ hex.workspace = true
 # Static-endpoint / subnet validation in the agent routes (not a workspace dep).
 ipnet = "2"
 parking_lot.workspace = true
+# FR-129 A1 — the two pairing codes come from the thread CSPRNG.
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# #3517 — the agent socket's disconnect line names a failed read's kind, which
+# means reading back the error axum wraps (`socket_end::error_kind`). ⚠️ This
+# must be the tungstenite axum links (axum 0.8 → tokio-tungstenite 0.29 →
+# tungstenite 0.29), or the downcast matches nothing and every error reads
+# `other`; `socket::tests::a_dropped_tcp_leg_reads_eof` fails first. Not the
+# workspace's `tokio-tungstenite` (0.28, the clients').
+tungstenite = { version = "0.29", default-features = false }
 uuid.workspace = true
 
 [dev-dependencies]

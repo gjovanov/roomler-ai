@@ -21,7 +21,8 @@
 #      CSP (`script-src 'self'`) forbids — so it never initialised at all
 #      against a built image. Fixed: the script is an external sibling file.
 #   2. it loads the worker from the Vite DEV path
-#      `/src/workers/rc-vp9-444-worker.ts`. A built image answers that with the
+#      `/src/workers/rc-dc-worker.ts` (`rc-vp9-444-worker.ts` until FR-135
+#      R3 made the two data-channel workers one). A built image answers that with the
 #      SPA fallback — index.html, HTTP **200**, text/html — so `new Worker`
 #      would parse HTML as a module. The harness now says exactly that instead
 #      of dying obscurely; the real built worker is a hashed asset.
@@ -38,3 +39,7 @@ clicking Google OAuth button redirects to Google
 #  conference-list:76 — stale post-S4 selector, re-scoped to the dashboard
 #  card (#248); mention:66 — v-if→v-show stable tippy anchor in MentionList
 #  (#250, v20260729-135328). Kept here as a marker in case either regresses.)
+# (channels.spec.ts:90, #2647 — a stale locator after FR-116 P2 named the app
+#  bar's Search button — is FIXED and removed: #2649's role locator passed on
+#  the 2026-10-23 nightly, on hosted-20261022-ea2d75e with the specs at that
+#  image's own commit. Kept here as a marker in case it regresses.)

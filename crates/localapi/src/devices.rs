@@ -117,6 +117,10 @@ pub struct DeviceRowLite {
     /// The netmap's verdict: may this device dial the peer right now?
     #[serde(default, deserialize_with = "null_as_default")]
     pub reachable: bool,
+    /// FR-55 P4 — not online because it announced a sleep, at this RFC 3339
+    /// time. Absent on every device that gave no such reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep_since: Option<String>,
     #[serde(
         default,
         deserialize_with = "null_as_default",
@@ -402,6 +406,7 @@ mod tests {
             magic_dns_fqdn: None,
             tags: vec!["lab".into()],
             reachable: true,
+            asleep_since: None,
             ephemeral: false,
             is_self: false,
         }
@@ -511,8 +516,8 @@ mod tests {
 
     /// The mesh payload is JSON the server builds by hand (`stats::to_payload`
     /// over aggregation rows), so it carries what the typed side would never
-    /// produce: a BSON `{"$date": …}` object for `last_seen_at`, explicit
-    /// `null`s for a relay qualifier or an RTT. This is its shape, verbatim.
+    /// produce: explicit `null`s for a relay qualifier or an RTT, and, from a
+    /// server before #4189, a BSON `{"$date": …}` for `last_seen_at`. Verbatim.
     #[test]
     fn mesh_view_parses_the_servers_hand_built_payload() {
         let body = r#"{

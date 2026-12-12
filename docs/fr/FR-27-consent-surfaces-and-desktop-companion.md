@@ -1,7 +1,9 @@
 # FR-27 — Host consent: every mode, every OS, and a desktop companion that works
 
 **Issue:** [#854](https://github.com/gjovanov/roomler-ai/issues/854)
-**Status:** design
+**Status:** ✅ **closed 2026-10-26**. Every acceptance criterion is field-verified; the last was macOS "Apply update" from the companion (0.4.172 → 0.4.174, see the 10-26 log entry).
+
+**Anchors:** master `42328ffff` (closed 2026-10-26): this spec is the record of the work, and its line anchors read at that commit.
 
 ## Goal
 
@@ -24,6 +26,9 @@ Every line below was read on `origin/master` at `861d4557`.
 
 ### Consent
 
+Anchors in items 1 to 4 are master `861d4557` (0.4.15), the code this list was read on. Item 5
+was rewritten on 2026-11-07 (#3531), and its anchors follow the code.
+
 1. **The owner is never prompted, in any mode.** `resolve_session_authz` returns
    `ConsentMode::Auto` for `owner_user_id == controller_user_id` *before* the
    device policy is consulted, and the UI does not say so. Every GROX device is
@@ -40,7 +45,7 @@ Every line below was read on `origin/master` at `861d4557`.
    `EndReason::UserDenied`. The hub's own `ConsentTimeout` branch exists, but
    which of the two fires is a *race*: the agent's prompt window is set from the
    same `consent_timeout_secs` the hub is waiting on.
-   — `agents/roomlerd/src/consent.rs:79`, `crates/remote_control/src/hub.rs:967`
+   — `agents/roomlerd/src/consent.rs:76`, `crates/remote_control/src/hub.rs:967`
 
    ⚠️ **Corrected after the 2026-08-29 baseline.** This finding originally said
    the hub "loses the race every time". Measured on `mars`, it *wins*: the hub
@@ -72,7 +77,9 @@ Every line below was read on `origin/master` at `861d4557`.
    The hub gives every owner-side mode `ASYNC_CONSENT_TIMEOUT` (300 s) and the
    agent uses that as its modal timeout. The doc-comment on
    `ConsentMode::PromptThenEmail` still describes a fallback that was never
-   built. — `hub.rs:38,817`, `models.rs:382`, `state.rs:1199`
+   built (rewritten in P1–2, `e1501c9a4`). — `hub.rs:2050` (the per-mode window),
+   `models.rs:1341` (the doc-comment on the `PromptThenEmail` variant at `:1351`),
+   `consent_consumer.rs:207` (the email leg; it was `state.rs:1199`)
 
 ### Desktop companion
 
@@ -88,13 +95,13 @@ Every line below was read on `origin/master` at `861d4557`.
    `/usr/local/bin` — hence the reported
    `Spawning self-update: No such file or directory (os error 2)`. The same
    failure kills apply-update, `probe_service_state`, service install/uninstall
-   and the log-dir probe. — `agents/roomler-desktop/src/commands.rs:1086`
+   and the log-dir probe. — `agents/roomler-desktop/src/commands.rs:1559` (2026-11-04)
 8. ~~**macOS "Check for updates" targets the wrong mechanism.**~~ **Wrong —
    corrected during implementation.** The reported
    `Spawning self-update: No such file or directory (os error 2)` made this
    look like a second, independent macOS defect. It is not: `self_update_cmd`
    has queued the root `com.roomler.update` helper for a non-root macOS caller
-   since FR-5 (`main.rs:3251`), so the mechanism was already correct and
+   since FR-5 (`app.rs:6144`), so the mechanism was already correct and (2026-11-05)
    finding 7 alone accounts for the error. What WAS wrong is that
    `cmd_apply_update` spawned detached and discarded stdout, so the daemon's
    <!-- RETIRED-NAME-ANCHOR: quoting the daemon's OWN output; that log path is
@@ -106,8 +113,8 @@ Every line below was read on `origin/master` at `861d4557`.
    and exits, so there is nothing to wait for).
 9. **`companion::refresh_if_stale` is Windows-only** and nothing reports the
    companion's version to the server, so "Update all" cannot tell anyone the
-   desktop stayed behind. — `agents/roomlerd/src/companion.rs:65`
-10. **`roomler-desktop` is not shipped for Linux at all** (`scripts/install.sh:494`),
+   desktop stayed behind. — `agents/roomlerd/src/companion.rs:115`
+10. **`roomler-desktop` is not shipped for Linux at all** (`scripts/install.sh:494`, at master `5c5a70767`),
     although it already *compiles* there — `cargo clippy --workspace` installs
     webkit2gtk and walks the crate. This is packaging, not porting.
     — `.github/workflows/ci.yml:128`
@@ -117,7 +124,7 @@ Every line below was read on `origin/master` at `861d4557`.
 11. **"Being viewed by X + Disconnect" is Windows-only**, gated on
     `all(target_os = "windows", feature = "viewer-indicator")`, with a no-op
     `Inner` on every other OS — and `viewer-indicator` is only in the `full-hw`
-    set, so the Linux and macOS release lines (`release-agent.yml:384, 621, 1922`)
+    set, so the Linux and macOS release lines (`release-agent.yml:391, 621, 1922`)
     build plain `full`. There is also no LocalAPI verb for live RC sessions, so
     no thin client can render a banner or offer a Disconnect.
 
@@ -163,10 +170,10 @@ Two things make the native backends much cheaper than they look, both verified
 against `Cargo.lock`: **`x11rb 0.13.2`, `objc2 0.6.4` and `objc2-app-kit 0.3.2`
 are already locked** (via enigo/arboard and tauri), so neither adds a new
 dependency tree; and the macOS daemon **already ships as an `.app` with
-`LSUIElement=true`** (`release-agent.yml:2175`), the bundle identity AppKit
+`LSUIElement=true`** (`release-agent.yml:2457`), the bundle identity AppKit
 windows require.
 
-⚠️ **The macOS native backend has a prerequisite.** `agents/roomlerd/src/main.rs:653`
+⚠️ **The macOS native backend has a prerequisite.** `agents/roomlerd/src/app.rs:697` (2026-10-27)
 is `#[tokio::main]`, so the main thread is parked in `block_on` for the daemon's
 whole life — the main dispatch queue never drains and AppKit can never deliver a
 click to an Approve button. The macOS arm has to build the runtime explicitly, run
@@ -291,10 +298,11 @@ started themselves).
 | | What | Where |
 |---|---|---|
 | where | `/run/user/<uid>/roomler.sock`: the person's own `$XDG_RUNTIME_DIR/roomler.sock`, the path their companion and CLI ALREADY try first, so neither changes | `localapi::person_socket_path` |
-| whose | the user of the **active** graphical session on the seat, by the same `loginctl` walk the companion launch uses. Never the display manager's greeter, never a user switched away in the background (who must not answer consent for a view of someone else's desktop), never root (root uses the daemon's own socket). It moves when that person changes | `roomlerd::person_socket` (`step`, every 4 s) |
+| whose | the person signed in at the machine's own screen: logind's `ActiveSession` on `seat0`, when that session is a person's (since #2871's review, 2026-10-26; until then the user of the first **active** graphical session anywhere, by the companion launch's `loginctl` walk, which a remote login could be, logind calling every seatless session active). Never the display manager's greeter, never a user switched away in the background (who must not answer consent for a view of someone else's desktop), never a remote login, never root (root uses the daemon's own socket). It moves when that person changes | `roomlerd::person_socket` (`step`, every 5 s), `companion::seat0_uid` |
 | who may connect | the socket is MADE AS the person: bind and chmod 0600 run on a thread switched to their filesystem ids (`setfsuid`/`setfsgid`), so it is born theirs. ⚠️ Not a root bind followed by a chown: they own the dir, so they could swap the path to a symlink in between, and `chown` follows it (to `/etc/shadow`, say). Caught in self-review before merge. Each connection's `SO_PEERCRED` uid must be theirs or root | `bind_as_person`, `person_peer_ok` |
-| what it serves | `Status`, `RcSessions`, `RcDisconnect`, `ConsentPending`, `ConsentDecide` and `RecordStatus`, and nothing else. Anything else is answered with a pointer to `sudo roomler …`. The match is **exhaustive with no `_` arm**, so a verb added later must be placed by hand | `localapi::person_may`, `Scope::Person` |
-| what it never does | replace a LIVE socket at the path (a per-user daemon of that person owns it); remove a non-socket file; create the runtime dir (logind's); remove anything but the inode it bound | `serve_person_socket` |
+| what it serves | `Status`, `RcSessions`, `RcDisconnect`, `ConsentPending`, `ConsentDecide` and `RecordStatus`, and nothing else. Anything else is answered with a pointer to `sudo roomler …`. The match is **exhaustive with no `_` arm**, so a verb added later must be placed by hand. (Placed later: keep busy, FR-92; `Devices`, `Mesh`, `Peers`, FR-97 P2g/P2h; the recording verbs, FR-85 P2e; and, by #2871's design A on 2026-10-25, `ConfigGet` and `ConfigSet` of the console person's own keys, `CONSOLE_PERSON_KEYS` — never the device-owned gates, nor `record_dir`; and, by #3831, `EncoderCaps`, the Overview's encoder matrix, read from the probe's cache) | `localapi::person_may`, `Scope::Person` |
+| what it never does | replace a LIVE socket at the path (a per-user daemon of that person owns it); remove a non-socket file; create the runtime dir (logind's); remove anything but the socket it bound, its filesystem's device and its inode, compared while it is still open (#2531; until then the inode alone, after the close) | `serve_person_socket` |
+| when its path is lost | on Linux the socket lives only while its path names it (#2531; a Mac's, in a directory only root writes, is not watched). It looks at the path every second, and once the path is gone or names anything else (a removed or replaced file, a log-out and log-in that made the runtime dir again), it stops with its connections, and the poll serves the person again at once. A runtime dir not there yet is tried again at the next look; only a path held by something else waits the 30 s pause. Until #2531 such a socket listened on, unreachable, until the daemon restarted | `serve_person_socket`, `person_socket::follow_the_seat`; [`desktop-companion.md`](../desktop-companion.md) §12.5 |
 
 The root-only `/var/run/roomler` socket is **unchanged**. A per-user daemon starts no
 person socket: its own socket already is its person's. Windows (the pipe admits
@@ -315,7 +323,7 @@ in place of `Permission denied (os error 13)` for everything else.
 | 0 | FR + issue + ledger | n/a | **done** — the FR-24 collision was already repaired on master by #850 |
 | 1 | Consent correctness — owner override, local floor, timeout≠deny, `prompt_then_email`, `.pending` for exec+ssh, `roomlerd consent ls` | `prompt_owner` defaults to today's behaviour; the floor only tightens | **implemented** — timeout≠deny and `prompt_then_email` field-verified on 0.4.16, `.pending` for exec+ssh on 0.4.18, **the local floor on 2026-09-25** (AC4, WSL node, 0.4.102); `prompt_owner` still needs an owner-account run |
 | 2 | Desktop companion — one tray with an icon, daemon-path resolution, update-output surfacing, version honesty, `ensure_running()` | each item independent; no wire change | **implemented** (version honesty deferred to a follow-up) — field pending |
-| 3 | `PromptSurface` — 3.0 selection layer, 3.1 native Windows consent panel, 3.2 Tauri companion panels, 3.3 native X11, 3.4 native macOS | per-backend cargo feature; probe failure falls back to the companion | **all implemented** — field pending. ⚠️ `viewer-indicator-macos` is compiled by CI but deliberately **NOT in the macOS release feature set**: it moves tokio off the main thread, i.e. changes how every Mac agent STARTS, and macOS updates are owned by the root helper — a daemon that fails to start cannot pull its own fix. Enable only after a dispatch artifact runs on a real Mac |
+| 3 | `PromptSurface` — 3.0 selection layer, 3.1 native Windows consent panel, 3.2 Tauri companion panels, 3.3 native X11, 3.4 native macOS | per-backend cargo feature; probe failure falls back to the companion | **all implemented** — field pending. ⚠️ `viewer-indicator-macos` is compiled by CI but deliberately **NOT in the macOS release feature set**: it moves tokio off the main thread, i.e. changes how every Mac agent STARTS, and macOS updates are owned by the root helper — a daemon that fails to start cannot pull its own fix. Enable only after a dispatch artifact runs on a real Mac. *FR-97 P2b (2026-10-21) ran that procedure on a tart Mac (both halves, a viewer from outside): the native panel came up, Approve connected and Deny declined, so the feature is in the macOS release set (`.github/workflows/release-agent.yml:2581`); the field Mac and a release follow* |
 | 4 | Linux packaging — a **separate** `roomler-desktop` .deb | absent package = today's behaviour | **implemented** — field pending |
 | 5 | Input arbitration — mode re-seed, visible floor requests, single-viewer rail, deterministic handover | none needed (bug fixes) | **implemented** — field pending |
 | 6 | Field test on the GROX fleet | n/a | **partly done, 2026-08-29 on 0.4.16** — the Windows native panel is verified end to end and the field log below lists exactly what is not. The test itself found 3 defects (#877), one of which froze the whole pre-0.4.16 Linux fleet |
@@ -331,8 +339,13 @@ Ticked only where a run is recorded in the field log below.
 
 - [x] With `consent_mode = prompt`, controlling a device puts a panel on that
       device's screen and Approve starts the session — **Windows**, 0.4.16.
-      ⚠️ The `prompt_owner = true` half is untested: every fleet device is owned
-      by a different user id than the test account, so the toggle never renders.
+      **The `prompt_owner = true` half: GNOME on Wayland, the lab's Fedora Asahi
+      box, agent and API 0.4.158, 2026-10-23**, with the controller signed in as
+      the device's owner. Unset → `effective_mode=AutoGrant`, nothing on screen;
+      set → the companion's panel (`native=false`, as designed there), Approve →
+      `Prompt { timeout: 300s } granted=true` → connected; Deny → `UserDenied`;
+      restored → `AutoGrant` again. Set through the API, not the dialog. See the
+      2026-10-23 log.
 - [x] Deny, and "nobody answered", are **distinguishable at the controller**.
 - [x] A host with no reachable prompt surface reports `no_prompt_surface`; the
       controller is told nobody could be asked, and the audit row says so —
@@ -348,13 +361,41 @@ Ticked only where a run is recorded in the field log below.
       `reason="no_prompt_surface"` → hub `NoPromptSurface` 41 ms later; the
       controller was told nobody could be asked. Both settings restored and
       re-proven (auto-granted again, 0.3 ms). See the 2026-09-25 log.
-- [ ] All five modes exercised end-to-end on the fleet, each recorded with the
-      surface that served it. `auto`, `prompt` and the host half of
-      `prompt_then_email` are done; `email` / `push` resolve at the **owner**,
-      a different account here.
-- [ ] An `exec` prompt and an `ssh` prompt render on the same surface as an RC one.
-      ⚠️ Blocked on `EXEC_DEVICE` / `SSH_DEVICE`, which are deliberately not in
-      `DEFAULT_ADMIN` — an operator grant, not a code change.
+- [x] All five modes exercised end-to-end on the fleet, each recorded with the
+      surface that served it — **done 2026-10-24**, the last three on the lab's
+      Fedora Asahi box (GNOME on Wayland) with the owner as the controller:
+      - `auto`: no surface (the controls in the 2026-10-23 log).
+      - `prompt`: the Windows native panel (0.4.16); the companion's panel on GNOME
+        Wayland (2026-10-23).
+      - `push`: the owner's in-app notification and its `/consent/<token>` page
+        (2026-10-23, while the deployment had no push service). Since 2026-10-24
+        there is also the **web-push card**: a browser that opted in showed it
+        seconds after the request (the 2026-10-24 log).
+      - `email`: the owner's real inbox. SendGrid sent it, the owner confirmed it
+        arrived, the email's link opened `/consent/<token>` with no referrer, and
+        Approve connected the session (2026-10-24). An unanswered run timed out at
+        5 min as `consent_timeout` (2026-10-23).
+      - `prompt_then_email`: the host half earlier; the owner half on 2026-10-23,
+        when the host prompt timed out at 30 s, the session waited, and the
+        owner's Approve connected it.
+      See the 2026-10-23/24 log. The controller's wording for an owner-side
+      mode used to speak of "the person there". Since #2810, the viewer is
+      told who is asked (`consent_asks` on `rc:session.created`) and words its
+      wait and the outcome for that person.
+- [x] An `exec` prompt and an `ssh` prompt render on the same surface as an RC one
+      — **2026-10-24, the lab's Fedora Asahi box (GNOME on Wayland), agent
+      0.4.162.** The gates were opened only for the run, then closed and
+      re-proven closed. The command went to the person at the screen, not root.
+      All three prompts came from the companion, on the same surface as the RC
+      one in the 2026-10-23 log:
+      - *Command execution request*, with the command shown → Approve → it ran
+        (`wlab`, exit 0);
+      - *SSH session request* → Approve → the one command ran (`wlab`, exit 0).
+
+      The earlier blocker (`EXEC_DEVICE` / `SSH_DEVICE`) was no longer one: the
+      controller holds both. Found on the way, #2815: each request is shown
+      twice, the exec prompt names the org "primary", and the SSH prompt shows
+      a raw identity. See the 2026-10-24 log.
 - [x] P9, on a Mac: a session start brings the banner up without taking focus (the
       next click into the person's own window acts), it hides 2.5 s after the
       pointer leaves (after its 4 s first show), returns after a 1.2 s rest at the
@@ -365,7 +406,7 @@ Ticked only where a run is recorded in the field log below.
       banner on-screen through a recording with the pointer away; the red frame on
       every frame of the session and gone from the census afterwards; and the next
       click into TextEdit after a fresh banner landed its keystrokes.
-- [ ] A live session shows "Being viewed by «name»" with a working Disconnect on
+- [x] A live session shows "Being viewed by «name»" with a working Disconnect on
       Windows, macOS and a Linux X11 desktop. (Windows border confirmed visible +
       capture-excluded during a session; **the macOS half is done — the Mac,
       0.4.117, 2026-10-08**: the banner reads "Being viewed by «owner name»" and
@@ -375,10 +416,25 @@ Ticked only where a run is recorded in the field log below.
       and a following click triggered Disconnect (no `accept_first_mouse`); **#1852
       fixed that (#1854, agent 0.4.118, carried by 0.4.119)** — one click on
       0.4.119, 2026-10-08 (the log below). The Windows reveal-on-hover badge and
-      the Linux X11 panel are still untested.)
+      the Linux X11 panel are still untested.) *(2026-10-14, FR-93 P6: the Linux
+      X11 consent PROMPT was field-run on GNOME 50 and Plasma 6.7, through
+      Xwayland, on 0.4.135. It showed and took the click, then stayed on screen
+      after it, frozen: its unmap was never flushed; fixed in FR-93 P6a. The
+      banner half of this criterion is the companion's, and still untested on
+      X11.)* **The Linux X11 half: GREEN, 2026-10-25, agent and companion
+      0.4.169** on Ubuntu 24.04 with GNOME 46 on Xorg (the log). The banner tucked
+      away and came back on a top-edge rest, and one click on its Disconnect ended
+      the session for good. **The Windows badge's text: GREEN, 2026-10-25,
+      0.4.169** (the log). It is capture-excluded by design, so it was read from
+      the screen itself: a Win11 VM's framebuffer through the hypervisor
+      (`virsh screenshot`), with the pointer moved on the VM's tablet. After a
+      top-edge rest the badge read "Being viewed by" / "vmtest admin", with a
+      Disconnect. One click on it ended the session for good, re-proving 10-09's
+      hardware click. **Met on all three: macOS 10-08, Linux X11 and Windows
+      2026-10-25.**
 - [x] `roomler-desktop` shows exactly one tray icon, with a menu — **Windows**,
       measured 2 → 1 against the 0.4.15 build. macOS/Linux untested.
-- [ ] macOS "Check for updates" and "Apply update" both work from the companion.
+- [x] macOS "Check for updates" and "Apply update" both work from the companion.
       **"Check for updates" verified — the Mac, 0.4.117, 2026-10-08**: the button
       runs `<daemon> self-update --check-only` (`cmd_check_update`, via
       `agent_exe_path`), replicated as the console user → `Up to date (current:
@@ -386,7 +442,18 @@ Ticked only where a run is recorded in the field log below.
       apply** (the Mac is on the latest release), so its success cannot be shown
       here; the macOS update MECHANISM itself was proven end to end by the 0.4.109
       canary install (the FR-85 log). Left unticked until an update is pending.
-- [~] The Devices grid shows the companion version alongside the agent version.
+      *(2026-10-25: every Mac in the fleet was already on 0.4.169, daemon and
+      companion. The window is between a release publishing and the fleet roll:
+      at the next release, leave one Mac out of the roll and click "Apply update"
+      in its companion.)*
+      **"Apply update" verified — the operator's MacBook, 0.4.172 → 0.4.174,
+      2026-10-26 08:18Z**: his click in the companion woke the root update
+      helper, which verified and installed 0.4.174. The companion came back on
+      0.4.174, and both agent rows read 0.4.174 with `update_mode=self`. No push
+      reached the Mac during the run: neither the server's log nor either half's
+      log shows one. Two earlier tries were voided by a web "Update all" (see the
+      10-26 log entry).
+- [x] The Devices grid shows the companion version alongside the agent version.
       (Implemented in #877; deployed since API `v20260829-0d5078f44e42` + 0.4.18.)
       **Half met, 2026-09-25 on the live grid (API 0.4.101, 21 devices):** the
       value is on the wire for every row — 10 companion hosts (Windows, macOS)
@@ -400,10 +467,31 @@ Ticked only where a run is recorded in the field log below.
       the caption has not been seen on a real row — and per #1617 the value is
       the *installed* version, so the one skew that actually happened (a 0.4.92
       companion still RUNNING under a 0.4.101 daemon) was invisible to it.
-- [ ] `free` ↔ `exclusive` verified with two concurrent viewers; the device policy
+      **Seen on a real row, 2026-10-25, agent 0.4.170** (the log): the lab's
+      Fedora box with its companion package one release behind its daemon. The
+      live grid read `v0.4.170 · desktop v0.4.169` in warning amber, with the
+      tooltip; every other row showed nothing. The running-versus-installed gap
+      closed meanwhile: #1617 restarts a running companion after a macOS update,
+      and FR-117's sync on Linux restarts it when it moves the package
+      (`restarted=1`).
+- [x] `free` ↔ `exclusive` verified with two concurrent viewers; the device policy
       re-applies after every session ends. **Second half done** (re-seed proven on
-      one daemon process, no restart); the two-viewer half is blocked by a
-      same-host media failure and needs a second controller machine.
+      one daemon process, no restart). **Two-viewer half done 2026-10-24**, on the
+      lab's Fedora Asahi box (agent 0.4.162), with Edge and Chrome on ONE PC as the
+      two viewers:
+      - both connected ("2 viewers on this device (input: free)");
+      - a switch to `exclusive`;
+      - an idle takeover;
+      - a request refused while the holder was active, which reached both ends:
+        WAITING… for the requester, "… wants control · GRANT · IGNORE" for the
+        holder;
+      - the GRANT;
+      - the floor back to the remaining viewer when the holder left;
+      - back to `free`.
+
+      Every step is matched by an `input arbiter:` line. The old blocker was a
+      second viewer in the same BROWSER, not on the same machine. See the
+      2026-10-24 log.
 - [x] The `roomlerd` .deb's `Depends` still contains no GTK/webkit entry —
       `libasound2, libc6, libxcb-randr0, libxcb-shm0, libxcb1`, and the guard that
       asserts it actually runs now (#871).
@@ -572,6 +660,9 @@ arches.
 
 ### 2026-09-25 — AC4 on the WSL node: the local floor holds against a server `auto`
 
+Its anchors name the code of that day: the agent's at `agent-v0.4.102`, the build under test,
+and the server's at master `00d4cf7e1`.
+
 Device **NEO16-WSL** (display name; Linux, the root `roomlerd.service` unit,
 virtual desktop, no companion), API `0.4.101`. The controller is the device's
 **owner**, so `resolve_session_authz`
@@ -656,9 +747,9 @@ back equal; one more session auto-granted in 0.3 ms and was hung up.
 
 The Devices page, API `0.4.101`, 21 devices. Each row's caption reads
 `id: … · <machine_id> · v<agent_version>`
-(`ui/src/components/admin/AgentsSection.vue:345`); the companion half,
+(`ui/src/components/admin/AgentsSection.vue:353`); the companion half,
 `· desktop v<companion_version>`, renders **only when the companion disagrees
-with the daemon** (`companionSkew`, `AgentsSection.vue:354-358,1671`), and the
+with the daemon** (`companionSkew`, `AgentsSection.vue:362-366,1826`), and the
 card view's chip follows the same rule (`:697`).
 
 | device (display name) | daemon | `companion_version` on the wire | caption shows |
@@ -965,3 +1056,258 @@ Found: the socket's own lifecycle lines never reach the log.
 - **Why it is a follow-up.** Units already on disk set `RUST_LOG` wholesale, so a fix there needs the care FR-21's rename of the daemon's own target did (`logging.rs`, `mirror_legacy_log_target`).
 
 The guest was destroyed by name afterwards.
+
+### 2026-10-23 — `prompt_owner` and `push` on GNOME Wayland (agent and API 0.4.158)
+
+The setup:
+- **The device:** the lab's Fedora Asahi box (Fedora 42, aarch64, GNOME on Wayland), with a **system** daemon and the companion, both 0.4.158. The daemon had started the companion.
+- **The server:** `hosted-20261023-978e47b` (0.4.158).
+- **The controller:** Chrome on a Windows PC, signed in as the device's **owner**. That is what made `prompt_owner` testable at all; AC1's old note said every device was owned by an account other than the test one.
+- **The policy:** written through the API (`PUT /api/tenant/{tid}/agent/{id}` with `access_policy`), not the dialog. Its as-found value, every field unset, was read first. After each mode it was put back and read back equal.
+
+| run | access policy | the device's log | the device's screen | the controller |
+|---|---|---|---|---|
+| control | as found | `decision=Granted effective_mode=AutoGrant` | nothing | connected; first frame 2.3 s |
+| prompt | `prompt_owner = true` (mode unset, so `prompt`) | `consent prompt surface … native=false notified=false have_surface=true`, then `operator consent required` | the companion's panel over its Devices window: *Remote control request*, *«owner» is requesting to control this device.*, *On behalf of «org»*, the four permissions, *Expires in 4:44*, Deny / Approve | *awaiting_consent*: "Waiting for the agent to allow the connection…" |
+| Approve, 34 s later | same | `operator consent decision outcome=Granted` → `effective_mode=Prompt { timeout: 300s } granted=true` → `PC state … Connected` 1.5 s later | the banner *Being viewed by «owner»*, with Disconnect | connected; first frame 35.8 s, 34.0 s of it the wait |
+| prompt, the companion's window hidden (Super+H) | same | the same three lines | the panel as **a window of its own**, centred, on top of a maximized app | awaiting_consent |
+| Deny | same | `outcome=Denied` → `granted=false` → `session terminated … reason=UserDenied` | the panel gone | "Someone at that device declined the request." |
+| restored | as found | `effective_mode=AutoGrant` | nothing | connected; first frame 2.7 s |
+| push | `consent_mode = push`, `prompt_owner = true` | `owner-side consent (email/push) — agent waits for the server to resolve … consent_mode=Some(Push)` | nothing, by design | awaiting_consent until the owner answered |
+
+**How `push` reached the owner:**
+- The owner's in-app notification (*Remote control request*, *«owner» wants to control «device»*) was written in the same second as the request, and the bell showed its badge.
+- Its `/consent/<token>` page took the Approve: *Approved — the session can now start.* The controller connected; first frame 35.6 s, 33.6 s of it the wait.
+- **No web-push card exists to measure.** `GET /api/push/config` answers `vapid_public_key: ""`, and the server logged `Push consent mode but no push service is configured — owner cannot approve` (`crates/modules/fleet/src/consent_consumer.rs:254`).
+- The in-app leg that every owner-side mode gets (`consent_consumer.rs:192`) carried the request. So "cannot approve" is wrong whenever the owner has the app open.
+
+**What this establishes, and what it does not:**
+- On GNOME Wayland, a root daemon has no native panel (`native=false`), as designed, and the companion served every prompt.
+- That held with the companion's window hidden too: the panel opens a window of its own, and mutter put it on top.
+- Not exercised here:
+  - a companion that is NOT running (the daemon starts one first, `companion::ensure_running`);
+  - a locked GNOME screen (a Linux host does not report `host_locked` yet; `docs/remote-control.md`, *A locked host*);
+  - the notification fallback (FR-93 P6f).
+- `email` was not run: it would mail the owner's real inbox.
+
+**Found:**
+- **The connect toast blamed a machine step for the owner's approval.** After the push run it read *"Connected in 35.6 s - slower than usual. Most of the wait was opening a network path to the device (1.5 s)."* The machine's share was 2.0 s; the rest was the owner approving. The prompt run's record has the same shape. Filed as #2787, fixed by #2788.
+- **The `/consent/<token>` page names neither the controller nor the device** ("Someone is requesting…"), while the notification that links to it names both. Plausibly deliberate: the link is a bearer capability, and it is the same page an email carries. Recorded, not filed.
+
+**A wrong turn:** the toast's total was first read as 23.0 s, off a half-scale screenshot. The browser's persisted record (FR-22 part 4: `agent_logs`, target `rc.connect`) says 35.6 s. Read the record, not the screenshot.
+
+### 2026-10-23/24 — `email`, `prompt_then_email`'s owner half, and two concurrent viewers
+
+The same box and controller as the entry above.
+- **API:** `hosted-20261023-0c0d5ff` on 10-23 and `hosted-20261023-c680ec9` on 10-24.
+- **Agent:** 0.4.158 on 10-23 and 0.4.162 on 10-24.
+- **Policy:** set through the API as before. After each run it was put back and read back equal.
+
+**`email`:**
+
+| run | the device's log | the server | the controller |
+|---|---|---|---|
+| 10-23 21:18Z | `owner-side consent (email/push) — agent waits for the server to resolve` | `Email sent via SendGrid … subject="Approve remote control of «device»?"`, 0.2 s after the request | after 5 min: *"Nobody answered the prompt on that device in time…"* (`consent_timeout`) |
+| 10-24 08:06Z | the same | the same; the owner confirmed both mails arrived | the owner opened the mail's link at 08:11:11Z and approved at 08:11:12Z, and the controller connected |
+
+How the 10-24 approval is known to come from the mail: the front proxy logged a `GET /consent/<token>` with **no referrer**, which is a page opened from the mail rather than from the app, then `POST …/approve` 200.
+
+The timeout's wording is wrong for an owner-side mode, because nobody at the device was asked. Filed as #2810.
+
+**`prompt_then_email`, the owner half (10-23 21:24Z).** The two halves start together; it is "and", not "then":
+- The companion's panel came up on the box ("Expires in 16s" at the screenshot).
+- SendGrid sent the owner's mail 0.4 s after the request.
+
+Nobody answered the panel. At 30 s the device logged `operator consent decision outcome=Timeout`, then `decision=Timeout effective_mode=Prompt { timeout: 30s } granted=false reason="timeout"`. The controller stayed on *awaiting_consent*: the session handed over to the owner, it did not end. The owner's Approve on `/consent/<token>` connected it, about 58 s after the request. No snackbar showed (#2787's fix, live since 20:39Z).
+
+**Two concurrent viewers (10-24 07:55–08:03Z, agent 0.4.162).** The viewers were Edge (A) and Chrome (B) on the same Windows PC, both signed in as the owner.
+
+| step | the viewers | the device's `input arbiter:` log |
+|---|---|---|
+| both connect | B: "2 viewers on this device (input: free)", frames decoding | `session registered … mode="free" sessions=2` |
+| B switches to exclusive | both: "(input: exclusive)"; B holds the floor | `mode changed session=<B> mode="exclusive"` |
+| A requests while B is idle | A takes the floor (`IDLE_TAKEOVER` is 2 s) | `floor request session=<A> granted=true` |
+| B requests while A is active | B: WAITING…; A: "«owner» wants control · GRANT · IGNORE" | `floor request session=<B> granted=false` |
+| A grants | A: REQUEST CONTROL | `floor grant holder=<A> to=<B> granted=true` |
+| B, the holder, leaves | A: "1 viewers (input: exclusive)" with no REQUEST CONTROL, so A holds the floor | `session terminated … reason=ControllerHangup` |
+| A switches back | "(input: free)" | `mode changed session=<A> mode="free"` |
+
+A browser switch takes longer than the 2 s takeover window, so the holder would have gone idle. To keep it ACTIVE, the holder's page dispatched synthetic pointer moves for 90 s. They moved the box's pointer within a small area and clicked nothing; the agent's `ghost cursor broadcast … total=300` counts them.
+
+**Two things that looked like failures and were not:**
+- **B's first request ended `agent_busy`** ("This device has reached its concurrent session limit"). A third viewer on the same network, neither test browser, had taken the device's second slot 4 s earlier; `rc_max_sessions` defaults to 2. The front proxy shows B's page loading only after that session's request. The cap worked as built.
+- **One B session ended `ControllerHangup`** about 35 s after its window went behind A's. A deliberate repeat did NOT reproduce it: one viewer, its tab hidden behind another tab for 38 s, and the agent's pump kept sending while the page stayed connected. The cause is unknown; recorded, not filed.
+
+The box's access policy was restored and read back equal after every run.
+
+### 2026-10-24 — the `exec` and `ssh` prompts on GNOME Wayland (agent 0.4.162)
+
+The same box (`native=false`: the companion is the surface). The operator approved the run in chat. Every gate was opened for it and closed after:
+- **Gate 1, the org's switches:** already on for this org (`remote_exec_enabled`, `remote_ssh_enabled`); untouched.
+- **Gate 2, the caller:** the controller already holds `EXEC_DEVICE` and `SSH_DEVICE`.
+- **Gate 3, the device's policies:** set through the API.
+  - exec: `mode: on`, `consent_mode: prompt`, `run_as: console_user`, so the command runs as the person at the screen, not root.
+  - SSH: `mode: on`, `account_mode: console_user`, `consent_mode: prompt`.
+- **Gate 4, the device's own switches:** `exec_enabled` and `ssh_enabled` set to true. `ssh_enabled` takes effect only on a restart, so the daemon was restarted.
+
+| request | what the companion showed | answer | result |
+|---|---|---|---|
+| `roomler exec … -- 'id -un; uname -sr'` | *Command execution request*: "«owner» (via «controller host») wants to run a command on this device", the command in a box, "Expires in 26s" | none in time | the CLI: "the operator at this device did not approve the command (Timeout)" |
+| the same, again | the same | Approve at ~7 s | `wlab`, the kernel version, exit 0 |
+| `roomler ssh … -- 'id -un; uname -sr'` | *SSH session request*: "ssh:«owner» (via «controller host»)@«overlay ip»:«port» wants to open an SSH session on this device", "run a command" | Approve at ~8 s | the CLI: "waiting up to 30s for approval at the device…", then `wlab`, exit 0 |
+
+**Restored** in reverse:
+- both policies back to their defaults, which the API reads back as absent;
+- `exec_enabled` and `ssh_enabled` back to `false` (as found), and the daemon restarted;
+- `ssh_account_mode` and `ssh_max_privilege` were never set.
+
+**Re-proven closed:** `roomler exec` answers "remote execution is not enabled on this device", and `roomler ssh` answers "this device does not accept SSH sessions (its policy is off)".
+
+**Found:** #2815.
+- Each request appeared **twice**: in the companion's prompt window AND as a modal in its main window. Both close on one answer. On 10-23 the main window was centred, so its modal sat exactly under the prompt window and nobody saw two.
+- The exec prompt reads "On behalf of **primary**", where the RC prompt said the org's name.
+- The SSH prompt's requester line is a raw `ssh:…@ip:port`.
+
+The fix for all three, one PR across the companion, the agent and the server:
+- **The companion asks once.** Its main window's modal renders only when the prompt window could not be created (`panels::consent_modal_needed`); it was meant as that fallback all along.
+- **One org rule.** `signaling::prompt_org` serves screen control and exec, and `rc:rpc.exec` carries `tenant_name` from exec `authorize`'s tenant read. It never shows the primary's label.
+- **The SSH prompt names the caller as the grant words it** (`prompt_name`). The technical identity stays in the logs and activity reports.
+
+### 2026-10-24 — `push` with its web-push card (API `hosted-20261024-9867bb4`)
+
+**Push went live on roomler.ai today, approved by the operator:**
+- VAPID keys were sealed into `roomler2-secret` (deploy #47) and applied by a rollout restart at 10:49Z.
+- That happened only after #2818 had made push an opt-in (#2817). Before it, the app asked every signed-in user for notification permission on page load.
+
+**The opt-in:**
+- A fresh load made no prompt and no subscribe call.
+- The notification panel offered *Turn on*. The operator clicked **Allow** in the browser's own prompt.
+- The subscription registered (`POST /api/push/subscribe` 200).
+
+**A `push` request** (owner as controller, `prompt_owner`, the lab's Fedora Asahi box):
+- **The server** logged `Push notification sent` to the browser's push endpoint.
+- **The service worker** displayed *Remote control request — «owner» wants to control «device»*, linking to `/consent/<token>`, within seconds.
+- **The controller** read "Waiting for the device's owner to approve the connection…" (#2810).
+
+**Found, #2827:** the owner clicked the toast, and that **hung up the session it was asking about**.
+- The device logged `session terminated … reason=ControllerHangup` at 13:19:06Z, one second before the approval (13:19:07Z, `POST …/approve` 200).
+- The cause: the service worker's click handler navigated the first open roomler window, the waiting viewer itself, to the consent page.
+- The fix (#2828) focuses a window already on that page and otherwise opens a new one, and never navigates an open window away.
+
+The device's access policy was restored and read back equal.
+
+### 2026-10-24 — the card's click, and the bell's (API `hosted-20261024-b78373e`)
+
+**#2827 GREEN, 18:58Z.** The controller's own viewer waited on a `push` request to the same box.
+- WNS accepted the push (`Push notification sent`) and never delivered it to the PC. Windows' `PushNotification-Platform/Operational` log has no `Raw Notification received` for it, while the 13:18Z push on the same channel had arrived in under a second. So the card was shown by the same service-worker registration, with the request's real link. A click on any of its cards runs the one `notificationclick` handler.
+- The operator clicked the card. The front proxy logged `GET /consent/<token>` with **`Referer: https://roomler.ai/sw.js`**: that is `clients.openWindow()`, a new window. The viewer's URL never changed.
+- The approval came from that page 2 s later. The device went `Connected` 0.26 s after it, with no hang-up.
+
+**Found, #2841, 18:29Z:** the bell had #2827's shape.
+- The operator was in a live remote session to a Windows laptop, viewing it from a Mac. The push for a request to another device was lost the same way, and the request reached them through the bell in that tab.
+- `handleClick` ran `router.push(notif.link)`. The viewer tab went to `/consent/<token>`, and the laptop logged `session terminated … reason=ControllerHangup` 3 s after the click.
+- The fix flags the pages that hold a live session (`meta.liveSession`: both remote viewers and the call). From those, `openInAppLink` opens a notification's link in a new tab. Anywhere else the bell navigates in place as before.
+
+The device's access policy was restored and read back equal after each run.
+
+### 2026-10-24/25 — #2841 and #2815 GREEN (API `hosted-20261024-46f3f84`, agent 0.4.168)
+
+**#2841 GREEN, 22:17Z** (fix #2853). Tab A held a live viewer to the same box; tab B raised a `push` request for it.
+- A click on that request in tab A's bell opened `/consent/<token>` in a **new tab**. The front proxy logged its load with **`Referer: …/agent/…/remote`**, i.e. `window.open` from the viewer.
+- Tab A's URL never changed. It read `connected` 80 s later, and its session ran until my own Disconnect, 108 s after the click.
+- Re-proven on the way: someone at the PC clicked the push toast for the same request, first in Edge and then in Chrome. Each opened the consent page in a window of its own (`Referer: …/sw.js`), so #2827's fix was seen live in both browsers.
+
+**#2815 GREEN, 00:47Z** (fix #2855). The daemon and the companion package on the box were both 0.4.168. The gates were opened exactly as in the 10-24 RED run.
+- The companion's main window was **open** and dragged aside, so nothing could hide under the prompt window. Each exec and SSH request came up **once**, in the prompt window. The main window showed its own page and no modal.
+- The exec prompt read "On behalf of **Grox**": the org's display name, from `rc:rpc.exec.tenant_name`. The RED run read "primary".
+- The SSH prompt read "«owner» (via «controller host») wants to open an SSH session on this device", with no `ssh:` and no `@ip:port`.
+- The daemon log keeps both forms on purpose. The prompt's own lines (`consent prompt surface (ssh)`, `operator approved the session`) carry the readable name. The audit lines (`exec finished caller=ssh:…@…`) keep the technical identity.
+- Both commands ran as the person at the screen (`wlab`, exit 0).
+
+**Restored** in reverse:
+- both policies back to their defaults, read back as absent;
+- `exec_enabled` and `ssh_enabled` back to `false`, and the daemon restarted;
+- re-proven closed: exec says "not enabled", SSH says "its policy is off".
+
+### 2026-10-25 — the "Being viewed by" banner on a Linux X11 desktop (agent and companion 0.4.169)
+
+**What ran.** A kept vmtest cell, `ubuntu/installer/system@zeus`: Ubuntu 24.04 with GNOME 46, the release `.deb`s (0.4.169), and a root daemon. Every lane check passed, including the companion's autostart. GDM was then switched to **Xorg**, giving an active `x11` user session on seat0. The companion autostarted in it and read "Connected" to its system daemon (#1911 has been fixed since 0.4.124). The viewer was the harness's lifecycle spec in the pinned Playwright container on mars. The screen was read with root screenshots and `xdotool`, both in the person's own X session.
+
+| check | evidence |
+|---|---|
+| the banner shows | the daemon: `being viewed: the companion's banner says so` at session start. The window (360×76) sat at the top centre, (460,48) on a 1280×800 screen |
+| X11 behaviour (P9) | the pointer is readable on X11, so the banner tucked away after its first 4 s. A rest at the top edge brought it back: *"● Being viewed by vmtest admin · keyboard + mouse · 37s"* with **Disconnect** |
+| one click → the device's word, first | a real X11 click on its Disconnect. The daemon: `viewee requested disconnect via overlay badge` 11:13:25.7417Z, then `host disconnect: told the server … reason="host_disconnect" grace_ms=1000` **+0.17 ms**, then `session terminated … reason=HostDisconnect` +1.4 ms, then `Closed` after the grace |
+| the viewer is told | `status: disconnected` |
+| stays disconnected ≥ 60 s | **79 s**: 0 `incoming session request` on the daemon after the click, and every viewer poll after it read disconnected (153 of them, against 96 connected before) |
+
+The cell's daemon was stopped first, so its ephemeral device unenrolled, then that cell alone was destroyed. With the macOS banner (10-08) and the Linux banner on Wayland (10-09), the companion's banner now has field evidence on every desktop it serves. The Windows half of the criterion is the native badge, not the companion. Its Disconnect is proven (10-09), and its text still needs a look at a Windows device's own screen.
+
+### 2026-10-25 — the Windows badge, read from the screen itself (agent and companion 0.4.169)
+
+**Why this way.** The native badge (`indicator/win.rs`) is capture-excluded by design (`WDA_EXCLUDEFROMCAPTURE`): no viewer, no in-OS screenshot API and no recording can show it. That is the point of it, and also why its text had never been seen. A VM's framebuffer, read by the **hypervisor** (`virsh screenshot`), is what a person at the device sees, and no in-OS capture flag reaches it. The pointer was moved as a real one is: QMP `input-send-event` on the VM's USB tablet.
+
+**What ran.** A kept vmtest cell, `win11/installer/attended@zeus`, on the release MSI (0.4.169), with every lane check passing. The viewer was the harness's lifecycle spec in the pinned Playwright container on mars.
+
+| check | evidence |
+|---|---|
+| hidden until asked | the framebuffer during the session showed the thin red frame round the screen, and no badge |
+| the reveal (1.2 s at the top edge) | after a 1.8 s rest the framebuffer showed the badge at the top centre: a red **"VA"** initials chip, **"Being viewed by" / "vmtest admin"**, and a red **Disconnect** |
+| one click → the device's word, first | a tablet move onto the button, then a real left button down and up. The device: `viewee requested disconnect via overlay badge` 11:31:26.6586Z, then `host disconnect: told the server … reason="host_disconnect" grace_ms=1000` **+0.38 ms**, then `session terminated … reason=HostDisconnect` +1.7 ms |
+| the viewer is told | `status: disconnected` |
+| stays disconnected ≥ 60 s | ~78 s: no session request after the click, and every viewer poll after it disconnected (151 of them, against 73 connected before) |
+| afterwards | the framebuffer: no badge and no red frame |
+
+The cell was shut down gracefully (the service stops and the ephemeral device unenrolls), then that cell alone was destroyed. With the macOS banner (10-08) and the Linux X11 banner (above), the criterion is met on all three platforms.
+
+### 2026-10-25 — the companion-version caption on a real row (agent 0.4.170)
+
+**What ran.** The lab's Fedora box, a root daemon on agent 0.4.170 with its companion package (`.rpm`, aarch64). The box's companion was put one release behind its daemon: the 0.4.169 `.rpm`, its `.sha256` checked, installed as a downgrade.
+
+**Getting a skew that holds took two tries, and the first is a finding.**
+
+| try | at the daemon's start | outcome |
+|---|---|---|
+| 1 | the opt-out marker `/etc/roomler/disable-auto-update`, `auto_update = true` | `auto-updater armed`. FR-117's sync moved the companion back before the first heartbeat (`.asc` verified, `companion: package installed tool="dnf"`, `… from=0.4.169 to=0.4.170 restarted=1`, 5 s after the start). On a system install the marker is not this daemon's opt-out: filed as **#2901** |
+| 2 | `auto_update = false` | `auto-update disabled`, and the skew held |
+
+| check | evidence |
+|---|---|
+| the device reports it | the agent row: `agent_version` 0.4.170, `companion_version` **0.4.169**, on the first heartbeat after the start |
+| the grid shows it | the live Devices grid, the box's row: `v0.4.170 · desktop v0.4.169`, the caption in warning amber, and the tooltip *"roomler-desktop is on v0.4.169 while the daemon is on v0.4.170 — the companion updates separately …"*. The other 20 rows, with no skew, showed nothing |
+| it clears | `auto_update` back to `true` (as found) and the marker removed (it was absent before). At the next start FR-117 repaired the skew in **2.5 s** (`from=0.4.169 to=0.4.170 restarted=1`). The agent row then read 0.4.170, and the grid carried no caption anywhere |
+
+The lab lock was held throughout and released after.
+
+### 2026-10-26 — "Apply update" from the companion on the operator's MacBook (0.4.172 → 0.4.174)
+
+**What this had to prove: that the button, and nothing else, moves the Mac.** On macOS the agents install nothing. Both halves only forward an `rc:agent.update` push to the root update helper's wake file (`agents/roomlerd/src/updater.rs:3095-3101`). The helper, `com.roomler.update`, also runs on its own 6-hour timer. So a push, the timer and the button all end in the same helper run, and the update log alone cannot tell them apart. The proof is that no push and no timer run happened.
+
+**Two tries were voided first, and why is the finding.**
+
+| release | what moved the Mac before the click | evidence |
+|---|---|---|
+| 0.4.171 | the web Devices page's "Update all", 10-25 19:33:11Z | server: `operator-triggered bulk agent self-update requested=21 delivered=15`. The Mac's root log: `rc:agent.update — operator-triggered self-update`, then the helper's install |
+| 0.4.172 | the same button, 41 s after the click was requested (22:39:14Z) | `requested=21 delivered=14`, then the same pair of lines on the Mac |
+
+Keeping one Mac out of the fleet roll is not enough. "Update all" sends an empty body, which means every device in the org, and anyone with the org's admin rights can press it.
+
+**The protection that worked, and why on macOS it is the marker and not `auto_update = false`.** `auto_update = false` stops a daemon's own updater, and its row reports `update_mode=off`, so the server refuses a push. But the helper reads only `/etc/roomler/disable-auto-update` (`updater.rs:3930`), so its own timer still installs. The marker stops every helper run, whatever woke it. The sequence:
+
+1. **Marker set**, 10-25 23:27Z. Overnight it stopped the helper's timer (05:28Z) and a third "Update all" (10-26 07:35:38Z), each logged as `auto-update opted out — exiting`.
+2. **The daemon restarted with the marker present**, 07:42:38Z. On macOS the per-user half is the daemon's supervised child, so one `launchctl kickstart -k system/com.roomler.daemon` restarts both. Both halves logged `auto-update opted out — the operator's marker is present, updates are manual` (#2901), and both agent rows read `update_mode=off`: the server now refuses every push to either.
+3. **Marker removed**, 08:16:31Z. From then on only a click could move the Mac, or the helper's own timer, which was next due about 13:36Z.
+
+**The run.**
+
+| when (UTC) | what | evidence |
+|---|---|---|
+| 08:17:55 | the operator opens the companion | `roomler-desktop starting version="0.4.172"` |
+| 08:18:16 | the helper verifies and installs | `.asc verified against the pinned release signing key`, `artifact self-identifies as the release it was offered as … claimed=agent-v0.4.174 artifact_version=0.4.174`, `installing … current=0.4.172 latest=agent-v0.4.174` |
+| 08:18:18 | the companion relaunches | `roomler-desktop starting version="0.4.174"` |
+| 08:18:21 | both halves restart on 0.4.174 | `agent starting version="0.4.174"`, then `auto-updater armed interval_h=4`: the marker is gone, so both are `self` again |
+| 08:18:22 | the helper finishes | `installed — postinstall re-bootstrapped the agent halves latest=agent-v0.4.174` |
+
+**No push.** Neither half logged an `rc:agent.update` between 08:16 and 08:19, and neither server pod logged an `operator-triggered … self-update` between 08:15 and 08:20. Both agent rows afterwards: `agent_version` 0.4.174, `companion_version` 0.4.174, `update_mode=self`. Nothing was left to restore.
+
+**Found on the way, fixed separately.** The text the button prints still named the log path from before FR-46 P5a, which does not exist on a migrated Mac. It now names `/var/log/roomler/update.log`: #2916, shipped in 0.4.172.

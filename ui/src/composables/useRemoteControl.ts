@@ -1,15 +1,54 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef } from 'vue'
+import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef, type WatchStopHandle } from 'vue'
 import { useWsStore } from '@/stores/ws'
 import { api } from '@/api/client'
 import type { Agent } from '@/stores/agents'
+import { sdpFingerprint, transportMac, verifyTransportMac } from '@/utils/extauth'
 import {
+  applyPeerAuthVerdict,
+  browserStorage,
+  controllerKeyFor,
+  indexedDbKeyBackend,
+  judgePeerAuth,
+  offerAsk,
+  withinMs,
+  newPeerAuthNonce,
+  peerAuthAskDisabled,
+  peerAuthCanVerify,
+  peerAuthFingerprint,
+  shouldAskPeerAuth,
+  singleFingerprint,
+  storagePins,
+  trustChangedKey,
+  type PeerAuthJudgement,
+  type PeerAuthPins,
+} from '@/utils/peerAuth'
+import { friendlyExtauthRefusal } from './useExternalLogin'
+import {
+  agentOffersDcTransport,
+  availabilityFromRows,
+  cellAvailability,
   cellCodecOfTransport,
+  cellKey,
   cellsFromCaps,
+  dcCodecsFromCaps,
+  decodeAnswers,
+  failedCellKeys,
+  pickerFromChoice,
+  pickRow,
+  probeDecodes,
+  rankRows,
   rememberCellFailure,
   rememberedCellFailures,
   resolveChroma,
+  transportForSession,
+  type Availability,
+  type CellChroma,
+  type CellCodec,
+  type DecodeTable,
+  type RankPick,
+  type RankTransport,
 } from '@/composables/videoCells'
 import {
   bestClockSample,
@@ -18,9 +57,11 @@ import {
   normalizeCtxMode,
   normalizeIntKnob,
   StruggleWindow,
-  DEFAULT_MAX_DECODE_QUEUE,
-  DEFAULT_STRUGGLE_QUEUE,
+  DEFAULT_MAX_BACKLOG_MS,
+  DEFAULT_STRUGGLE_BACKLOG_MS,
   DEFAULT_STRUGGLE_WINDOWS,
+  LEGACY_KNOB_FRAME_MS,
+  isBadDecodeWindow,
   type ClockSample,
   type CtxMode,
   type HopWindow,
@@ -31,17 +72,21 @@ import {
   DEFAULT_RCAS_SHARPNESS,
   type SharpenMode,
 } from '@/workers/rc-fsr-render'
+import { colorSpaceLabel } from '@/workers/rc-decoder-config'
+import { MEDIA_BUCKETS, type ViewerMediaWindow } from '@/workers/rc-media-window'
+import { createChannelMoveWatch, createDeliveryGapClock, moveVideoChannelToWorker } from '@/workers/rc-video-channel'
+import { CAL_MAX_RTT_MS, createClockCalibration, storedClockCal, type ClockCalibration } from '@/workers/rc-clock-cal'
 
 /**
  * Remote-control session state machine driven from the controller browser.
  *
- * Lifecycle: idle Ã¢ÂÂ requesting Ã¢ÂÂ awaiting_consent Ã¢ÂÂ negotiating Ã¢ÂÂ connected
- *                                                                Ã¢ÂÂ error
- *                                                                Ã¢ÂÂ closed
+ * Lifecycle: idle → requesting → awaiting_consent → negotiating → connected
+ *                                                                ↘ error
+ *                                                                ↘ closed
  *
  * The composable owns one RTCPeerConnection per session. It uses the shared
  * WS connection (useWsStore) as the signalling transport and speaks the
- * `rc:*` protocol. See docs/remote-control.md ÃÂ§7.
+ * `rc:*` protocol. See docs/remote-control.md §7.
  */
 
 export type RcPhase =
@@ -62,25 +107,109 @@ import {
   type RcConnectMark,
   type RcConnectRecorder,
 } from './rcConnectTiming'
-import { createConnectTimingUploader, type RcConnectOutcome } from './rcConnectTimingUpload'
+import {
+  createConnectTimingUploader,
+  mobileBrowser,
+  uaFamily,
+  type RcConnectOutcome,
+  type RcPaintedBy,
+  type RcRankArm,
+} from './rcConnectTimingUpload'
+import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
+import { createResumeRecordUploader } from './rcResumeRecord'
+import { createHoldPaintGap, createSessionHold, holdWindowFor, type RcHoldPaintGap, type RcHoldSummary } from './rcSessionHold'
+import { agentSendsDirPages, createDirListing, type DirEntry } from './remoteDirListing'
+import { PAINT_GAP_CLOSED, PAINT_GAP_MARK, PAINT_GAP_MARKED, createPaintGapMark } from '@/workers/rc-paint-gap'
+import type { RcReloadState, RcReloadSurface, RcResumeArgs } from '@/utils/staleBuildPolicy'
+import {
+  PROBE_TARGET,
+  benchSessionMode,
+  benchStats,
+  createBenchProber,
+  createL4Uploader,
+  createVideoBenchSampler,
+  formatBenchLine,
+  probeTargetPointer,
+  storedBenchMode,
+  type BenchMode,
+  type BenchPath,
+  type BenchProber,
+  type RcL4Join,
+  type VideoBenchSampler,
+} from './rcBench'
 import { useSnackbar } from './useSnackbar'
 import { useRemoteRecording, type RecordChannel } from './useRemoteRecording'
+import {
+  grantHoldsPrivacy,
+  openPrivacyChannel,
+  usePrivacyMode,
+  withPrivacyAsked,
+  type PrivacyChannel,
+} from './usePrivacyMode'
+import { keepBusySetMessage, parseKeepBusyState, type KeepBusyRequest, type KeepBusyState } from './keepBusy'
+import { parseDisplayMatchState, type DisplayMatchState } from './displayMatch'
+import {
+  FRAME_RATE_STORAGE_KEY,
+  agentOffersHighRefresh,
+  fpsWireMessage,
+  frameRateAnswerOf,
+  frameRateOptions,
+  hostRefreshHzOf,
+  toFrameRate,
+  type FrameRate,
+} from './frameRate'
+import {
+  agentSaysMediaPlan,
+  mediaPlanAction,
+  nextMediaSilent,
+  parseMediaPlan,
+  viewerHzWireMessage,
+  type MediaStopCopy,
+  type RcMediaPlan,
+} from './mediaPlan'
+import {
+  createRelAccumulator,
+  relativeAutoSwitchedOff,
+  relativeButtonMessage,
+  shouldAutoEnterRelative,
+} from './relativeMouse'
+import {
+  createPointerPressTracker,
+  phoneSized,
+  readTouchMode,
+  releaseForCancelledPointer,
+  stageTouchAction,
+  TOUCH_MODE_STORAGE_KEY,
+  type TouchMode,
+} from './touchInput'
+import {
+  createDirectGestures,
+  createTrackpadGestures,
+  createWheelSteps,
+  WHEEL_CARRY_IDLE_MS,
+  type GestureAction,
+  type TouchSample,
+  type TrackpadAction,
+} from './touchGestures'
+import { modsOf, type ControlsSink, type MouseBtn } from './touchControls'
+import { parseFeaturesRefused } from './useSessionFeatures'
+import { ctrlAltDelFrames } from './ctrlAltDel'
 
 /**
  * Backoff ladder for the auto-reconnect path. The first three steps
- * (250 ms / 500 ms / 1 s) are tuned for desktop-transition recovery Ã¢ÂÂ
+ * (250 ms / 500 ms / 1 s) are tuned for desktop-transition recovery —
  * a Win+L lock or a M3 SYSTEM-context capture handoff usually
  * resolves in well under a second, and a 2 s first-retry would leave
  * a visible black-frame window every time the user touches the lock
  * screen. The last three (2 s / 4 s / 8 s) cover real network drops.
- * 6 attempts caps the worst case at ~16 s before we give up and
- * surface an error to the operator.
+ * Past them the ladder retries every `RC_RECONNECT_STEADY_MS` and never
+ * gives up on its own (rc.23): the operator's Disconnect ends it.
  */
 export const RC_RECONNECT_LADDER_MS = [250, 500, 1000, 2000, 4000, 8000] as const
 
 /**
  * Steady-state retry delay used AFTER `RC_RECONNECT_LADDER_MS` is
- * exhausted. rc.23 Ã¢ÂÂ the DC stays "open" from the operator's POV by
+ * exhausted. rc.23 — the DC stays "open" from the operator's POV by
  * never surfacing a terminal "budget exhausted" state; the reconnect
  * loop keeps trying every `RC_RECONNECT_STEADY_MS` until the operator
  * cancels via the existing Cancel button or the upload completes via
@@ -129,13 +258,25 @@ export function deadAirDelayMs(streak: number): number {
 }
 
 /**
- * S3 viewer resilience Ã¢ÂÂ detection constants. All exported so the
+ * FR-135 R2 — what the dead-air backoff tells the operator. A session whose
+ * `rc:media-plan` arrived was reached: the plan came over the control channel,
+ * so blaming the device's network would be false, and the stage already says
+ * what the device did say. The backoff itself stays: 388 sessions in 24 h buy
+ * nothing whatever keeps the frames away.
+ */
+export function deadAirNotice(streak: number, delayMs: number, planKnown: boolean): string {
+  const retrying = `No video from this device after ${streak} attempts — retrying every ${Math.round(delayMs / 1000)}s.`
+  return planKnown ? retrying : `${retrying} Its network may be blocking the connection.`
+}
+
+/**
+ * S3 viewer resilience — detection constants. All exported so the
  * decision tables below are unit-lockable.
  *
  * - `RC_PC_DISCONNECTED_GRACE_MS`: how long the peer connection may sit
  *   in `'disconnected'` before we treat it as a failure and re-create
  *   the session. ICE flaps recover in ~1-2 s; a VPN flip on the host
- *   never does Ã¢ÂÂ 4 s separates the two without a visible false-positive
+ *   never does — 4 s separates the two without a visible false-positive
  *   window.
  * - `RC_SIGNALING_TIMEOUT_MS`: max time in `'negotiating'` before the
  *   attempt is abandoned and the ladder advances. ICE legitimately
@@ -154,7 +295,7 @@ export function deadAirDelayMs(streak: number): number {
  *   may legitimately take longer than any client-side number.
  * - Watchdog: ticks every `RC_WATCHDOG_TICK_MS` while connected. After
  *   `RC_STALL_PROBE_TICKS` ticks with zero media progress it sends ONE
- *   `rc:keyframe` probe Ã¢ÂÂ a static remote desktop legitimately produces
+ *   `rc:keyframe` probe — a static remote desktop legitimately produces
  *   no frames, so flat counters alone must NOT trigger a reconnect; a
  *   live agent answers the probe with an IDR within a tick. Only if the
  *   counters stay flat through `RC_STALL_FAIL_TICKS` (probe unanswered)
@@ -210,7 +351,7 @@ export const RC_STALL_FAIL_TICKS = 10
  * the session is still up but something is wrong. Priority order
  * (highest wins): transport_unstable (pc left 'connected'),
  * media_stalled (probe outstanding, no frames), signalling_offline
- * (WS down Ã¢ÂÂ media may still flow P2P, but no renegotiation is
+ * (WS down — media may still flow P2P, but no renegotiation is
  * possible).
  */
 export type RcDegradedReason =
@@ -224,10 +365,15 @@ export type RcDegradedReason =
  * displacement symptom; `error` covers transient agent-side failures.
  * Everything deliberate (hangups, denials, admin, idle) stays
  * terminal. Consent-loop note: a retry against a Prompt-mode org
- * device re-prompts its owner ONCE Ã¢ÂÂ an unanswered prompt ends in
+ * device re-prompts its owner ONCE — an unanswered prompt ends in
  * `consent_timeout`, which is terminal, so the loop self-limits.
+ *
+ * #2251 - one `error` is final: `limit: 'no_common_codec'`, the device finding
+ * no codec in common with this browser's offer. Asking again would send the
+ * same offer into the same refusal, so it is said, never retried.
  */
-export function isRetryableTerminateReason(reason: unknown): boolean {
+export function isRetryableTerminateReason(reason: unknown, limit?: unknown): boolean {
+  if (limit === 'no_common_codec') return false
   return reason === 'agent_disconnect' || reason === 'error'
 }
 
@@ -247,7 +393,7 @@ export function endedByHost(reason: unknown): boolean {
 
 /**
  * `rc:error` codes that advance the reconnect ladder instead of
- * killing it. Only honoured while a reconnect cycle is active Ã¢ÂÂ a
+ * killing it. Only honoured while a reconnect cycle is active — a
  * user-initiated first connect hitting `agent_offline` should fail
  * fast and honestly. `agent_busy`: the old session's slot hasn't
  * freed yet (max_simultaneous_sessions=1). `agent_offline`: agent WS
@@ -276,8 +422,92 @@ export function readyRecoveryAction(
   return hasRetryArgs ? 'reschedule' : 'fail'
 }
 
+/** What an inbound `rc:terminate` does, once it is known to be this session's. */
+export type TerminateAction = 'keep-error' | 'reconnect' | 'close'
+
+/**
+ * Decision for an inbound `rc:terminate` that passed the session gate (a
+ * `reconnecting` page has already ignored it). Pure for tests.
+ *
+ * - `keep-error`: this page already failed the session. Only `failWith` sets
+ *   `error`, and it has torn everything down, so the terminate (typically the
+ *   server's echo of the one the failing path sent) has nothing left to end.
+ *   Turning the error into a plain `closed` would hide the error view, which is
+ *   where the person reads why and where FR-100's "Trust the new key and
+ *   connect" lives; field-caught on prod 2026-10-19, the button never showed.
+ * - `reconnect`: an involuntary end, with the original request to replay.
+ * - `close`: everything else; deliberate endings stay terminal.
+ */
+export function terminateAction(args: {
+  phase: RcPhase
+  retryable: boolean
+  canReplay: boolean
+}): TerminateAction {
+  if (args.phase === 'error') return 'keep-error'
+  if (args.retryable && args.canReplay && args.phase !== 'idle' && args.phase !== 'closed') {
+    return 'reconnect'
+  }
+  return 'close'
+}
+
 export function isRetryableRcErrorCode(code: unknown): boolean {
   return code === 'agent_busy' || code === 'agent_offline' || code === 'session_not_found'
+}
+
+/**
+ * #3582 - this viewer, as a reload for a new build sees it
+ * (`utils/staleBuildPolicy.ts`). `redialing` is the one state a reload can
+ * take over without cutting anything: the session is already gone, the
+ * ladder's timer is waiting (or a reload holds it), nothing is in flight, and
+ * the args to open the next one are known. A request or a consent prompt in
+ * flight is `live`: a reload then would abandon a question the host may be
+ * reading. An external session (FR-52) never redials, so it is never
+ * `redialing`. A session that ended within `RC_ENDED_HOLD_MS` holds the page:
+ * its notice, its error or the rating prompt is what the person is reading.
+ */
+export function rcReloadState(inp: {
+  phase: RcPhase
+  redialPending: boolean
+  hasArgs: boolean
+  external: boolean
+  work: boolean
+  endedRecently: boolean
+  asksConsent: boolean
+}): RcReloadState {
+  const session =
+    inp.phase === 'idle' || inp.phase === 'closed' || inp.phase === 'error'
+      ? 'none'
+      : inp.phase === 'reconnecting' && inp.redialPending && inp.hasArgs && !inp.external
+        ? 'redialing'
+        : 'live'
+  return {
+    session,
+    external: inp.external,
+    work: inp.work,
+    hold: session === 'none' && inp.endedRecently,
+    asksConsent: inp.asksConsent,
+  }
+}
+
+/** #3582 - how long a session's end holds the page against a reload for a new build. */
+export const RC_ENDED_HOLD_MS = 5 * 60_000
+
+/**
+ * #2251 - is this `rc:error` fallout of a session the server already ended?
+ * After a scoped `rc:terminate` the phase is `closed` and the view shows that
+ * end's own sentence. Frames that were in flight as it ended (the ICE
+ * candidates a viewer trickles after an offer the device refused) come back as
+ * errors scoped to that same session, `session_not_found`. They are not news:
+ * failing on one replaced "This browser can't decode the video this device
+ * sends" with "session ... not found" and turned a refusal into "The session
+ * could not continue".
+ */
+export function isFalloutOfEndedSession(
+  phase: string,
+  errorSessionId: unknown,
+  sessionId: string | null,
+): boolean {
+  return phase === 'closed' && typeof errorSessionId === 'string' && errorSessionId === sessionId
 }
 
 /**
@@ -359,6 +589,7 @@ export function sessionCreatedAction(
   msg: { session_id?: unknown; agent_id?: unknown },
   trackedSessionId: string | null,
   requestedAgentId: string | null,
+  isExternal: boolean,
 ): SessionCreatedAction {
   if (phase !== 'requesting') {
     if (typeof msg.session_id === 'string' && msg.session_id === trackedSessionId) {
@@ -366,6 +597,15 @@ export function sessionCreatedAction(
     }
     return 'terminate'
   }
+  // FR-52 — an external session's agent_id is always the all-zero placeholder
+  // (an outsider never learns the device's real id), so it can never equal
+  // `requestedAgentId` ("ext:<code>"), and the foreign-agent guard below would
+  // terminate every legitimate external session the instant it's created. The
+  // device-switch race that guard exists for (#1631) has no external
+  // equivalent: connect() only ever has one external request in flight per
+  // composable, and a late create from an abandoned EARLIER attempt is the
+  // abandoned-requests registry's job, not this live-phase check's.
+  if (isExternal) return 'adopt'
   if (
     typeof msg.agent_id === 'string'
     && msg.agent_id !== ''
@@ -462,11 +702,68 @@ export function createAbandonedRequestRegistry(
 /** #1631 - module-level registry state; see `createAbandonedRequestRegistry`. */
 const ABANDONED_REQUESTS = new Map<string, AbandonedRequestEntry>()
 
-/** Stall decision table Ã¢ÂÂ see the constants docblock above. */
+/** Stall decision table — see the constants docblock above. */
 export function nextStallAction(stallTicks: number): 'none' | 'probe' | 'reconnect' {
   if (stallTicks >= RC_STALL_FAIL_TICKS) return 'reconnect'
   if (stallTicks === RC_STALL_PROBE_TICKS) return 'probe'
   return 'none'
+}
+
+/**
+ * FR-93 — one media-watchdog tick's stall count. Pure so the rule is testable.
+ *
+ * Progress resets it, and so does the agent having SAID this session will
+ * produce no pixels (`rc:media-unavailable`, FR-80). Silence is then the
+ * expected state, not a stall. Counted anyway, the watchdog probed with a
+ * keyframe nobody could answer, re-created the session (which took the
+ * reason off the screen), and after three rounds backed off with "its
+ * network may be blocking the connection", which was false. Measured on the
+ * FR-93 lab: every attempt received the reason, and every attempt was torn
+ * down 10 s later.
+ */
+export function nextStallTicks(prev: number, advanced: boolean, agentSaidNoPixels: boolean): number {
+  return advanced || agentSaidNoPixels ? 0 : prev + 1
+}
+
+/** The counters one media-watchdog tick compares. `dcFrames` is the one
+ *  data-channel path's decoded frames (FR-135 R3: one worker for every codec,
+ *  where VP9 and HEVC each had a counter). */
+export interface MediaProgress {
+  rtpBytes: number
+  dcFrames: number
+}
+
+/**
+ * FR-135 R1 — did media advance since the last tick, on the transport this
+ * session actually uses? Pure so the rule is testable.
+ *
+ * A data-channel path that has decoded a frame IS the session's transport, so
+ * its RTP counter says nothing about the picture: bytes on a silent video
+ * m-section must not hold off a re-create while the canvas is frozen. Before
+ * that first frame RTP still counts, because the viewer opens its channel
+ * speculatively and an agent that ignores it sends RTP instead. A path taken
+ * down reads zero frames, so a `<video>` fallback is judged on RTP again.
+ * `transportOnly` false is the old rule, either counter, for the kill switch.
+ */
+export function mediaAdvanced(prev: MediaProgress, cur: MediaProgress, transportOnly: boolean): boolean {
+  if (cur.dcFrames > prev.dcFrames) return true
+  const onDataChannel = transportOnly && cur.dcFrames > 0
+  return !onDataChannel && cur.rtpBytes > prev.rtpBytes
+}
+
+/**
+ * FR-93 — is a session that is ending "dead air" (it reached `connected`
+ * and never delivered a frame)? Not when the agent said why there are no
+ * frames: that message came over the control channel, which is itself proof
+ * that the path to this browser works. Dead air raises the reconnect floor
+ * and tells the operator the device's network may be blocking them.
+ */
+export function isDeadAir(s: {
+  mediaEverFlowed: boolean
+  connected: boolean
+  agentSaidNoPixels: boolean
+}): boolean {
+  return !s.mediaEverFlowed && s.connected && !s.agentSaidNoPixels
 }
 
 /**
@@ -503,6 +800,63 @@ export function expectedOrgTid(
 }
 
 /**
+ * FR-115 P4b — the TURN pre-fetch path. Naming the device and its org lets
+ * the server charge the relay to the org that pays (it checks that the
+ * caller is a member and the device is live there, and issues uncharged
+ * credentials otherwise). Without both ids, the plain path, as before.
+ */
+export function turnCredsPath(agentId: string, orgTid: string | null): string {
+  const hex = /^[0-9a-f]{24}$/
+  if (!orgTid || !hex.test(orgTid) || !hex.test(agentId)) return '/turn/credentials'
+  return `/turn/credentials?tenant_id=${orgTid}&agent_id=${agentId}`
+}
+
+/**
+ * FR-52 P4e — what an EXTERNAL session rests on: the device, named by its
+ * connect code (an outsider never learns its internal id), and the login the
+ * device verified. Held in memory for one session and zeroed when it ends.
+ */
+export interface ExternalSessionAuth {
+  connectCode: string
+  attemptId: string
+  appKey: Uint8Array
+  /**
+   * FR-115 P3b (O6) — the org (hex) the outsider runs this session for: its
+   * concurrent-session slots are the ones the session takes. Absent: the
+   * server takes their only org, or counts the account with Free's quota.
+   */
+  chargeOrg?: string | null
+}
+
+/** An external viewer asked to offer or answer with no login in hand. */
+export const EXTERNAL_LOGIN_GONE =
+  'This session needs a fresh login. Connect again with the device password.'
+/** The device's answer did not carry the login's seal over its certificate. */
+export const EXTERNAL_ANSWER_UNSEALED =
+  'The device could not be verified, so the session was not started. Nothing was shown or sent.'
+/** Every automatic retry ends here for an external session (spec decision 10). */
+export const EXTERNAL_SESSION_ENDED =
+  'The session ended. A session from outside the organization cannot resume on its own: connect again with the device password.'
+
+/**
+ * FR-100 P2a — the device answered with another identity key than the one
+ * this browser pinned for it. The two fingerprints are shown so a person can
+ * compare them with the device's own.
+ */
+export function peerAuthKeyChangedMessage(was: string | null, now: string | null): string {
+  const keys = was && now ? ` (this browser knows ${was}; the answer came from ${now})` : ''
+  return (
+    `This device answered with a different identity key than the one this browser knows for it${keys}, ` +
+    'so the session was not started. Nothing was shown or sent. If the device was reinstalled, ' +
+    'you can trust its new key and connect again. Otherwise, someone between you and the device ' +
+    'may be impersonating it.'
+  )
+}
+/** FR-100 P2a — the device's signature does not verify over this session. */
+export const PEER_AUTH_BAD_SIGNATURE =
+  "The device's answer carried a signature that does not verify for this session, so the session was not started. Nothing was shown or sent."
+
+/**
  * User-facing text for `rc:error` codes. Server prose can carry
  * internals (pod IPs, agent hexes) and must never render for codes we
  * know; unknown codes fall back to the server message so genuinely
@@ -516,6 +870,15 @@ export function friendlyRcError(code: unknown, serverMessage: unknown): string {
       return 'This device is offline. Check that it is powered on and connected.'
     case 'agent_busy':
       return 'This device has reached its concurrent session limit. Try again in a moment.'
+    // FR-115 P3 — the org's plan cap on sessions at once. The server's
+    // sentence names who holds the slot and on which device (our own
+    // words, built from names, never internals), so it is shown as is.
+    // Not retryable: waiting does not free a slot someone is using.
+    case 'org_session_limit':
+      return (
+        (typeof serverMessage === 'string' && serverMessage)
+        || "Your organization's plan runs one remote session at a time, and one is open now. End it, or upgrade the plan for one remote session per user."
+      )
     case 'forbidden':
       return 'You do not have permission to control this device.'
     case 'invalid_token':
@@ -526,6 +889,36 @@ export function friendlyRcError(code: unknown, serverMessage: unknown): string {
         || (typeof code === 'string' && code)
         || 'signalling error'
       )
+  }
+}
+
+/** #2810 - who a session's consent asks, as `rc:session.created` says it. */
+export type ConsentAsks = 'host' | 'owner' | 'both'
+
+/**
+ * #2810 - read `consent_asks`. Anything else - absent, or a value from a
+ * newer server this build does not know - is `null`, and the viewer keeps
+ * the host-prompt wording: an unknown word is ignored, never an error.
+ */
+export function parseConsentAsks(v: unknown): ConsentAsks | null {
+  return v === 'host' || v === 'owner' || v === 'both' ? v : null
+}
+
+/**
+ * #2810 - what the viewer says while it waits for consent, for whoever the
+ * consent asks. The owner of a device set to `email` or `push` is not at the
+ * device, so "waiting for the agent" told the person waiting nothing useful;
+ * `null` keeps the host wording (an `auto` grant a device's own floor turned
+ * into a prompt, or an older server).
+ */
+export function awaitingConsentLabel(asks: ConsentAsks | null): string {
+  switch (asks) {
+    case 'owner':
+      return "Waiting for the device's owner to approve the connection…"
+    case 'both':
+      return "Waiting for someone at that device, or the device's owner, to approve the connection…"
+    default:
+      return 'Waiting for the host to allow the connection…'
   }
 }
 
@@ -541,12 +934,53 @@ export function friendlyRcError(code: unknown, serverMessage: unknown): string {
  *
  * Returns `null` for a nominal end (hangups, idle timeouts) so the caller can
  * stay silent - an alert on a normal disconnect is noise.
+ *
+ * #2810 - `asks` is who the session's consent asked (`rc:session.created`'s
+ * `consent_asks`). Under `email`/`push` nobody at the device is asked; the
+ * device's OWNER is, and "ask the person there" sent the reader to the wrong
+ * person. `null` (an `auto` grant, or an older server) keeps the host
+ * wording, which is also right for a device whose own floor prompts its host
+ * under an `auto` directive.
  */
-export function friendlyEndReason(reason: unknown): string | null {
+export function friendlyEndReason(
+  reason: unknown,
+  limit?: unknown,
+  asks?: ConsentAsks | null,
+): string | null {
+  // FR-101 P4b — a limit the organization set ended it (`rc:terminate`'s
+  // `limit`). Said as such: "idle" would be the wrong story for someone who
+  // was working the whole time.
+  if (reason === 'idle_timeout' && limit === 'max_duration') {
+    return "The session reached your organization's maximum length. Connect again to start a new one."
+  }
+  // P4b-2 — the device ended it after its idle limit: no input and no
+  // change on the screen for that long. Whoever reads this was most likely
+  // away, so it says what happened rather than staying silent.
+  if (reason === 'idle_timeout' && limit === 'idle') {
+    return 'The session ended after a period with no activity. Connect again to start a new one.'
+  }
+  // #2251 - the device sends its picture on the WebRTC track in a codec this
+  // browser did not offer, so no retry can work. Said once, with what would
+  // help, where the viewer used to retry without a word.
+  if (reason === 'error' && limit === 'no_common_codec') {
+    return "This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
+  }
   switch (reason) {
+    // FR-138 §2.5 — an admin's end said nothing; so did a resume the server
+    // refused because this person may no longer control the device.
+    case 'admin_terminated':
+      return 'An administrator ended this session, or changed who may control this device.'
     case 'user_denied':
+      if (asks === 'owner') return "The device's owner declined the request."
+      // `prompt_then_email`: an explicit Deny at the device ends it, and so
+      // does the owner's on the approve page; this end does not say which.
+      if (asks === 'both') return "The request was declined, either at that device or by the device's owner."
       return 'Someone at that device declined the request.'
     case 'consent_timeout':
+      if (asks === 'owner') return "The device's owner did not answer in time. Nothing was declined - try again, or ask them to approve it."
+      // `prompt_then_email`: the host's short window going unanswered hands
+      // over to the owner, so this end means the owner's window ran out too.
+      if (asks === 'both') return "Nobody approved in time, at that device or by the device's owner. Nothing was declined - try again."
       return 'Nobody answered the prompt on that device in time. Nothing was declined - try again, or ask the person there to approve it.'
     case 'no_prompt_surface':
       return 'That device could not show a prompt to anyone - nobody is signed in at its screen, or the Roomler desktop app is not running there. Start it on the device, or set this device to email/push consent.'
@@ -557,14 +991,27 @@ export function friendlyEndReason(reason: unknown): string | null {
   }
 }
 
-/** Degraded classification Ã¢ÂÂ pure so the priority order is testable. */
+/**
+ * FR-101 P4b-2b — whole seconds left on the device's idle countdown, rounded
+ * up so the banner never reads 0 while the session still stands; never below
+ * zero. `null` when no warning stands. Pure so the rounding is testable.
+ */
+export function idleSecondsLeft(endsAt: number | null, nowMs: number): number | null {
+  if (endsAt === null) return null
+  return Math.max(0, Math.ceil((endsAt - nowMs) / 1000))
+}
+
+/** Degraded classification — pure so the priority order is testable. */
 export function classifyDegraded(inp: {
   pcState: string | null
   wsConnected: boolean
   stallTicks: number
+  /** FR-138 — the session is held: its device's socket dropped (`rc:session.detached`). */
+  held?: boolean
 }): RcDegradedReason | null {
   if (inp.pcState === 'disconnected') return 'transport_unstable'
   if (inp.stallTicks >= RC_STALL_PROBE_TICKS) return 'media_stalled'
+  if (inp.held) return 'signalling_offline'
   if (!inp.wsConnected) return 'signalling_offline'
   return null
 }
@@ -574,11 +1021,11 @@ export function classifyDegraded(inp: {
  * value. Returns `null` for any non-JSON, non-string, or unknown
  * envelope shape so the caller can no-op silently. Recognised
  * variants:
- *   - `rc:host_locked` Ã¢ÂÂ boolean lock-state flip (agents 0.2.3+)
- *   - `rc:desktop_changed` Ã¢ÂÂ input desktop name (agents 0.3.0+
+ *   - `rc:host_locked` — boolean lock-state flip (agents 0.2.3+)
+ *   - `rc:desktop_changed` — input desktop name (agents 0.3.0+
  *     SYSTEM-context worker; emitted on `try_change_desktop`
  *     Switched). Powers the secondary "On Winlogon" chip.
- * Future agent Ã¢ÂÂ browser control messages (rc:cursor-shape,
+ * Future agent → browser control messages (rc:cursor-shape,
  * rc:dpi-change, ...) layer on the same parse-by-`t` switch.
  * Unknown `t` values fall through to `null` so older browsers
  * stay forward-compatible with newer agents.
@@ -599,12 +1046,12 @@ export type RcLogsFetchReply = {
   error?: string
 }
 
-/** rc.87 Ã¢ÂÂ the agent's real encoder info, sent over the control DC
+/** rc.87 — the agent's real encoder info, sent over the control DC
  *  when a DC video pump opens its encoder. Lets the stats badge show
  *  the truth (e.g. "VP9 4:2:0 HW vp9_qsv") instead of the hardcoded
  *  "VP9 4:4:4 SW". `codec` is the negotiation vocabulary ("h265"/
  *  "vp9"); `chroma` is "yuv420"/"yuv444". `transport` (relay-escape) is
- *  "relay"/"direct" Ã¢ÂÂ WHICH ICE path this session took; the agent
+ *  "relay"/"direct" — WHICH ICE path this session took; the agent
  *  re-sends the message when the path changes mid-session. '' from
  *  agents older than the field. */
 /** FR-80 — the codec a WebCodecs configuration string names, for the status
@@ -651,16 +1098,196 @@ export interface RcMediaUnavailable {
   hint: string
 }
 
+/** FR-97 P3c-1 — `rc:audio-unavailable`: this session's audio track will carry
+ *  no sound, and why. The audio twin of `rc:media-unavailable`, with the same
+ *  shape. Before it, a host that could not capture its sound sent silence and
+ *  said nothing, and a Linux host sent its microphone instead.
+ *
+ *  `code` is `no_monitor`, `source_not_found`, `no_output`, `backend_error` or
+ *  `not_supported` today, typed as a string so a newer agent's code still
+ *  shows its `hint`. */
+export type RcAudioUnavailable = RcMediaUnavailable
+
+/** FR-93 P1 — `rc:input-reach`: this session's mouse and keyboard will NOT
+ *  reach the whole desktop. Sent once, and only then; a session that reaches
+ *  everything sends nothing. An injector that reaches nothing does not fail
+ *  (XTest into Xwayland succeeds and moves nobody's pointer), so before this
+ *  a session on a GNOME Wayland host looked interactive and did nothing.
+ *
+ *  `reach` is `none` or `xwayland_only` today, typed as a string on purpose:
+ *  a newer agent's value still carries a `reason` worth showing. */
+export interface RcInputReach {
+  reach: string
+  /** The agent's own words: what it found, and the key that would fix it. */
+  reason: string
+}
+
+/** FR-93 P2d-2 — `rc:media-waiting`: this session's capture is waiting for the
+ *  person at the screen to answer a dialog (the desktop portal's "share your
+ *  screen"). Sent once per open that waits, about 2 s in, because a restore
+ *  token answers sooner with no dialog at all. Until `deadlineMs` the media
+ *  watchdog does not count the silence as a stall. Before this the viewer
+ *  re-created the session every 10 s, so the session the person finally
+ *  answered for was rarely the one on screen.
+ *
+ *  `for` is `person_at_screen` (a dialog), from P5b `screen_unlock` (GNOME's
+ *  lock screen, #2145), from P3e `display_wake` (a display switched off, DRM),
+ *  from P5f `session_away` (a user switch), or from P5h `host_sleep` (the
+ *  computer going to sleep); `mediaWaitingCopy` words each.
+ *  It is typed as a string on purpose: a newer agent may wait for something
+ *  else, and its `hint` still reads. */
+export interface RcMediaWaiting {
+  for: string
+  /** When the dialog gives up, on THIS browser's clock: the agent sends how
+   *  long is left (`waits_ms`), not a time of day, so the two clocks never
+   *  have to agree. */
+  deadlineMs: number
+  /** The operator-facing sentence, composed by the agent. May be empty. */
+  hint: string
+}
+
+/** FR-93 P2d-2 — slack past the dialog's deadline before the watchdog counts
+ *  stalls again. The agent's waiter outlives the request by 5 s, and the
+ *  reason it then sends (`rc:media-unavailable`) has to reach us. */
+export const RC_MEDIA_WAITING_GRACE_MS = 10_000
+
+/** FR-93 P2d-2 — is the agent still saying it waits for the person at the
+ *  screen? Pure so the watchdog's rule is testable. */
+export function agentIsWaiting(waiting: RcMediaWaiting | null, nowMs: number): boolean {
+  return waiting !== null && nowMs < waiting.deadlineMs + RC_MEDIA_WAITING_GRACE_MS
+}
+
+/** FR-93 P5j — the wait a redial keeps on screen. A computer that said it was
+ *  going to sleep keeps saying so while this viewer redials it: the dead link
+ *  is the sleep's consequence, not news. Before this, the redial's teardown
+ *  cleared the notice, and a request to a sleeping computer sits in
+ *  awaiting_consent: the stage read "Waiting for the agent to allow the
+ *  connection…" until the computer was back (0.4.142 in the lab: 48 s that
+ *  named no reason, the last 19 of them after the wake). Its deadline is
+ *  spent, so it holds nothing back: a
+ *  new session that stays silent is re-created on the usual clock. Any other
+ *  wait belonged to the session that ended. The next session's own report
+ *  replaces it, and its first frame ends it. */
+export function waitKeptAcrossReconnect(
+  waiting: RcMediaWaiting | null,
+  nowMs: number,
+): RcMediaWaiting | null {
+  if (waiting?.for !== 'host_sleep') return null
+  return {
+    ...waiting,
+    deadlineMs: Math.min(waiting.deadlineMs, nowMs - RC_MEDIA_WAITING_GRACE_MS),
+  }
+}
+
+/** FR-93 P5j — is this the sleep notice a redial kept? A session that connects
+ *  ends it: the computer evidently woke, and the session reports its own wait
+ *  or its frames. A notice of the live session (its deadline not spent: an ICE
+ *  flap the same session recovers from) is not one. */
+export function isKeptSleepNotice(waiting: RcMediaWaiting | null, nowMs: number): boolean {
+  return waiting?.for === 'host_sleep' && !agentIsWaiting(waiting, nowMs)
+}
+
+/** FR-93 P5f — how long after a notice arrives a frame the watchdog counts may
+ *  still have come in before it: one stats poll (`STATS_POLL_MS`) and its
+ *  latency, on the RTP path. */
+export const RC_MEDIA_WAITING_SETTLE_MS = 1_000
+
+/** FR-93 P5f — does a watchdog tick that saw media advance end the agent's
+ *  wait? Only when the interval it counted (since `intervalFromMs`) began a
+ *  settle time after the notice arrived. The agent's last frames travel on the
+ *  video channel and its notice on the control one, so a frame sent just
+ *  before the notice can be counted just after it. Measured on the FR-93 lab:
+ *  that frame cleared the notice, and the watchdog re-created the session
+ *  10 s later. Pure so the rule is testable. */
+export function advanceEndsWait(
+  advanced: boolean,
+  intervalFromMs: number,
+  waitingSinceMs: number,
+): boolean {
+  return advanced && intervalFromMs >= waitingSinceMs + RC_MEDIA_WAITING_SETTLE_MS
+}
+
+/** FR-135 R2 — the device's stop through one watchdog tick. The race of
+ *  `advanceEndsWait`: `encoder_fault` only ever follows frames, and they ride
+ *  another channel, so one sent before the stop can be counted after it. Erased by
+ *  that frame, the page would show a frozen picture and no reason until the
+ *  re-create. The plan stays as it was, so nothing would say it again. */
+export function mediaStopAfterTick<T>(
+  stop: T | null,
+  advanced: boolean,
+  intervalFromMs: number,
+  stopSinceMs: number,
+): T | null {
+  return stop !== null && advanceEndsWait(advanced, intervalFromMs, stopSinceMs) ? null : stop
+}
+
+/** FR-93 P5b — the waiting overlay's words, by what the agent waits for. */
+export interface RcMediaWaitingCopy {
+  /** The overlay's headline. */
+  title: string
+  /** The status chip's words after "connected · ". */
+  status: string
+  /** Whether the deadline reads as a request that ends ("If nobody answers…"). */
+  showsDeadline: boolean
+}
+
+/** FR-93 P5b — `screen_unlock` is GNOME's lock screen (#2145): a per-user
+ *  install sees nothing past it, the picture comes back by itself after the
+ *  unlock, and no request ends, so there is no "if nobody answers". Anything
+ *  else, a `for` from a newer agent included, reads as the person at the
+ *  screen being asked (P2d-2); the agent's hint says the rest. */
+export function mediaWaitingCopy(waitingFor: string): RcMediaWaitingCopy {
+  if (waitingFor === 'screen_unlock') {
+    return {
+      title: "Waiting for this computer's screen to be unlocked.",
+      status: 'waiting for the screen to be unlocked',
+      showsDeadline: false,
+    }
+  }
+  // FR-93 P3e — the display went to sleep. Input wakes it, this viewer's
+  // too when it controls the computer, and nothing ends on its own.
+  if (waitingFor === 'display_wake') {
+    return {
+      title: "This computer's display is asleep.",
+      status: 'waiting for the display to wake',
+      showsDeadline: false,
+    }
+  }
+  // FR-93 P5f — a user switch put this user's session in the background; it
+  // comes back when that session is on screen again, and nothing ends.
+  if (waitingFor === 'session_away') {
+    return {
+      title: 'This computer is showing another session.',
+      status: "waiting for this user's session to be on screen",
+      showsDeadline: false,
+    }
+  }
+  // FR-93 P5h — the computer is going to sleep. Nothing here wakes it; the
+  // viewer reconnects by itself once it does, and nothing ends on its own.
+  if (waitingFor === 'host_sleep') {
+    return {
+      title: 'This computer is going to sleep.',
+      status: 'the computer is asleep',
+      showsDeadline: false,
+    }
+  }
+  return {
+    title: 'Waiting for the person at the screen to share it.',
+    status: 'waiting for the person at the screen',
+    showsDeadline: true,
+  }
+}
+
 export interface RcVideoInfo {
   codec: string
   encoder: string
   hardware: boolean
   chroma: string
   transport: string
-  /** rc.199 Ã¢ÂÂ native (pre-downscale) capture dims. The viewer compares them
+  /** rc.199 — native (pre-downscale) capture dims. The viewer compares them
    *  against the decoded frame size to tell whether the stream is capped and,
-   *  by `transport`, why ("ÃÂ· relay-limited"). `0` when the agent didn't report
-   *  them (older agents) Ã¢ÂÂ the badge then omits the annotation. */
+   *  by `transport`, why ("· relay-limited"). `0` when the agent didn't report
+   *  them (older agents) — the badge then omits the annotation. */
   native_w: number
   native_h: number
   /** P5 — how many viewers share this encoded stream (agent-side
@@ -688,6 +1315,45 @@ export interface RcVideoInfo {
   /** FR-70 P1 — a short human detail for `cap_reason`, e.g.
    *  `'remembered 200 kbps'` for the slow-link profile. */
   cap_detail?: string
+  /** FR-93 P2 — the Linux arm serving this session: `'drm'`, `'mutter'`,
+   *  `'portal'` or `'x11'`. Absent from Windows, macOS and older agents. */
+  capture_arm?: string
+  /** FR-93 P2 — did a person at the screen have to allow this capture?
+   *  `true` only for the portal. Present exactly when `capture_arm` is. */
+  attended?: boolean
+  /** FR-119 P1 — the frame rate the stream runs at. Present only from an agent
+   *  advertising `fps-high` (`composables/frameRate.ts`). */
+  fps?: number
+  /** FR-119 P1 — the viewer's `rc:fps` ask and why the agent did not grant it
+   *  (`'unproven'`, `'constrained'`). Present together, only when refused. */
+  fps_asked?: number
+  fps_reason?: string
+  /** FR-119 P2b — the stream runs at a rate granted as a trial. */
+  fps_trial?: boolean
+  /** FR-119 P2b-3 — the host screen's refresh rate, when the agent read it. */
+  refresh_hz?: number
+}
+
+/** FR-93 P2 (FR-45 AC8 option b) — the capture pill: which Linux arm serves
+ *  this session, and whether anyone at the screen was asked. DRM and mutter
+ *  capture without asking, so the operator should be able to see that they
+ *  did. `''` when the agent did not say (Windows, macOS, older agents).
+ *  Unknown arms from a newer agent are shown as they are named: the rule for
+ *  every additive wire string. */
+export function captureArmLabel(vi: RcVideoInfo | null | undefined): string {
+  const arm = vi?.capture_arm
+  if (!arm) return ''
+  const name = arm === 'drm'
+    ? 'DRM scanout'
+    : arm === 'mutter'
+      ? 'GNOME screencast'
+      : arm === 'portal'
+        ? 'desktop portal'
+        : arm === 'x11'
+          ? 'X11'
+          : arm
+  if (arm === 'x11') return name
+  return `${name} · ${vi?.attended ? 'allowed at the screen' : 'asks nobody'}`
 }
 
 /** FR-70 P1 — the resolution pill's annotation for a stream encoded below
@@ -724,6 +1390,43 @@ export function resolutionCapAnnotation(
   }
 }
 
+/** FR-148 AC33 — the toolbar's relay or direct word: the session's carrier as
+ *  the agent records it, reconciled with this viewer's own leg (`rc:carrier`).
+ *
+ *  `carrier` is `undefined` until an `rc:carrier` arrives. An agent older than
+ *  AC33 never sends one, and the word is then today's, byte for byte: read
+ *  from `rc:video-info`'s `transport`, the agent's constrained flag. Once one
+ *  arrives it wins. `null` (the record is pending), `unknown` and a code this
+ *  page does not know give no word. A relay keeps FR-33 P3's reason when the
+ *  flag names it (`lan-captured`).
+ *
+ *  Pure so it unit-tests: `vi` = the last `rc:video-info`. */
+export function pathWord(
+  carrier: string | null | undefined,
+  vi: RcVideoInfo | null | undefined,
+): string {
+  const relay =
+    vi?.transport === 'relay' && vi.transport_reason === 'lan-captured'
+      ? " · relay · VPN captures the host's LAN"
+      : ' · relay'
+  if (carrier === undefined) {
+    return vi?.transport === 'relay' ? relay : vi?.transport === 'direct' ? ' · direct' : ''
+  }
+  switch (carrier) {
+    case 'direct':
+    case 'overlay_direct':
+      return ' · direct'
+    case 'turn':
+    case 'turn_local':
+    case 'overlay_turn':
+    case 'derp':
+    case 'org_relay':
+      return relay
+    default:
+      return ''
+  }
+}
+
 /** FR-70 P1 — the Resolution setting's explanation when the operator's
  *  choice is overridden by the agent: what is capping, why, and what lifts
  *  it. `''` when nothing is overridden (or the agent is older than P1). */
@@ -740,7 +1443,7 @@ export function resolutionOverrideHint(vi: RcVideoInfo | null | undefined, w: nu
     case 'refined-cap':
       return `This session is capped at ${box} by the crisp-at-rest refinement bound.`
     default:
-      return `This session is capped at ${box} by the agent (${vi.cap_reason}).`
+      return `This session is capped at ${box} by roomlerd (${vi.cap_reason}).`
   }
 }
 
@@ -860,7 +1563,7 @@ export interface PeerCursor {
   ts: number
 }
 
-/** rc.NEXT Ã¢ÂÂ remote app selection & launch (virtual-desktop hosts). The
+/** rc.NEXT — remote app selection & launch (virtual-desktop hosts). The
  *  agent enumerates windows on its desktop; the browser can focus one or
  *  launch a new allowlisted app. Rides the control DC (same request/reply
  *  pattern as rc:logs-fetch). See `agents/roomlerd/src/apps/`. */
@@ -904,9 +1607,9 @@ export interface RcAppsCoverage {
   missing_tools?: RcAppsMissingTool[]
 }
 /** FR-56 AC10 — why remote apps are unavailable on this host, from the agent.
- *  `code` is a closed set on the agent side (`disabled`, `no_session`,
- *  `no_x_display`, `cannot_run_as`, `tool_missing`, `platform`); the sentence
- *  is composed there, because only the agent knows which arm it took. Rides
+ *  `code` is a closed set on the agent side (`disabled`, `no_session`, `no_x_display`,
+ *  `cannot_run_as`, `tool_missing`, `platform`, FR-97 P2c's `switched_off`); the
+ *  sentence is composed there, because only the agent knows which arm it took. Rides
  *  every `supported: false` list reply and every focus/launch refusal that had
  *  no backend. Absent from agents older than AC10. */
 export interface RcAppsUnavailable {
@@ -926,7 +1629,7 @@ export interface RcAppsListReply {
   unavailable?: RcAppsUnavailable
 }
 /** focus + launch share this shape. `window_id` is the new window on a
- *  successful launch (best-effort Ã¢ÂÂ may be absent). */
+ *  successful launch (best-effort — may be absent). */
 export interface RcAppsActionReply {
   ok: boolean
   window_id?: string
@@ -939,15 +1642,58 @@ export interface RcAppsActionReply {
  *  without a reason (every agent before AC10). Exported so the wording is one
  *  string and the arm that uses it can be tested. */
 export const APPS_UNAVAILABLE_NO_REASON =
-  'Remote apps are not available on this host. This agent did not say why (agents ' +
+  'Remote apps are not available on this host. Its roomlerd did not say why (releases ' +
   'older than FR-56 AC10 carry no reason) — run `roomlerd apps-probe` on the host.'
 
+/** What the person at the viewer can do at the host's lock screen, from
+ *  `rc:host_locked`'s `input`. `passes` (FR-97 P3b, Linux): it takes input
+ *  like any other screen. `unknown` (FR-97 P2d-1, a Mac): not measured, so the
+ *  chip claims neither way. Anything else, or no `input` at all (Windows,
+ *  older agents), is Windows' meaning: input is suppressed. */
+export type HostLockedInput = 'passes' | 'unknown' | 'suppressed'
+
+/** The "Host locked" chip's title for each {@link HostLockedInput}. */
+export function hostLockedChipTitle(input: HostLockedInput): string {
+  switch (input) {
+    case 'passes':
+      return 'The remote host is on its lock screen. Your input reaches it, so you can type the password to unlock.'
+    case 'unknown':
+      return 'The remote host is on its lock screen.'
+    case 'suppressed':
+      return 'The remote host is on the lock screen — input is suppressed.'
+  }
+}
+
 export type RcControlInbound =
-  | { kind: 'host_locked'; locked: boolean }
+  /** `input` (FR-97 P3b, P2d-1): what the lock screen does with input — see
+   *  {@link HostLockedInput}. Windows never sends it. */
+  | { kind: 'host_locked'; locked: boolean; input: HostLockedInput }
+  /** FR-92 — the device's keep-busy state (to every viewer, on change). */
+  | { kind: 'keep_busy'; state: KeepBusyState }
+  /** FR-108 — the device's answer to this viewer's display-match request. */
+  | { kind: 'display_match'; state: DisplayMatchState }
   | { kind: 'clock_echo'; t0: number; agentUs: number }
   | { kind: 'desktop_changed'; name: string }
   | { kind: 'video_info'; info: RcVideoInfo }
+  /** FR-148 AC33 — the session's carrier as the agent records it, reconciled
+   *  with this viewer's own leg: one of the carrier record's codes, or `null`
+   *  while the record is pending. Any string is kept; {@link pathWord} reads
+   *  only the codes it knows. */
+  | { kind: 'carrier'; carrier: string | null }
+  | { kind: 'media_plan'; plan: RcMediaPlan }
   | { kind: 'media_unavailable'; reason: RcMediaUnavailable }
+  /** FR-97 P3c-1 — the session's audio track carries no sound, and why. */
+  | { kind: 'audio_unavailable'; reason: RcAudioUnavailable }
+  | { kind: 'media_waiting'; for: string; waitsMs: number; hint: string }
+  | { kind: 'input_reach'; reach: RcInputReach }
+  /** FR-101 P4b-2b — the device's idle limit: the session ends in `endsInMs`
+   *  unless someone acts; `null` withdraws the warning. */
+  | { kind: 'idle'; endsInMs: number | null }
+  /** FR-138 — the session ended while the server could not tell this page
+   *  (the person at the device, or the server's end of a session the device
+   *  holds): the device says it peer to peer, with the reason and limit an
+   *  `rc:terminate` carries, and the page reads it as one. */
+  | { kind: 'ended'; reason: string; limit: string | null }
   | { kind: 'control_state'; state: RcControlState }
   | { kind: 'logs_fetch_reply'; reply: RcLogsFetchReply }
   | { kind: 'logs_fetch_start'; id: string | null; path?: string; totalLines?: number; truncated?: boolean }
@@ -975,7 +1721,9 @@ export function parseControlInbound(data: unknown): RcControlInbound {
   if (parsed === null || typeof parsed !== 'object') return null
   const obj = parsed as Record<string, unknown>
   if (obj.t === 'rc:host_locked' && typeof obj.locked === 'boolean') {
-    return { kind: 'host_locked', locked: obj.locked }
+    const input: HostLockedInput =
+      obj.input === 'passes' || obj.input === 'unknown' ? obj.input : 'suppressed'
+    return { kind: 'host_locked', locked: obj.locked, input }
   }
   if (
     obj.t === 'rc:clock.echo'
@@ -1021,8 +1769,33 @@ export function parseControlInbound(data: unknown): RcControlInbound {
                 : {}),
             }
           : {}),
+        // FR-93 P2 — optional; only a Linux agent names its arm.
+        ...(typeof obj.capture_arm === 'string' && obj.capture_arm.length > 0
+          ? { capture_arm: obj.capture_arm, attended: obj.attended === true }
+          : {}),
+        // FR-119 P1 — optional; only an agent advertising `fps-high` says
+        // what the stream runs at, and, when it refused an ask, what and why.
+        ...(typeof obj.fps === 'number' && Number.isFinite(obj.fps)
+          ? {
+              fps: obj.fps,
+              ...(typeof obj.fps_asked === 'number' && typeof obj.fps_reason === 'string'
+                ? { fps_asked: obj.fps_asked, fps_reason: obj.fps_reason }
+                : {}),
+              // FR-119 P2b — a trial, and the host screen's refresh rate.
+              ...(obj.fps_trial === true ? { fps_trial: true } : {}),
+              ...(typeof obj.refresh_hz === 'number' && Number.isFinite(obj.refresh_hz)
+                ? { refresh_hz: obj.refresh_hz }
+                : {}),
+            }
+          : {}),
       },
     }
+  }
+  // FR-135 R2 — what the device promised this session. A plan with no epoch,
+  // transport or codec is no plan, and is dropped like any unknown message.
+  if (obj.t === 'rc:media-plan') {
+    const plan = parseMediaPlan(obj)
+    if (plan) return { kind: 'media_plan', plan }
   }
   // FR-80 — the agent says this session will produce no pixels, and why.
   // `code` is a closed vocabulary but an unknown one is kept, not dropped:
@@ -1035,6 +1808,58 @@ export function parseControlInbound(data: unknown): RcControlInbound {
         code: obj.code,
         detail: typeof obj.detail === 'string' ? obj.detail : '',
         hint: typeof obj.hint === 'string' ? obj.hint : '',
+      },
+    }
+  }
+  // FR-97 P3c-1 — the same rule for the session's sound: an unknown code is
+  // kept, because its hint is still worth showing.
+  if (obj.t === 'rc:audio-unavailable' && typeof obj.code === 'string') {
+    return {
+      kind: 'audio_unavailable',
+      reason: {
+        code: obj.code,
+        detail: typeof obj.detail === 'string' ? obj.detail : '',
+        hint: typeof obj.hint === 'string' ? obj.hint : '',
+      },
+    }
+  }
+  // FR-93 P2d-2 — the agent is waiting for the person at the screen. The
+  // duration is turned into a deadline by the caller, at receipt, on this
+  // browser's clock. An unknown `for` is kept, like an unknown FR-80 code.
+  if (
+    obj.t === 'rc:media-waiting'
+    && typeof obj.for === 'string'
+    && typeof obj.waits_ms === 'number'
+    && Number.isFinite(obj.waits_ms)
+    && obj.waits_ms >= 0
+  ) {
+    return {
+      kind: 'media_waiting',
+      for: obj.for,
+      waitsMs: obj.waits_ms,
+      hint: typeof obj.hint === 'string' ? obj.hint : '',
+    }
+  }
+  // FR-101 P4b-2b — the device's idle limit is about to end the session:
+  // `ends_in_ms` is a duration, turned into a deadline by the caller at
+  // receipt on this browser's clock (as `rc:media-waiting` is). `null`
+  // withdraws the warning: there was activity. Anything else is no message.
+  if (obj.t === 'rc:idle') {
+    const ms = obj.ends_in_ms
+    if (ms === null) return { kind: 'idle', endsInMs: null }
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+      return { kind: 'idle', endsInMs: ms }
+    }
+    return null
+  }
+  // FR-93 P1 — the session's input will not reach the whole desktop. An
+  // unknown `reach` is kept, like an unknown FR-80 code: its reason still reads.
+  if (obj.t === 'rc:input-reach' && typeof obj.reach === 'string') {
+    return {
+      kind: 'input_reach',
+      reach: {
+        reach: obj.reach,
+        reason: typeof obj.reason === 'string' ? obj.reason : '',
       },
     }
   }
@@ -1115,7 +1940,17 @@ export function parseControlInbound(data: unknown): RcControlInbound {
   if (obj.t === 'rc:apps.launch.reply') {
     return { kind: 'apps_launch_reply', id: strOrNull(obj.id), reply: parseAppsActionReply(obj) }
   }
-  // rc.227 Ã¢ÂÂ keyboard-layout snapshot from the agent (Windows hosts).
+  // FR-92 — keep busy. The device owns the state; this only renders it.
+  if (obj.t === 'rc:keep-busy.state') {
+    const state = parseKeepBusyState(obj)
+    return state ? { kind: 'keep_busy', state } : null
+  }
+  // FR-108 — display match: the device decided, and says how.
+  if (obj.t === 'rc:display-match.state') {
+    const state = parseDisplayMatchState(obj)
+    return state ? { kind: 'display_match', state } : null
+  }
+  // rc.227 — keyboard-layout snapshot from the agent (Windows hosts).
   // Defensive filtering: malformed installed entries are dropped, a
   // missing list degrades to [] (chip still renders from the active
   // fields; the picker just has no options).
@@ -1133,10 +1968,20 @@ export function parseControlInbound(data: unknown): RcControlInbound {
       installed,
     }
   }
+  // FR-138 — `{"t":"rc:ended","reason":…,"limit"?:…}`: an end the device
+  // says peer to peer. No reason, no message.
+  if (obj.t === 'rc:ended' && typeof obj.reason === 'string' && obj.reason.length > 0) {
+    return { kind: 'ended', reason: obj.reason, limit: typeof obj.limit === 'string' ? obj.limit : null }
+  }
+  // FR-148 AC33 — `{"t":"rc:carrier","carrier":"<code>"}`, or `null` while the
+  // agent's record is pending. A carrier of any other type is no message.
+  if (obj.t === 'rc:carrier' && (obj.carrier === null || typeof obj.carrier === 'string')) {
+    return { kind: 'carrier', carrier: obj.carrier }
+  }
   return null
 }
 
-/** Pure builder for the `rc:layout.set` control-DC envelope Ã¢ÂÂ the
+/** Pure builder for the `rc:layout.set` control-DC envelope — the
  *  viewer's manual layout switch. `hkl` must be the opaque hex string
  *  the agent itself reported in `rc:layout.installed[].hkl`; anything
  *  else returns null (never sent). Exported so tests lock the wire
@@ -1150,7 +1995,7 @@ function strOrNull(v: unknown): string | null {
   return typeof v === 'string' ? v : null
 }
 
-/** Parse an `rc:apps.list.reply` body defensively Ã¢ÂÂ unknown/missing
+/** Parse an `rc:apps.list.reply` body defensively — unknown/missing
  *  fields degrade to safe empties (never throws) so version skew can't
  *  break the menu. Exported so the wire format is locked by tests. */
 export function parseAppsListReply(obj: Record<string, unknown>): RcAppsListReply {
@@ -1271,12 +2116,12 @@ export function appsLaunchWireMessage(
 
 /**
  * Pure helper: given the number of attempts already made (0-indexed
- * Ã¢ÂÂ i.e. `0` means the first retry hasn't fired yet), return the
- * delay before the next attempt. Always returns a positive delay Ã¢ÂÂ
+ * — i.e. `0` means the first retry hasn't fired yet), return the
+ * delay before the next attempt. Always returns a positive delay —
  * after `RC_RECONNECT_LADDER_MS` is exhausted, falls back to
  * `RC_RECONNECT_STEADY_MS` (8 s) forever. The operator cancels by
  * settling the in-flight transfer (Cancel button), tearing down the
- * session (Disconnect), or closing the page. rc.23 Ã¢ÂÂ was previously
+ * session (Disconnect), or closing the page. rc.23 — was previously
  * `null` after 6 attempts, which surfaced "budget exhausted" to the
  * field; field repro on the field-test host made it clear that operators on
  * corporate AV-protected hosts need indefinite retry.
@@ -1294,22 +2139,30 @@ export function nextReconnectDelayMs(attempt: number): number {
  *  double-clicks an entry in the files-browser drawer. Encodes two
  *  invariants that have each tripped a field bug:
  *
- *  1. **Roots view** (Drives on Windows / `/` on Unix) Ã¢ÂÂ `entry.name`
+ *  1. **Roots view** (Drives on Windows / `/` on Unix) — `entry.name`
  *     is already an absolute path (e.g. `C:\` or `/`). The composable
  *     MUST drive into it directly; concatenating with the localised
  *     "Drives" label produces bogus paths like `Drives/C:\` (rc.15
  *     field repro 2026-05-07).
- *  2. **Inside a verbatim drive root** (`\\?\C:\`) Ã¢ÂÂ `Path::parent()`
+ *  2. **Inside a verbatim drive root** (`\\?\C:\`) — `Path::parent()`
  *     in the agent returns `None`, so a `currentParent === null`
  *     proxy mis-classifies the verbatim drive root as roots-view.
  *     The drawer must use an EXPLICIT `isRootsView` flag, set only
- *     when the navigateTo request was for empty/`/`/`~`. This helper
+ *     when the navigateTo request was a roots request (`isRootsRequest`:
+ *     empty / `~` — NOT `/`, see invariant 3). This helper
  *     takes that flag as input rather than re-deriving it
  *     (regression bug 2026-05-09: dbl-click `dev` after `C:\` shipped
- *     just `dev` to the agent Ã¢ÂÂ "canonicalising dev").
+ *     just `dev` to the agent → "canonicalising dev").
+ *
+ *  3. **`/` is a directory, not the roots view** (#2870). The roots view
+ *     on a Unix host holds one entry, `/`, and this helper returns it
+ *     verbatim; the drawer then lists `/` as a REAL directory
+ *     (`isRootsView` false), so the next dbl-click builds `/Users`.
+ *     While both this side and the agent read `/` as "the roots", that
+ *     dbl-click asked for the roots again and the list never changed.
  *
  *  Path-separator heuristic: any drive-letter prefix or backslash in
- *  the current path Ã¢ÂÂ Windows; otherwise Unix. Trailing separator on
+ *  the current path → Windows; otherwise Unix. Trailing separator on
  *  the current path is detected so we don't double up.
  *
  *  Exported for unit-testing; the caller (RemoteControl.vue's
@@ -1336,6 +2189,24 @@ export function nextDirPath(
   return currentDirPath + sep + entry.name
 }
 
+/** Pure helper: is this `files:dir` request for the ROOTS view — the
+ *  logical drives on Windows, a single `/` on Unix — rather than for a
+ *  directory? Only the empty path and the legacy `~` are. The agent's
+ *  `list_dir` (`agents/roomlerd/src/files.rs`) keys its roots arm on the
+ *  same two spellings; the two must agree, because the drawer's
+ *  `isRootsView` is set from THIS answer and decides whether a dbl-click
+ *  drives into `entry.name` verbatim (a root such as `C:\` or `/`) or
+ *  appends it to the current path.
+ *
+ *  ⚠️ `/` is deliberately NOT a roots request (#2870): it is the Unix
+ *  root directory. Until this helper existed, `navigateTo` counted `/` as
+ *  roots and the agent answered it with the roots list, so on a Mac or
+ *  Linux host the roots view's one entry led nowhere. Exported for the
+ *  roots → `/` → child sequence test. */
+export function isRootsRequest(path: string): boolean {
+  return path === '' || path === '~'
+}
+
 /** Controller's quality preference. `auto` lets the agent follow TWCC; `low`
  *  clamps for bandwidth-constrained WAN; `high` asks for the best codec the
  *  agent can offer (HEVC/AV1 when negotiated in Phase 2). Persisted to
@@ -1358,7 +2229,7 @@ export interface RcStats {
  *  bitmaps keyed by the handle id the agent sent. RemoteControl.vue
  *  uses this to draw the real OS cursor over the video (replacing the
  *  synthetic initials badge for single-controller sessions). Undefined
- *  while the agent hasn't advertised Ã¢ÂÂ the view falls back to the
+ *  while the agent hasn't advertised — the view falls back to the
  *  initials badge. */
 export interface RcCursor {
   /** Current position in agent-source pixels. Null = hidden
@@ -1374,7 +2245,7 @@ export interface RcCursor {
       hotspotX: number
       hotspotY: number
       /** CSS `cursor` keyword when the agent identified this shape as a
-       *  standard system cursor ("text", "default", "pointer", Ã¢ÂÂ¦), so
+       *  standard system cursor ("text", "default", "pointer", …), so
        *  the view renders the viewer's native OS cursor instead of the
        *  bitmap. Absent for app-custom cursors. */
       css?: string
@@ -1385,7 +2256,7 @@ export interface RcCursor {
 /** Derive the CSS `cursor` keyword to apply to the video surface for
  *  the current remote cursor: the css of the shape referenced by the
  *  current position, or null when the cursor is hidden or the active
- *  shape is an app-custom bitmap (Ã¢ÂÂ the canvas overlay renders it). */
+ *  shape is an app-custom bitmap (→ the canvas overlay renders it). */
 export function remoteCursorCssFor(state: RcCursor): string | null {
   const pos = state.pos
   if (!pos) return null
@@ -1420,14 +2291,14 @@ function persistQuality(q: RcQuality) {
   try {
     globalThis.localStorage?.setItem(QUALITY_STORAGE_KEY, q)
   } catch {
-    /* best-effort Ã¢ÂÂ swallow quota / privacy-mode errors */
+    /* best-effort — swallow quota / privacy-mode errors */
   }
 }
 
 /** Persist key for the optional codec override. When the user forces a
  *  specific codec (H.265 or AV1) for an A/B comparison, we save it so
- *  the choice survives a page reload. `null` means no override Ã¢ÂÂ the
- *  agent picks from the full browserÃÂagent intersection. */
+ *  the choice survives a page reload. `null` means no override — the
+ *  agent picks from the full browser×agent intersection. */
 const PREFERRED_CODEC_STORAGE_KEY = 'roomler-rc-preferred-codec'
 
 /** Codec names that round-trip between `RTCRtpReceiver.getCapabilities`,
@@ -1442,7 +2313,7 @@ function readStoredPreferredCodec(): RcPreferredCodec | null {
       return raw
     }
   } catch {
-    /* privacy mode Ã¢ÂÂ treat as no override */
+    /* privacy mode → treat as no override */
   }
   return null
 }
@@ -1470,8 +2341,8 @@ export type RcScaleMode = 'adaptive' | 'original' | 'custom'
 /** Which capture/encode resolution the REMOTE agent should use.
  *  - `original`: the agent's native monitor resolution.
  *  - `fit`: the agent downscales to match the local viewer's stage
- *    dimensions ÃÂ devicePixelRatio (re-emitted on viewport resize).
- *  - `custom`: an explicit width ÃÂ height picked from a preset list or
+ *    dimensions × devicePixelRatio (re-emitted on viewport resize).
+ *  - `custom`: an explicit width × height picked from a preset list or
  *    typed in by the operator. */
 export type RcResolutionMode = 'original' | 'fit' | 'custom'
 
@@ -1482,11 +2353,11 @@ export interface RcResolutionSetting {
   height?: number
 }
 
-/** Per-agent localStorage prefix Ã¢ÂÂ resolution preferences should NOT
- *  bleed across machines (a "Fit to local at 1920ÃÂ1080" set for my
+/** Per-agent localStorage prefix — resolution preferences should NOT
+ *  bleed across machines (a "Fit to local at 1920×1080" set for my
  *  laptop monitor is wrong for my 4K desktop).
  *
- *  rc.190.1 Ã¢ÂÂ prefix bumped `:` Ã¢ÂÂ `.v2:` as a ONE-TIME migration to the
+ *  rc.190.1 — prefix bumped `:` → `.v2:` as a ONE-TIME migration to the
  *  new Fit default. Field 2026-07-16: prefs stored during the earlier
  *  debugging rounds (e.g. 'original' left on WINHOST-H) silently overrode
  *  the new default and kept a 4K panel streaming at native through a
@@ -1502,7 +2373,7 @@ function readStoredScaleMode(): RcScaleMode {
     const raw = globalThis.localStorage?.getItem(SCALE_MODE_STORAGE_KEY)
     if (raw === 'adaptive' || raw === 'original' || raw === 'custom') return raw
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   return 'adaptive'
 }
@@ -1523,7 +2394,7 @@ function readStoredScalePct(): number {
       if (Number.isFinite(n) && n >= 5 && n <= 1000) return n
     }
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   return 100
 }
@@ -1531,6 +2402,26 @@ function readStoredScalePct(): number {
 function persistScalePct(n: number) {
   try {
     globalThis.localStorage?.setItem(SCALE_CUSTOM_PCT_STORAGE_KEY, String(n))
+  } catch {
+    /* best-effort */
+  }
+}
+
+/** FR-119 P1 — the viewer's frame-rate pick, per browser (a high-refresh screen
+ *  is a property of where the viewer sits, not of the device it controls).
+ *  60, today's rate, when nothing valid is stored. */
+function readStoredFrameRate(): FrameRate {
+  try {
+    return toFrameRate(globalThis.localStorage?.getItem(FRAME_RATE_STORAGE_KEY)) ?? 60
+  } catch {
+    /* privacy mode: default */
+  }
+  return 60
+}
+
+function persistFrameRate(fps: FrameRate) {
+  try {
+    globalThis.localStorage?.setItem(FRAME_RATE_STORAGE_KEY, String(fps))
   } catch {
     /* best-effort */
   }
@@ -1578,7 +2469,7 @@ function persistResolution(agentId: string, s: RcResolutionSetting) {
 /** Per-agent codec override (2026-07-28): an explicit Codec-picker choice on
  *  agent X sticks for X across sessions; "Auto" clears X's override so the
  *  global (per-browser) default applies again. Restored in `connect()` via
- *  the persist-FREE apply path Ã¢ÂÂ restoring through the `codecChoice` setter
+ *  the persist-FREE apply path — restoring through the `codecChoice` setter
  *  would rewrite the four GLOBAL keys and silently turn one agent's override
  *  into every agent's default. */
 export const CODEC_STORAGE_PREFIX = 'roomler-rc-codec.v1:'
@@ -1602,20 +2493,20 @@ export const RC_CODEC_CHOICES = [
   // FR-77 — the two-axis picker: codec "Auto" with an explicit chroma format.
   'auto-444',
   'auto-420',
+  // #3651 — HEVC and H.264 with "Standard (4:2:0)". Plain `hevc` / `h264` keep
+  // chroma "Auto" (the dial decides), which is what a value stored before means.
+  'hevc-420',
+  'h264-420',
 ] as const
 
 export function readStoredCodecChoice(agentId: string): RcCodecChoice | null {
   try {
     const raw = globalThis.localStorage?.getItem(CODEC_STORAGE_PREFIX + agentId)
-    if (
-      raw &&
-      raw !== 'auto' &&
-      (RC_CODEC_CHOICES as readonly string[]).includes(raw)
-    ) {
+    if (raw && raw !== 'auto' && (RC_CODEC_CHOICES as readonly string[]).includes(raw)) {
       return raw as RcCodecChoice
     }
   } catch {
-    /* privacy mode Ã¢ÂÂ no override */
+    /* privacy mode → no override */
   }
   return null
 }
@@ -1633,7 +2524,7 @@ export function persistCodecChoice(agentId: string, choice: RcCodecChoice | null
 }
 
 /** Pure decision core for the connect-time pick-vs-restore precedence
- *  (mirrors the rc.190 resolution guard) Ã¢ÂÂ unit-tested. Returns what
+ *  (mirrors the rc.190 resolution guard) — unit-tested. Returns what
  *  `connect()` should do: persist the fresh user pick, apply the stored
  *  override, or leave the global default alone. */
 export function codecConnectAction(
@@ -1647,7 +2538,7 @@ export function codecConnectAction(
 
 /** Translate an `RcResolutionSetting` into the exact JSON shape the
  *  agent's control-DC handler expects. Returns `null` when the
- *  setting is invalid (fit/custom with no dims) Ã¢ÂÂ the caller drops
+ *  setting is invalid (fit/custom with no dims) — the caller drops
  *  the send rather than emitting a half-formed message. Exported
  *  for tests so the wire format is locked. */
 export function resolutionWireMessage(
@@ -1667,12 +2558,12 @@ export function resolutionWireMessage(
   return { t: 'rc:resolution', mode: s.mode, width: w, height: h }
 }
 
-/** rc.188 Ã¢ÂÂ viewerÃ¢ÂÂagent sustainable-rate feedback. Each stats window the
+/** rc.188 — viewer→agent sustainable-rate feedback. Each stats window the
  *  active decode worker reports the fps it actually DECODED plus whether it
  *  dropped frames to a decode backlog; the agent's `ViewerRateController` folds
  *  this into a send-fps cap so it stops firehosing faster than THIS viewer can
- *  decode (which is what caused the freeze spiral: queue backs up Ã¢ÂÂ drop deltas
- *  Ã¢ÂÂ request a heavy IDR Ã¢ÂÂ even harder to decode Ã¢ÂÂ 1-2 s hang). Replaces the
+ *  decode (which is what caused the freeze spiral: queue backs up → drop deltas
+ *  → request a heavy IDR → even harder to decode → 1-2 s hang). Replaces the
  *  rc.187 auto-resolution ladder + the rc.184 keyframe-request-rate heuristic
  *  with one direct measured signal. Pure so the wire shape is unit-tested. */
 export function decodeStatWireMessage(
@@ -1682,6 +2573,10 @@ export function decodeStatWireMessage(
   probeRttMs?: number | null,
   link?: { rxBps: number; queueMs: number | null } | null,
   arrival?: { avgMs: number } | null,
+  media?: Partial<ViewerMediaWindow> | null,
+  queueArrMs?: number | null,
+  relay?: string | null,
+  kf?: unknown,
 ): Record<string, unknown> {
   const f = Number.isFinite(fps) && fps > 0 ? Math.min(Math.round(fps), 240) : 0
   const msg: Record<string, unknown> = { t: 'rc:decodestat', fps: f, struggling: !!struggling }
@@ -1731,6 +2626,115 @@ export function decodeStatWireMessage(
     // window cannot wrap into its own sign.
     msg.queue_ms = Math.min(Math.max(Math.round(link.queueMs), -32768), 32767)
   }
+  // FR-135 R3 — the same growth read at ARRIVAL: the worker's queue drift over
+  // whole frames as their last chunk lands, before the gate, the backlog drop
+  // and the decoder (`queueArrMs`), where `queue_ms` is read at paint, so a
+  // decoder falling behind cannot read as the link growing. Beside it, never
+  // instead: the live law and FR-63's shadow read `queue_ms`, and FR-63's B2
+  // chooses. Sent only when the worker counted it (two whole frames or more in
+  // the window), on its own, in `queue_ms`'s i16 clamp. No agent reads it yet.
+  if (typeof queueArrMs === 'number' && Number.isFinite(queueArrMs)) {
+    msg.queue_arr_ms = Math.min(Math.max(Math.round(queueArrMs), -32768), 32767)
+  }
+  // FR-135 R0 (N9-N12, N16) — the decode worker's window of media numbers
+  // (`rc-media-window.ts`), for the agent's heartbeat and the session's
+  // summary. Each field goes only when the worker counted it, so absent is
+  // **not counted**, never zero; nothing here is read by a rate law, and the
+  // fields above are unchanged. A `_ms` field is twelve log-2 ms buckets for
+  // this window; `chunk_gaps`, `freezes` and `painted` are cumulative.
+  if (media) {
+    const hist = (v: unknown): number[] | null =>
+      Array.isArray(v) &&
+      v.length === MEDIA_BUCKETS &&
+      v.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+        ? v.map((n: number) => Math.min(n, 4_294_967_295))
+        : null
+    const count = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isInteger(v) && v >= 0 ? Math.min(v, Number.MAX_SAFE_INTEGER) : null
+    const hists: [string, unknown][] = [
+      ['dec_ms', media.dec],
+      ['paint_ms', media.paint],
+      ['fwd_ms', media.fwd],
+      ['backlog_ms', media.backlog],
+      ['arr_gap_ms', media.arrGap],
+      ['gate_ms', media.gate],
+    ]
+    for (const [key, v] of hists) {
+      const h = hist(v)
+      if (h) msg[key] = h
+    }
+    const counts: [string, unknown][] = [
+      ['chunk_gaps', media.chunkGaps],
+      ['freezes', media.freezes],
+      ['painted', media.painted],
+    ]
+    for (const [key, v] of counts) {
+      const n = count(v)
+      if (n !== null) msg[key] = n
+    }
+    if (typeof media.decoderHw === 'boolean') msg.decoder_hw = media.decoderHw
+  }
+  // FR-148 P4b-3b (D58) — what carries this viewer's own TURN relay
+  // (`selectedRelayProtocol`), for the agent's pick of the video channel:
+  // exactly `udp`, `tcp` or `tls`, and no key in every other case. An agent
+  // of any version reads this message's keys by name, so an older one
+  // ignores it.
+  if (relay === 'udp' || relay === 'tcp' || relay === 'tls') msg.relay = relay
+  // FR-148 P4b-5a — the key frames the decode worker completed whole on
+  // `video-bytes` and on `video-deadline`, from the session's start, as it
+  // counted them: exactly two non-negative integers, and no key otherwise (an
+  // unframed session's worker counts none). The agent keeps the newest for its
+  // `path delivery` line (`viewer_kf`); an older one ignores it.
+  if (
+    Array.isArray(kf) &&
+    kf.length === 2 &&
+    kf.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+  ) {
+    msg.kf = kf.map((n: number) => Math.min(n, Number.MAX_SAFE_INTEGER))
+  }
+  // FR-132 P1 — this viewer counts its decode errors (one `rc:decode-error`
+  // each, `decodeErrorWireMessage`), so the agent reports the session's count
+  // and a zero is a measured one. An older viewer sends no `de`, and its
+  // session's decode errors read as not counted.
+  msg.de = 1
+  return msg
+}
+
+/** FR-132 P1 (§3b) — the stage a decode worker's error message names: the
+ *  decoder's `configure()` (`configure`), a frame it could not decode
+ *  (`decode`: the decoder's error callback, or `decode()` throwing), or the
+ *  stream feeding it (`pipe`: the RTP transform's reader or pipe). The agent
+ *  matches these spellings by equality. FR-148 P4b-6 step 6b — `restart`: the
+ *  data-channel worker restarted its decode path in place (`decode-restarted`),
+ *  which an agent that knows only the three reads as `other`. */
+export type DecodeErrorStage = 'configure' | 'decode' | 'pipe' | 'restart'
+
+export function decodeErrorStage(type: string): DecodeErrorStage {
+  if (type === 'decoder-configure-error') return 'configure'
+  if (type === 'reader-error' || type === 'pipe-error') return 'pipe'
+  if (type === 'decode-restarted') return 'restart'
+  return 'decode'
+}
+
+/** FR-132 P1 (§3b) — the ONE control message a decode error sends the agent,
+ *  before the viewer falls back to `<video>`: the agent counts it for the
+ *  session's `rc:session.stats` (`decode_errors`), which is how a fleet week
+ *  of a GPU-input cell can be read for decode errors without anyone watching
+ *  a viewer. `path` is the decode worker (`webcodecs` = the RTP transform,
+ *  `vp9-444` and `hevc` = the data-channel worker, on VP9/AV1/H.264 and on
+ *  HEVC: the names it kept from its two workers, `DcPathLabel`). The codec and the
+ *  decoder's message are cut short; the agent bounds them again. Pure so the
+ *  wire shape is unit-tested. */
+export function decodeErrorWireMessage(
+  path: 'webcodecs' | 'vp9-444' | 'hevc',
+  type: string,
+  error?: unknown,
+  codec?: unknown,
+): Record<string, unknown> {
+  const msg: Record<string, unknown> = { t: 'rc:decode-error', stage: decodeErrorStage(type), path }
+  if (typeof codec === 'string' && codec !== '') msg.codec = codec.slice(0, 64)
+  const text = typeof error === 'string' ? error : error == null ? '' : String(error)
+  if (text !== '') msg.error = text.slice(0, 160)
   return msg
 }
 
@@ -1743,7 +2747,7 @@ export function decodeStatWireMessage(
  *    buffer for measurable latency savings. Chrome-only in practice;
  *    falls back to `video` when `RTCRtpScriptTransform` or
  *    `VideoDecoder` are unavailable. Takes effect on the next
- *    `connect()` Ã¢ÂÂ live sessions keep whatever path they started
+ *    `connect()` — live sessions keep whatever path they started
  *    with, since swapping receiver transforms mid-session tears
  *    down the decoder. */
 export type RcRenderPath = 'video' | 'webcodecs'
@@ -1755,7 +2759,7 @@ function readStoredRenderPath(): RcRenderPath {
     const raw = globalThis.localStorage?.getItem(RENDER_PATH_STORAGE_KEY)
     if (raw === 'webcodecs' || raw === 'video') return raw
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   return 'video'
 }
@@ -1768,14 +2772,14 @@ function persistRenderPath(p: RcRenderPath) {
   }
 }
 
-// P1 (Parsec-class plan) Ã¢ÂÂ viewer-pipeline diagnosis knobs. All localStorage,
+// P1 (Parsec-class plan) — viewer-pipeline diagnosis knobs. All localStorage,
 // all per-viewer, all live-flippable without a redeploy:
 //  - roomler-rc-ctx-mode: 2D-context A/B ('legacy' | 'opaque' |
-//    'opaque-desync'; default opaque-desync Ã¢ÂÂ alpha:false enables the opaque
+//    'opaque-desync'; default opaque-desync — alpha:false enables the opaque
 //    compositor fast path, desynchronized requests the low-latency swap
 //    chain).
 //  - roomler-rc-per-frame-msg=1: restore the legacy per-decoded-frame
-//    workerÃ¢ÂÂmain message + reactive increment (default OFF Ã¢ÂÂ it was ~60
+//    worker→main message + reactive increment (default OFF — it was ~60
 //    messages + 60 Vue triggers per second of pure overhead).
 //  - roomler-rc-diag-hud=1: render the per-hop diagnostics row in the HUD.
 const CTX_MODE_STORAGE_KEY = 'roomler-rc-ctx-mode'
@@ -1798,44 +2802,92 @@ export function storedPerFrameMsg(): boolean {
   }
 }
 
-// P6 (Parsec-class plan) Ã¢ÂÂ flow-control knobs for the field-tuning round.
+// P6 (Parsec-class plan) — flow-control knobs for the field-tuning round.
 // All localStorage, all default to today's baked values; proven values get
 // baked as the new defaults in a follow-up (one constant per field round):
-//  - roomler-rc-max-queue: worker decode-queue depth above which deltas are
-//    dropped + an IDR resync is requested (default 4, clamp 1..60).
-//  - roomler-rc-struggle-queue: queue depth that makes a 1 s stats window
-//    "bad" for the struggling rule (default 2, clamp 0..59).
+//  - roomler-rc-max-backlog-ms: worker decode backlog (ms) above which deltas
+//    are dropped + an IDR resync is requested (default 67, clamp 10..2000).
+//  - roomler-rc-struggle-backlog-ms: the window's MEAN backlog (ms) that
+//    makes a 1 s stats window "bad" for the struggling rule (default 33,
+//    clamp 1..2000).
+//    FR-119 P2b-7 — both were frame counts (`roomler-rc-max-queue`, 4, and
+//    `roomler-rc-struggle-queue`, 2), which meant half the time at 120 fps
+//    that they meant at 60. A viewer still carrying one has it read as the
+//    ms it meant at 60 fps, the rate it was tuned at.
 //  - roomler-rc-struggle-windows: consecutive bad windows before the
 //    struggling bit is sent to the agent (default 2; 1 = the legacy
 //    instantaneous rule, clamp 1..10).
-const MAX_QUEUE_STORAGE_KEY = 'roomler-rc-max-queue'
-const STRUGGLE_QUEUE_STORAGE_KEY = 'roomler-rc-struggle-queue'
+const MAX_BACKLOG_STORAGE_KEY = 'roomler-rc-max-backlog-ms'
+const STRUGGLE_BACKLOG_STORAGE_KEY = 'roomler-rc-struggle-backlog-ms'
+const LEGACY_MAX_QUEUE_STORAGE_KEY = 'roomler-rc-max-queue'
+const LEGACY_STRUGGLE_QUEUE_STORAGE_KEY = 'roomler-rc-struggle-queue'
 const STRUGGLE_WINDOWS_STORAGE_KEY = 'roomler-rc-struggle-windows'
 
 export interface RcFlowParams {
-  maxQueue: number
-  struggleQueue: number
+  /** FR-119 P2b-7 — the workers' backlog-drop threshold, ms. */
+  maxBacklogMs: number
+  /** FR-119 P2b-7 — the struggling rule's mean-backlog threshold, ms. */
+  struggleBacklogMs: number
   struggleWindows: number
 }
 
+/** FR-119 P2b-7 — a retired P6 frame-count knob, as the ms it meant at the
+ *  60 fps it was tuned at; `null` when absent or not a number. */
+function legacyFramesToMs(raw: string | null): number | null {
+  if (raw === null) return null
+  const frames = Number.parseInt(raw, 10)
+  return Number.isFinite(frames) ? Math.round(frames * LEGACY_KNOB_FRAME_MS) : null
+}
+
 /** Read the P6 flow-control knobs (pure + exported so the defaults and
- *  clamps are locked by unit tests). Read once per composable Ã¢ÂÂ a knob
+ *  clamps are locked by unit tests). Read once per composable — a knob
  *  change needs a page refresh, like every other `roomler-rc-*` knob. */
 export function storedFlowParams(): RcFlowParams {
+  let mb: string | null = null
+  let sb: string | null = null
   let mq: string | null = null
   let sq: string | null = null
   let sw: string | null = null
   try {
-    mq = globalThis.localStorage?.getItem(MAX_QUEUE_STORAGE_KEY) ?? null
-    sq = globalThis.localStorage?.getItem(STRUGGLE_QUEUE_STORAGE_KEY) ?? null
+    mb = globalThis.localStorage?.getItem(MAX_BACKLOG_STORAGE_KEY) ?? null
+    sb = globalThis.localStorage?.getItem(STRUGGLE_BACKLOG_STORAGE_KEY) ?? null
+    mq = globalThis.localStorage?.getItem(LEGACY_MAX_QUEUE_STORAGE_KEY) ?? null
+    sq = globalThis.localStorage?.getItem(LEGACY_STRUGGLE_QUEUE_STORAGE_KEY) ?? null
     sw = globalThis.localStorage?.getItem(STRUGGLE_WINDOWS_STORAGE_KEY) ?? null
   } catch {
-    /* privacy mode Ã¢ÂÂ defaults */
+    /* privacy mode → defaults */
   }
   return {
-    maxQueue: normalizeIntKnob(mq, DEFAULT_MAX_DECODE_QUEUE, 1, 60),
-    struggleQueue: normalizeIntKnob(sq, DEFAULT_STRUGGLE_QUEUE, 0, 59),
+    maxBacklogMs: normalizeIntKnob(mb ?? legacyFramesToMs(mq), DEFAULT_MAX_BACKLOG_MS, 10, 2000),
+    struggleBacklogMs: normalizeIntKnob(
+      sb ?? legacyFramesToMs(sq),
+      DEFAULT_STRUGGLE_BACKLOG_MS,
+      1,
+      2000,
+    ),
     struggleWindows: normalizeIntKnob(sw, DEFAULT_STRUGGLE_WINDOWS, 1, 10),
+  }
+}
+
+/** FR-98 C3 — `roomler-rc-input-gap`: the pointer-move coalescing gap in ms.
+ *  Default 8 (≈125 Hz, FR-1 P6), clamped to 0..16; 0 sends every pointer
+ *  event as it arrives. A knob for the field A/B: FR-98 keeps a cadence
+ *  change only if L4 shows it moving input to photon. Read once per
+ *  composable, like every other `roomler-rc-*` knob. Pure + exported for
+ *  tests. */
+export const INPUT_GAP_STORAGE_KEY = 'roomler-rc-input-gap'
+export const DEFAULT_INPUT_GAP_MS = 8
+
+export function storedInputGapMs(): number {
+  try {
+    return normalizeIntKnob(
+      globalThis.localStorage?.getItem(INPUT_GAP_STORAGE_KEY),
+      DEFAULT_INPUT_GAP_MS,
+      0,
+      16,
+    )
+  } catch {
+    return DEFAULT_INPUT_GAP_MS
   }
 }
 
@@ -2006,7 +3058,7 @@ export function storedH264Rtp(): boolean {
   }
 }
 
-/** P1 Ã¢ÂÂ one stats-window of per-hop pipeline diagnostics (worker hops + the
+/** P1 — one stats-window of per-hop pipeline diagnostics (worker hops + the
  *  main thread's long-task pressure). Consumed by the diag HUD. */
 export type RcDecodeDiag = {
   paint: HopWindow | null
@@ -2026,6 +3078,10 @@ export type RcDecodeDiag = {
   probeRttMs: number | null
   outGapMaxMs: number
   queue: number
+  /** FR-119 P2b-7 — the window's decode backlog, mean and max, ms: what the
+   *  shed and struggling rules read (`queue` is kept as the raw count). */
+  backlogMs: number
+  backlogMaxMs: number
   droppedTotal: number
   ctxMode: string
   longTasksPerSec: number
@@ -2033,7 +3089,7 @@ export type RcDecodeDiag = {
 }
 
 /** Feature-detect WebCodecs + RTCRtpScriptTransform. Returns true only
- *  when both pieces are present Ã¢ÂÂ Firefox has VideoDecoder but exposes
+ *  when both pieces are present — Firefox has VideoDecoder but exposes
  *  insertable streams via a different API, so the toggle stays off
  *  there until we add that path too. Exported for vitest. */
 export function isWebCodecsSupported(): boolean {
@@ -2045,34 +3101,37 @@ export function isWebCodecsSupported(): boolean {
     && typeof g.VideoDecoder === 'function'
 }
 
-/** Which video transport the viewer prefers for inbound frames.
- *  - `webrtc`: classic WebRTC video track. The default. Works on
- *    every browser; pixels go through Chrome's chroma-subsampled
- *    (4:2:0) decode path for every codec.
- *  - `data-channel-vp9-444`: VP9 profile 1 (8-bit 4:4:4) frames over
- *    an RTCDataChannel named `video-bytes`, decoded with WebCodecs
- *    `VideoDecoder` and painted to a canvas. Bypasses the WebRTC
- *    pipeline's 4:2:0 enforcement so screen-content text stays
- *    crisp. Requires `VideoDecoder.isConfigSupported({codec:
- *    'vp09.01.10.08'})` and an agent that advertises
- *    `data-channel-vp9-444` in its `AgentCaps.transports`. Falls
- *    back to `webrtc` silently when either side lacks support.
- *    Takes effect on the next `connect()`. */
-export type RcVideoTransport =
-  | 'auto'
-  | 'webrtc'
-  | 'data-channel-vp9-444'
-  | 'data-channel-hevc'
-  | 'data-channel-av1'
-  | 'data-channel-h264'
+/** Which video transport the viewer prefers for inbound frames. `auto` (the
+ *  default since rc.190) ranks them at connect by what is hardware on both
+ *  ends. `webrtc` is the RTP video track, which every browser plays. Each
+ *  `data-channel-*` carries one codec's frames over an RTCDataChannel to a
+ *  WebCodecs decoder and a canvas (`-vp9-444` carries VP9 in both chroma
+ *  formats; the name is historical). The agent honours a transport only when
+ *  it offers it. Takes effect on the next `connect()`.
+ *
+ *  The ONE list (#4101): `RcVideoTransport` is `typeof` this array, and the
+ *  stored pick is checked against it, so a transport added here is also read
+ *  back after a reload. The check was a second, hand-kept list that missed
+ *  `data-channel-h264`, so an H.264 pick read back as Auto after every
+ *  reload. `useRemoteControl.videoTransport.spec.ts` round-trips each one
+ *  through the store and the read. */
+export const RC_VIDEO_TRANSPORTS = [
+  'auto',
+  'webrtc',
+  'data-channel-vp9-444',
+  'data-channel-hevc',
+  'data-channel-av1',
+  'data-channel-h264',
+] as const
+export type RcVideoTransport = (typeof RC_VIDEO_TRANSPORTS)[number]
 
-/** rc.190.1 Ã¢ÂÂ key bumped as a ONE-TIME migration to the new Auto
+/** rc.190.1 — key bumped as a ONE-TIME migration to the new Auto
  *  default (same rationale as the resolution-prefix bump: transports
  *  toggled during the earlier debugging rounds would silently block the
- *  HWÃÂHW auto-rank forever). Explicit picks made from now on persist. */
+ *  HW×HW auto-rank forever). Explicit picks made from now on persist. */
 const VIDEO_TRANSPORT_STORAGE_KEY = 'roomler-rc-video-transport.v2'
 
-/** rc.62 Ã¢ÂÂ localStorage key for the per-browser VP9 chroma preference.
+/** rc.62 — localStorage key for the per-browser VP9 chroma preference.
  *  Recognised values: `'auto'` (let the agent decide via env var),
  *  `'yuv420'` (VP9 profile 0, ~30% lower bandwidth), `'yuv444'`
  *  (VP9 profile 1, sharpest text). Default `'auto'` keeps rc.61
@@ -2086,7 +3145,7 @@ function readStoredVp9Chroma(): Vp9ChromaPref {
     const raw = globalThis.localStorage?.getItem(VP9_CHROMA_STORAGE_KEY)
     if (raw === 'yuv420' || raw === 'yuv444' || raw === 'auto') return raw
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   return 'auto'
 }
@@ -2102,19 +3161,16 @@ function persistVp9Chroma(c: Vp9ChromaPref) {
 function readStoredVideoTransport(): RcVideoTransport {
   try {
     const raw = globalThis.localStorage?.getItem(VIDEO_TRANSPORT_STORAGE_KEY)
-    if (
-      raw === 'data-channel-vp9-444'
-      || raw === 'data-channel-hevc'
-      || raw === 'data-channel-av1'
-      || raw === 'webrtc'
-      || raw === 'auto'
-    )
-      return raw
+    // #4101 — checked against the one list, never a copy of it: a transport a
+    // copy missed (`data-channel-h264`) read back as Auto after every reload.
+    if (raw && (RC_VIDEO_TRANSPORTS as readonly string[]).includes(raw)) {
+      return raw as RcVideoTransport
+    }
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
-  // rc.190 Ã¢ÂÂ default is AUTO: rank the transports by what's HARDWARE on
-  // BOTH ends (agent hw_encoders ÃÂ viewer MediaCapabilities) at connect
+  // rc.190 — default is AUTO: rank the transports by what's HARDWARE on
+  // BOTH ends (agent hw_encoders × viewer MediaCapabilities) at connect
   // time. Users who explicitly picked a transport (any stored value,
   // incl. 'webrtc' written by a toggle) keep their choice.
   return 'auto'
@@ -2133,7 +3189,7 @@ function persistVideoTransport(t: RcVideoTransport) {
  *  transceiver at `connect()` time AND sets `audio_enabled: true` in
  *  the `rc:session.request` payload; the agent only attaches an Opus
  *  track when it *also* advertises `"opus"` in `AgentCaps.audio` and
- *  was built with the `audio` feature Ã¢ÂÂ otherwise it silently ignores
+ *  was built with the `audio` feature — otherwise it silently ignores
  *  the flag (graceful no-op). Default OFF so audio stays opt-in and no
  *  autoplay-with-sound prompt fires unless the user asked for it. */
 const AUDIO_ENABLED_STORAGE_KEY = 'roomler-rc-audio-enabled'
@@ -2145,7 +3201,7 @@ export function readStoredAudioEnabled(): boolean {
   try {
     return globalThis.localStorage?.getItem(AUDIO_ENABLED_STORAGE_KEY) === '1'
   } catch {
-    /* privacy mode Ã¢ÂÂ default OFF */
+    /* privacy mode → default OFF */
     return false
   }
 }
@@ -2163,7 +3219,7 @@ export function persistAudioEnabled(on: boolean) {
 /** Pure builder for the audio-related fields of an `rc:session.request`.
  *  Returns `{ audio_enabled: true }` only when the user opted in; an
  *  empty object otherwise so pre-audio agents get the silent-by-default
- *  behaviour (`#[serde(default)]` on the agent side Ã¢ÂÂ `false`).
+ *  behaviour (`#[serde(default)]` on the agent side → `false`).
  *  Exported so the field name + presence semantics are locked by a
  *  unit test. */
 export function audioRequestFields(audioEnabled: boolean): Record<string, unknown> {
@@ -2192,18 +3248,46 @@ export async function isVp9_444DecodeSupported(): Promise<boolean> {
   }
 }
 
-/** rc.78 Ã¢ÂÂ feature-detect HEVC decode via WebCodecs. rc.94 Ã¢ÂÂ probes
- *  `hev1.1.6.L153.B0` (Main profile, Level **5.1**), matching the
- *  worker's `DEFAULT_HEVC_CODEC`. MUST stay in sync with the worker:
- *  the probe has to declare the SAME level the worker will configure,
- *  or we'd green-light a level the decoder then rejects on real bytes.
- *  Bumped from L3.1 (`L93`) which maxed at ~1280ÃÂ720 and rendered the
- *  field host's 1920ÃÂ1200 capture as a black screen (see worker note).
- *  The composable probes once on construction + caches in
- *  `hevcSupported`; `connect()` re-probes on the off-chance the cache
- *  hasn't resolved yet.
+/** #2231 — the same probe for VP9 profile 0 (`vp09.00.10.08`, 4:2:0, 8-bit),
+ *  the string the worker configures when the session runs at 4:2:0. Firefox's
+ *  WebCodecs decodes profile 0 but not profile 1, so this is what lets it
+ *  take the VP9 DataChannel instead of the RTP track. Exported for tests. */
+export async function isVp9_420DecodeSupported(): Promise<boolean> {
+  const g = globalThis as unknown as {
+    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
+  }
+  const isConfigSupported = g.VideoDecoder?.isConfigSupported
+  if (typeof isConfigSupported !== 'function') return false
+  try {
+    const res = await isConfigSupported({ codec: 'vp09.00.10.08' })
+    return res?.supported === true
+  } catch {
+    return false
+  }
+}
+
+/** The HEVC codec string the data-channel worker configures for a Main-profile
+ *  session, and the one `isHevcDecodeSupported` probes: HEVC Main, Level
+ *  **5.1**, no decoder description (Annex-B). One constant, so the probe
+ *  declares the level the decoder is then configured with: a probe at another
+ *  level would green-light a stream the decoder rejects on real bytes.
+ *  rc.94 — bumped from L3.1 (`L93`). L3.1 maxes at 983,040 luma samples
+ *  (~1280×720); the field SystemContext host (WINHOST-E) captures 1920×1200 =
+ *  2,304,000 samples, which exceeds even L4.1 (2,228,224), so Chromium's HW
+ *  HEVC decoder rejected the stream and rendered a BLACK screen. L5.1
+ *  (`L153`, 8,912,896 samples, up to 4K@64) covers every realistic desktop
+ *  resolution and is HW-decodable on Iris Xe / RTX 5090 (the Gate 0 hosts).
+ *  The level is a declared MAX; a smaller stream decodes fine under it.
+ *  FR-135 R3 moved it here from the HEVC worker's default when the two
+ *  data-channel workers became one. */
+export const HEVC_MAIN_CODEC_STRING = 'hev1.1.6.L153.B0'
+
+/** rc.78 — feature-detect HEVC decode via WebCodecs, at
+ *  {@link HEVC_MAIN_CODEC_STRING}. The composable probes once on construction
+ *  + caches in `hevcSupported`; `connect()` re-probes on the off-chance the
+ *  cache hasn't resolved yet.
  *
- *  Unlike VP9, HEVC has NO software fallback in WebCodecs Ã¢ÂÂ Chromium
+ *  Unlike VP9, HEVC has NO software fallback in WebCodecs - Chromium
  *  only enables HEVC decode when the OS provides a HW decoder.
  *  Returns false on:
  *  - any pre-WebCodecs browser (no `VideoDecoder` at all)
@@ -2220,7 +3304,7 @@ export async function isHevcDecodeSupported(): Promise<boolean> {
   const isConfigSupported = g.VideoDecoder?.isConfigSupported
   if (typeof isConfigSupported !== 'function') return false
   try {
-    const res = await isConfigSupported({ codec: 'hev1.1.6.L153.B0' })
+    const res = await isConfigSupported({ codec: HEVC_MAIN_CODEC_STRING })
     return res?.supported === true
   } catch {
     return false
@@ -2229,7 +3313,7 @@ export async function isHevcDecodeSupported(): Promise<boolean> {
 
 /** P7 — HEVC Rext (Range extensions) 8-bit 4:4:4 codec string, Level 5.1.
  *  The Annex-B no-description contract is identical to the Main-profile
- *  string the HEVC worker ships; only the profile fields differ
+ *  string ({@link HEVC_MAIN_CODEC_STRING}); only the profile fields differ
  *  (profile_idc 4 + the Rext compatibility flag). */
 export const HEVC_REXT_CODEC_STRING = 'hev1.4.10.L153.B0'
 
@@ -2257,19 +3341,19 @@ export async function isHevcRextDecodeSupported(): Promise<boolean> {
  *
  *  `isHevcDecodeSupported()` (VideoDecoder.isConfigSupported) returns `true`
  *  even when the browser can only decode HEVC in SOFTWARE or via a HW path
- *  too slow for real-time Ã¢ÂÂ the comment above assumed "no SW fallback", but
+ *  too slow for real-time — the comment above assumed "no SW fallback", but
  *  the field disproved it: a weak Intel iGPU (Iris Xe) reports HEVC support,
- *  picks HEVC-over-DC, then its decode queue backs up at 1080p+/40fps Ã¢ÂÂ
- *  periodic keyframe-request spiral Ã¢ÂÂ the 1-2 s hang. The SAME viewer is
+ *  picks HEVC-over-DC, then its decode queue backs up at 1080p+/40fps →
+ *  periodic keyframe-request spiral → the 1-2 s hang. The SAME viewer is
  *  perfectly smooth on VP9 4:2:0 (universal fixed-function HW decode).
  *
  *  `MediaCapabilities.decodingInfo()` exposes the two signals that matter:
  *  `smooth` (can sustain the target framerate) + `powerEfficient` (uses
  *  fixed-function silicon, not the CPU / GPU shaders). We require BOTH at a
- *  representative 1920ÃÂ1200@60 before PREFERRING HEVC; otherwise the caller
+ *  representative 1920×1200@60 before PREFERRING HEVC; otherwise the caller
  *  falls back to VP9 4:2:0. Biasing toward VP9 is cheap (it's HW-decoded
  *  everywhere) and avoids the software-HEVC hang. Decoding is still probed
- *  via `isHevcDecodeSupported()` for the worker Ã¢ÂÂ this only gates the
+ *  via `isHevcDecodeSupported()` for the worker — this only gates the
  *  transport *preference*. */
 export async function isHevcHwDecodeSupported(): Promise<boolean> {
   const mc = (
@@ -2301,9 +3385,9 @@ export async function isHevcHwDecodeSupported(): Promise<boolean> {
   }
 }
 
-/** rc.191 Ã¢ÂÂ wire shape for the display-match request (the agent switches
+/** rc.191 — wire shape for the display-match request (the agent switches
  *  its display to the largest mode fitting the viewer's stage, making the
- *  pixel chain 1:1 Ã¢ÂÂ see the agent's `display_match` module). `null` dims
+ *  pixel chain 1:1 — see the agent's `display_match` module). `null` dims
  *  = disable/restore. Pure + exported so the shape is test-locked. */
 export function displayMatchWireMessage(
   dims: { width: number; height: number } | null,
@@ -2318,17 +3402,39 @@ export function displayMatchWireMessage(
   }
 }
 
-/** rc.190 Ã¢ÂÂ the AV1 codec string for the `data-channel-av1` transport.
- *  Main profile (0), seq_level_idx 13 = Level 5.1 (covers 4K@60 Ã¢ÂÂ the
+/** #2638 - a request the control channel cannot carry yet, held until it
+ *  opens. The newest wins, and a held `null` (turn it off) is a request too.
+ *  The viewer re-sends its display-match preference when the session turns
+ *  `connected`, which is the peer connection's state; the control channel
+ *  opens after it, so a send that waited for nothing was dropped and the
+ *  default-ON preference never reached a host. */
+export class HeldRequest<T> {
+  private held: { value: T } | null = null
+  hold(value: T): void {
+    this.held = { value }
+  }
+  clear(): void {
+    this.held = null
+  }
+  /** The held request, once; `null` when nothing is held. */
+  take(): { value: T } | null {
+    const h = this.held
+    this.held = null
+    return h
+  }
+}
+
+/** rc.190 — the AV1 codec string for the `data-channel-av1` transport.
+ *  Main profile (0), seq_level_idx 13 = Level 5.1 (covers 4K@60 — the
  *  HEVC L3.1 lesson: the declared level is a MAX, a smaller stream
  *  decodes fine under it, but a level BELOW the stream's resolution
  *  hard-rejects), Main tier, 8-bit. Shared by the probe + the decode
  *  worker `configure()` so they can't drift. */
 export const AV1_CODEC_STRING = 'av01.0.13M.08'
 
-/** rc.190 Ã¢ÂÂ feature-detect AV1 decode via WebCodecs. Chromium ships an
+/** rc.190 — feature-detect AV1 decode via WebCodecs. Chromium ships an
  *  in-tree dav1d SOFTWARE decoder, so unlike HEVC this is ~always true
- *  on Chrome Ã¢ÂÂ it gates the explicit user pick, not the auto-rank
+ *  on Chrome — it gates the explicit user pick, not the auto-rank
  *  (which requires `isAv1HwDecodeSupported`). */
 export async function isAv1DecodeSupported(): Promise<boolean> {
   const g = globalThis as unknown as {
@@ -2344,7 +3450,7 @@ export async function isAv1DecodeSupported(): Promise<boolean> {
   }
 }
 
-/** rc.190 Ã¢ÂÂ HARDWARE-and-smooth AV1 decode probe (MediaCapabilities
+/** rc.190 — HARDWARE-and-smooth AV1 decode probe (MediaCapabilities
  *  `smooth` + `powerEfficient`, same contract as the HEVC HW probe).
  *  dav1d SW decode exists everywhere, so `powerEfficient` is what
  *  separates a Gen12-Iris-Xe/RTX/RDNA2 viewer (fixed-function AV1
@@ -2379,7 +3485,7 @@ export async function isAv1HwDecodeSupported(): Promise<boolean> {
   }
 }
 
-/** rc.190 Ã¢ÂÂ HARDWARE-and-smooth VP9 profile-0 decode probe, for the
+/** rc.190 — HARDWARE-and-smooth VP9 profile-0 decode probe, for the
  *  auto-rank + the viewer-decode HUD badge. Profile 0 (4:2:0 8-bit) is
  *  the universally-HW-decoded VP9; profile 1 (4:4:4) is software
  *  everywhere and intentionally NOT probed here. */
@@ -2413,17 +3519,17 @@ export async function isVp9HwDecodeSupported(): Promise<boolean> {
   }
 }
 
-/** P2 (Parsec-class plan) Ã¢ÂÂ H.264-over-DC codec-string probe ladder.
- *  Declared-max levels (a smaller stream decodes under them Ã¢ÂÂ the rc.94
- *  HEVC L93Ã¢ÂÂL153 lesson): High@L5.2 (4K60), High@L5.1, High@L4.2. The
+/** P2 (Parsec-class plan) — H.264-over-DC codec-string probe ladder.
+ *  Declared-max levels (a smaller stream decodes under them — the rc.94
+ *  HEVC L93→L153 lesson): High@L5.2 (4K60), High@L5.1, High@L4.2. The
  *  agent ships Annex-B with in-band SPS/PPS; per the WebCodecs AVC
- *  registry an `avc1.*` config WITHOUT `description` means Annex-B Ã¢ÂÂ
+ *  registry an `avc1.*` config WITHOUT `description` means Annex-B —
  *  the same description-less contract the `hev1` path has shipped for
  *  months. */
 export const H264_DC_CODEC_CANDIDATES = ['avc1.640034', 'avc1.640033', 'avc1.64002A'] as const
 
-/** P2 Ã¢ÂÂ first Annex-B avc1 codec string this browser's VideoDecoder
- *  accepts, or null when none (Ã¢ÂÂ the caller stays on the RTP track). */
+/** P2 — first Annex-B avc1 codec string this browser's VideoDecoder
+ *  accepts, or null when none (→ the caller stays on the RTP track). */
 export async function isH264DcDecodeSupported(): Promise<string | null> {
   const g = globalThis as unknown as {
     VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
@@ -2466,7 +3572,7 @@ export async function isH264High444DecodeSupported(): Promise<string | null> {
   return null
 }
 
-/** P2 Ã¢ÂÂ HARDWARE-and-smooth H.264 decode probe (MediaCapabilities
+/** P2 — HARDWARE-and-smooth H.264 decode probe (MediaCapabilities
  *  `smooth` + `powerEfficient`, same contract as the HEVC/AV1 HW probes).
  *  H.264 HW decode is near-universal, but the gate keeps the auto-rank
  *  honest on exotic viewers. */
@@ -2549,17 +3655,18 @@ const probeHevcHw = memoProbe(isHevcHwDecodeSupported)
 const probeHevcDec = memoProbe(isHevcDecodeSupported)
 const probeVp9Hw = memoProbe(isVp9HwDecodeSupported)
 const probeVp9_444 = memoProbe(isVp9_444DecodeSupported)
+const probeVp9_420 = memoProbe(isVp9_420DecodeSupported)
 const probeH264Hw = memoProbe(isH264HwDecodeSupported)
 const probeH264Dc = memoProbe(isH264DcDecodeSupported)
 const probeAv1Dec = memoProbe(isAv1DecodeSupported)
 const probeHevcRext = memoProbe(isHevcRextDecodeSupported)
 const probeH264High444 = memoProbe(isH264High444DecodeSupported)
 
-/** rc.190 Ã¢ÂÂ inputs to the pure transport auto-rank. `agentTransports` /
+/** rc.190 — inputs to the pure transport auto-rank. `agentTransports` /
  *  `agentHwEncoders` come from `Agent.capabilities` (the agent's caps
  *  probe truth); the `viewer*` bits are this browser's MediaCapabilities
  *  probes. P2 adds `viewerH264Hw` (HW decode AND an accepted Annex-B
- *  avc1 config Ã¢ÂÂ see `isH264DcDecodeSupported`). */
+ *  avc1 config — see `isH264DcDecodeSupported`). */
 export interface AutoTransportInputs {
   agentTransports: string[]
   agentHwEncoders: string[]
@@ -2577,6 +3684,16 @@ export interface AutoTransportInputs {
   viewerHevcDecodable: boolean
   viewerVp9Hw: boolean
   viewerVp9Decodable: boolean
+  /** #2231 — WebCodecs decodes VP9 profile 0 (`vp09.00.10.08`, 4:2:0).
+   *  `viewerVp9Decodable` is the profile-1 probe; Firefox decodes profile 0
+   *  only, and without this the VP9 DataChannel was never offered to it.
+   *  Optional: absent reads as "not known", which changes nothing. */
+  viewerVp9_420Decodable?: boolean
+  /** #2231 — this browser can decode the RTP track's universal fallback,
+   *  H.264: its receiver caps list H.264, or list nothing at all (which the
+   *  agent reads as H.264). Optional: absent reads as "yes", the old
+   *  assumption, so the profile-0 rung below stays off. */
+  viewerRtpH264?: boolean
   viewerH264Hw: boolean
   /** The viewer's Priority dial. Only `sharper` changes the outcome, and
    *  only on the libvpx SW rung — see the chroma note on `pickAutoTransport`.
@@ -2603,23 +3720,23 @@ export interface AutoTransportInputs {
   agentVp9Hw444?: boolean
 }
 
-/** rc.190 Ã¢ÂÂ pure HWÃÂHW transport rank for `videoTransport === 'auto'`.
+/** rc.190 — pure HW×HW transport rank for `videoTransport === 'auto'`.
  *
- *  Field lesson (2026-07-16, WINHOST-H/DEVBOX Ã¢ÂÂ WINHOST-A): VP9 is
+ *  Field lesson (2026-07-16, WINHOST-H/DEVBOX → WINHOST-A): VP9 is
  *  software-ENCODED on almost every host (only Intel Gen11+ iGPUs have
  *  VP9 encode silicon; NVIDIA/AMD never shipped it), and HEVC/AV1 can be
- *  software-DECODED on the viewer Ã¢ÂÂ a codec is only smooth when it's
+ *  software-DECODED on the viewer — a codec is only smooth when it's
  *  hardware on BOTH ends. Rank:
- *    1. AV1-DC   Ã¢ÂÂ agent HW av1 encoder  ÃÂ viewer HW AV1 decode
- *    2. HEVC-DC  Ã¢ÂÂ agent HW hevc encoder ÃÂ viewer HW HEVC decode
- *    3. VP9-DC 4:2:0 Ã¢ÂÂ agent HW vp9 encoder (vp9_qsv) ÃÂ viewer HW VP9
- *    4. H264-DC  Ã¢ÂÂ agent HW h264 encoder ÃÂ viewer HW H.264 decode (P2:
- *       HWÃÂHW beats the SW-encode tier below on CPU cost and its Ã¢ÂÂ¤1920
+ *    1. AV1-DC   — agent HW av1 encoder  × viewer HW AV1 decode
+ *    2. HEVC-DC  — agent HW hevc encoder × viewer HW HEVC decode
+ *    3. VP9-DC 4:2:0 — agent HW vp9 encoder (vp9_qsv) × viewer HW VP9
+ *    4. H264-DC  — agent HW h264 encoder × viewer HW H.264 decode (P2:
+ *       HW×HW beats the SW-encode tier below on CPU cost and its ≤1920
  *       cap; H.264's poorer compression only matters on constrained
  *       links, which the relay clamps already govern)
- *    5. VP9-DC 4:2:0 Ã¢ÂÂ agent libvpx SW encode (the agent's rc.190 SW cap
- *       keeps it Ã¢ÂÂ¤1920 long edge) ÃÂ viewer HW VP9 decode
- *    6. webrtc   Ã¢ÂÂ the REMB-adaptive H.264 track (universal fallback)
+ *    5. VP9-DC 4:2:0 — agent libvpx SW encode (the agent's rc.190 SW cap
+ *       keeps it ≤1920 long edge) × viewer HW VP9 decode
+ *    6. webrtc   — the REMB-adaptive H.264 track (universal fallback)
  *  Returns the transport (null = webrtc) + a chroma override ('yuv420'
  *  for the VP9 picks so the fallback never lands on software-decoded
  *  profile 1). Exported for vitest.
@@ -2645,13 +3762,11 @@ export function pickAutoTransport(inputs: AutoTransportInputs): {
 } {
   const t = inputs.agentTransports
   const enc = inputs.agentHwEncoders
-  // Transport advertisement, with hw_encoders-derived fallback for agent
-  // rows saved before `transports` serialization existed.
-  const hasAv1Dc = t.includes('data-channel-av1') || enc.some((e) => e.startsWith('ffmpeg-av1_'))
-  const hasHevcDc = t.includes('data-channel-hevc') || enc.some((e) => e.startsWith('ffmpeg-hevc_'))
-  const hasVp9Dc = t.includes('data-channel-vp9-444') || enc.includes('libvpx-vp9-444-sw')
+  const hasAv1Dc = agentOffersDcTransport('data-channel-av1', t, enc)
+  const hasHevcDc = agentOffersDcTransport('data-channel-hevc', t, enc)
+  const hasVp9Dc = agentOffersDcTransport('data-channel-vp9-444', t, enc)
   const agentVp9Hw = enc.includes('ffmpeg-vp9_qsv')
-  // P2 Ã¢ÂÂ transport-advertisement ONLY (no hw_encoders fallback like AV1/HEVC:
+  // P2 — transport-advertisement ONLY (no hw_encoders fallback like AV1/HEVC:
   // `ffmpeg-h264_*` entries and the transport shipped in the same release, so
   // there are no older agent rows with the encoder but not the transport).
   const hasH264Dc = t.includes('data-channel-h264')
@@ -2753,13 +3868,26 @@ export function pickAutoTransport(inputs: AutoTransportInputs): {
     return {
       transport: 'data-channel-vp9-444',
       chromaOverride: 'yuv420',
-      reason: 'VP9 4:2:0: SW encode on agent (capped Ã¢ÂÂ¤1920) Ã¢ÂÂ no HWÃÂHW codec pair available',
+      reason: 'VP9 4:2:0: SW encode on agent (capped ≤1920) — no HW×HW codec pair available',
+    }
+  }
+  // #2231 — a browser that decodes VP9 profile 0 but not profile 1 (Firefox's
+  // WebCodecs) takes the VP9 DataChannel at 4:2:0 when the RTP track below
+  // cannot work for it: no H.264 to decode (a Firefox without OpenH264), so an
+  // agent that offers the track only as H.264 has no codec in common with it.
+  // A browser that does decode H.264 keeps the track it has always used: this
+  // rung rescues the broken case and moves no working one.
+  if (hasVp9Dc && inputs.viewerVp9_420Decodable === true && inputs.viewerRtpH264 === false) {
+    return {
+      transport: 'data-channel-vp9-444',
+      chromaOverride: 'yuv420',
+      reason: 'VP9 4:2:0: SW encode on agent - this browser decodes VP9 profile 0 only',
     }
   }
   return { transport: null, chromaOverride: null, reason: 'webrtc H.264 fallback' }
 }
 
-/** rc.199 Ã¢ÂÂ the viewer "Priority" dial (`rc:priority` control message). A
+/** rc.199 — the viewer "Priority" dial (`rc:priority` control message). A
  *  per-session lever that trades resolution sharpness against motion
  *  smoothness; the agent reads it to resolve the relay resolution cap
  *  (balanced = link-physics cap on a relay, sharper = native override / the
@@ -2773,7 +3901,7 @@ function readStoredPriority(): RcPriority {
     const raw = globalThis.localStorage?.getItem(PRIORITY_STORAGE_KEY)
     if (raw === 'balanced' || raw === 'sharper' || raw === 'smoother') return raw
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   // 2026-08-02 operator default: Sharper (text fidelity over motion).
   return 'sharper'
@@ -2783,7 +3911,7 @@ function persistPriority(p: RcPriority) {
   try {
     globalThis.localStorage?.setItem(PRIORITY_STORAGE_KEY, p)
   } catch {
-    /* best-effort Ã¢ÂÂ swallow quota / privacy-mode errors */
+    /* best-effort — swallow quota / privacy-mode errors */
   }
 }
 
@@ -2818,7 +3946,7 @@ export function priorityWireMessage(mode: RcPriority): { t: 'rc:priority'; mode:
   return { t: 'rc:priority', mode }
 }
 
-/** rc.199 Ã¢ÂÂ the single "Codec" picker that replaces the four transport
+/** rc.199 — the single "Codec" picker that replaces the four transport
  *  toggle buttons + the codec-override + VP9-chroma dropdowns. Each choice
  *  maps to a full (transport, chroma, preferredCodec, renderPath) tuple so the
  *  picker fully determines the previously-scattered controls. */
@@ -2834,12 +3962,12 @@ export interface CodecChoiceSettings {
 /** Map a Codec-picker choice to the underlying settings. Pure + exported so
  *  the tests lock it. `renderPath` is auto-managed here (this is what lets us
  *  drop the old standalone WebCodecs toggle): everything uses the low-latency
- *  WebCodecs path. The DC transports decode via the workerÃ¢ÂÂcanvas regardless
+ *  WebCodecs path. The DC transports decode via the worker→canvas regardless
  *  of `renderPath`, so setting it for them is harmless and keeps the mapping
- *  total. `setRenderPath` clamps `webcodecs`Ã¢ÂÂ`video` on browsers without
+ *  total. `setRenderPath` clamps `webcodecs`→`video` on browsers without
  *  WebCodecs.
  *
- *  P2 Ã¢ÂÂ the explicit H.264 choice now maps to `data-channel-h264` (the same
+ *  P2 — the explicit H.264 choice now maps to `data-channel-h264` (the same
  *  reliable-DC + WebCodecs pipeline as the other three codecs; connect()
  *  falls back to the legacy RTP track when the agent doesn't advertise it or
  *  this browser rejects Annex-B avc1). `opts.h264Rtp` (localStorage
@@ -2854,6 +3982,9 @@ export function codecChoiceToSettings(
       return { videoTransport: 'data-channel-av1', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
     case 'hevc':
       return { videoTransport: 'data-channel-hevc', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+    case 'hevc-420':
+      // #3651 — HEVC with "Standard (4:2:0)": plain HEVC with the chroma pinned.
+      return { ...codecChoiceToSettings('hevc'), chroma: 'yuv420' }
     case 'hevc-444':
       // P7 — HEVC Rext 4:4:4 (hevc_nvenc + Chrome Rext decode; kills
       // ClearType chroma fringing on the HW pipeline). connect() gates on
@@ -2866,12 +3997,7 @@ export function codecChoiceToSettings(
         renderPath: 'webcodecs',
       }
     case 'vp9-444':
-      return {
-        videoTransport: 'data-channel-vp9-444',
-        chroma: 'yuv444',
-        preferredCodec: null,
-        renderPath: 'webcodecs',
-      }
+      return { videoTransport: 'data-channel-vp9-444', chroma: 'yuv444', preferredCodec: null, renderPath: 'webcodecs' }
     case 'vp9-420':
       return {
         videoTransport: 'data-channel-vp9-444',
@@ -2915,17 +4041,19 @@ export function codecChoiceToSettings(
         preferredCodec: 'h264',
         renderPath: 'webcodecs',
       }
-    case 'auto':
-    default:
+    case 'h264-420':
+      // #3651 — likewise; with `h264Rtp` that is the RTP track, 4:2:0 only anyway.
+      return { ...codecChoiceToSettings('h264', opts), chroma: 'yuv420' }
+    case 'auto': // no `default`: a choice added to RC_CODEC_CHOICES with no case here fails the type check
       return { videoTransport: 'auto', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
   }
 }
 
 /** Reverse of `codecChoiceToSettings` (for the picker's displayed value): map
- *  the stored transport + chroma back to a choice. A `data-channel-vp9-444`
- *  transport reads as 4:4:4 only when the chroma is explicitly `yuv444`;
- *  otherwise (incl. the legacy `auto`) it reads as the 4:2:0 efficient choice.
- *  Pure + exported for the round-trip test. */
+ *  the stored transport + chroma back to a choice. An explicit chroma reads back
+ *  as itself on every transport that can carry it (#3651: HEVC and H.264 too),
+ *  and `auto` as the codec's plain choice, which follows the dial. Pure +
+ *  exported for the round-trip test. */
 export function settingsToCodecChoice(
   transport: RcVideoTransport,
   chroma: Vp9ChromaPref,
@@ -2934,18 +4062,18 @@ export function settingsToCodecChoice(
     case 'data-channel-av1':
       return 'av1'
     case 'data-channel-hevc':
-      // P7 — an explicit yuv444 chroma on the HEVC transport is the Rext
-      // pick; everything else (incl. the legacy 'auto') reads as plain HEVC.
-      return chroma === 'yuv444' ? 'hevc-444' : 'hevc'
+      // P7 — an explicit yuv444 is the Rext pick; #3651 — an explicit yuv420 is
+      // "Standard (4:2:0)"; the legacy 'auto' reads as plain, dial-following HEVC.
+      return chroma === 'yuv444' ? 'hevc-444' : chroma === 'yuv420' ? 'hevc-420' : 'hevc'
     case 'data-channel-vp9-444':
       // FR-77 — an explicit chroma keeps its VP9 profile; `auto` is the
       // dial-following `vp9` choice (it used to read as 4:2:0, which hid that
       // the agent's default for an unstated chroma is profile 1).
       return chroma === 'yuv444' ? 'vp9-444' : chroma === 'yuv420' ? 'vp9-420' : 'vp9'
     case 'data-channel-h264':
-      return chroma === 'yuv444' ? 'h264-444' : 'h264'
-    case 'webrtc':
-      return 'h264'
+      return chroma === 'yuv444' ? 'h264-444' : chroma === 'yuv420' ? 'h264-420' : 'h264'
+    case 'webrtc': // the RTP track is 4:2:0 only: a legacy yuv444 here is plain H.264
+      return chroma === 'yuv420' ? 'h264-420' : 'h264'
     case 'auto':
     default:
       // FR-77 — codec Auto remembers an explicit chroma.
@@ -2953,12 +4081,12 @@ export function settingsToCodecChoice(
   }
 }
 
-/** loopback-TURN corp-relay (Phase 2 Ã¢ÂÂ plan
+/** loopback-TURN corp-relay (Phase 2 — plan
  *  `~/.claude/plans/roomler-loopback-turn-corp-relay.md`). The corp host's
  *  local enrolled agent hosts a TURN server (`tunnel-core::transport::
  *  turn_host::LocalTurnHost`) + a loopback HTTP endpoint that returns this
- *  descriptor. The browser Ã¢ÂÂ loopback is never firewall-blocked, unlike its
- *  direct/coturn UDP Ã¢ÂÂ probes the endpoint, uses `turn:127.0.0.1:{turn_port}`
+ *  descriptor. The browser — loopback is never firewall-blocked, unlike its
+ *  direct/coturn UDP — probes the endpoint, uses `turn:127.0.0.1:{turn_port}`
  *  as an ICE server, AND forwards the whole descriptor to the server so the Hub
  *  adds `turn:{overlay_ip}:{turn_port}` to the REMOTE agent's ICE servers. The
  *  media then relays through the local agent's overlay (WFP-permitted) instead
@@ -2968,6 +4096,9 @@ export interface LocalRelayDescriptor {
   overlay_ip: string
   username: string
   credential: string
+  /** FR-121 — the device whose relay this is (newer agents only), so a
+   *  browser that probed once can remember which device it runs on. */
+  agent_id?: string
 }
 
 /** Primary loopback port the agent serves its descriptor + clipboard
@@ -2982,11 +4113,71 @@ export const LOCAL_RELAY_PROBE_PORT = 47989
  *  FALLBACK band (`41989+`) covers hosts whose Hyper-V/WSL/HNS
  *  reservations swallow the whole primary band (`47989+` sits at the
  *  edge of that reservation zone; the fallback lives well below it).
- *  First match wins. MUST match the agent's `PROBE_PORT` +
+ *  Every answer counts, not the first (FR-121 P3b, #2774: each agent
+ *  answers on its own port with its own relay, and their overlay paths
+ *  differ). MUST match the agent's `PROBE_PORT` +
  *  `PROBE_PORT_FALLBACK` + `PROBE_PORT_BAND` in `rc_local_turn.rs`. */
 export const LOCAL_RELAY_PROBE_PORTS = [
   47989, 47990, 47991, 47992, 47993, 41989, 41990, 41991, 41992, 41993,
 ]
+
+/** FR-121 P3b (#2774) — the most relays one session carries. One computer can
+ *  run several enrolled agents (Windows and WSL, a container), each with its
+ *  own relay and its own overlay path to the target: a WSL agent can sit on
+ *  DERP while the Windows one is direct, and the first to answer is no better
+ *  than the rest. Every one goes in, and ICE checks a pair through each
+ *  (Chrome ranks them in the order given: FR-121 open decision 4). MUST match
+ *  `LOCAL_RELAYS_MAX` in `crates/remote_control/src/signaling.rs`, where the
+ *  server stops. */
+export const LOCAL_RELAYS_MAX = 4
+
+/** FR-121 P3b (#2774) — the probe's answers, in port order: the failures
+ *  dropped, one per relay (the first of each `overlay_ip` + `turn_port`), at
+ *  most `LOCAL_RELAYS_MAX`. Pure + exported for tests. */
+export function distinctLocalRelays(
+  answers: readonly (LocalRelayDescriptor | null)[],
+): LocalRelayDescriptor[] {
+  const kept: LocalRelayDescriptor[] = []
+  for (const d of answers) {
+    if (!d || kept.length === LOCAL_RELAYS_MAX) continue
+    if (!kept.some((k) => k.turn_port === d.turn_port && k.overlay_ip === d.overlay_ip)) {
+      kept.push(d)
+    }
+  }
+  return kept
+}
+
+/** Probe every port of the band at once for the loopback TURN of each enrolled
+ *  agent on this computer. `[]` on any failure (no local agent, feature off,
+ *  the local-network permission refused, non-2xx, timeout), all graceful, so a
+ *  host WITHOUT a local agent silently keeps the normal coturn path. Loopback
+ *  fetch is exempt from mixed-content blocking; the agent's endpoint must
+ *  answer the PNA CORS preflight for HTTPS to localhost on newer Chrome.
+ *  FR-121 P3b (#2774) — every agent's relay, not the first one's: two agents
+ *  on one computer reach the target by different paths, and only ICE can tell
+ *  which one works. At once, so a connect waits one timeout, not one per port.
+ *  Exported (with `fetch` passed in) for tests. */
+export async function probeLocalRelays(
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+): Promise<LocalRelayDescriptor[]> {
+  const answers = await Promise.all(
+    LOCAL_RELAY_PROBE_PORTS.map(async (port) => {
+      const ctl = new AbortController()
+      const timer = setTimeout(() => ctl.abort(), 800)
+      try {
+        const res = await fetchImpl(`http://127.0.0.1:${port}/rc-local-turn`, {
+          signal: ctl.signal,
+        })
+        return res.ok ? parseLocalRelayDescriptor(await res.json()) : null
+      } catch {
+        return null // nothing on this port
+      } finally {
+        clearTimeout(timer)
+      }
+    }),
+  )
+  return distinctLocalRelays(answers)
+}
 
 /** Validate an untrusted JSON blob from the loopback probe into a
  *  [`LocalRelayDescriptor`], or `null`. Pure + exported for tests. */
@@ -3006,18 +4197,312 @@ export function parseLocalRelayDescriptor(raw: unknown): LocalRelayDescriptor | 
   ) {
     return null
   }
-  return { turn_port, overlay_ip, username, credential }
+  const agentId = o.agent_id
+  return typeof agentId === 'string' && /^[0-9a-f]{24}$/.test(agentId)
+    ? { turn_port, overlay_ip, username, credential, agent_id: agentId }
+    : { turn_port, overlay_ip, username, credential }
 }
 
-/** 2026-07-24 decode-stall A/B Ã¢ÂÂ experimental override for the DC decode
+/** FR-121 — which of the signed-in person's own devices this browser runs on,
+ *  per browser: their agent ids, `'none'` (it is none of them), or null (never
+ *  said; a successful probe may suggest them). P3b (#2774) — a list, because
+ *  one computer can run several enrolled agents, each with its own relay. */
+export type ThisDevices = string[] | 'none' | null
+
+/** FR-121 — the key one device was stored under: an agent id or `'none'`. P3b
+ *  keeps writing it (the first device) for a tab still on an older bundle, and
+ *  reads it only while the list below is absent. */
+const THIS_DEVICE_STORAGE_KEY = 'roomler-rc-this-device'
+/** FR-121 P3b (#2774) — the list: `'none'`, or agent ids joined by commas. */
+const THIS_DEVICES_STORAGE_KEY = 'roomler-rc-this-devices'
+
+const AGENT_ID = /^[0-9a-f]{24}$/
+
+/** FR-121 P3b (#2774) — agent ids, each once, at most `LOCAL_RELAYS_MAX`; an
+ *  empty list is "never said". */
+function normalizeThisDevices(v: ThisDevices): ThisDevices {
+  if (!Array.isArray(v)) return v
+  const ids = [...new Set(v.filter((d) => AGENT_ID.test(d)))].slice(0, LOCAL_RELAYS_MAX)
+  return ids.length > 0 ? ids : null
+}
+
+/** FR-121 P3b (#2774) — where this browser was told it runs, from the two
+ *  stored values. `legacy`: one device stored before P3b that no probe has
+ *  looked past; on a computer with several agents it is whichever happened to
+ *  answer first. The list holds only while the single key still echoes it
+ *  (its first device, or `none`): a tab on an older bundle that changed the
+ *  choice since wrote the single key alone, and the newer write wins. Pure +
+ *  exported for tests. */
+export function parseStoredThisDevices(
+  list: string | null,
+  single: string | null,
+): { devices: ThisDevices; legacy: boolean } {
+  const listed = list === 'none' ? 'none' : normalizeThisDevices((list ?? '').split(','))
+  if (listed !== null && single === (listed === 'none' ? 'none' : listed[0])) {
+    return { devices: listed, legacy: false }
+  }
+  if (single === 'none') return { devices: 'none', legacy: false }
+  if (single !== null && AGENT_ID.test(single)) return { devices: [single], legacy: true }
+  return { devices: null, legacy: false }
+}
+
+export function readStoredThisDevices(): { devices: ThisDevices; legacy: boolean } {
+  try {
+    const store = globalThis.localStorage
+    return parseStoredThisDevices(
+      store?.getItem(THIS_DEVICES_STORAGE_KEY) ?? null,
+      store?.getItem(THIS_DEVICE_STORAGE_KEY) ?? null,
+    )
+  } catch {
+    return { devices: null, legacy: false }
+  }
+}
+
+/** Exported for tests. */
+export function persistThisDevices(v: ThisDevices) {
+  try {
+    const store = globalThis.localStorage
+    const next = normalizeThisDevices(v)
+    if (next === null) {
+      store?.removeItem(THIS_DEVICES_STORAGE_KEY)
+      store?.removeItem(THIS_DEVICE_STORAGE_KEY)
+    } else {
+      store?.setItem(THIS_DEVICES_STORAGE_KEY, next === 'none' ? 'none' : next.join(','))
+      // A tab still on an older bundle reads the one key it knows.
+      store?.setItem(THIS_DEVICE_STORAGE_KEY, next === 'none' ? 'none' : next[0])
+    }
+  } catch {
+    /* best-effort */
+  }
+}
+
+/** FR-121 — how a connect finds the relays of the devices this browser runs
+ *  on. `from`: name them and let the server hand their relays over, so the
+ *  browser never fetches 127.0.0.1 (which Chrome gates behind its
+ *  local-network permission). `probe`: the loopback probe, as before FR-121,
+ *  while no device is named. `none`: switched off, an external session, a
+ *  browser that is on none of its owner's devices, or one looking at the very
+ *  device it runs on. P3b (#2774) — the device being viewed is left out of the
+ *  ones named (the server would refuse it, `same_device`), and the others on
+ *  the same computer are still named. Pure + exported for tests. */
+export function localRelayPlan(opts: {
+  enabled: boolean
+  external: boolean
+  thisDevices: ThisDevices
+  target: string
+}): { kind: 'from'; devices: string[] } | { kind: 'probe' } | { kind: 'none' } {
+  if (!opts.enabled || opts.external || opts.thisDevices === 'none') return { kind: 'none' }
+  if (opts.thisDevices === null) return { kind: 'probe' }
+  const devices = opts.thisDevices.filter((d) => d !== opts.target)
+  return devices.length > 0 ? { kind: 'from', devices } : { kind: 'none' }
+}
+
+/** FR-121 — the devices a probe pairs this browser with, or null to leave it
+ *  as it is. Only an unanswered browser pairs, and only with the person's own
+ *  devices: on someone else's machine the server would refuse to hand that
+ *  device's relay over (`not_your_device`), so pairing there would trade a
+ *  working probe for a refusal on every later connect. P3b (#2774) — every
+ *  one of the person's own among the relays found, in probe order, not just
+ *  the first to answer; and a device stored before P3b (`legacy`) widens to
+ *  them, kept even when it did not answer (its agent may only be restarting).
+ *  It has no claim to the top rank: it too was whichever answered first.
+ *  Pure + exported for tests. */
+export function devicesToPairFromProbe(opts: {
+  thisDevices: ThisDevices
+  legacy: boolean
+  probed: readonly LocalRelayDescriptor[]
+  ownsDevice: ((agentId: string) => boolean) | undefined
+}): string[] | null {
+  if (opts.thisDevices !== null && !opts.legacy) return null
+  const own = opts.probed
+    .map((d) => d.agent_id)
+    .filter((id): id is string => id !== undefined && opts.ownsDevice?.(id) === true)
+  if (own.length === 0) return null
+  const kept = opts.legacy && Array.isArray(opts.thisDevices) ? opts.thisDevices : []
+  const paired = normalizeThisDevices([...own, ...kept])
+  return Array.isArray(paired) ? paired : null
+}
+
+/** FR-121 P3b (#2774) — whether this connect may take the one look at a pre-P3b
+ *  pairing: it names devices, the pairing is legacy, and the person's device
+ *  list in view vouches for a stored device as theirs. Without that the look
+ *  could not tell the person's own devices from anyone else's (another
+ *  organization in view, a list that failed to load), and would be spent for
+ *  nothing; it waits for a connect that can. The permission check comes after
+ *  (`loopbackProbeIsSilent`). Pure + exported for tests. */
+export function mayLookAgain(opts: {
+  planKind: 'from' | 'probe' | 'none'
+  legacy: boolean
+  thisDevices: ThisDevices
+  ownsDevice: ((agentId: string) => boolean) | undefined
+}): boolean {
+  return (
+    opts.planKind === 'from' &&
+    opts.legacy &&
+    Array.isArray(opts.thisDevices) &&
+    opts.thisDevices.some((d) => opts.ownsDevice?.(d) === true)
+  )
+}
+
+/** FR-121 P3b (#2774) — what a connect does with the probe it ran: the pairing
+ *  to store (`store`; `undefined` leaves it as it is), and the relays it sends
+ *  (`probed`) or the devices it names (`named`). An unanswered browser's probe
+ *  sends what it found, as before P3b. The one look at a pre-P3b pairing
+ *  (`lookAgain`) names the devices instead, so the Hub checks each (owner,
+ *  organization, the device being viewed) in the order every later connect
+ *  uses; found or not, the pairing is stored the new way, so the look happens
+ *  once. Pure + exported for tests. */
+export function relayChoiceAfterProbe(opts: {
+  lookAgain: boolean
+  thisDevices: ThisDevices
+  legacy: boolean
+  found: readonly LocalRelayDescriptor[]
+  ownsDevice: ((agentId: string) => boolean) | undefined
+  target: string
+}): { store: ThisDevices | undefined; probed: LocalRelayDescriptor[]; named: string[] } {
+  const pair = devicesToPairFromProbe({
+    thisDevices: opts.thisDevices,
+    legacy: opts.legacy,
+    probed: opts.found,
+    ownsDevice: opts.ownsDevice,
+  })
+  if (!opts.lookAgain) return { store: pair ?? undefined, probed: [...opts.found], named: [] }
+  const store = pair ?? opts.thisDevices
+  const plan = localRelayPlan({
+    enabled: true,
+    external: false,
+    thisDevices: store,
+    target: opts.target,
+  })
+  return { store, probed: [], named: plan.kind === 'from' ? plan.devices : [] }
+}
+
+/** FR-121 P3b (#2774) — whether this page can fetch 127.0.0.1 without a prompt:
+ *  it already holds Chrome's permission for loopback. Chrome 156 asks
+ *  `loopback-network` for it (`local-network` is the LAN's, a separate
+ *  permission); before that split it asked `local-network-access`, which 156
+ *  still answers too. `false` whenever it cannot be known, so the one look a
+ *  pre-P3b pairing takes never costs anybody a prompt. Pure (the query is
+ *  passed in) + exported for tests. */
+export async function loopbackProbeIsSilent(
+  query: (name: string) => Promise<PermissionState>,
+): Promise<boolean> {
+  for (const name of ['loopback-network', 'local-network-access']) {
+    try {
+      return (await query(name)) === 'granted'
+    } catch {
+      // This browser does not know the name; ask by the older one.
+    }
+  }
+  return false
+}
+
+/** `navigator.permissions.query` by name: throws where the name is unknown. */
+function queryPermission(name: string): Promise<PermissionState> {
+  return navigator.permissions
+    .query({ name } as unknown as PermissionDescriptor)
+    .then((status) => status.state)
+}
+
+/** FR-121 — `cfg` with the handed-over relays as its first ICE servers, in the
+ *  order given; every other setting kept, because `setConfiguration` refuses
+ *  to change them. Pure + exported for tests. */
+export function withLocalRelays(
+  cfg: RTCConfiguration,
+  descs: readonly LocalRelayDescriptor[],
+): RTCConfiguration {
+  return {
+    ...cfg,
+    iceServers: [
+      ...descs.map((d) => localRelayIceServer(d) as RTCIceServer),
+      ...(cfg.iceServers ?? []),
+    ],
+  }
+}
+
+/** FR-52 P5 (F3) — `cfg` with the ICE servers `rc:ready` carried in place of
+ *  the pre-fetch's; every other setting kept, because `setConfiguration`
+ *  refuses to change them. An outsider's pre-fetch cannot be charged (they are
+ *  no member of the device's org and never learn its ids), so relay bytes on
+ *  it would be nobody's. The Hub issues `rc:ready`'s under the session's org,
+ *  the device's. A frame with no usable TURN server leaves `cfg` as it is:
+ *  connecting uncharged beats not connecting. Pure + exported for tests. */
+export function withSessionIceServers(cfg: RTCConfiguration, servers: unknown): RTCConfiguration {
+  if (!Array.isArray(servers)) return cfg
+  const usable = servers.filter(
+    (s): s is IceServer =>
+      typeof s === 'object' &&
+      s !== null &&
+      Array.isArray((s as IceServer).urls) &&
+      (s as IceServer).urls.length > 0,
+  )
+  const hasTurn = usable.some(
+    (s) =>
+      typeof s.username === 'string' &&
+      typeof s.credential === 'string' &&
+      s.urls.some((u) => /^turns?:/.test(u)),
+  )
+  return hasTurn ? { ...cfg, iceServers: usable as RTCIceServer[] } : cfg
+}
+
+/** FR-121 — the relays `rc:session.created` hands over: `local_relay`, then
+ *  `local_relay_also` (P3b), each checked as the untrusted descriptor it is.
+ *  Pure + exported for tests. */
+export function handedLocalRelays(msg: {
+  local_relay?: unknown
+  local_relay_also?: unknown
+}): LocalRelayDescriptor[] {
+  const also: unknown[] = Array.isArray(msg.local_relay_also) ? msg.local_relay_also : []
+  return distinctLocalRelays([msg.local_relay, ...also].map(parseLocalRelayDescriptor))
+}
+
+/** FR-121 — what `rc:session.request` carries about this computer's relays:
+ *  the probed descriptors (the first as `local_relay`, the rest as
+ *  `local_relay_also`), or else the devices named (`local_relay_from`, then
+ *  `local_relay_from_also`). An older server reads the first of each alone.
+ *  Pure + exported for tests. */
+export function localRelayRequestFields(
+  probed: readonly LocalRelayDescriptor[],
+  named: readonly string[],
+): Record<string, unknown> {
+  if (probed.length > 0) {
+    return {
+      local_relay: probed[0],
+      ...(probed.length > 1 ? { local_relay_also: probed.slice(1) } : {}),
+    }
+  }
+  if (named.length > 0) {
+    return {
+      local_relay_from: named[0],
+      ...(named.length > 1 ? { local_relay_from_also: named.slice(1) } : {}),
+    }
+  }
+  return {}
+}
+
+/** FR-121 P3b (#2774) — "This browser runs on" as the picker now holds it
+ *  (`next`) after holding `prev`: `''` (not set) or `'none'` just picked wins
+ *  over everything else; otherwise the devices picked, and not set when none
+ *  is. Pure + exported for tests. */
+export function thisDevicesFromPick(
+  prev: readonly string[],
+  next: readonly string[],
+): ThisDevices {
+  const added = (v: string) => next.includes(v) && !prev.includes(v)
+  if (added('')) return null
+  if (added('none')) return 'none'
+  return normalizeThisDevices(next.filter((v) => v !== '' && v !== 'none'))
+}
+
+/** 2026-07-24 decode-stall A/B — experimental override for the DC decode
  *  workers' `VideoDecoder.hardwareAcceleration`. localStorage
  *  `roomler-rc-decode-pref`: `'software'` | `'hardware'` | unset
  *  (`no-preference`, today's behaviour). Field context: DEVBOX viewing WINHOST-A
- *  hits 3-5 s mid-session decoder stalls (Mbps > 0, decoded fps Ã¢ÂÂ 0, then a
- *  catch-up burst) on BOTH HEVC and VP9 with the agent proven healthy Ã¢ÂÂ
+ *  hits 3-5 s mid-session decoder stalls (Mbps > 0, decoded fps → 0, then a
+ *  catch-up burst) on BOTH HEVC and VP9 with the agent proven healthy —
  *  suspect Chrome's GPU-process decode on the hybrid-GPU laptop. Setting
  *  `'software'` A/Bs that theory on VP9/AV1 (HEVC has no SW decoder in
- *  Chromium Ã¢ÂÂ prefer-software there fails configure() and the existing
+ *  Chromium — prefer-software there fails configure() and the existing
  *  fallback path takes over). Pure + exported for tests. */
 export function storedDecodePref(): 'prefer-software' | 'prefer-hardware' | 'no-preference' {
   try {
@@ -3025,10 +4510,111 @@ export function storedDecodePref(): 'prefer-software' | 'prefer-hardware' | 'no-
     if (raw === 'software') return 'prefer-software'
     if (raw === 'hardware') return 'prefer-hardware'
   } catch {
-    /* privacy mode Ã¢ÂÂ default */
+    /* privacy mode → default */
   }
   return 'no-preference'
 }
+
+/** FR-130 P2 — the per-browser kill switch for the decoder colour space.
+ *  `localStorage.setItem('roomler-rc-colorspace', 'off')` (any case), then
+ *  reconnect: the decoders are no longer told set S, and each stream's own
+ *  description decides again (an undescribed one Chrome decodes as BT.709,
+ *  the colour shift of #3049). Anything else, or no value, leaves the override
+ *  on, and so does storage that cannot be read. Read once per connect, like
+ *  every `roomler-rc-*` knob. Pure + exported for tests. */
+export const COLORSPACE_STORAGE_KEY = 'roomler-rc-colorspace'
+
+export function storedColorSpaceOverride(): boolean {
+  try {
+    const raw = globalThis.localStorage?.getItem(COLORSPACE_STORAGE_KEY)
+    return (raw ?? '').trim().toLowerCase() !== 'off'
+  } catch {
+    return true
+  }
+}
+
+/** FR-135 R1 — the per-browser kill switch for recovering a decode error in
+ *  place. `localStorage.setItem('roomler-rc-decode-recover', '0')`, then
+ *  reconnect: a decoder that fails after its first frame stops the path again,
+ *  and the media watchdog re-creates the session about 10 s later (the old path,
+ *  which stays until R1's delete gate). Anything else, or no value, leaves
+ *  recovery on, and so does storage that cannot be read. Read once per connect,
+ *  like every `roomler-rc-*` knob. Pure + exported for tests. */
+export const DECODE_RECOVER_STORAGE_KEY = 'roomler-rc-decode-recover'
+
+export function storedDecodeRecover(): boolean {
+  try {
+    const raw = globalThis.localStorage?.getItem(DECODE_RECOVER_STORAGE_KEY)
+    return (raw ?? '').trim() !== '0'
+  } catch {
+    return true
+  }
+}
+
+/** FR-135 R3 — the per-browser switch that moves the `video-bytes` channel
+ *  into the data-channel decode worker, so the main thread leaves the
+ *  per-chunk path (`moveVideoChannelToWorker`). `localStorage.setItem(
+ *  'roomler-rc-dc-worker', '1')` turns it on and `'0'` off, then reconnect.
+ *  Anything else, no value, or storage that cannot be read is
+ *  {@link DC_WORKER_DEFAULT}. Where this browser cannot transfer an
+ *  RTCDataChannel the page relays the channel either way. Read once per
+ *  connect, like every `roomler-rc-*` knob. Pure + exported for tests. */
+export const DC_WORKER_STORAGE_KEY = 'roomler-rc-dc-worker'
+
+/** FR-135 R3 — whether the channel moves into the worker when this browser has
+ *  not said. OFF until S11, a real session at 60 Mbit/s or more, shows the
+ *  move beats the relay on `fwd_ms` p95 by more than run-to-run spread
+ *  (FR-135 §7.5's R3 row). The flip is this one line. */
+export const DC_WORKER_DEFAULT = false
+
+export function storedDcWorker(): boolean {
+  try {
+    const raw = (globalThis.localStorage?.getItem(DC_WORKER_STORAGE_KEY) ?? '').trim()
+    if (raw === '1') return true
+    if (raw === '0') return false
+  } catch {
+    /* storage unreadable: the default */
+  }
+  return DC_WORKER_DEFAULT
+}
+
+/** FR-135 R13 — the per-browser switch back to the codec rank as it was
+ *  before R13. `localStorage.setItem('roomler-rc-rank-legacy', '1')`, then
+ *  reconnect, restores `pickAutoTransport`, connect's five readings and the
+ *  picker's feed from the eager probes, byte for byte; a page loaded with it
+ *  set asks none of the one rank's questions (`probeDecodes`). Anything but
+ *  exactly `1`, no value, or storage that cannot be read is the one rank
+ *  over the device's cells (`rankRows` and `pickRow` in `videoCells.ts`). The
+ *  pill's HW/SW and the admin page's codec chips read the cells under both
+ *  (ledger `view:M21`, `view:C18`). The transform path is
+ *  the same under both. Read at each connect, and by the picker. Retires with
+ *  R13's second PR (ledger `r13:RANK-1`). Pure + exported for tests. */
+export const RANK_LEGACY_STORAGE_KEY = 'roomler-rc-rank-legacy'
+
+export function storedRankLegacy(): boolean {
+  try {
+    // Exactly `1`, as `roomler-rc-h264-rtp` is read (`storedH264Rtp`).
+    return globalThis.localStorage?.getItem(RANK_LEGACY_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** FR-135 R13 — why a session does not run what the picker shows, for the
+ *  page to say: the row it runs, and the reason (an i18n key under
+ *  `remote.codec.reason.*`). */
+export interface RcRankNote {
+  transport: RankTransport
+  codec: CellCodec
+  chroma: CellChroma
+  reason: string
+}
+
+/** FR-135 R3 — how long after the worker's first answer the page waits to hear
+ *  a moved channel arrived. The worker answers `init-canvas` before it reads
+ *  the channel, in the same run of its queue, so this only has to cover a
+ *  worker that could not take the channel; a slow module load is not in it. */
+export const DC_WORKER_ATTACH_GRACE_MS = 2000
 
 /** The browser's ICE-server entry for the loopback TURN (dialled over loopback,
  *  never firewalled). Pure + exported for tests. */
@@ -3040,7 +4626,7 @@ export function localRelayIceServer(desc: LocalRelayDescriptor): IceServer {
   }
 }
 
-/** rc.44 Ã¢ÂÂ clipboard chunking constants. The single-envelope
+/** rc.44 — clipboard chunking constants. The single-envelope
  *  `clipboard:write` shape sent a `text` field unbounded by length;
  *  on payloads >~50 KB this hit webrtc-rs's SCTP `max_message_size=
  *  65536` default and threw `failed to handle_inbound: ErrChunk`,
@@ -3091,15 +4677,15 @@ export function chunkClipboardText(text: string): string[] {
  *  [`CLIPBOARD_SINGLE_ENVELOPE_THRESHOLD_BYTES`] uses the legacy
  *  single-envelope `clipboard:write` for back-compat with older
  *  agents; above, splits into `clipboard:write-chunk` envelopes
- *  carrying a shared transaction id. Caller owns try/catch Ã¢ÂÂ this
+ *  carrying a shared transaction id. Caller owns try/catch — this
  *  function may throw if the DC closes mid-burst.
  *
- *  v2 Ã¢ÂÂ every envelope (single included) now carries an `id`; v2
+ *  v2 — every envelope (single included) now carries an `id`; v2
  *  agents reply `clipboard:write-ack {id}` once the OS clipboard
  *  write completes, which the caller can await via
  *  `awaitClipboardAck` to gate a deferred Ctrl+V. Old agents ignore
  *  the unknown field (no `deny_unknown_fields` on their serde enum).
- *  The text goes on the wire RAW Ã¢ÂÂ never canonicalized Ã¢ÂÂ because v1
+ *  The text goes on the wire RAW — never canonicalized — because v1
  *  agents write it to the OS clipboard verbatim (stripping CRLF here
  *  would regress Windows-host pastes through them; v2 agents
  *  normalize server-side). Returns the envelope count + the id. */
@@ -3131,7 +4717,7 @@ export function sendClipboardWriteOverDc(
     payload = new TextDecoder('utf-8').decode(bytes.subarray(0, end))
     // eslint-disable-next-line no-console
     console.warn(
-      `[rc] clipboard:write truncated from ${byteLen}B to ${end}B Ã¢ÂÂ agent rejects payloads above ${CLIPBOARD_MAX_BYTES}B`,
+      `[rc] clipboard:write truncated from ${byteLen}B to ${end}B — agent rejects payloads above ${CLIPBOARD_MAX_BYTES}B`,
     )
   }
   const chunks = chunkClipboardText(payload)
@@ -3149,30 +4735,68 @@ export function sendClipboardWriteOverDc(
   return { envelopes: chunks.length, id }
 }
 
-// Ã¢ÂÂÃ¢ÂÂ Clipboard protocol v2: auto-sync helpers Ã¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂ
+// ── Clipboard protocol v2: auto-sync helpers ────────────────────────────────
 
 /** Hard cap on a PNG clipboard image on the wire, both directions.
  *  Mirrors the agent's `CLIPBOARD_IMAGE_MAX_BYTES`. */
 export const CLIPBOARD_IMAGE_MAX_BYTES = 8 * 1024 * 1024
-/** Binary frame size for browser Ã¢ÂÂ agent image sends. Matches the
+/** Binary frame size for browser → agent image sends. Matches the
  *  files-DC upload pump: webrtc-rs's inbound SCTP `max_message_size`
  *  is 65536 and 64 KiB frames sat exactly on the boundary, so 16 KiB.
- *  (The agent sends 64 KiB frames the other way Ã¢ÂÂ Chrome's inbound
+ *  (The agent sends 64 KiB frames the other way — Chrome's inbound
  *  cap is 256 KiB.) */
 export const CLIPBOARD_IMG_FRAME_BYTES = 16 * 1024
 /** How long the deferred Ctrl+V waits for `clipboard:write-ack`
  *  before flushing anyway (agent wedged / reply lost). */
 export const CLIPBOARD_ACK_TIMEOUT_MS = 1000
-/** Focused-tab polling cadence for localÃ¢ÂÂremote text sync. Chrome has
+/** Focused-tab polling cadence for local→remote text sync. Chrome has
  *  no `clipboardchange` event in stable, so change detection is
- *  focus/visibility triggers + this poll. Text-only Ã¢ÂÂ image reads are
+ *  focus/visibility triggers + this poll. Text-only — image reads are
  *  event-driven (focus/paste) to avoid hashing megabytes per tick. */
 export const CLIPBOARD_SYNC_POLL_MS = 2000
-/** Throttle between consecutive localÃ¢ÂÂremote sync attempts. */
+/** Throttle between consecutive local→remote sync attempts. */
 const CLIPBOARD_SYNC_MIN_INTERVAL_MS = 300
 
-/** Canonicalize text for HASHING (CRLF / lone CR Ã¢ÂÂ LF). Never applied
- *  to outbound wire text Ã¢ÂÂ see [`sendClipboardWriteOverDc`]. Both
+/** Whether a session's EFFECTIVE grant (`rc:session.created.permissions`)
+ *  lets clipboard content cross, in either direction. Exact tokens: a newer
+ *  bit that merely contains the name is not CLIPBOARD. A grant the server did
+ *  not report (pre-P3) is the request, which always asks for CLIPBOARD — the
+ *  rule `inputGranted` follows for INPUT. */
+export function grantAllowsClipboard(permissions: unknown): boolean {
+  return (
+    typeof permissions !== 'string' ||
+    permissions.split('|').some((p) => p.trim() === 'CLIPBOARD')
+  )
+}
+
+/** Close and forget the `clipboard` channel of a session whose grant does not
+ *  allow it — FR-52's outsider gets `VIEW | INPUT` by default.
+ *
+ *  The channels are made in `connect()`, BEFORE the session request goes out,
+ *  so this one exists before anyone knows the grant; but `rc:session.created`
+ *  lands before the offer is even created, so it is dropped before it is ever
+ *  negotiated. Every path that moves clipboard content needs it OPEN — the
+ *  auto-sync that reads this machine's clipboard while the tab has focus, the
+ *  subscription through which the device writes to it, the toolbar's
+ *  send/get — so none of them can run. Before this, a session the device
+ *  refused clipboard to still READ the controller's clipboard and sent every
+ *  change to the device, which answered each with an error.
+ *
+ *  Returns whether a channel was dropped. */
+export function dropClipboardChannel(channels: Record<string, RTCDataChannel>): boolean {
+  const ch = channels.clipboard
+  if (!ch) return false
+  delete channels.clipboard
+  try {
+    ch.close()
+  } catch {
+    /* already closing */
+  }
+  return true
+}
+
+/** Canonicalize text for HASHING (CRLF / lone CR → LF). Never applied
+ *  to outbound wire text — see [`sendClipboardWriteOverDc`]. Both
  *  sides of the echo gate hash this canonical form; the agent's
  *  `host_to_wire` produces the same bytes. */
 export function normalizeClipboardText(text: string): string {
@@ -3181,7 +4805,7 @@ export function normalizeClipboardText(text: string): string {
 }
 
 /** FNV-1a 64 over raw bytes, as a 16-hex-digit string. Locks the same
- *  published vectors as the agent's `clipboard::fnv1a64` Ã¢ÂÂ echo
+ *  published vectors as the agent's `clipboard::fnv1a64` — echo
  *  suppression silently breaks if either side drifts. */
 export function hashClipboardBytes(bytes: Uint8Array): string {
   let h = 0xcbf29ce484222325n
@@ -3203,8 +4827,8 @@ export function hashClipboardText(text: string): string {
 /** Echo-suppression gate for bidirectional auto-sync. Remembers the
  *  hash of the last content APPLIED locally (came from the remote)
  *  and the last content PUSHED to the remote; either one re-surfacing
- *  as a local "change" is an echo and must not be re-pushed Ã¢ÂÂ else
- *  remote-change Ã¢ÂÂ local-write Ã¢ÂÂ local-"change" Ã¢ÂÂ push-back loops
+ *  as a local "change" is an echo and must not be re-pushed — else
+ *  remote-change → local-write → local-"change" → push-back loops
  *  forever. The agent holds the mirror-image gate (`SelfMarks`). */
 export interface ClipboardEchoGate {
   recordApplied(hash: string): void
@@ -3218,10 +4842,10 @@ export interface ClipboardEchoGate {
 
 export function createClipboardEchoGate(): ClipboardEchoGate {
   // Small rings, not single slots: one clipboard state can surface as
-  // SEVERAL hashes (v2.1 Ã¢ÂÂ an html payload is seen as its combined
+  // SEVERAL hashes (v2.1 — an html payload is seen as its combined
   // html+text hash by rich reads and as its plain-text-alt hash by
   // readText polling; both must be remembered or the poll re-pushes
-  // the alt forever). 4 is plenty: a state contributes Ã¢ÂÂ¤2 hashes and
+  // the alt forever). 4 is plenty: a state contributes ≤2 hashes and
   // anything older refers to overwritten clipboard content.
   const MAX = 4
   const applied: string[] = []
@@ -3270,6 +4894,9 @@ export interface HeldInputTracker {
   button(btn: string, down: boolean): void
   /** Held codes/buttons in press order; clears the tracker. */
   releaseAll(): { keys: number[]; buttons: string[] }
+  /** FR-109 — held pointer buttons only, in press order; held keys stay.
+   *  Leaving Pointer Lock lets go of the mouse, not of a chord. */
+  releaseButtons(): string[]
   size(): number
 }
 
@@ -3291,16 +4918,21 @@ export function createHeldInputTracker(): HeldInputTracker {
       buttons.clear()
       return out
     },
+    releaseButtons() {
+      const out = [...buttons]
+      buttons.clear()
+      return out
+    },
     size() {
       return keys.size + buttons.size
     },
   }
 }
 
-/** Build the wire frames for one browser Ã¢ÂÂ agent image transfer:
- *  a `clipboard:img-begin` JSON header, Ã¢ÂÂ¤16 KiB binary PNG frames,
+/** Build the wire frames for one browser → agent image transfer:
+ *  a `clipboard:img-begin` JSON header, ≤16 KiB binary PNG frames,
  *  and the `clipboard:img-end` trailer, all sharing one id. Exported
- *  for tests Ã¢ÂÂ the locked invariants are frame size Ã¢ÂÂ¤
+ *  for tests — the locked invariants are frame size ≤
  *  [`CLIPBOARD_IMG_FRAME_BYTES`], total bytes preserved, and the
  *  begin/end shapes the agent's `ClipboardIncoming` parses. */
 export function buildClipboardImageFrames(
@@ -3332,11 +4964,11 @@ export function buildClipboardImageFrames(
   }
 }
 
-/** v2.1 Ã¢ÂÂ cap on an html+text clipboard payload on the wire, both
+/** v2.1 — cap on an html+text clipboard payload on the wire, both
  *  directions. Mirrors the agent's `CLIPBOARD_HTML_MAX_BYTES`. */
 export const CLIPBOARD_HTML_MAX_BYTES = 4 * 1024 * 1024
 
-/** v2.1 Ã¢ÂÂ combined echo-gate hash for html clipboard content: FNV over
+/** v2.1 — combined echo-gate hash for html clipboard content: FNV over
  *  html bytes + 0x1F separator + canonical text bytes (mirrors the
  *  agent's `html_event_hash` construction; each side hashes its own
  *  reads, so only per-side self-consistency is load-bearing). */
@@ -3351,8 +4983,8 @@ export function hashClipboardHtml(html: string, text: string): string {
   return hashClipboardBytes(combined)
 }
 
-/** v2.1 Ã¢ÂÂ build the wire frames for one browser Ã¢ÂÂ agent html transfer:
- *  `clipboard:html-begin` header, Ã¢ÂÂ¤16 KiB binary frames (html UTF-8
+/** v2.1 — build the wire frames for one browser → agent html transfer:
+ *  `clipboard:html-begin` header, ≤16 KiB binary frames (html UTF-8
  *  bytes then the plain-text alt), `clipboard:html-end` trailer, one
  *  shared id. Returns null when the combined payload exceeds the cap.
  *  Exported for tests. */
@@ -3391,22 +5023,22 @@ export function buildClipboardHtmlFrames(
   }
 }
 
-/** v2.2 Ã¢ÂÂ cap on a NATIVE clipboard payload (RTF + html + text) on
+/** v2.2 — cap on a NATIVE clipboard payload (RTF + html + text) on
  *  the wire and through the bridge. Mirrors the agent's
  *  `CLIPBOARD_NATIVE_MAX_BYTES`. RTF hex-encodes embedded images at
- *  ~2ÃÂ their binary size, so real documents run to megabytes. */
+ *  ~2× their binary size, so real documents run to megabytes. */
 export const CLIPBOARD_NATIVE_MAX_BYTES = 16 * 1024 * 1024
 
-/** v2.2 Ã¢ÂÂ the loopback clipboard bridge on the VIEWER machine's own
+/** v2.2 — the loopback clipboard bridge on the VIEWER machine's own
  *  agent (same fixed port as the TURN probe; the `/rc-clipboard`
  *  routes are the bridge half). Only an enrolled local agent with the
- *  clipboard feature answers; everything else times out Ã¢ÂÂ graceful
+ *  clipboard feature answers; everything else times out → graceful
  *  fallback to the browser-reachable lanes. */
 export function clipboardBridgeUrl(port: number): string {
   return `http://127.0.0.1:${port}/rc-clipboard`
 }
 
-/** Uint8Array Ã¢ÂÂ base64 (chunked Ã¢ÂÂ a spread over megabytes of bytes
+/** Uint8Array → base64 (chunked — a spread over megabytes of bytes
  *  blows the arg-count/stack limit). Inverse of [`base64ToBytes`].
  *  Exported for tests. */
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -3418,7 +5050,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin)
 }
 
-/** v2.2 Ã¢ÂÂ validate an untrusted bridge GET body into the native
+/** v2.2 — validate an untrusted bridge GET body into the native
  *  payload shape. Pure + exported for tests. */
 export function parseNativeClipPayload(
   raw: unknown,
@@ -3440,8 +5072,8 @@ export function parseNativeClipPayload(
   return { rtf, html, text }
 }
 
-/** v2.2 Ã¢ÂÂ build the wire frames for one browser Ã¢ÂÂ agent NATIVE
- *  transfer: `clipboard:native-begin` header, Ã¢ÂÂ¤16 KiB binary frames
+/** v2.2 — build the wire frames for one browser → agent NATIVE
+ *  transfer: `clipboard:native-begin` header, ≤16 KiB binary frames
  *  (rtf ++ html UTF-8 ++ text UTF-8), `clipboard:native-end` trailer.
  *  Null when the combined payload exceeds the cap. Exported for
  *  tests. */
@@ -3482,7 +5114,7 @@ export function buildClipboardNativeFrames(
   }
 }
 
-/** Clipboard auto-sync opt-out. Default ON Ã¢ÂÂ only an explicit '0'
+/** Clipboard auto-sync opt-out. Default ON — only an explicit '0'
  *  disables (the feature is the whole point of clipboard v2; users
  *  who want the old button-driven flow flip the Settings toggle). */
 const CLIPBOARD_AUTO_SYNC_STORAGE_KEY = 'roomler-rc-clipboard-auto'
@@ -3514,7 +5146,7 @@ function persistClipboardAutoSync(on: boolean) {
  *  `installWebCodecsTransform()` returns false immediately and the
  *  default `<video>` element renders normally.
  *
- *  Exported for tests. Tracked upstream Ã¢ÂÂ once a Chromium fix lands
+ *  Exported for tests. Tracked upstream — once a Chromium fix lands
  *  and ships, bump the upper bound or remove the gate entirely. */
 export function isChromeWithBrokenScriptTransform(): boolean {
   const nav = globalThis.navigator as
@@ -3541,59 +5173,73 @@ export function isChromeWithBrokenScriptTransform(): boolean {
 }
 
 /** Wire-format constants for the `video-bytes` DataChannel. The label
- *  must match the agent's `on_data_channel` arm at peer.rs:494. The
- *  channel is reliable + ordered because (a) SCTP is doing the
- *  reassembly anyway and (b) dropping a P-frame would force the
- *  worker to wait for the next IDR Ã¢ÂÂ far worse than a few ms of
- *  retransmit latency. */
+ *  must match the agent's `on_data_channel` arm at peer.rs:1359, which
+ *  matches every label by equality. The channel is reliable + ordered
+ *  because (a) SCTP is doing the reassembly anyway and (b) dropping a
+ *  P-frame would force the worker to wait for the next IDR — far worse
+ *  than a few ms of retransmit latency (on a LAN; `videoDcOptions` has
+ *  the relay's side of it). */
 export const VP9_444_DC_LABEL = 'video-bytes'
 
+/** FR-148 P4b-2 (D55) — the label of the second video channel, unordered
+ *  with no retransmits (`videoDeadlineDcOptions`). The agent matches labels
+ *  by equality (its `video-bytes` arm is peer.rs:1359), and neither label
+ *  is a prefix of the other. An agent with no arm for this label attaches
+ *  the channel log-only (the `_ =>` arm, peer.rs:1396), so against one the
+ *  channel is one idle stream. */
+export const VIDEO_DEADLINE_DC_LABEL = 'video-deadline'
+
+/** FR-135 R3 — the name a data-channel video path goes by: `hevc` on the HEVC
+ *  transport, `vp9-444` on VP9, AV1 and H.264, the names their two workers
+ *  had before R3 made them one. It is `rc:decode-error`'s `path`, which the
+ *  agent counts by, and the bench record's, so it stays as it was. */
+export type DcPathLabel = 'vp9-444' | 'hevc'
+
 /**
- * FR-17 stage B — how the `video-bytes` channel is opened.
+ * FR-17 stage B, FR-148 P4b-2 (D55) — how the two video channels are opened.
  *
- * Historically `{ ordered: true }`, justified as "SCTP is doing the
- * reassembly anyway, and dropping a P-frame is far worse than a few ms
+ * `video-bytes` is `{ ordered: true }`, always, justified as "SCTP is doing
+ * the reassembly anyway, and dropping a P-frame is far worse than a few ms
  * of retransmit latency". True on a LAN; falsified on a 90-210 ms relay,
  * where one lost chunk head-of-line-blocks everything behind it and the
  * backlog has no bound — measured `send_wait_max` 10,263 ms on an agent
  * whose encoder was idle at 8-12 ms/frame.
  *
- * `maxRetransmits: 0` rather than a bounded retransmit is deliberate and
- * is coupled to the RECEIVER. Stage A's assembler treats a chunk-index
- * jump as an unrecoverable gap: it drops the frame and asks for an IDR.
- * That is exactly right when a lost chunk never arrives, and WRONG the
- * moment retransmits are allowed — a chunk that arrives one RTT late
- * would be discarded as a gap, converting a recoverable frame into a
- * lost one plus a keyframe request. Testing 1-2 retransmits (stage C)
- * therefore requires a reorder buffer in the worker first; it is not a
- * number that can be turned up on its own.
+ * So a framed session opens `video-deadline` beside it
+ * ({@link videoDeadlineDcOptions}), unordered with `maxRetransmits: 0`, and
+ * the agent picks one of the two per carrier, at a key frame (FR-148 P4b-3).
+ * Until P4b-2 that unordered shape was `video-bytes` itself, behind a
+ * per-browser opt-in that P4b-2 retired.
+ *
+ * `maxRetransmits: 0` rather than a bounded retransmit was chosen for
+ * stage B because it was coupled to the RECEIVER of the day. Stage A's
+ * assembler treated a chunk-index jump as an unrecoverable gap: it
+ * dropped the frame and asked for an IDR. That is exactly right when a
+ * lost chunk never arrives, and WRONG the moment retransmits are allowed
+ * — a chunk that arrives one RTT late would be discarded as a gap,
+ * converting a recoverable frame into a lost one plus a keyframe request.
+ * Stage C's reorder buffer (FR-59 P7, #1169, `rc-chunk-framing.ts`)
+ * removed that coupling: a late chunk lands in its slot while its frame
+ * is still open. FR-148 keeps 0 on the wire (D55): a frame's deadline is
+ * the agent's, at its send task, and `maxPacketLifeTime` is not used.
  *
  * ⚠️ Unordered is only legal WITH framing. An unframed stream is a bare
  * byte sequence whose reassembly depends entirely on arrival order, so
  * delivering it out of order does not degrade the picture — it produces
- * garbage the decoder reports as corruption. This function is the single
- * place that pairing is enforced, so the two can never be set
- * independently by a caller who has not thought about it.
+ * garbage the decoder reports as corruption. These two builders are the
+ * single place that pairing is enforced: without framing there is no
+ * second channel at all.
  */
-export function videoDcOptions(
-  chunkFraming: boolean,
-  unordered: boolean,
-): RTCDataChannelInit {
-  if (!chunkFraming || !unordered) return { ordered: true }
-  return { ordered: false, maxRetransmits: 0 }
+export function videoDcOptions(): RTCDataChannelInit {
+  return { ordered: true }
 }
 
-/** Field opt-in for stage B, mirroring `storedDecodePref`'s A/B knob.
- *  Default OFF: this changes the delivery guarantee of the video path,
- *  and the FR's own acceptance bar is a measured relay-pair improvement,
- *  not a plausible argument. Pure + exported for tests. */
-export function storedUnorderedVideo(): boolean {
-  try {
-    return globalThis.localStorage?.getItem('roomler-rc-unordered-video') === '1'
-  } catch {
-    /* privacy mode - default off */
-    return false
-  }
+/** FR-148 P4b-2 — `video-deadline`'s options: unordered with no
+ *  retransmits, or null without chunk framing, when the channel is not
+ *  opened (see {@link videoDcOptions}). */
+export function videoDeadlineDcOptions(chunkFraming: boolean): RTCDataChannelInit | null {
+  if (!chunkFraming) return null
+  return { ordered: false, maxRetransmits: 0 }
 }
 
 /** Short codec name to pass into `new RTCRtpScriptTransform(worker,
@@ -3624,14 +5270,14 @@ export function shortCodecFromReceiver(
 
 /** Inspect the negotiated codec by reading the remote SDP answer.
  *  More reliable than `RTCRtpReceiver.getParameters()` at
- *  `pc.ontrack` time Ã¢ÂÂ Chrome populates that lazily and it's often
+ *  `pc.ontrack` time — Chrome populates that lazily and it's often
  *  empty on first read, which silently defaulted us to H.264 even
  *  when HEVC was negotiated. The SDP, in contrast, is fully settled
  *  by the time ontrack fires (it fires as a consequence of SRD).
  *
  *  Parses the first video m-line's first payload type, then finds
  *  the matching a=rtpmap entry. Returns `null` when nothing could
- *  be parsed Ã¢ÂÂ the caller falls back to the receiver-based detector.
+ *  be parsed — the caller falls back to the receiver-based detector.
  *  Exported for tests so the parse rule is locked. */
 export function codecFromSdp(sdp: string | null | undefined): RcPreferredCodec | null {
   if (!sdp) return null
@@ -3675,7 +5321,7 @@ export function codecFromSdp(sdp: string | null | undefined): RcPreferredCodec |
 /** Given the full set of browser-supported codecs and an optional
  *  override, return the list the agent should see in `browser_caps`.
  *  When `preferred` is set, only that codec (plus H.264 as a safety
- *  fallback if the browser has it) is forwarded Ã¢ÂÂ so the agent's
+ *  fallback if the browser has it) is forwarded — so the agent's
  *  `pick_best_codec` can only land on the preferred one, or fall back
  *  to H.264 if the agent itself lacks support. Exported for tests. */
 export function filterCapsByPreference(
@@ -3684,7 +5330,7 @@ export function filterCapsByPreference(
 ): string[] {
   if (preferred == null) return caps
   const out = caps.filter((c) => c === preferred)
-  // Always keep H.264 as a parachute Ã¢ÂÂ if the user forces AV1 but the
+  // Always keep H.264 as a parachute — if the user forces AV1 but the
   // agent on this host can't encode AV1, we want a working session
   // rather than a failed one.
   if (preferred !== 'h264' && caps.includes('h264')) {
@@ -3701,9 +5347,96 @@ export function filterCapsByPreference(
  * tests + older callers can omit it and `supportsResume` falls
  * back to false (legacy rc.18 fail-fast upload semantics).
  */
-export function useRemoteControl(agent?: Ref<Agent | null>) {
+export function useRemoteControl(
+  agent?: Ref<Agent | null>,
+  opts?: {
+    external?: boolean
+    /**
+     * FR-100 P2a — the signed-in user's id, which the device's signature over
+     * its answer names. Without it this page never asks for one.
+     */
+    userId?: () => string | null
+    /**
+     * FR-121 — is this agent id one of the signed-in person's own devices? A
+     * probe that finds a relay pairs the browser with its device only then: a
+     * browser on someone else's machine keeps probing, because the server
+     * hands a named device's relay to its owner alone. Absent: never pair
+     * from a probe.
+     */
+    ownsDevice?: (agentId: string) => boolean
+  },
+) {
   const ws = useWsStore()
   const phase = ref<RcPhase>('idle')
+
+  // FR-52 P4e — this instance drives an EXTERNAL session (the /connect page).
+  // FIXED for the instance's life, and deliberately separate from the login
+  // it holds: with no login in hand an external viewer refuses to offer or to
+  // accept an answer — it never falls back to an unsealed, ordinary session.
+  // The browser-side twin of the device remembering an ended external session.
+  const externalMode = opts?.external === true
+  let externalAuth: ExternalSessionAuth | null = null
+  function forgetExternalAuth() {
+    externalAuth?.appKey.fill(0)
+    externalAuth = null
+  }
+
+  // FR-100 P2a — the device's signature over its answer. `peerAuthPlan` is
+  // decided when the request goes out, for the agent THAT request names (a
+  // device switch can race it); `peerAuthAsked` is what the offer then asked,
+  // so the answer is judged against exactly that. Both live for one attempt.
+  let peerAuthPlan: { agentId: string; userId: string } | null = null
+  let peerAuthAsked: {
+    agentId: string
+    userId: string
+    sessionId: string
+    nonce: string
+    offerFingerprint: string
+  } | null = null
+  /**
+   * What this page concluded about the last answer it asked a device to sign:
+   * the verdict, whose (user, device) pin it concerns, and both keys'
+   * fingerprints. Kept across a failed attempt on purpose (the error view
+   * offers "trust the new key" from it); cleared when the next offer goes out.
+   */
+  const peerAuth = ref<PeerAuthJudgement | null>(null)
+  let peerAuthPinStore: PeerAuthPins | null = null
+  const peerAuthPins = (): PeerAuthPins => (peerAuthPinStore ??= storagePins(browserStorage()))
+  // FR-100 P2b — this browser's own key for the attempt's user, loading from
+  // the moment the request goes out so the offer never waits on it. `null`
+  // when this browser cannot keep one: the offer then asks without signing.
+  let peerAuthKey: Promise<CryptoKeyPair | null> | null = null
+
+  /**
+   * FR-100 P2a — ask the device this request names to sign its answer? Only
+   * when the page's agent IS that device (its row carries what it signs
+   * with), the user is known (the signature names them), this page can verify
+   * at all, and the shared rules hold (`shouldAskPeerAuth`).
+   */
+  function planPeerAuth(agentId: string): { agentId: string; userId: string } | null {
+    const row = agent?.value?.id === agentId ? agent.value : null
+    const userId = opts?.userId?.() ?? null
+    if (!row || !userId || !peerAuthCanVerify()) return null
+    const ask = shouldAskPeerAuth({
+      external: externalMode,
+      rpc: row.capabilities?.rpc,
+      peerAuthKey: row.peer_auth_key,
+      disabled: peerAuthAskDisabled(browserStorage()),
+    })
+    return ask ? { agentId, userId } : null
+  }
+
+  /**
+   * FR-100 P2a — the person chose to trust the device's NEW key after a
+   * `key-changed` refusal: pin it, so the next attempt proceeds. It trusts
+   * that key and nothing else: the next answer must still carry a signature
+   * that verifies under it, over its own session.
+   */
+  function trustPeerAuthKey(): boolean {
+    if (!trustChangedKey(peerAuth.value, peerAuthPins())) return false
+    peerAuth.value = null
+    return true
+  }
 
   /**
    * rc.19: resume opt-in gate. True only when the agent has
@@ -3716,7 +5449,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     return Array.isArray(files) && files.includes('resume')
   })
   /** Clipboard protocol-v2 capability gates (see AgentCaps.clipboard).
-   *  Empty on old agents Ã¢ÂÂ v1 button-driven text-only flow. */
+   *  Empty on old agents → v1 button-driven text-only flow. */
   const clipboardCaps: ComputedRef<string[]> = computed(() => {
     const c = agent?.value?.capabilities?.clipboard
     return Array.isArray(c) ? c : []
@@ -3735,15 +5468,15 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   const supportsClipboardEvents = computed(() => clipboardCaps.value.includes('events'))
   const supportsClipboardImages = computed(() => clipboardCaps.value.includes('images'))
   const supportsClipboardHtml = computed(() => clipboardCaps.value.includes('html'))
-  /** v2.2 Ã¢ÂÂ the REMOTE agent can read/write RTF (embedded images).
+  /** v2.2 — the REMOTE agent can read/write RTF (embedded images).
    *  Needed for the full-fidelity path, but only usable when the
    *  VIEWER also has a local bridge (see `localClipboardBridge`). */
   const supportsClipboardNative = computed(() => clipboardCaps.value.includes('native'))
-  /** v2.2 Ã¢ÂÂ whether THIS machine's local agent exposes the loopback
+  /** v2.2 — whether THIS machine's local agent exposes the loopback
    *  clipboard bridge. Probed once per connect (loopback is never
    *  firewalled); null until probed, then true/false. When true, the
    *  viewer reads native RTF locally and ships it, and writes remote
-   *  RTF back to the local clipboard Ã¢ÂÂ the WordÃ¢ÂÂWord fidelity path. */
+   *  RTF back to the local clipboard — the Word↔Word fidelity path. */
   const localClipboardBridge = ref<boolean | null>(null)
   /** The discovery port the local Windows-native bridge answered on
    *  (a host with several agents binds distinct ports from the
@@ -3757,7 +5490,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * re-establish the same session against the same agent without
    * the operator hitting Connect again. `reconnectAttempt` is exposed
    * so the viewer can render "Reconnecting (3/6)..." in the toolbar
-   * Ã¢ÂÂ silent retries are confusing when an operator is watching the
+   * — silent retries are confusing when an operator is watching the
    * stream go dark. `reconnectTimer` is private; managed by
    * scheduleReconnect / cancelReconnect.
    */
@@ -3863,6 +5596,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // and `disconnect`/`failWith` clear `lastConnectArgs` only afterwards -
     // and its ABSENCE is the record of a stall in `requesting`.
     const outcome: RcConnectOutcome = reason === 'first-frame' ? 'first_frame' : reason
+    const ua = globalThis.navigator?.userAgent ?? ''
+    const nav = globalThis.navigator as unknown as
+      | { userAgentData?: { mobile?: boolean; platform?: string }; maxTouchPoints?: number }
+      | undefined
     connectTimingUploader.send(snap, {
       tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
       agentOrgId: lastConnectArgs?.orgId ?? null,
@@ -3870,6 +5607,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       sessionId: sessionId.value,
       outcome,
       errorCode: attemptErrorCode,
+      // FR-135 R13 (v3) — who painted, what ran, which rank, the twelve
+      // answers, and the browser family only (no user-agent string).
+      paintedBy: sessionPaintedBy,
+      pick: sessionPick,
+      rank: rankArm.value,
+      decodes: decodeAnswers(decodeTable.value),
+      ua: uaFamily(ua),
+      // A phone or a tablet: the platform and the touch points tell an
+      // Android tablet's Chrome and an iPad's desktop-class Safari apart;
+      // only the boolean is recorded.
+      mobile: mobileBrowser(ua, nav?.userAgentData?.mobile, nav?.userAgentData?.platform, nav?.maxTouchPoints),
     })
     // FR-22 - tell the OPERATOR, not just the console. A devtools line
     // is invisible during exactly the sessions this exists to explain,
@@ -3942,7 +5690,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   const notice = ref<string | null>(null)
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
-  // Ã¢ÂÂÃ¢ÂÂ S3 viewer resilience state Ã¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂ
+  // ── S3 viewer resilience state ──────────────────────────────────
   /** Sub-connected health; null = fully healthy (or not connected). */
   const degraded = ref<RcDegradedReason | null>(null)
   /** Armed when pc hits 'disconnected'; fires scheduleReconnect if it
@@ -3953,7 +5701,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   /** 1 Hz media-progress watchdog (runs only while connected). */
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
   let stallTicks = 0
-  let lastMediaProgress = { rtpBytes: 0, vp9Frames: 0, hevcFrames: 0 }
+  let lastMediaProgress: MediaProgress = { rtpBytes: 0, dcFrames: 0 }
 
   function clearPcDisconnectedTimer() {
     if (pcDisconnectedTimer !== null) {
@@ -3967,6 +5715,163 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       clearTimeout(signalingTimer)
       signalingTimer = null
     }
+  }
+
+  // ── FR-138 P1c — the hold (`rcSessionHold.ts`, spec §4.5) ──────────────
+  /** A session the server called resumable rides out the loss of its control
+   *  socket: `true` from the cut (this page's socket dropped, or
+   *  `rc:session.detached`) to its outcome. The phase stays `connected`, so the
+   *  stage stays mounted, and the chip reads `connected · server link down`. */
+  const sessionHeld = ref(false)
+  /** The held session a redial replaces: sent as `replaces` on every
+   *  `rc:session.request` until one is answered, so the server ends it before
+   *  its capacity gate (spec §4.4). Only a redial of a session the server
+   *  called resumable sets it; `null` is today's request, byte for byte. */
+  let replacesId: string | null = null
+  /** `rc.resume`'s `gap_ms` for the hold in progress, and the paint path that
+   *  answers for it. */
+  let holdGap: RcHoldPaintGap | null = null
+  let holdGapPath: 'dc' | 'webcodecs' | 'video' | null = null
+  let holdHiddenAtCut = false
+  /** The `<video>` path's frames, as the view's frame callback reports them. */
+  const videoPaintMark = createPaintGapMark()
+  const resumeRecordUploader = createResumeRecordUploader()
+  const hold = createSessionHold({
+    now: () => performance.now(),
+    wallNow: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    socketUp: () => ws.status === 'connected',
+    sendRejoin: (sid) => {
+      console.info('[rc] FR-138: asking for the held session back (rc:session.rejoin)', sid)
+      ws.sendRaw({ t: 'rc:session.rejoin', session_id: sid })
+    },
+    onStart: (sid) => onHoldStart(sid),
+    onExpired: (s) => {
+      console.warn('[rc] FR-138: no answer by the held session\'s deadline - closing the peer and redialing', s.sessionId)
+      onHoldEnd(s)
+      scheduleReconnect()
+    },
+  })
+
+  /** The cut: ask the session's paint path how long ago it painted, and for
+   *  the first frame after it. */
+  function onHoldStart(sid: string) {
+    sessionHeld.value = true
+    holdHiddenAtCut = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    const now = performance.now()
+    holdGap = createHoldPaintGap(now)
+    try {
+      if (dcWorker && dcActive.value) {
+        holdGapPath = 'dc'
+        dcWorker.postMessage({ type: PAINT_GAP_MARK })
+      } else if (webcodecsWorker && webcodecsActive.value) {
+        holdGapPath = 'webcodecs'
+        webcodecsWorker.postMessage({ type: PAINT_GAP_MARK })
+      } else {
+        holdGapPath = 'video'
+        holdGap.marked(videoPaintMark.mark(now))
+      }
+    } catch {
+      /* a worker gone mid-post: the record says the gap is open */
+    }
+    refreshDegraded()
+    console.info(
+      '[rc] FR-138: holding the session through the loss of its control socket', sid,
+      ws.status === 'connected' ? '(the device\'s dropped)' : '(this page\'s dropped)',
+    )
+  }
+
+  /** The hold's outcome: its record, `rc.resume`, and the chip. */
+  function onHoldEnd(s: RcHoldSummary) {
+    sessionHeld.value = false
+    const gap = holdGap?.read(performance.now()) ?? { gapMs: null, open: true }
+    holdGap = null
+    holdGapPath = null
+    resumeRecordUploader.send({
+      tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
+      agentOrgId: lastConnectArgs?.orgId ?? null,
+      agentId: lastConnectArgs?.agentId ?? null,
+      sessionId: s.sessionId,
+      outcome: s.outcome,
+      reason: s.reason,
+      heldMs: s.heldMs,
+      wsDownMs: s.wsDownMs,
+      gapMs: gap.gapMs,
+      gapOpen: gap.open,
+      hidden: holdHiddenAtCut || (typeof document !== 'undefined' && document.visibilityState === 'hidden'),
+    })
+    refreshDegraded()
+    const line = `[rc] FR-138: held ${s.heldMs} ms, ${s.outcome}${s.reason ? ` (${s.reason})` : ''}`
+    if (s.outcome === 'resumed') console.info(line)
+    else console.warn(line)
+  }
+
+  /** End the hold in progress, if one runs, as `ended` with `reason`. */
+  function endHold(reason: string) {
+    const s = hold.end(reason)
+    if (s) onHoldEnd(s)
+  }
+
+  /** The chip now, rather than at the media watchdog's next tick. */
+  function refreshDegraded() {
+    if (phase.value !== 'connected') return
+    degraded.value = classifyDegraded({
+      pcState: pc?.connectionState ?? null,
+      wsConnected: ws.status === 'connected',
+      stallTicks,
+      held: hold.holding(),
+    })
+  }
+
+  /** FR-138 — a frame the `<video>` element presented (the view's frame
+   *  callback): that path's half of `rc.resume`'s `gap_ms`. */
+  function notePaint(nowMs: number = performance.now()) {
+    const closed = videoPaintMark.painted(nowMs)
+    if (closed && holdGapPath === 'video') holdGap?.closed(closed.gapMs)
+  }
+
+  /** FR-138 — one end per session: the server's `rc:terminate` and the
+   *  device's `rc:ended` may both say it, and the first one wins. */
+  let endedSessionId: string | null = null
+  function claimEnd(sid: string | null): boolean {
+    if (!sid) return true
+    if (endedSessionId === sid) return false
+    endedSessionId = sid
+    return true
+  }
+
+  /** FR-138 — `rc:ended` on the control channel: the session ended while the
+   *  server could not tell this page, and the device says so peer to peer. The
+   *  person at the device (Disconnect, the idle limit), or the server's end of
+   *  a session the device holds (a kick, the maximum length, a refused claim).
+   *  Classified as `rc:terminate` is: a retryable reason starts today's ladder,
+   *  and a final one closes with no ladder and the replay arguments dropped,
+   *  so a reload resumes nothing either. `fromPc`: the peer whose control
+   *  channel said it; a channel this session no longer owns ends nothing. */
+  function onDeviceEnded(reason: string, limit: string | null, fromPc: RTCPeerConnection | null) {
+    if (fromPc !== pc || phase.value === 'idle' || phase.value === 'closed' || phase.value === 'error' || phase.value === 'reconnecting') return
+    if (!claimEnd(sessionId.value)) return
+    endHold(reason)
+    const action = terminateAction({
+      phase: phase.value,
+      retryable: isRetryableTerminateReason(reason, limit),
+      canReplay: !!lastConnectArgs,
+    })
+    if (action === 'reconnect') {
+      console.info('[rc] FR-138: the device ended the session (rc:ended', reason, ') - auto-reconnecting')
+      scheduleReconnect({ notifyServer: false })
+      return
+    }
+    console.info('[rc] FR-138: the device ended the session (rc:ended', reason, ') - not reconnecting')
+    phase.value = 'closed'
+    if (endedByHost(reason)) endedBy.value = 'host'
+    cancelReconnect()
+    lastConnectArgs = null
+    replacesId = null
+    const friendly = friendlyEndReason(reason, limit, consentAsks.value)
+    if (friendly) error.value = friendly
+    teardown()
   }
 
   /** (Re-)arm the signalling stuck-detector for the CURRENT phase.
@@ -4001,7 +5906,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       watchdogTimer = null
     }
     stallTicks = 0
-    lastMediaProgress = { rtpBytes: 0, vp9Frames: 0, hevcFrames: 0 }
+    lastMediaProgress = { rtpBytes: 0, dcFrames: 0 }
     degraded.value = null
   }
 
@@ -4011,57 +5916,135 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * pipeline death, WS displacement with a zombie peer, one-way
    * network failure). Progress = ANY of: inbound RTP bytes (classic
    * <video> + WebCodecs paths), VP9-444 DC frames, HEVC DC frames.
-   * Static desktops legitimately go flat Ã¢ÂÂ probe with rc:keyframe
+   * Static desktops legitimately go flat → probe with rc:keyframe
    * first (see nextStallAction) and only reconnect when the probe
    * goes unanswered.
    */
   function startMediaWatchdog() {
     if (watchdogTimer !== null) return
     stallTicks = 0
-    lastMediaProgress = { rtpBytes: statsPrevBytes, vp9Frames: 0, hevcFrames: 0 }
+    lastMediaProgress = { rtpBytes: statsPrevBytes, dcFrames: 0 }
+    // FR-93 P5f — when the interval this tick counts began (see advanceEndsWait).
+    let tickFromMs = Date.now()
     watchdogTimer = setInterval(() => {
+      const intervalFromMs = tickFromMs
+      tickFromMs = Date.now()
       if (phase.value !== 'connected') return
       const cur = {
         rtpBytes: statsPrevBytes,
-        vp9Frames: vp9_444FramesDecoded.value,
-        hevcFrames: hevcFramesDecoded.value,
+        dcFrames: dcFramesDecoded.value,
       }
       // No hasMedia special-case: a session that reached 'connected'
       // but never produced a track/frame is just as dead as one that
-      // stalled mid-flight Ã¢ÂÂ both count ticks toward probe/reconnect.
-      const advanced =
-        cur.rtpBytes > lastMediaProgress.rtpBytes
-        || cur.vp9Frames > lastMediaProgress.vp9Frames
-        || cur.hevcFrames > lastMediaProgress.hevcFrames
+      // stalled mid-flight — both count ticks toward probe/reconnect.
+      const advanced = mediaAdvanced(lastMediaProgress, cur, sessionDecodeRecover)
       lastMediaProgress = cur
-      if (advanced) {
-        stallTicks = 0
-        // Media actually moving is the ONLY proof this pair has a working
-        // path — reaching `connected` is not. Reset the ladders here rather
-        // than on the connection state, so a session that connects and then
-        // sits in dead air keeps climbing instead of restarting at 250 ms.
-        if (!mediaEverFlowed) {
-          mediaEverFlowed = true
-          deadAirStreak.value = 0
-          reconnectAttempt.value = 0
+      // Media actually moving is the ONLY proof this pair has a working
+      // path — reaching `connected` is not. Reset the ladders here rather
+      // than on the connection state, so a session that connects and then
+      // sits in dead air keeps climbing instead of restarting at 250 ms.
+      if (advanced && !mediaEverFlowed) {
+        mediaEverFlowed = true
+        deadAirStreak.value = 0
+        reconnectAttempt.value = 0
+        // FR-135 R13 (v3) — `<video>` marks no first frame of its own: the
+        // track's first media is its paint, and it rides the record that
+        // closes the attempt. A transform or a decode worker says its own.
+        if (sessionPaintedBy === null && sessionDcTransport === null && !webcodecsActive.value) {
+          sessionPaintedBy = 'video'
         }
-      } else {
-        stallTicks++
       }
+      // FR-93 P2d-2 — the first frame ends any wait the agent announced. P5f —
+      // the first frame after the notice: one counted with it may predate it.
+      if (
+        mediaWaiting.value !== null
+        && advanceEndsWait(advanced, intervalFromMs, mediaWaitingSinceMs)
+      ) mediaWaiting.value = null
+      // FR-93 — an agent that said it cannot capture is believed: no probe,
+      // no re-create, the reason stays on the screen. P2d-2 — and so is one
+      // that said it waits for the person at the screen, until the dialog's
+      // deadline: a re-created session would only hand the person's answer to
+      // a session this viewer no longer shows.
+      const agentSaidNoPixels = mediaUnavailable.value !== null || agentIsWaiting(mediaWaiting.value, Date.now())
+      stallTicks = nextStallTicks(stallTicks, advanced, agentSaidNoPixels)
+      // FR-135 R2 — the first picture ends what the page said about having none.
+      mediaSilent.value = nextMediaSilent(mediaSilent.value, advanced, sessionPainted, mediaPlan.value !== null, stallTicks)
+      if (advanced) sessionPainted = true
+      mediaStop.value = mediaStopAfterTick(mediaStop.value, advanced, intervalFromMs, mediaStopSinceMs)
       degraded.value = classifyDegraded({
         pcState: pc?.connectionState ?? null,
         wsConnected: ws.status === 'connected',
         stallTicks,
+        held: hold.holding(),
       })
       const action = nextStallAction(stallTicks)
-      if (action === 'probe') {
-        console.info('[rc] media stalled', stallTicks, 's Ã¢ÂÂ probing with rc:keyframe')
+      // FR-148 P4b-6 step 6b — on a data-channel path with the switch on, a
+      // decode stall restarts the decode path in place, and a dead transport is
+      // re-created as before (`rcDecodeRestart.ts`).
+      if (sessionDecodeRecover && dcActive.value && dcWorker) {
+        const nowMs = Date.now()
+        const cls = classifyStall({
+          advanced,
+          bytesAdvanced: bytesMoving(dcBytesGrewAtMs, nowMs),
+          pcState: pc?.connectionState ?? null,
+          controlOpen: channels.control?.readyState === 'open',
+          agentSaidNoPixels,
+        })
+        onDecodeRestartStep(decodeRestart.tick(nowMs, cls, action), cls)
+      } else if (action === 'probe') {
+        console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
         requestKeyframe()
       } else if (action === 'reconnect') {
-        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered Ã¢ÂÂ re-creating session')
+        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
         scheduleReconnect()
       }
     }, RC_WATCHDOG_TICK_MS)
+  }
+
+  /** FR-148 P4b-6 step 6b — one step of the active path's restart ladder. The
+   *  probe and the re-create from an idle ladder keep today's lines; a restart
+   *  is one message to the worker, whose answer logs it (`decode-restarted`);
+   *  a ladder that ends re-creates the session or, every restart fed a whole
+   *  key frame with no frame out, bans the transport for the cell. `cls` is
+   *  the tick's reading; an error's step has none. */
+  function onDecodeRestartStep(step: DecodeRestartStep, cls: StallClass | null = null) {
+    if (step.do === 'probe') {
+      console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
+      requestKeyframe()
+    } else if (step.do === 'restart') {
+      try {
+        dcWorker?.postMessage({ type: 'restart-decode', why: step.why })
+      } catch {
+        /* worker torn down mid-step */
+      }
+    } else if (step.do === 'recreate') {
+      if (step.restarts === 0) {
+        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
+      } else if (cls === 'transport') {
+        // The stall turned `transport` mid-ladder: what the tick read.
+        const bytes = bytesMoving(dcBytesGrewAtMs, Date.now()) ? 'moving' : 'still'
+        const control = channels.control?.readyState === 'open' ? 'open' : 'closed'
+        console.warn(
+          `[rc] media stalled ${stallTicks} s, ${step.restarts} restarts in place, then bytes ${bytes},`
+          + ` pc ${pc?.connectionState ?? 'none'}, control ${control} — re-creating session`,
+        )
+      } else {
+        console.warn(
+          `[rc] media stalled ${stallTicks} s, ${step.restarts} restarts in place, ${step.fed} fed a whole key frame — re-creating session`,
+        )
+      }
+      scheduleReconnect()
+    } else if (step.do === 'verdict') {
+      const transport = dcPathTransport ?? 'the data channel'
+      const codec = cellCodecOfTransport(transport)
+      const cell = codec ? cellKey(codec, sessionCellChroma) : 'cell unknown'
+      console.warn(
+        `[rc] ${dcPathLabel ?? 'dc'} decoder cannot take this stream (${cell}, ${dcDecoderCodec.value ?? 'codec unknown'})`
+        + ` - ${transport} banned for this page, renegotiating`,
+      )
+      banDcTransport(transport)
+      scheduleReconnect()
+    }
   }
   /**
    * Whether the agent has signalled (over the `control` data channel)
@@ -4077,10 +6060,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * always-false matches the pre-overlay behaviour for those agents.
    */
   const hostLocked = ref(false)
-  /** rc.227 Ã¢ÂÂ the remote host's keyboard-layout state, pushed by
+  /** #2810 — who this session's consent asks (`rc:session.created`'s
+   *  `consent_asks`): `host`, `owner` or `both`. `null` = an `auto` grant or
+   *  an older server, and the viewer keeps its host-prompt wording. */
+  const consentAsks = ref<ConsentAsks | null>(null)
+  /** FR-97 P3b — what the host says its lock screen does with input: a Linux
+   *  lock screen TAKES it (captured and typed into like any other screen), so
+   *  the chip must not say input is suppressed; a Mac's is `unknown` (P2d-1).
+   *  `suppressed` from Windows and older agents. */
+  const hostLockedInput = ref<HostLockedInput>('suppressed')
+  /** FR-92 — the device's keep-busy state; `null` until an agent that has
+   *  the feature says something (older agents never do). */
+  const keepBusy = ref<KeepBusyState | null>(null)
+  /** FR-108 — the device's answer to this session's latest display-match
+   *  request; `null` until it answers (agents before FR-108 never do). */
+  const displayMatchState = ref<DisplayMatchState | null>(null)
+  /** rc.227 — the remote host's keyboard-layout state, pushed by
    *  Windows agents as `rc:layout` over the control DC (on change;
    *  first snapshot arrives with the first input event). Null on old
-   *  agents / non-Windows hosts Ã¢ÂÂ the layout chip + picker self-hide.
+   *  agents / non-Windows hosts — the layout chip + picker self-hide.
    *  `installed` entries are `(opaque 8-hex HKL, BCP-47 tag)`. */
   const remoteLayout = ref<{
     activeHkl: string
@@ -4097,7 +6095,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   /** Engage the Keyboard Lock API (call on entering fullscreen).
    *  Resolves `true` when the lock took. Never awaited inline by the
-   *  fullscreenchange handler Ã¢ÂÂ a hung promise must degrade to legacy
+   *  fullscreenchange handler — a hung promise must degrade to legacy
    *  behavior, not block. */
   async function enableKeyboardLock(): Promise<boolean> {
     if (!isKeyboardLockSupported()) return false
@@ -4106,7 +6104,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }).keyboard
     try {
       // No args = capture ALL capturable keys, incl. Alt+Tab, Win,
-      // Ctrl+W, Escape. (Esc stays exitable via press-and-hold Ã¢ÂÂ
+      // Ctrl+W, Escape. (Esc stays exitable via press-and-hold —
       // browser-level gesture, not cancellable by pages.)
       await kb!.lock!()
       keyboardLockActive.value = true
@@ -4131,19 +6129,67 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     keyboardLockActive.value = false
   }
-  /** rc.87 Ã¢ÂÂ the agent's real encoder (codec/encoder/hardware/chroma),
+  /** rc.87 — the agent's real encoder (codec/encoder/hardware/chroma),
    *  reported over the control DC by the FFmpeg DC pump. Null until
    *  the agent sends `rc:video-info` (legacy track + libvpx paths
-   *  don't send it yet Ã¢ÂÂ badge falls back to a selection-derived
+   *  don't send it yet → badge falls back to a selection-derived
    *  label). The stats badge reads this for an honest readout. */
   const videoInfo = ref<RcVideoInfo | null>(null)
+  /** FR-148 AC33 — the session's carrier from the agent's `rc:carrier`:
+   *  `undefined` until one arrives (an older agent never sends it), `null`
+   *  while the agent's record is pending. The toolbar's word reads it through
+   *  {@link pathWord}. */
+  const sessionCarrier = ref<string | null | undefined>(undefined)
   /** FR-80 — set when the agent tells us it cannot capture; cleared on every
    *  new connect so a fixed host stops showing yesterday's reason. */
   const mediaUnavailable = ref<RcMediaUnavailable | null>(null)
+  /** FR-135 R2 — the device's plan for this session; `null` from an older agent. */
+  const mediaPlan = ref<RcMediaPlan | null>(null)
+  /** FR-135 R2 — why the device stopped its video. Outlives the watchdog's
+   *  re-create, or the page's one sentence would blink every 10 s. */
+  const mediaStop = ref<MediaStopCopy | null>(null)
+  /** FR-135 R2 — when the device last said it stopped, on this browser's clock:
+   *  only a frame after it ends the stop (`mediaStopAfterTick`). */
+  let mediaStopSinceMs = 0
+  /** FR-135 R2 — a plan, and no picture ever came (`nextMediaSilent`). */
+  const mediaSilent = ref(false)
+  /** FR-135 R2 — media reached a decode worker, so a silent page's data arrived and
+   *  did not decode. Kept with `mediaSilent`, or the words would change every 10 s. */
+  const mediaDataArrived = ref(false)
+  /** FR-135 R2 — how fast this screen refreshes, from the decode worker. */
+  const viewerHz = ref<number | null>(null)
+  /** The newest plan's epoch this session. Apart from `mediaPlan`, because the
+   *  next session's plan starts at 1 again. */
+  let mediaPlanEpoch = 0
+  /** Whether this session has painted, for `mediaSilent`. */
+  let sessionPainted = false
+  /** FR-97 P3c-1 — set when the agent says this session's audio track carries
+   *  no sound; cleared on every new connect, like `mediaUnavailable`. */
+  const audioUnavailable = ref<RcAudioUnavailable | null>(null)
+  /** FR-93 P1 — set when the agent says this session's input will not reach
+   *  the whole desktop; cleared on every new connect, like `mediaUnavailable`. */
+  const inputReach = ref<RcInputReach | null>(null)
+  /** FR-101 P4b-2b — when the device's idle limit will end this session, on
+   *  this browser's clock (`rc:idle`), or `null` with no warning standing.
+   *  Cleared by the device's own withdrawal, by any input sent from here, and
+   *  on every new connect. */
+  const idleEndsAt = ref<number | null>(null)
+  /** FR-93 P2d-2 — set while the agent says its capture waits for the person
+   *  at the screen. Cleared by the first frame, by `rc:media-unavailable` (the
+   *  wait ended without an answer, and that message says why), and on every
+   *  new connect. */
+  const mediaWaiting = ref<RcMediaWaiting | null>(null)
+  /** FR-93 P5f — when the latest notice arrived, on this browser's clock: only
+   *  a frame after it ends the wait (`advanceEndsWait`). */
+  let mediaWaitingSinceMs = 0
   /** FR-80 — the WebCodecs config string the active DataChannel decoder was
    *  built with (`avc1.640034`, `av01.0.13M.08`, …). The pill's honest label
    *  until `rc:video-info` names the agent's real encoder. */
   const dcDecoderCodec = ref<string | null>(null)
+  /** FR-135 R0 (N2) — whether the browser says the active DataChannel decoder
+   *  is hardware (`rc-media-window.ts`), for the `rc.l4` record; `null` until
+   *  the worker knows. */
+  let dcDecoderHw: boolean | null = null
   /** P6 — the agent's InputArbiter state (participants, mode, floor
    *  holder). Null until the first `rc:control.state` broadcast; old
    *  agents never send it, so the multi-user UI self-hides. */
@@ -4161,14 +6207,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    */
   const currentDesktop = ref<string>('Default')
   /**
-   * rc.23 Ã¢ÂÂ diagnostic surface for the `rc:logs-fetch` round-trip.
+   * rc.23 — diagnostic surface for the `rc:logs-fetch` round-trip.
    * `agentLogs` holds the last reply (or null if no fetch has run);
    * `agentLogsLoading` flips true while a request is in flight.
    * Operator drives via `fetchAgentLogs(linesCount)` from the UI.
    */
   const agentLogs = ref<RcLogsFetchReply | null>(null)
   const agentLogsLoading = ref(false)
-  // rc.NEXT Ã¢ÂÂ remote app selection & launch (virtual-desktop hosts).
+  // rc.NEXT — remote app selection & launch (virtual-desktop hosts).
   const remoteWindows = ref<RcWindowEntry[]>([])
   const launchableApps = ref<RcLaunchable[]>([])
   // FR-56 P2 - what the last listing could and could not enumerate. `null`
@@ -4180,7 +6226,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  list reply's `supported` field, or flipped false by a request
    *  timeout (an agent too old to speak rc:apps.*). */
   const appsSupported = ref<boolean | null>(null)
-  /** idÃ¢ÂÂresolver map for interleaved list/focus/launch round-trips
+  /** id→resolver map for interleaved list/focus/launch round-trips
    *  (mirrors `pendingDirRequests`). */
   const pendingAppsRequests = new Map<
     string,
@@ -4202,7 +6248,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     return `apps-${Date.now().toString(36)}-${nextAppsReqId++}`
   }
   /**
-   * Single-flight promise resolver Ã¢ÂÂ when set, the next
+   * Single-flight promise resolver — when set, the next
    * `rc:logs-fetch.reply` arriving over the control DC resolves it.
    * Set inside `fetchAgentLogs()`, cleared in the onmessage handler.
    * Subsequent rapid calls cancel the pending promise (reply may
@@ -4210,7 +6256,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    */
   let pendingLogsResolver: ((reply: RcLogsFetchReply) => void) | null = null
   /**
-   * rc.24 Ã¢ÂÂ accumulator for the streamed `rc:logs-fetch.reply.{start,chunk,end}`
+   * rc.24 — accumulator for the streamed `rc:logs-fetch.reply.{start,chunk,end}`
    * envelope sequence. `null` outside of an active stream;
    * populated by the `start` handler and finalised by `end`. Only
    * one stream-in-flight at a time (single-flight, matched by
@@ -4229,7 +6275,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // flowing" oracle (fps/bitrate update on the RTP path AND every DC pump,
   // where inbound-rtp getStats is silent).
   ;(window as unknown as Record<string, unknown>).__roomler_remote_stats = stats
-  /** Remote cursor state. `pos` = null Ã¢ÂÂ hide the overlay + fall back
+  /** Remote cursor state. `pos` = null → hide the overlay + fall back
    *  to the initials badge. Shape bitmaps are cached so the canvas
    *  paint is just a `drawImage`. */
   const cursor = ref<RcCursor>({ pos: null, shapes: new Map() })
@@ -4237,15 +6283,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  the agent over the `control` data channel whenever the user changes
    *  it *or* the channel first opens. */
   const quality = ref<RcQuality>(readStoredQuality())
-  /** rc.199 Ã¢ÂÂ the viewer "Priority" dial (per-session; persisted). Sent to the
+  /** rc.199 — the viewer "Priority" dial (per-session; persisted). Sent to the
    *  agent over the control DC on change and on channel open. Supersedes the
    *  old Quality dropdown in the UI (which only shadowed AIMD/REMB); the
    *  underlying `quality` ref + `rc:quality` sender are kept for back-compat. */
   const priority = ref<RcPriority>(readStoredPriority())
   /** loopback-TURN corp-relay (Phase 2; default ON since 2026-08-02). When on,
    *  `connect()` probes the local agent's loopback TURN and relays through it
-   *  if present Ã¢ÂÂ bypasses the capped far-coturn relay on corp networks. */
+   *  if present — bypasses the capped far-coturn relay on corp networks. */
   const localRelayEnabled = ref<boolean>(readStoredLocalRelay())
+  /** FR-121 — the devices this browser runs on (see `readStoredThisDevices`). */
+  const storedThisDevices = readStoredThisDevices()
+  const thisDevices = ref<ThisDevices>(storedThisDevices.devices)
+  /** FR-121 P3b (#2774) — the stored device predates P3b and no probe has
+   *  looked past it yet (`parseStoredThisDevices`). */
+  let thisDevicesLegacy = storedThisDevices.legacy
+  /** FR-121 — why the last session got no relay from the server, in the
+   *  server's word (`not_your_device`, `rc_overlay_off`, …); `null` when it got
+   *  one or did not ask. */
+  const localRelayRefused = ref<string | null>(null)
   /** Optional codec override. `null` = let the agent pick from the full
    *  intersection; `'h265'` = only advertise H.265 + H.264 fallback to
    *  the agent so AV1 can't win. Useful for A/B comparisons
@@ -4264,7 +6320,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   const resolution = ref<RcResolutionSetting>({ mode: 'original' })
   // Tracks the last agentId we loaded + persist under. Set in connect().
   let resolutionAgentId: string | null = null
-  /** Per-agent codec override bookkeeping Ã¢ÂÂ set in connect(), cleared in
+  /** FR-119 P1 — the frame rate this viewer asks for (`rc:fps`), remembered per
+   *  browser. Sent only to an agent advertising `fps-high`. */
+  const frameRate = ref<FrameRate>(readStoredFrameRate())
+  /** FR-119 P1 — the picker's options for the connected agent. P2b-3: a rate
+   *  above the host screen's refresh rate is disabled, once the agent says
+   *  what that is. */
+  const frameRateChoices = computed(() =>
+    frameRateOptions(agent?.value?.capabilities?.video, hostRefreshHzOf(videoInfo.value)),
+  )
+  /** Per-agent codec override bookkeeping — set in connect(), cleared in
    *  disconnect() so an idle post-session global pick can't silently write
    *  the last agent's override. */
   let codecAgentId: string | null = null
@@ -4273,7 +6338,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  the legacy RTP track. Set per connect(); gates the RTP-track WebCodecs
    *  transform machinery, whose "webcodecs path skipped" warnings are
    *  misleading noise on DC sessions (the track is a dormant placeholder
-   *  there â the DC worker path IS WebCodecs; field 2026-07-28). */
+   *  there — the DC worker path IS WebCodecs; field 2026-07-28). */
   let sessionDcTransport: string | null = null
   /** FR-77 — the chroma format the current session's cell runs in, so a
    *  decode failure is remembered against the right cell (`hevc:yuv444`
@@ -4281,13 +6346,67 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   let sessionCellChroma: 'yuv420' | 'yuv444' = 'yuv420'
   /** FR-17 — true when THIS session negotiated per-chunk framing: the
    *  agent advertised `chunk-framing` in `AgentCaps.video` and we asked
-   *  for it in `rc:session.request`. Read by `startVp9_444Path` /
-   *  `startHevcPath` when they hand the worker its `init-canvas`, so the
+   *  for it in `rc:session.request`. Read by `startDcPath` when it hands
+   *  the worker its `init-canvas`, so the
    *  parse side can never be enabled without the request side having
    *  been sent — an unframed stream parsed as framed is garbage, not a
    *  degraded picture, so the two must move together. */
   let sessionChunkFraming = false
-  // rc.190 (A1) Ã¢ÂÂ true once the USER changed resolution this session, so
+  /** FR-16 L4 — how THIS session times input to photon, if at all:
+   *  `probe` when the knob `roomler-rc-bench=1` is set AND the agent
+   *  advertised `bench` in `AgentCaps.video`; `target` when the knob says
+   *  `target` (a `roomlerd probe-target` window on the host paints the
+   *  answers). Resolved beside `sessionChunkFraming`, before any worker gets
+   *  its `init-canvas`, which carries `sessionBench`. */
+  let sessionBenchMode: BenchMode | null = null
+  let sessionBench = false
+  /** FR-130 P2 — true when THIS session's decoders are told the colour space
+   *  the agent converted with (set S: BT.601 matrix, limited range;
+   *  `workers/rc-decoder-config.ts`). Resolved beside `sessionChunkFraming`,
+   *  before any worker is started: the data-channel worker gets it in its
+   *  `init-canvas`, the RTP WebCodecs worker in its transform's options. */
+  let sessionColorSpace = false
+  /** FR-135 R1 — true when THIS session recovers a decode error in place
+   *  (`workers/rc-decode-recovery.ts`), which is all of them unless this
+   *  browser set `roomler-rc-decode-recover=0`. Resolved beside
+   *  `sessionChunkFraming`; the data-channel worker gets it in `init-canvas`,
+   *  and the media watchdog reads it for what counts as progress. FR-148
+   *  P4b-6 — the worker's frame order runs its rules 3 to 5 under it too, and
+   *  each `rc:decodestat` says so (`lanes: 2`, `sendDecodeStat`). */
+  let sessionDecodeRecover = false
+  /** FR-135 R3 — true when THIS session tries to move its video channel into
+   *  the decode worker (`storedDcWorker`, `roomler-rc-dc-worker`). Resolved
+   *  beside `sessionChunkFraming`, before the path starts. */
+  let sessionDcWorker = false
+  /** #3566 — true when THIS session measures each decode worker's clock
+   *  against the page's (`storedClockCal`, `roomler-rc-clock-cal`), which is
+   *  every session unless this browser set `0`. Resolved beside
+   *  `sessionChunkFraming`, before any worker starts. */
+  let sessionClockCal = false
+  /** #3566 — the measurement of the data-channel worker's clock, and of the RTP
+   *  WebCodecs worker's (`startWorkerClockCal`). Null with no worker, or with
+   *  the switch off. */
+  let dcClockCal: ClockCalibration | null = null
+  let webcodecsClockCal: ClockCalibration | null = null
+  /** FR-135 R3 — true while the active path's channel is in the worker: the
+   *  browser took the transfer. False on the relay, the default. */
+  let dcChannelInWorker = false
+  /** FR-135 R3 — a move failed on this page, so every later session relays. */
+  let dcWorkerMoveFailed = false
+  /** FR-135 R3 — the page keeps no copy of a channel it moved, so until the
+   *  worker says `video-channel-attached` the move can still have failed
+   *  (`createChannelMoveWatch`, then `onVideoChannelMoveFailed`). */
+  const dcChannelMove = createChannelMoveWatch({
+    graceMs: DC_WORKER_ATTACH_GRACE_MS,
+    onFailed: (why) => onVideoChannelMoveFailed(why),
+  })
+  let benchProber: BenchProber | null = null
+  let videoBench: VideoBenchSampler | null = null
+  /** The element `attachInput` was given: the `<video>` the bench sampler
+   *  reads on the plain RTP path lives inside it. */
+  let benchSurface: HTMLElement | null = null
+  const l4Uploader = createL4Uploader()
+  // rc.190 (A1) — true once the USER changed resolution this session, so
   // connect()'s per-agent restore doesn't clobber a pre-connect pick.
   let resolutionUserPickedThisSession = false
 
@@ -4308,7 +6427,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  `audio_enabled: true` on the request; the received Opus track is
    *  played through a dedicated `<audio>` sink (the `<video>` element
    *  stays `muted` since video may travel over the DataChannel/canvas
-   *  path). Only takes effect on the next `connect()` Ã¢ÂÂ matching the
+   *  path). Only takes effect on the next `connect()` — matching the
    *  video-transport toggles. Graceful no-op when the agent doesn't
    *  advertise `"opus"`. */
   const audioEnabled = ref<boolean>(readStoredAudioEnabled())
@@ -4324,7 +6443,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  calls `resumeAudioPlayback()`. Reset to false once playback
    *  succeeds or audio tears down. */
   const audioAutoplayBlocked = ref<boolean>(false)
-  /** rc.62 Ã¢ÂÂ VP9 chroma preference (per-browser, persisted). When set
+  /** rc.62 — VP9 chroma preference (per-browser, persisted). When set
    *  to `'yuv420'` or `'yuv444'` the value is sent as `chroma_pref` in
    *  the `rc:session.request` payload; the agent's VP9-444 encoder
    *  uses it instead of its `ROOMLERD_VP9_CHROMA` env var. When
@@ -4343,15 +6462,15 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // it eagerly lets the UI disable the toolbar toggle on browsers
   // that lack VP9 profile 1 support.
   void isVp9_444DecodeSupported().then((ok) => { vp9_444Supported.value = ok })
-  /** rc.190 Ã¢ÂÂ whether WebCodecs AV1 decode is available here (dav1d SW
+  /** rc.190 — whether WebCodecs AV1 decode is available here (dav1d SW
    *  ships in Chromium, so ~always true on Chrome). Gates the AV1
    *  toggle; the HW-vs-SW truth is `viewerDecodeHw` below. */
   const av1Supported = ref<boolean>(false)
   void isAv1DecodeSupported().then((ok) => { av1Supported.value = ok })
-  /** rc.190 Ã¢ÂÂ whether THIS viewer decodes the active session's codec in
+  /** rc.190 — whether THIS viewer decodes the active session's codec in
    *  hardware (MediaCapabilities `smooth && powerEfficient` at pick
    *  time). `null` = unknown / webrtc path. Surfaces the viewer half of
-   *  the HWÃÂHW story in the stats HUD, next to the agent-side
+   *  the HW×HW story in the stats HUD, next to the agent-side
    *  `hardware` flag from `rc:video-info`. */
   const viewerDecodeHw = ref<boolean | null>(null)
   /** Whether this browser actually supports the WebCodecs path. UI
@@ -4366,7 +6485,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   /** Unified intrinsic dimensions of the rendered remote frame. Driven
    *  by `<video>.onresize` in classic mode and by worker `first-frame`
    *  messages in webcodecs mode. The view reads this for `custom`/`original`
-   *  scale styling + input coord math Ã¢ÂÂ one source of truth that works
+   *  scale styling + input coord math — one source of truth that works
    *  across both paths. */
   const mediaIntrinsicW = ref(0)
   const mediaIntrinsicH = ref(0)
@@ -4379,7 +6498,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  Stays `false` when we fall back (HEVC, missing API, worker
    *  ctor failure, transferControlToOffscreen throw). The VIEW
    *  reads this (not the `renderPath` preference) to decide which
-   *  element to mount Ã¢ÂÂ so an HEVC session under renderPath='webcodecs'
+   *  element to mount — so an HEVC session under renderPath='webcodecs'
    *  correctly renders the `<video>` rather than a permanent black
    *  canvas. */
   const webcodecsActive = ref(false)
@@ -4390,14 +6509,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // actual backing size) for the stats pill ("· FSR") and the diag HUD.
   const sharpenMode = ref<SharpenMode>(storedSharpenMode())
   const renderInfo = ref<{ mode: string; w: number; h: number } | null>(null)
-  let vp9ViewportCleanup: (() => void) | null = null
-  let hevcViewportCleanup: (() => void) | null = null
+  let dcViewportCleanup: (() => void) | null = null
 
   function setSharpenMode(m: SharpenMode) {
     const mode = normalizeSharpenMode(m)
     sharpenMode.value = mode
     persistSharpenMode(mode)
-    const worker = hevcWorker ?? vp9_444Worker
+    const worker = dcWorker
     if (worker) {
       try {
         worker.postMessage({ type: 'render-mode', sharpen: mode })
@@ -4418,52 +6536,60 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
-  // Phase Y.3: VP9-444 over DataChannel pipeline. Independent of the
-  // RTCRtpScriptTransform path above Ã¢ÂÂ uses its OWN worker
-  // (rc-vp9-444-worker.ts) fed off `video-bytes` DC binary messages.
-  let vp9_444Worker: Worker | null = null
+  // FR-135 R3 — the one data-channel video path: `rc-dc-worker.ts`, fed off
+  // the `video-bytes` DataChannel, for every codec the agent sends there (VP9,
+  // AV1, H.264, HEVC). Independent of the RTCRtpScriptTransform path above.
+  // Only one DC video transport is active per session, so there is one worker,
+  // one canvas and one set of numbers (Phase Y.3 and rc.78 each had their own
+  // until R3).
+  let dcWorker: Worker | null = null
+  /** What the active path calls itself in the console, on `rc:decode-error`
+   *  (`path`) and in the bench record: `hevc` on the HEVC transport, `vp9-444`
+   *  on VP9, AV1 and H.264, the names the two workers had before R3, which
+   *  the agent and the L4 reads keep. Null with no path. */
+  let dcPathLabel: DcPathLabel | null = null
+  /** The transport the active path was started for, the one a decoder that
+   *  fails before its first frame bans for this page. */
+  let dcPathTransport: string | null = null
   /** `true` once the worker has been spun up and the DC opened. The
    *  view (Y.4) reads this to swap a `<canvas>` in for the `<video>`
    *  element, mirroring how `webcodecsActive` drives the WebCodecs
    *  path. Stays `false` when the user didn't opt in OR the agent
-   *  doesn't honour the transport (no DC ever arrives Ã¢ÂÂ flag never
+   *  doesn't honour the transport (no DC ever arrives, so the flag never
    *  flips). */
-  const vp9_444Active = ref(false)
-  /** Number of decoded VP9-444 frames so far. Surfaced to the view
-   *  for diagnostics and used by tests to assert end-to-end decode
-   *  succeeded. */
-  const vp9_444FramesDecoded = ref(0)
-  /** Rolling-window stats from the VP9-444 worker (rc.35). Bitrate is
+  const dcActive = ref(false)
+  /** Number of frames the data-channel worker decoded so far. Surfaced to the
+   *  view for diagnostics and read by the media watchdog. */
+  const dcFramesDecoded = ref(0)
+  /** Rolling-window stats from the data-channel worker (rc.35). Bitrate is
    *  delivered-bytes/sec at the SCTP-receive boundary (post-network,
    *  pre-decode), so it shows the actual link throughput including
    *  any AIMD-driven adjustments. width/height reflect the latest
    *  decoded VideoFrame dims. Updated every ~1 s by the worker;
    *  the view's HUD reads these directly. */
-  const vp9_444Stats = ref<{
+  const dcStats = ref<{
     bitrateBps: number
     fps: number
     width: number
     height: number
     bytesReceivedTotal: number
   }>({ bitrateBps: 0, fps: 0, width: 0, height: 0, bytesReceivedTotal: 0 })
-  /** The visible `<canvas>` the view paints VP9-444 frames into. The
-   *  view writes this on mount; the composable picks it up and
-   *  posts `init-canvas` to the worker. Null until the view
-   *  provides a canvas Ã¢ÂÂ Y.3 ships without view-side wiring, so
-   *  bytes flow + decode happens against a synthetic OffscreenCanvas
-   *  instead. */
-  const vp9_444CanvasEl = ref<HTMLCanvasElement | null>(null)
+  /** FR-148 P4b-6 step 6b — when the worker's byte count last grew (its
+   *  `stats`), which the watchdog reads as bytes moving (`bytesMoving`); null
+   *  with no path. */
+  let dcBytesGrewAtMs: number | null = null
+  /** FR-148 P4b-6 step 6b — the active path's restarts in place
+   *  (`rcDecodeRestart.ts`), cleared with the path. */
+  const decodeRestart = createDecodeRestartLadder()
+  /** The visible `<canvas>` the view paints the data-channel frames into.
+   *  The view writes this on mount; the composable picks it up and posts
+   *  `init-canvas` to the worker. Until then the worker decodes against a
+   *  synthetic OffscreenCanvas. */
+  const dcCanvasEl = ref<HTMLCanvasElement | null>(null)
 
-  // rc.78 Ã¢ÂÂ HEVC over DataChannel pipeline (Option B). Sibling to the
-  // VP9-444 pipeline above; shares the `video-bytes` DC label (the
-  // agent emits HEVC OR VP9-444 there based on negotiated_transport,
-  // never both). Independent worker because the codec string +
-  // decoder configure differ, and we want a clean failure isolation
-  // boundary if one path regresses.
-  let hevcWorker: Worker | null = null
   /** Whether HEVC decode is supported on this browser. Probe runs
    *  once on composable construction (and re-checks in connect()).
-   *  HEVC has NO software fallback in WebCodecs Ã¢ÂÂ Linux Chromium
+   *  HEVC has NO software fallback in WebCodecs — Linux Chromium
    *  and corporate-policy boxes return false here, and the connect
    *  path falls back to VP9-444-DC or webrtc. */
   const hevcSupported = ref<boolean>(false)
@@ -4496,40 +6622,106 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   void isH264High444DecodeSupported().then((codec) => {
     h264High444Supported.value = codec !== null
   })
-  /** `true` once the HEVC worker has been spun up and the DC opened.
-   *  Same semantics as `vp9_444Active`. */
-  const hevcActive = ref(false)
-  /** Number of decoded HEVC frames so far. */
-  const hevcFramesDecoded = ref(0)
-  /** Rolling-window stats from the HEVC worker. Same shape as the
-   *  VP9-444 stats so the view's HUD code is shared. */
-  const hevcStats = ref<{
-    bitrateBps: number
-    fps: number
-    width: number
-    height: number
-    bytesReceivedTotal: number
-  }>({ bitrateBps: 0, fps: 0, width: 0, height: 0, bytesReceivedTotal: 0 })
-  /** The visible `<canvas>` the view paints HEVC frames into. View
-   *  writes this on mount; composable posts `init-canvas` to the
-   *  worker. Null until view-side wiring lands (rc.79+); rc.78 ships
-   *  with synthetic OffscreenCanvas so bytes still flow + decode
-   *  happens for verification. */
-  const hevcCanvasEl = ref<HTMLCanvasElement | null>(null)
 
-  /** P1 Ã¢ÂÂ latest per-hop diagnostics window from the active decode worker
+  /** FR-135 R13 — which rank this browser runs. Read now for the picker, and
+   *  again at each connect. */
+  const rankArm = ref<RcRankArm>(storedRankLegacy() ? 'legacy' : 'one')
+  /** FR-135 R13 — this browser's twelve decode answers (`probeDecodes`),
+   *  asked once a page, now, so the picker has them before a person opens it.
+   *  `null` until they arrive, which the picker shows as "checking". Asked
+   *  under the one rank only: a page loaded with `roomler-rc-rank-legacy=1`
+   *  asks none of them (the legacy arm decides from its own probes), and its
+   *  `rc.connect` records carry twelve `U`s. A connect under the one rank asks
+   *  them itself. */
+  const decodeTable = ref<DecodeTable | null>(null)
+  if (rankArm.value === 'one') {
+    void probeDecodes().then(
+      (t) => {
+        decodeTable.value = t
+      },
+      () => {},
+    )
+  }
+  /** FR-135 R13 — bumped by each ban this page makes, so the picker reads the
+   *  failure it has just learned. */
+  const failedCellsSeen = ref(0)
+  /** FR-135 R13 — the cells that failed on real bytes for `agentId` in this
+   *  browser: the remembered ones (FR-77) and this page's bans, read as
+   *  connect has always read them (`failedCellKeys`). */
+  function failedCells(agentId: string | null): Set<string> {
+    const remembered = agentId
+      ? rememberedCellFailures(agentId, globalThis.navigator?.userAgent ?? '')
+      : new Set<string>()
+    return failedCellKeys(remembered, failedDcTransports)
+  }
+  /** FR-135 R13 — the picker's feed before R13, moved here from
+   *  RemoteControl.vue unchanged: what `cellVerdicts` is under the switch. */
+  const legacyCellVerdicts = computed<Availability>(() =>
+    cellAvailability({
+      cells: cellsFromCaps(agent?.value?.capabilities),
+      capsLoaded: !!agent?.value?.capabilities,
+      browser: {
+        av1: av1Supported.value,
+        hevc: hevcSupported.value,
+        hevcRext: hevcRextSupported.value,
+        h264High444: h264High444Supported.value,
+        vp9: vp9_444Supported.value,
+      },
+      failed: agent?.value?.id
+        ? rememberedCellFailures(agent.value.id, globalThis.navigator?.userAgent ?? '')
+        : new Set<string>(),
+    }),
+  )
+  /** FR-135 R13 — an external page's device, by the key connect files its
+   *  failed cells under (`ext:<code>`, set by `connectExternal`): the page
+   *  reads no device row, so it has no agent id. */
+  const externalDeviceKey = ref<string | null>(null)
+  /** FR-135 R13 — the one rank's rows for this device in this browser. */
+  const rankRowsNow = computed(() => {
+    void failedCellsSeen.value
+    const caps = agent?.value?.capabilities
+    return rankRows({
+      cells: cellsFromCaps(caps),
+      dc: dcCodecsFromCaps(caps),
+      table: decodeTable.value,
+      // The key connect reads them under (`codecAgentId`).
+      failed: failedCells(agent?.value?.id ?? externalDeviceKey.value),
+      capsLoaded: !!caps,
+    })
+  })
+  /** FR-135 R13 — the picker's verdicts, one per cell. The view binds this;
+   *  connect picks from the same rows (`pickRow`), so a cell the picker offers
+   *  is a cell connect runs. Under the switch it is the feed before R13. */
+  const cellVerdicts = computed<Availability>(() =>
+    rankArm.value === 'legacy' ? legacyCellVerdicts.value : availabilityFromRows(rankRowsNow.value),
+  )
+  /** FR-135 R13 — why the last connect does not run what was chosen, for the
+   *  page to say; `null` when it does (and always under the switch). */
+  const rankNote = ref<RcRankNote | null>(null)
+  /** FR-135 R13 (`rc.connect` v3) — who painted this attempt's first frame,
+   *  and the row it ran (`dc:<codec>:<chroma>` or `rtp:h264`). */
+  let sessionPaintedBy: RcPaintedBy | null = null
+  let sessionPick: string | null = null
+
+  /** P1 — latest per-hop diagnostics window from the active decode worker
    *  (null until the first stats window on a DC path). */
   const decodeDiag = ref<RcDecodeDiag | null>(null)
 
   let pc: RTCPeerConnection | null = null
-  /** Data channels we open proactively (per docs ÃÂ§5). Labels match the
+  /** Data channels we open proactively (per docs §5). Labels match the
    *  agent's expected routing: input/control/clipboard/files. */
   const channels: Record<string, RTCDataChannel> = {}
+  // #2638 - a display-match request made before the control channel opened,
+  // sent from its `onopen` (see `sendDisplayMatch`).
+  const heldDisplayMatch = new HeldRequest<{ width: number; height: number } | null>()
   const inputChannelOpen = ref(false)
   // Multi-user P3: the session's EFFECTIVE input grant, from
   // `rc:session.created.permissions`. `true` until a server says otherwise
   // (pre-P3 servers omit the field = as-requested). Reset on each connect.
   const inputGranted = ref(true)
+  // The same, for CLIPBOARD: `false` = the channel was dropped
+  // (`dropClipboardChannel`) and the view hides its clipboard controls.
+  const clipboardGranted = ref(true)
   // FR-85 P3c — RECORD survives the hub only when this controller may record
   // AND the device's owner opted in. `recordRefused` is the server's reason
   // when it did not (`controller_not_allowed`, `device_not_opted_in`), so the
@@ -4537,6 +6729,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   const recordGranted = ref(false)
   const recordRefused = ref<string | null>(null)
   const recording = useRemoteRecording()
+  // FR-99 P1c — PRIVACY survives the hub only on a device that serves privacy
+  // mode (its owner allowed it), and never under break-glass. `privacyRefused`
+  // is the server's reason when it did not. Asked for only when the device
+  // serves it (`withPrivacyAsked`). Reset on each connect.
+  const privacyGranted = ref(false)
+  const privacyRefused = ref<string | null>(null)
+  const privacy = usePrivacyMode()
+  // FR-101 P2c — the features the session policy took out of this session
+  // (`rc:session.created.features_refused`: clipboard, files, audio → the
+  // reason), so each control can say why instead of failing on a click, and
+  // clipboard auto-sync stands down. Reset on each connect.
+  const featuresRefused = ref<Record<string, string>>({})
 
   // Pending clipboard:read requests. Keyed by `req_id` so interleaved
   // reads can resolve independently. The agent echoes the req_id back
@@ -4550,21 +6754,21 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   // ---- Clipboard v2: auto-sync engine ----------------------------------
   // Bidirectional clipboard sync without the manual toolbar buttons.
-  // Local Ã¢ÂÂ remote: focus/visibility/poll/paste triggers read the local
-  // clipboard and push changes over the DC. Remote Ã¢ÂÂ local: the agent
+  // Local → remote: focus/visibility/poll/paste triggers read the local
+  // clipboard and push changes over the DC. Remote → local: the agent
   // pushes clipboard:event / img streams after clipboard:subscribe.
   // The echo gate (+ the agent's SelfMarks) breaks the infinite loop
   // both directions independently.
   const clipboardAutoSyncEnabled = ref(readStoredClipboardAutoSync())
   /** Latched true when clipboard-read permission is DENIED (not on
-   *  transient focus races Ã¢ÂÂ see handleClipboardReadDenied). The view
+   *  transient focus races — see handleClipboardReadDenied). The view
    *  shows a one-shot snackbar + Settings hint; manual buttons keep
    *  working via their own gesture-anchored reads. */
   const clipboardSyncBlocked = ref(false)
   const clipboardEchoGate = createClipboardEchoGate()
 
-  /** Write-acks: id Ã¢ÂÂ settle. Resolved by clipboard:write-ack,
-   *  clipboard:error{id}, or the timeout Ã¢ÂÂ always resolves (void), the
+  /** Write-acks: id → settle. Resolved by clipboard:write-ack,
+   *  clipboard:error{id}, or the timeout — always resolves (void), the
    *  waiter just proceeds. */
   const pendingClipboardAcks = new Map<
     string,
@@ -4633,11 +6837,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     | { kind: 'native'; rtf: Uint8Array<ArrayBuffer>; html: string; text: string }
   /** Latest remote change that arrived while this tab was unfocused
    *  (clipboard writes need document focus). Applied on refocus unless
-   *  the operator copied something new locally in the meantime Ã¢ÂÂ
+   *  the operator copied something new locally in the meantime —
    *  local wins then (last-writer-wins approximation, no clocks). */
   let pendingRemoteApply: RemoteClipContent | null = null
 
-  /** v2.2 Ã¢ÂÂ the full fidelity path is available only when the REMOTE
+  /** v2.2 — the full fidelity path is available only when the REMOTE
    *  agent speaks native AND THIS machine has a local bridge to reach
    *  its own RTF clipboard. */
   const canUseNativeClipboard = computed(
@@ -4671,9 +6875,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           localClipboardBridgePort.value = port
           return
         }
-        // Reachable but not native (a non-Windows agent) Ã¢ÂÂ keep walking.
+        // Reachable but not native (a non-Windows agent) → keep walking.
       } catch {
-        // Nothing on this port (connection refused = fast) Ã¢ÂÂ next.
+        // Nothing on this port (connection refused = fast) → next.
       } finally {
         clearTimeout(timer)
       }
@@ -4735,7 +6939,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   async function writeRemoteContentToLocalClipboard(content: RemoteClipContent): Promise<void> {
     try {
       if (content.kind === 'native') {
-        // v2.2 Ã¢ÂÂ full fidelity: write RTF (embedded images) to the
+        // v2.2 — full fidelity: write RTF (embedded images) to the
         // local clipboard via the bridge. Fall back to the html lane
         // if the bridge write fails.
         const ok = await writeLocalNativeClipboard(content)
@@ -4759,7 +6963,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         await globalThis.navigator.clipboard.writeText(content.text)
         clipboardEchoGate.recordApplied(hashClipboardText(content.text))
       } else if (content.kind === 'html') {
-        // v2.1 Ã¢ÂÂ both formats in one ClipboardItem: rich-aware local
+        // v2.1 — both formats in one ClipboardItem: rich-aware local
         // paste targets take the html, plain editors the text alt.
         await globalThis.navigator.clipboard.write([
           new ClipboardItem({
@@ -4767,7 +6971,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             'text/plain': new Blob([content.text], { type: 'text/plain' }),
           }),
         ])
-        // Read back Ã¢ÂÂ Chrome re-serializes CF_HTML on write; hash what
+        // Read back — Chrome re-serializes CF_HTML on write; hash what
         // a later local read will actually see so the echo gate holds.
         try {
           const items = await globalThis.navigator.clipboard.read()
@@ -4779,7 +6983,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
                 : ''
               clipboardEchoGate.recordApplied(hashClipboardHtml(backHtml, backText))
               // The text alt may surface alone via readText-based
-              // polling Ã¢ÂÂ record it too so it isn't re-pushed.
+              // polling — record it too so it isn't re-pushed.
               if (backText) clipboardEchoGate.recordPushed(hashClipboardText(backText))
               break
             }
@@ -4791,7 +6995,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         await globalThis.navigator.clipboard.write([
           new ClipboardItem({ 'image/png': content.blob }),
         ])
-        // Chrome re-encodes PNGs on write Ã¢ÂÂ read back and hash what a
+        // Chrome re-encodes PNGs on write — read back and hash what a
         // later local read will actually see, else the echo gate
         // false-negatives and we push the image straight back.
         try {
@@ -4806,11 +7010,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             }
           }
         } catch {
-          /* best-effort Ã¢ÂÂ the agent-side seq/self-marks still hold */
+          /* best-effort — the agent-side seq/self-marks still hold */
         }
       }
     } catch (e) {
-      // Focus lost between check and write, or permission denied Ã¢ÂÂ
+      // Focus lost between check and write, or permission denied —
       // drop; the next remote change re-pushes.
       console.debug('[rc] clipboard apply failed', e)
     }
@@ -4818,6 +7022,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   function applyRemoteClipboard(content: RemoteClipContent) {
     if (!clipboardAutoSyncEnabled.value) return
+    // FR-101 P2c — the session policy took the clipboard out of this session.
+    if (featuresRefused.value.clipboard) return
     if (!globalThis.document.hasFocus()) {
       pendingRemoteApply = content // latest wins
       return
@@ -4827,7 +7033,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   function handleClipboardReadDenied(e: unknown) {
     // NotAllowedError also fires on focus races ("Document is not
-    // focused" Ã¢ÂÂ DevTools focus, window switch mid-await). Only latch
+    // focused" — DevTools focus, window switch mid-await). Only latch
     // the blocked state when the permission is truly denied.
     void (async () => {
       try {
@@ -4836,7 +7042,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         })
         if (status.state === 'denied') clipboardSyncBlocked.value = true
       } catch {
-        /* permissions API unavailable Ã¢ÂÂ stay optimistic, retry later */
+        /* permissions API unavailable — stay optimistic, retry later */
       }
     })()
     console.debug('[rc] clipboard read blocked', e)
@@ -4853,7 +7059,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
-  /** v2.1 Ã¢ÂÂ stream pre-built rich frames (html or image) with SCTP
+  /** v2.1 — stream pre-built rich frames (html or image) with SCTP
    *  backpressure. Returns false when the DC dies mid-stream. */
   async function sendRichFramesOverDc(
     ch: RTCDataChannel,
@@ -4875,22 +7081,22 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
-  /** v2.2 Ã¢ÂÂ read the local machine's native RTF via the bridge and
+  /** v2.2 — read the local machine's native RTF via the bridge and
    *  push it as a native transfer (full fidelity, embedded images).
    *  Returns true when HANDLED (pushed or recognized as an echo);
-   *  false Ã¢ÂÂ the caller falls back to the html/text lanes. `textHash`
-   *  is the readText hash that triggered the sync Ã¢ÂÂ recorded so later
+   *  false → the caller falls back to the html/text lanes. `textHash`
+   *  is the readText hash that triggered the sync — recorded so later
    *  polls don't re-push the text alt. */
   async function pushLocalNativeToRemote(ch: RTCDataChannel, textHash: string): Promise<boolean> {
     const native = await readLocalNativeClipboard()
-    if (!native) return false // no RTF locally Ã¢ÂÂ html/text fallback
+    if (!native) return false // no RTF locally → html/text fallback
     const rtfHash = hashClipboardBytes(native.rtf)
     if (!clipboardEchoGate.shouldPush(rtfHash)) {
       clipboardEchoGate.recordPushed(textHash)
       return true
     }
     const built = buildClipboardNativeFrames(native.rtf, native.html, native.text)
-    if (!built) return false // oversized Ã¢ÂÂ html/text fallback
+    if (!built) return false // oversized → html/text fallback
     if (!(await sendRichFramesOverDc(ch, built))) return false
     clipboardEchoGate.recordPushed(rtfHash)
     clipboardEchoGate.recordPushed(textHash)
@@ -4904,9 +7110,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     return true
   }
 
-  /** v2.1 Ã¢ÂÂ read the local clipboard's text/html (one clipboard.read())
+  /** v2.1 — read the local clipboard's text/html (one clipboard.read())
    *  and push it as an html transfer. Returns true when the change was
-   *  HANDLED (pushed, or recognized as an echo) Ã¢ÂÂ the caller then skips
+   *  HANDLED (pushed, or recognized as an echo) — the caller then skips
    *  the plain-text fallback. `textHash` is the readText-derived hash
    *  that triggered the sync; recorded alongside the combined hash so
    *  later readText polls don't re-push the text alt. */
@@ -4936,13 +7142,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       const combinedHash = hashClipboardHtml(html, text)
       if (!clipboardEchoGate.shouldPush(combinedHash)) {
         // Known rich content (we applied or pushed it) resurfacing via
-        // a fresh readText hash Ã¢ÂÂ remember the alt so the caller and
+        // a fresh readText hash — remember the alt so the caller and
         // future polls stay quiet.
         clipboardEchoGate.recordPushed(textHash)
         return true
       }
       const built = buildClipboardHtmlFrames(html, text)
-      if (!built) return false // oversized html Ã¢ÂÂ plain-text fallback
+      if (!built) return false // oversized html → plain-text fallback
       if (!(await sendRichFramesOverDc(ch, built))) return false
       clipboardEchoGate.recordPushed(combinedHash)
       clipboardEchoGate.recordPushed(textHash)
@@ -4950,7 +7156,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       trackClipboardWrite(textHash, built.id)
       return true
     }
-    return false // no html on the clipboard Ã¢ÂÂ plain-text fallback
+    return false // no html on the clipboard → plain-text fallback
   }
 
   async function pushLocalImageToRemote(ch: RTCDataChannel): Promise<boolean> {
@@ -4958,7 +7164,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     try {
       items = await globalThis.navigator.clipboard.read()
     } catch (e) {
-      // DataError = clipboard holds no readable data (e.g. files) Ã¢ÂÂ
+      // DataError = clipboard holds no readable data (e.g. files) —
       // a transient skip, NOT a permission problem.
       if (e instanceof DOMException && e.name === 'NotAllowedError') {
         handleClipboardReadDenied(e)
@@ -5007,6 +7213,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   ): Promise<void> {
     if (!clipboardAutoSyncEnabled.value || clipboardSyncBlocked.value) return
     if (phase.value !== 'connected') return
+    // FR-101 P2c — the agent would refuse every push: the session policy took
+    // the clipboard out of this session.
+    if (featuresRefused.value.clipboard) return
     const ch = channels.clipboard
     if (!ch || ch.readyState !== 'open') return
     if (!globalThis.document.hasFocus()) return
@@ -5022,7 +7231,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     lastClipboardSyncAttempt = now
     clipboardPushInFlight = true
     try {
-      // Focus-conflict rule: refocusing with a stashed remote change Ã¢ÂÂ
+      // Focus-conflict rule: refocusing with a stashed remote change —
       // local wins ONLY if the operator copied something new while
       // away (its hash is unknown to the gate); else the stash applies.
       const stashed = pendingRemoteApply
@@ -5037,14 +7246,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       if (normalizeClipboardText(text) !== '') {
         const hash = hashClipboardText(text)
         if (clipboardEchoGate.shouldPush(hash)) {
-          // v2.2 Ã¢ÂÂ richest available: when both ends can do native and
+          // v2.2 — richest available: when both ends can do native and
           // this machine has a local bridge, ship RTF (embedded
           // images). One bridge GET per actual change, not per tick.
           if (canUseNativeClipboard.value && reason !== 'poll') {
             const handled = await pushLocalNativeToRemote(ch, hash)
             if (handled) return
           }
-          // v2.1 Ã¢ÂÂ new content detected via the cheap readText. Prefer
+          // v2.1 — new content detected via the cheap readText. Prefer
           // the RICH form when the agent takes html: one clipboard.read()
           // per actual change (not per poll tick).
           if (supportsClipboardHtml.value) {
@@ -5052,12 +7261,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             if (handled) return
           }
           try {
-            // RAW text on the wire Ã¢ÂÂ see sendClipboardWriteOverDc.
+            // RAW text on the wire — see sendClipboardWriteOverDc.
             const { id } = sendClipboardWriteOverDc(ch, text)
             clipboardEchoGate.recordPushed(hash)
             trackClipboardWrite(hash, id)
           } catch {
-            /* DC hiccup Ã¢ÂÂ the next trigger retries */
+            /* DC hiccup — the next trigger retries */
           }
           return
         }
@@ -5095,7 +7304,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
                   ...(supportsClipboardImages.value ? ['image'] : []),
                   ...(supportsClipboardHtml.value ? ['html'] : []),
                   // Only ask for native events if we can actually apply
-                  // them (local bridge present) Ã¢ÂÂ else the remote would
+                  // them (local bridge present) — else the remote would
                   // ship megabytes of RTF we'd only downgrade to html.
                   ...(canUseNativeClipboard.value ? ['native'] : []),
                 ],
@@ -5182,7 +7391,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // it works for one transfer at a time but doesn't compose with
   // concurrent up + down or a queued multi-upload.
   //
-  // Each entry tracks a state (`pending` Ã¢ÂÂ `settled`); only the first
+  // Each entry tracks a state (`pending` → `settled`); only the first
   // transition wins, so a `files:cancel` racing a `files:complete` /
   // `files:eof` doesn't double-resolve the Promise.
   type UploadResolve = (result: { path: string; bytes: number }) => void
@@ -5244,7 +7453,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * replies during the resume handshake window. Separate from
    * `filesRegistry` because the resume wrapper needs the
    * resumed reply BEFORE the entry transitions back to `'pending'`
-   * Ã¢ÂÂ routing through `filesRegistry.get(id)` would race with the
+   * — routing through `filesRegistry.get(id)` would race with the
    * close-handler's `'pending-resume'` patch. Shape mirrors the
    * `pendingDirRequests` pattern used for `files:dir-list`.
    */
@@ -5271,42 +7480,41 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   // Reactive list of in-flight + recently-finished file transfers. The
-  // Transfers chip in RemoteControl.vue binds to this. Entries auto-prune
-  // after 10 s in a terminal state so the panel doesn't grow unboundedly
-  // over a long session.
-  type TransferStatus =
-    | 'queued'
-    | 'running'
-    /** rc.19: DC closed mid-upload but the agent has the resume cap;
-     *  the wrapper is waiting for the WebRTC peer to reconnect so
-     *  it can issue `files:resume`. Operator sees "Reconnecting N/6". */
-    | 'reconnecting'
-    | 'complete'
-    | 'error'
-    | 'cancelled'
-  interface Transfer {
-    id: string
-    kind: 'upload' | 'download'
-    name: string
-    bytes: number
-    total: number | null
-    status: TransferStatus
-    error?: string
-  }
-  const transfers = ref<Transfer[]>([])
-  function pushTransfer(t: Transfer) {
+  // Transfers chip in RemoteControl.vue binds to this. A row leaves 10 s
+  // after it settles, so the panel doesn't grow unboundedly over a long
+  // session.
+  const transfers = ref<TransferRow[]>([])
+  const transferPrune = new Map<string, ReturnType<typeof setTimeout>>()
+  function pushTransfer(t: TransferRow) {
     transfers.value = [...transfers.value, t]
   }
-  function patchTransfer(id: string, patch: Partial<Transfer>) {
-    transfers.value = transfers.value.map((t) => (t.id === id ? { ...t, ...patch } : t))
-    if (patch.status === 'complete' || patch.status === 'error' || patch.status === 'cancelled') {
-      // Auto-prune after 10 s in a terminal state. rc.19 'reconnecting'
-      // is explicitly NOT terminal Ã¢ÂÂ the wrapper transitions out of it
-      // either back to 'running' (resume accepted) or to 'error' (6
-      // attempts exhausted), at which point this branch fires again.
-      setTimeout(() => {
-        transfers.value = transfers.value.filter((t) => t.id !== id)
-      }, 10_000)
+  /** #3726 — every change to a row goes through `moveTransfer`, the one
+   *  place that knows a settled row is final and a running row's bytes
+   *  never move back. A move that does not apply changes nothing. */
+  function patchTransfer(id: string, move: TransferMove) {
+    const before = transfers.value.find((t) => t.id === id)
+    if (!before) return
+    const after = moveTransfer(before, move)
+    if (after === before) return
+    transfers.value = transfers.value.map((t) => (t.id === id ? after : t))
+    // A row leaves 10 s after it settles. rc.19 'reconnecting' is not
+    // settled: the wrapper moves it back to 'running' (resume accepted)
+    // or to 'error'. A failed row that the resume path runs again keeps
+    // its place.
+    const timer = transferPrune.get(id)
+    if (transferSettled(after.status)) {
+      if (timer === undefined) {
+        transferPrune.set(
+          id,
+          setTimeout(() => {
+            transferPrune.delete(id)
+            transfers.value = transfers.value.filter((t) => t.id !== id)
+          }, 10_000)
+        )
+      }
+    } else if (timer !== undefined) {
+      clearTimeout(timer)
+      transferPrune.delete(id)
     }
   }
 
@@ -5314,18 +7522,21 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // derive a delta bitrate. Reset in teardown() so a fresh connection
   // doesn't see a stale byte counter.
   let statsTimer: ReturnType<typeof setInterval> | null = null
-  // rc.188 Ã¢ÂÂ viewer-rate feedback. The decode worker reports a CUMULATIVE
+  // rc.188 — viewer-rate feedback. The decode worker reports a CUMULATIVE
   // backlog-drop counter; we diff it per window to derive the per-window
   // `struggling` bit sent to the agent (see `sendDecodeStat`). Reset in
   // teardown so a fresh connection doesn't see a stale total.
   let lastBacklogDrops = 0
-  // P6 Ã¢ÂÂ flow-control knobs + the sustained-window struggle fold. One bad
+  // P6 — flow-control knobs + the sustained-window struggle fold. One bad
   // window no longer trips the agent's fps clamp (which costs ~20 s of lazy
   // recovery); the run must persist `struggleWindows` consecutive windows.
   const flowParams = storedFlowParams()
   const struggleWindow = new StruggleWindow(flowParams.struggleWindows)
   let statsPrevBytes = 0
   let statsPrevTsMs = 0
+  // FR-148 P4b-3b — the newest stats poll's read of this viewer's own relay
+  // (`selectedRelayProtocol`), put on each `rc:decodestat` (`sendDecodeStat`).
+  let statsRelay: RelayProtocol | null = null
 
   // FR-1 P7 — agent clock sync for the HUD's end-to-end frame age. A probe
   // rides every stats tick (`rc:clock` on the control DC, ~60 B); the agent
@@ -5348,13 +7559,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
-  /** Post the current best offset to the active decode worker(s). Called
-   *  on every new best sample AND from each worker's start path (the
+  /** Post the current best offset to the data-channel decode worker. Called
+   *  on every new best sample AND from the worker's start path (the
    *  worker may be created after the offset is already known). */
   function pushClockOffset() {
     const msg = { type: 'clock-offset', offsetUs: clockBest?.offsetUs ?? null }
-    try { hevcWorker?.postMessage(msg) } catch { /* worker torn down */ }
-    try { vp9_444Worker?.postMessage(msg) } catch { /* worker torn down */ }
+    try { dcWorker?.postMessage(msg) } catch { /* worker torn down */ }
   }
 
   function handleClockEcho(t0: number, agentUs: number) {
@@ -5374,8 +7584,36 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     clockBest = null
   }
 
+  /** #3566 — measure a decode worker's clock against the page's, once, as the
+   *  page starts the worker (`createClockCalibration`). Each context fixes its
+   *  epoch when it starts, so a worker made after its page reads a constant
+   *  apart from it, and the worker reads the page's timestamps through what
+   *  this measures: `sentAt`, the offset above, a bench probe's send. Nothing
+   *  waits for it, and the console says what it measured or that it measured
+   *  nothing. Null with this session's switch off (`roomler-rc-clock-cal=0`). */
+  function startWorkerClockCal(worker: Worker, label: string): ClockCalibration | null {
+    if (!sessionClockCal) return null
+    const cal = createClockCalibration({
+      post: (msg) => worker.postMessage(msg),
+      done: (r) => {
+        if (r.ok) {
+          console.info(
+            `[rc] ${label} decode worker clock: ${Math.abs(r.skewMs).toFixed(2)} ms ${r.skewMs < 0 ? 'behind' : 'ahead of'} the page's (the fastest of ${r.samples} round trips, ${r.rttMs.toFixed(2)} ms) - the worker reads the page's timestamps through it (#3566)`,
+          )
+        } else {
+          const fastest = r.bestRttMs === null ? 'no answer' : `the fastest ${r.bestRttMs.toFixed(2)} ms`
+          console.info(
+            `[rc] ${label} decode worker clock: not measured - no round trip in ${r.rounds} rounds came back within ${CAL_MAX_RTT_MS} ms (${fastest}), so the worker reads the page's timestamps on its own clock, as before #3566`,
+          )
+        }
+      },
+    })
+    cal.start()
+    return cal
+  }
+
   // Coalesce rapid mouse moves to one per animation frame (~60 Hz). Keys
-  // and clicks are NOT coalesced Ã¢ÂÂ they're too meaningful to drop.
+  // and clicks are NOT coalesced — they're too meaningful to drop.
   let pendingMove: { x: number; y: number; mon: number } | null = null
   // FR-1 P6 — pointer cadence decoupled from rAF. The old
   // requestAnimationFrame coalescer tied mouse_move sends to the viewer's
@@ -5384,8 +7622,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   // and even idle, rAF adds up to a frame (~16 ms) before the FIRST send.
   // Now: send immediately when the min-gap has passed, else one timer for
   // the remainder; latest-wins. 8 ms ≈ 125 Hz ceiling, ~60 B/msg — noise
-  // even on a constrained relay.
-  const INPUT_MOVE_GAP_MS = 8
+  // even on a constrained relay. FR-98 C3: the gap is a knob for the field
+  // A/B (`roomler-rc-input-gap`, `storedInputGapMs`); 8 unless set.
+  const INPUT_MOVE_GAP_MS = storedInputGapMs()
   let moveTimer: ReturnType<typeof setTimeout> | null = null
   let lastMoveSentAt = 0
 
@@ -5408,6 +7647,144 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
+  // FR-109 — relative mode. While the input surface holds Pointer Lock the
+  // pointer belongs to the host app: moves are deltas, summed over the same
+  // gap and sent as `mouse_rel` in whole counts (the accumulator keeps the
+  // fraction). The view sets `relativeMouseAllowed` from the agent's caps
+  // (`mouse-rel`), so an agent that cannot parse the frame never gets one.
+  const relativeMouse = ref(false)
+  const relativeMouseAllowed = ref(false)
+  // FR-109 P3 — the auto-switch. The agent says `cursor:hide` when the host
+  // hides its cursor (an app captured the pointer); the next click inside the
+  // picture then enters relative mode, and the cursor coming back
+  // (`cursor:pos`) leaves it, but only a lock the switch itself took.
+  const relativeMouseAuto = ref(false)
+  /** FR-111 P4b-2 — while a viewer dialog takes typing (the layout editor's
+   *  names and labels), the keyboard does not reach the host: the window's
+   *  key listener leaves every event to the page. Setting it lets go of
+   *  what the keyboard holds on the host. */
+  const keyboardPaused = ref(false)
+  const hostCursorHidden = ref(false)
+  /** This cursor channel has carried the host's pointer (`cursor:pos` or
+   *  `cursor:shape`). A tracker that cannot see the pointer (Linux without DRM
+   *  capture, macOS) sends one `cursor:hide` at the start and nothing more, so
+   *  until then a hide does not switch. */
+  let hostCursorTracked = false
+  /** The person left an auto-entered lock while the cursor stayed hidden:
+   *  no re-entry until it shows again. */
+  let relativeAutoSuppressed = false
+  /** `roomler-rc-relative-auto=off`, read when the input surface attaches. */
+  let relativeAutoOff = false
+  /** The click that entered relative mode is the gesture, not input: its
+   *  button-up is swallowed too. */
+  let swallowedButton: string | null = null
+  const relAcc = createRelAccumulator()
+  let relTimer: ReturnType<typeof setTimeout> | null = null
+  let lastRelSentAt = 0
+  /** The surface `attachInput` wired, which is what Pointer Lock locks. */
+  let relativeSurface: HTMLElement | null = null
+
+  // FR-111 P2 — how a finger drives the host: `direct` (the finger is the
+  // pointer) or `trackpad` (it moves the pointer, which stays between
+  // touches). Remembered per browser; `direct` until decision 1 says otherwise.
+  // FR-111 decision 1 — with nothing remembered, a phone-sized screen starts in
+  // trackpad mode.
+  const touchMode = ref<TouchMode>(readTouchMode((() => {
+    try {
+      return globalThis.localStorage
+    } catch {
+      return null
+    }
+  })(), phoneSized(globalThis.screen)))
+  function setTouchMode(m: TouchMode) {
+    touchMode.value = m
+    try {
+      globalThis.localStorage.setItem(TOUCH_MODE_STORAGE_KEY, m)
+    } catch {
+      /* blocked site data: this tab only */
+    }
+  }
+
+  // FR-111 P3 — the on-screen controls press through the attached stage,
+  // which owns the held-input tracking and both pointer paths. The proxy is
+  // stable for the overlay to hold; it drops presses while no stage is
+  // attached.
+  let controlsSink: ControlsSink | null = null
+  const touchControlsSink: ControlsSink = {
+    key: (code, down) => controlsSink?.key(code, down),
+    button: (btn, down) => controlsSink?.button(btn, down),
+    move: (dx, dy) => controlsSink?.move(dx, dy),
+    begin: () => controlsSink?.begin(),
+    end: () => controlsSink?.end(),
+    width: () => controlsSink?.width() ?? 0,
+  }
+
+  function flushRel() {
+    if (relTimer !== null) {
+      clearTimeout(relTimer)
+      relTimer = null
+    }
+    const d = relAcc.take()
+    if (!d) return
+    lastRelSentAt = performance.now()
+    sendInput({ t: 'mouse_rel', dx: d.dx, dy: d.dy })
+  }
+
+  function scheduleRel() {
+    if (relTimer !== null) return
+    const since = performance.now() - lastRelSentAt
+    if (since >= INPUT_MOVE_GAP_MS) {
+      flushRel()
+    } else {
+      relTimer = setTimeout(flushRel, INPUT_MOVE_GAP_MS - since)
+    }
+  }
+
+  /** FR-109 — enter relative mode: Pointer Lock on the input surface, asking
+   *  for raw, unaccelerated deltas. Must run inside a user gesture (the
+   *  toolbar control is one). A browser that rejects `unadjustedMovement`
+   *  gets plain Pointer Lock. Resolves whether the lock was requested. */
+  async function enterRelativeMouse(): Promise<boolean> {
+    const el = relativeSurface
+    if (!el || !relativeMouseAllowed.value || !inputGranted.value) return false
+    if (globalThis.document?.pointerLockElement === el) return true
+    type Lockable = { requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void }
+    const lockable = el as unknown as Lockable
+    try {
+      await lockable.requestPointerLock({ unadjustedMovement: true })
+    } catch {
+      try {
+        await lockable.requestPointerLock()
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
+
+  /** FR-109 P3 — the host's cursor is visible again (`cursor:pos` after a
+   *  `cursor:hide`): an auto-entered lock goes, and the next hide may switch
+   *  again. A lock the person took from the toolbar stays theirs. */
+  function onHostCursorShown() {
+    if (!hostCursorHidden.value) return
+    hostCursorHidden.value = false
+    relativeAutoSuppressed = false
+    if (relativeMouse.value && relativeMouseAuto.value) exitRelativeMouse()
+  }
+
+  /** FR-109 — leave relative mode (Esc does it too, as the browser's rule). */
+  function exitRelativeMouse() {
+    const doc = globalThis.document
+    if (doc && relativeSurface && doc.pointerLockElement === relativeSurface) doc.exitPointerLock()
+  }
+
+  /** FR-109 — the view's gate, from `AgentCaps.input` and its kill switch.
+   *  Withdrawn mid-lock (an older agent after a reconnect), the lock goes. */
+  function setRelativeMouseAllowed(allowed: boolean) {
+    relativeMouseAllowed.value = allowed
+    if (!allowed) exitRelativeMouse()
+  }
+
   function sendInput(msg: Record<string, unknown>) {
     // Multi-user P3: a view-effective session (the server stripped INPUT
     // because another live session holds it) sends nothing - the agent's
@@ -5416,11 +7793,120 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     if (!inputGranted.value) return
     const ch = channels.input
     if (!ch || ch.readyState !== 'open') return
+    // FR-101 P4b-2b — this input is activity: the device withdraws its idle
+    // warning on its next look, and the countdown goes now, not seconds later.
+    if (idleEndsAt.value !== null) idleEndsAt.value = null
     try {
       ch.send(JSON.stringify(msg))
     } catch {
-      /* channel may have closed between the check and send Ã¢ÂÂ drop */
+      /* channel may have closed between the check and send — drop */
     }
+  }
+
+  /** FR-16 L4 — send one bench probe on the input channel. Same gates as
+   *  `sendInput` (an INPUT-less session sends nothing), but it reports
+   *  whether the probe left, so only a probe that did is timed. */
+  function sendBenchProbe(probe: { t: 'probe'; seq: number }): boolean {
+    if (!inputGranted.value) return false
+    const ch = channels.input
+    if (!ch || ch.readyState !== 'open') return false
+    try {
+      ch.send(JSON.stringify(probe))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** FR-16 L4, target mode — the probe is a real pointer move onto cell
+   *  `seq` of the host's `roomlerd probe-target` window. Aimed with the
+   *  agent's reported native size, since the window lives in the host's own
+   *  pixels however the stream is scaled. Same gates as `sendInput`. */
+  function sendBenchTargetMove(probe: { t: 'probe'; seq: number }): boolean {
+    if (!inputGranted.value) return false
+    const ch = channels.input
+    if (!ch || ch.readyState !== 'open') return false
+    const video = benchSurface?.querySelector('video') as HTMLVideoElement | null
+    const monW = videoInfo.value?.native_w || mediaIntrinsicW.value || video?.videoWidth || 0
+    const monH = videoInfo.value?.native_h || mediaIntrinsicH.value || video?.videoHeight || 0
+    const p = probeTargetPointer(monW, monH, probe.seq)
+    if (!p) return false
+    try {
+      ch.send(JSON.stringify({ t: 'mouse_move', x: p.x, y: p.y, mon: 0 }))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** FR-16 L4 — a sampler read probe `seq` off a frame painted at
+   *  `paintedAt`, on the page's clock (a worker's comes through its skew, #3566). */
+  function onBenchProbe(seq: unknown, paintedAt: unknown, path: BenchPath) {
+    if (typeof seq !== 'number' || typeof paintedAt !== 'number') return
+    benchProber?.onPainted(seq, paintedAt, path)
+  }
+
+  /** FR-135 R0 (N2) — what this session is, for the `rc.l4` record, as the
+   *  page knows it at the flush. A decode worker's renderer and decoder count
+   *  only while one paints. */
+  function benchJoin(): RcL4Join {
+    const vi = videoInfo.value
+    const video = benchSurface?.querySelector('video') as HTMLVideoElement | null
+    const dc = dcActive.value
+    return {
+      targetFps: vi?.fps ?? mediaPlan.value?.fps?.granted ?? null,
+      width: mediaIntrinsicW.value || video?.videoWidth || null,
+      height: mediaIntrinsicH.value || video?.videoHeight || null,
+      codec: vi?.codec || null,
+      chroma: vi?.chroma || null,
+      carrier: vi?.transport || null,
+      render: dc ? (renderInfo.value?.mode ?? null) : null,
+      decoderHw: dc ? dcDecoderHw : null,
+    }
+  }
+
+  /** FR-16 L4 — start probing: called when the input channel opens, and a
+   *  no-op unless this session resolved `sessionBench`. Every sampler is
+   *  armed per probe; only the one painting frames can answer. */
+  function startBench() {
+    if (!sessionBench || benchProber) return
+    // #4664 — what files this run's records, read while its session is live.
+    // Every end clears some of it before teardown() stops the bench (the
+    // replay arguments, the session id, or the org in the URL), so the run's
+    // last batch went out without its device or session, or not at all. A run
+    // is one input channel, which opens only once its session was created.
+    const run = {
+      tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
+      agentOrgId: lastConnectArgs?.orgId ?? null,
+      agentId: lastConnectArgs?.agentId ?? null,
+      sessionId: sessionId.value,
+    }
+    videoBench = createVideoBenchSampler({
+      findVideo: () => (benchSurface?.querySelector('video') as HTMLVideoElement | null) ?? null,
+      onProbe: (seq, paintedAt) => onBenchProbe(seq, paintedAt, 'video'),
+    })
+    const target = sessionBenchMode === 'target'
+    benchProber = createBenchProber({
+      send: target ? sendBenchTargetMove : sendBenchProbe,
+      maxSeq: target ? PROBE_TARGET.cells : undefined,
+      arm: (seq) => {
+        dcWorker?.postMessage({ type: 'bench-arm', seq })
+        webcodecsWorker?.postMessage({ type: 'bench-arm', seq })
+        videoBench?.arm(seq)
+      },
+      flush: (batch, final) => {
+        console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths))
+        l4Uploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join: benchJoin() }, { final })
+      },
+    })
+    benchProber.start()
+  }
+
+  function stopBench() {
+    benchProber?.stop()
+    benchProber = null
+    videoBench?.stop()
+    videoBench = null
   }
 
   /** Type literal text on the remote host. Used by the on-screen
@@ -5428,7 +7914,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  `enigo.text()` invokes the OS Unicode-typing API, so emoji /
    *  CJK / accented Latin all round-trip without any HID-code
    *  mapping on the browser side. Safe to call when the input
-   *  channel isn't open Ã¢ÂÂ silent drop. */
+   *  channel isn't open — silent drop. */
   function sendKeyText(text: string) {
     if (!text) return
     sendInput({ t: 'key_text', text })
@@ -5441,14 +7927,19 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  produces. Safe to call when the input channel isn't open.
    *
    *  `mods` bitfield: 0x01 = Ctrl, 0x02 = Shift, 0x04 = Alt,
-   *  0x08 = Meta/Win Ã¢ÂÂ matches `kbdCodeToHid` callers throughout
+   *  0x08 = Meta/Win — matches `kbdCodeToHid` callers throughout
    *  the codebase. */
   function sendKey(code: number, down: boolean, mods: number = 0) {
-    sendInput({ t: 'key', code, down, mods })
+    sendInput({
+      t: 'key',
+      code,
+      down,
+      mods: translateModsForHost(mods, hostIsMac.value && ctrlAsCmd.value),
+    })
   }
 
   /**
-   * rc.23 Ã¢ÂÂ request a tail of the agent's log file over the control
+   * rc.23 — request a tail of the agent's log file over the control
    * DC. Sends `rc:logs-fetch { lines }` and awaits the matching
    * `rc:logs-fetch.reply`. Single-flight: a second call while one is
    * pending cancels the prior promise (the late reply is dropped).
@@ -5458,19 +7949,19 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * the message. Newer agents reply within ~50 ms for the default
    * 500-line tail; the 8 s timeout is generous for slow disks.
    */
-  // rc.23 hotfix #4 Ã¢ÂÂ default tail reduced 500 Ã¢ÂÂ 200 lines. The
-  // reply JSON for 500 lines could reach ~50Ã¢ÂÂ60 KB, very close to
+  // rc.23 hotfix #4 — default tail reduced 500 → 200 lines. The
+  // reply JSON for 500 lines could reach ~50–60 KB, very close to
   // webrtc-rs's SCTP `max_message_size` default of 65536. 200 lines
-  // Ã¢ÂÂ 25 KB, safe margin. Operator can still ask for up to 5000 via
-  // the UI line-count selector Ã¢ÂÂ the agent clamps anyway.
+  // ≈ 25 KB, safe margin. Operator can still ask for up to 5000 via
+  // the UI line-count selector — the agent clamps anyway.
   function fetchAgentLogs(lines = 200): Promise<RcLogsFetchReply> {
     return new Promise((resolve, reject) => {
       const ch = channels.control
       if (!ch || ch.readyState !== 'open') {
-        reject(new Error('control DC not open Ã¢ÂÂ not connected to agent'))
+        reject(new Error('control DC not open — not connected to roomlerd'))
         return
       }
-      // Cancel any prior in-flight request Ã¢ÂÂ late reply is dropped.
+      // Cancel any prior in-flight request — late reply is dropped.
       const prevResolver = pendingLogsResolver
       if (prevResolver !== null) {
         // Resolve the prior promise with a synthetic error so its
@@ -5486,7 +7977,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // forever when the agent didn't respond (old agent unaware of
       // `rc:logs-fetch`, or DC half-open after a peer drop).
       let isActive = true
-      // rc.23 hotfix #2 Ã¢ÂÂ 30 s timeout (was 8 s). the field-test host field
+      // rc.23 hotfix #2 — 30 s timeout (was 8 s). the field-test host field
       // report: log fetch timing out even on rc.23 agent. Agent's
       // file read might be ESET-intercepted (the agent's tracing
       // log is itself a file that ESET scans on read). 8 s gave too
@@ -5499,7 +7990,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         agentLogsLoading.value = false
         reject(
           new Error(
-            'rc:logs-fetch timed out after 30 s Ã¢ÂÂ agent might be on rc.22 or older, or its log read is being held by the AV scanner'
+            'rc:logs-fetch timed out after 30 s — roomlerd might be on rc.22 or older, or its log read is being held by the AV scanner'
           )
         )
       }, 30000)
@@ -5513,7 +8004,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       }
       try {
         const payload = JSON.stringify({ t: 'rc:logs-fetch', lines })
-        // rc.23 hotfix #4 Ã¢ÂÂ outbound trace so DevTools shows the
+        // rc.23 hotfix #4 — outbound trace so DevTools shows the
         // request actually went out. Paired with the inbound trace
         // on `channels.control.onmessage`, the field can verify
         // request-vs-reply round-trip status without an agent log.
@@ -5531,18 +8022,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     })
   }
 
-  // Ã¢ÂÂÃ¢ÂÂ Remote app selection & launch (virtual-desktop hosts) Ã¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂ
+  // ── Remote app selection & launch (virtual-desktop hosts) ──────────
   // All three ride the control DC (same request/reply shape as
   // rc:logs-fetch), id-correlated via `pendingAppsRequests`. The 10 s
   // timeout doubles as the old-agent detector: an agent that predates
-  // rc:apps.* never replies Ã¢ÂÂ `appsSupported` flips false Ã¢ÂÂ menu disables.
+  // rc:apps.* never replies → `appsSupported` flips false → menu disables.
   function sendAppsRequest<T extends RcAppsListReply | RcAppsActionReply>(
     msg: Record<string, unknown> | null,
     onTimeout?: () => void,
   ): Promise<T> {
     const ch = channels.control
     if (!ch || ch.readyState !== 'open') {
-      return Promise.reject(new Error('control DC not open Ã¢ÂÂ not connected to agent'))
+      return Promise.reject(new Error('control DC not open — not connected to roomlerd'))
     }
     if (!msg || typeof msg.id !== 'string') {
       return Promise.reject(new Error('malformed apps request'))
@@ -5553,7 +8044,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         if (pendingAppsRequests.delete(id)) {
           onTimeout?.()
           if (appsSupported.value === null) appsSupported.value = false
-          reject(new Error('apps request timed out (10 s) Ã¢ÂÂ agent may predate rc:apps.*'))
+          reject(new Error('apps request timed out (10 s) — roomlerd may predate rc:apps.*'))
         }
       }, 10_000)
       pendingAppsRequests.set(id, {
@@ -5594,7 +8085,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Send a `rc:quality` preference over the control channel. Safe to
-   *  call while the channel is closed Ã¢ÂÂ it's a no-op until open. Also
+   *  call while the channel is closed — it's a no-op until open. Also
    *  sent automatically when the channel first opens so the agent
    *  learns the restored preference without user interaction. */
   /** P6 — ask the agent's InputArbiter for the exclusive-mode floor. The
@@ -5631,6 +8122,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
+  /** FR-92 — ask the device to turn keep busy on (with these settings) or
+   *  off. The device decides — its arbiter checks this session's INPUT
+   *  grant, the floor and the org — and answers every viewer with
+   *  `rc:keep-busy.state`; a refusal comes back to this viewer alone. */
+  function setKeepBusy(req: KeepBusyRequest) {
+    sendControl(keepBusySetMessage(req))
+  }
+
   /** P6 — toggle the device's arbitration mode in-session (INPUT-granted
    *  sessions only; the arbiter enforces). */
   function setInputMode(mode: 'free' | 'exclusive') {
@@ -5643,17 +8142,55 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
+  /** FR-130 P2 — a decode worker gave up the decoder colour space and decodes
+   *  without it: the browser refused it at configure(), or the decoder failed
+   *  before its first frame with it set (the worker then tries once more
+   *  without it). The worker reports this at most once a session. */
+  function warnColorSpaceDropped(path: string, msg: Record<string, unknown>) {
+    const why = msg.stage === 'configure'
+      ? 'configure() refused it'
+      : 'the decoder failed before its first frame with it set'
+    console.warn(
+      `[rc] ${path} decoder colour space dropped (FR-130 P2): ${why}; decoding without it, as before FR-130 -`,
+      msg.codec,
+      msg.error,
+    )
+  }
+
+  /** FR-132 P1 (§3b) — tell the agent the active decode worker failed, before
+   *  the path falls back to `<video>` (`decodeErrorWireMessage`). One message
+   *  per error the worker posts; the fallback right after stops the worker,
+   *  so a failed decoder reports once. FR-148 P4b-6 step 6b — on a data-channel
+   *  path that keeps going, the worker feeds a failed decoder nothing more, so
+   *  it reports once too, and each restart in place reports as `restart`. The
+   *  control channel is the session's, not the video's, so it is still open
+   *  here. No-op while it is closed. */
+  function reportDecodeError(
+    path: 'webcodecs' | 'vp9-444' | 'hevc',
+    type: string,
+    error: unknown,
+    codec: unknown,
+  ) {
+    const ch = channels.control
+    if (!ch || ch.readyState !== 'open') return
+    try {
+      ch.send(JSON.stringify(decodeErrorWireMessage(path, type, error, codec)))
+    } catch {
+      /* channel closed between check and send - drop */
+    }
+  }
+
   function sendQualityPreference() {
     const ch = channels.control
     if (!ch || ch.readyState !== 'open') return
     try {
       ch.send(JSON.stringify({ t: 'rc:quality', quality: quality.value }))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
-  /** rc.130 Ã¢ÂÂ ask the agent to force an encoder keyframe (IDR). A decode
+  /** rc.130 — ask the agent to force an encoder keyframe (IDR). A decode
    *  worker fires this (its `request-keyframe` message) after it drops
    *  deltas to recover from a decode backlog and needs a fresh resync
    *  point. The agent min-gap-clamps it. No-op if the control channel
@@ -5661,18 +8198,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   function requestKeyframe() {
     // The worker fires this after dropping deltas on a decode backlog; the agent
     // forces a fresh IDR so the decoder can resync. The viewer's sustainable-rate
-    // feedback (rc.188, `sendDecodeStat`) is what makes the agent slow down Ã¢ÂÂ
+    // feedback (rc.188, `sendDecodeStat`) is what makes the agent slow down —
     // this stays purely as the resync trigger.
     const ch = channels.control
     if (!ch || ch.readyState !== 'open') return
     try {
       ch.send(JSON.stringify({ t: 'rc:keyframe' }))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
-  /** rc.188 Ã¢ÂÂ push the viewer's measured decode rate + a struggling bit to the
+  /** rc.188 — push the viewer's measured decode rate + a struggling bit to the
    *  agent over the control DC. Sent once per stats window from the active
    *  decode worker's `stats` message. No-op while the channel is closed. */
   function sendDecodeStat(
@@ -5682,19 +8219,33 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     probeRttMs?: number | null,
     link?: { rxBps: number; queueMs: number | null } | null,
     arrival?: { avgMs: number } | null,
+    media?: Partial<ViewerMediaWindow> | null,
+    queueArrMs?: number | null,
+    kf?: unknown,
+    order?: unknown,
   ) {
     const ch = channels.control
     if (!ch || ch.readyState !== 'open') return
+    const msg = decodeStatWireMessage(fps, struggling, age, probeRttMs, link, arrival, media, queueArrMs, statsRelay, kf)
+    // FR-148 P4b-6 — the declaration: with this session's switch on, its
+    // decode worker orders frames across its two video channels
+    // (`rc-frame-order.ts`), and every window says so. An agent writes a
+    // discardable frame on `video-deadline` only for a viewer that does. The
+    // order's counts ride along while any is non-zero (`decodeStatOrder`).
+    // With the switch off, neither key.
+    if (sessionDecodeRecover) {
+      msg.lanes = 2
+      const counts = decodeStatOrder(order)
+      if (counts) msg.order = counts
+    }
     try {
-      ch.send(
-        JSON.stringify(decodeStatWireMessage(fps, struggling, age, probeRttMs, link, arrival)),
-      )
+      ch.send(JSON.stringify(msg))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
-  /** rc.188 Ã¢ÂÂ fold one decode-worker `stats` message into the agent feedback.
+  /** rc.188 — fold one decode-worker `stats` message into the agent feedback.
    *  `framesDroppedBacklog` is a cumulative counter, so a positive delta since
    *  last window means the viewer dropped frames to a backlog THIS window; a
    *  decode queue > 1 means it's backing up even before it had to drop. Either
@@ -5703,6 +8254,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     fps?: number
     framesDroppedBacklog?: number
     decodeQueueSize?: number
+    /** FR-119 P2b-7 — the window's mean decode backlog, ms. */
+    backlogMs?: number
     age?: HopWindow | null
     /** FR-70 M0 — the window's age at arrival (null until the probe locks). */
     arrival?: HopWindow | null
@@ -5711,19 +8264,32 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     /** FR-59 P3 — ms the transit queue grew this window; `null`/absent =
      *  fewer than two frames arrived, which is no-signal, not stability. */
     queueMs?: number | null
+    /** FR-135 R3 — the same growth read at arrival; `null`/absent the same way. */
+    queueArrMs?: number | null
+    /** FR-135 R0 — the worker's window for the agent (`rc-media-window.ts`). */
+    media?: Partial<ViewerMediaWindow> | null
+    /** FR-148 P4b-5a — the key frames completed whole by channel, on a framed
+     *  session's stats alone. */
+    kf?: unknown
+    /** FR-148 P4b-6 — the frame order's counts, on a framed session's stats
+     *  with the switch on alone. */
+    order?: unknown
   }) {
     const drops = typeof m.framesDroppedBacklog === 'number' ? m.framesDroppedBacklog : 0
     const delta = Math.max(0, drops - lastBacklogDrops)
     lastBacklogDrops = drops
-    const queue = typeof m.decodeQueueSize === 'number' ? m.decodeQueueSize : 0
-    // A window is "bad" when we dropped frames to a backlog, OR the queue is
-    // deep enough that we're about to (the worker drops at queue > maxQueue).
-    // P6 Ã¢ÂÂ the struggling bit needs a SUSTAINED run of bad windows (default
+    // FR-119 P2b-7 — the window's mean decode backlog in ms (the workers
+    // sample it once per arriving frame); was the instantaneous frame count of
+    // `decodeQueueSize`, which halved its meaning at every doubling of the rate.
+    const backlogMs = typeof m.backlogMs === 'number' ? m.backlogMs : 0
+    // A window is "bad" when we dropped frames to a backlog, OR the backlog is
+    // sustained deep enough that we're about to (`isBadDecodeWindow`).
+    // P6 — the struggling bit needs a SUSTAINED run of bad windows (default
     // 2 consecutive; `roomler-rc-struggle-windows=1` restores the legacy
     // instantaneous rule). P1's field read showed a healthy viewer parks at
     // queue 0, so a single-window blip (a big IDR landing, a GPU hiccup) was
     // a false positive that cost ~20 s of lazily-recovered reduced fps.
-    const bad = delta > 0 || queue > flowParams.struggleQueue
+    const bad = isBadDecodeWindow(delta, backlogMs, flowParams.struggleBacklogMs)
     // FR-15 — ride the window's paint age along. Present only once the
     // clock probe has locked and frames actually painted (n > 0); the
     // agent treats its absence as "no signal", not as a 0 ms age.
@@ -5740,6 +8306,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // FR-70 M0 — the age at arrival, present under the same conditions as
     // `age` (probe locked, frames painted).
     const arrival = age && m.arrival && m.arrival.n > 0 ? { avgMs: m.arrival.avgMs } : null
+    // FR-135 R0 — rides along as it came; `decodeStatWireMessage` keeps only
+    // what the worker counted. The decoder's form is kept for `rc.l4` (N2).
+    const media = m.media && typeof m.media === 'object' ? m.media : null
+    if (media && (typeof media.decoderHw === 'boolean' || media.decoderHw === null)) {
+      dcDecoderHw = media.decoderHw
+    }
     sendDecodeStat(
       typeof m.fps === 'number' ? m.fps : 0,
       struggleWindow.observe(bad),
@@ -5747,12 +8319,19 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       clockBest?.rttMs ?? null,
       link,
       arrival,
+      media,
+      // FR-135 R3 — rides alone; `decodeStatWireMessage` sends it only when counted.
+      typeof m.queueArrMs === 'number' ? m.queueArrMs : null,
+      // FR-148 P4b-5a — as it came; `decodeStatWireMessage` keeps two counts or none.
+      m.kf,
+      // FR-148 P4b-6 — as it came; `decodeStatOrder` keeps four counts or none.
+      m.order,
     )
   }
 
   /** Update the controller's quality preference, persist it, and push
    *  the new value to the agent. No-ops (other than the persist) if the
-   *  control channel isn't open yet Ã¢ÂÂ the onopen handler will re-send. */
+   *  control channel isn't open yet — the onopen handler will re-send. */
   function setQuality(q: RcQuality) {
     quality.value = q
     persistQuality(q)
@@ -5760,7 +8339,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Force a specific codec for the next session. Pass `null` to clear
-   *  the override. Takes effect on the next `connect()` Ã¢ÂÂ live sessions
+   *  the override. Takes effect on the next `connect()` — live sessions
    *  keep whatever SDP they negotiated at start. Persisted to
    *  localStorage so the preference survives a reload. */
   function setPreferredCodec(c: RcPreferredCodec | null) {
@@ -5768,7 +8347,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     persistPreferredCodec(c)
   }
 
-  /** Update the stage render mode. Takes effect immediately Ã¢ÂÂ CSS
+  /** Update the stage render mode. Takes effect immediately — CSS
    *  bindings + input coordinate mapping both switch live. */
   function setScaleMode(m: RcScaleMode) {
     scaleMode.value = m
@@ -5786,7 +8365,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Send the current resolution preference over the control DC.
-   *  Safe to call while the channel is closed Ã¢ÂÂ no-op until open; the
+   *  Safe to call while the channel is closed — no-op until open; the
    *  `channels.control.onopen` handler calls this automatically so a
    *  page reload re-emits the stored preference without user action. */
   function sendResolutionPreference() {
@@ -5797,25 +8376,30 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     try {
       ch.send(JSON.stringify(msg))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
-  /** rc.191 Ã¢ÂÂ send a display-match request over the control DC: the agent
+  /** rc.191 — send a display-match request over the control DC: the agent
    *  switches its display to the largest mode fitting `dims` (viewer stage
-   *  in physical px) and restores on `null` / channel close. No-op while
-   *  the channel is closed. */
+   *  in physical px) and restores on `null` / channel close. Held while
+   *  the channel is not open yet, and sent from its `onopen` (#2638). */
   function sendDisplayMatch(dims: { width: number; height: number } | null) {
     const ch = channels.control
-    if (!ch || ch.readyState !== 'open') return
+    if (!ch || ch.readyState !== 'open') {
+      // #2638 - not open yet: `channels.control.onopen` sends it.
+      heldDisplayMatch.hold(dims)
+      return
+    }
+    heldDisplayMatch.clear()
     try {
       ch.send(JSON.stringify(displayMatchWireMessage(dims)))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
-  /** rc.227 Ã¢ÂÂ ask the agent to switch the HOST's active keyboard
+  /** rc.227 — ask the agent to switch the HOST's active keyboard
    *  layout (the Settings picker). `hkl` must come from
    *  `remoteLayout.installed[].hkl`. No explicit ack: the agent's
    *  re-sampled `rc:layout` push updates `remoteLayout`, and a
@@ -5828,7 +8412,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     try {
       ch.send(JSON.stringify(msg))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
@@ -5838,10 +8422,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  choice survives reloads without bleeding across machines. */
   function setResolution(next: RcResolutionSetting) {
     resolution.value = next
-    // rc.190 (A1) Ã¢ÂÂ remember that the user picked THIS session. Before
+    // rc.190 (A1) — remember that the user picked THIS session. Before
     // this flag, a dropdown pick made BEFORE Connect was (a) never
     // persisted (`resolutionAgentId` is null until connect()) and then
-    // (b) CLOBBERED by connect()'s readStoredResolution restore Ã¢ÂÂ the
+    // (b) CLOBBERED by connect()'s readStoredResolution restore — the
     // field-reported "initial resolution selection doesn't work, I must
     // connect at original THEN change it" bug.
     resolutionUserPickedThisSession = true
@@ -5849,7 +8433,57 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     sendResolutionPreference()
   }
 
-  /** Switch render path. Only takes effect on the next `connect()` Ã¢ÂÂ
+  /** FR-119 P1 — send the frame-rate pick over the control DC, to an agent that
+   *  advertises `fps-high` only: an older one cannot parse `rc:fps`. No-op while
+   *  the channel is closed; `channels.control.onopen` calls this, so a reload
+   *  re-asks without a click. The answer comes back in `rc:video-info`. */
+  function sendFrameRatePreference(retry = false) {
+    if (!agentOffersHighRefresh(agent?.value?.capabilities?.video)) return
+    sendControl(fpsWireMessage(frameRate.value, retry))
+  }
+
+  /** FR-135 R2 — tell the agent how fast this screen refreshes, if it takes it.
+   *  No-op while the channel is closed; its `onopen` calls this. */
+  function sendViewerHz() {
+    if (viewerHz.value === null || !agentSaysMediaPlan(agent?.value?.capabilities?.rpc)) return
+    sendControl(viewerHzWireMessage(viewerHz.value))
+  }
+
+  function onViewerHz(hz: unknown) {
+    if (typeof hz !== 'number' || !Number.isFinite(hz) || hz <= 0) return
+    viewerHz.value = hz
+    console.info(`[rc] viewer_hz ${hz}`)
+    sendViewerHz()
+  }
+
+  /** FR-135 R2 — the device's plan: keep the newest, and act on the one thing in it
+   *  a page must not leave to the watchdog. */
+  function onMediaPlan(plan: RcMediaPlan) {
+    const action = mediaPlanAction(plan, mediaPlanEpoch, dcActive.value)
+    if (!action) return
+    mediaPlanEpoch = plan.epoch
+    mediaPlan.value = plan
+    console.info(`[rc] media plan ${JSON.stringify(plan)}`)
+    if (action.stop) mediaStopSinceMs = Date.now()
+    if (action.stop !== undefined) mediaStop.value = action.stop
+    if (action.showTrack) {
+      console.warn('[rc] media plan: the device is sending over WebRTC, not the data channel this page opened - showing <video>')
+      stopDcPath()
+    }
+  }
+
+  /** FR-119 P1 — the viewer picked a frame rate (P2b-17b: `retry` = try it again). */
+  function setFrameRate(next: FrameRate, retry = false) {
+    frameRate.value = next
+    persistFrameRate(next)
+    sendFrameRatePreference(retry)
+  }
+
+  /** FR-119 P1 — the agent's answer, from the latest `rc:video-info`; `null`
+   *  from an agent without `fps-high`. */
+  const frameRateAnswer = computed(() => frameRateAnswerOf(videoInfo.value))
+
+  /** Switch render path. Only takes effect on the next `connect()` —
    *  switching mid-session would require tearing down the receiver
    *  transform and replacing the DOM element the video paints into,
    *  which is more disruption than "reconnect to apply". Persisted
@@ -5864,7 +8498,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Switch video transport. Only takes effect on the next `connect()`
-   *  Ã¢ÂÂ the choice is baked into the rc:session.request payload. If the
+   *  — the choice is baked into the rc:session.request payload. If the
    *  caller asks for `data-channel-vp9-444` but `vp9_444Supported` is
    *  false (older browser, or the async probe hasn't resolved yet),
    *  we still persist the preference so the toggle reflects the user
@@ -5876,7 +8510,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Toggle opt-in host-audio reception. Only takes effect on the next
-   *  `connect()` Ã¢ÂÂ the choice is baked into the `recvonly` audio
+   *  `connect()` — the choice is baked into the `recvonly` audio
    *  transceiver + the request's `audio_enabled` field, both fixed at
    *  offer time. Persisted per-browser. */
   function setAudioEnabled(on: boolean) {
@@ -5894,8 +8528,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     audioAutoplayBlocked.value = false
   }
 
-  /** rc.62 Ã¢ÂÂ switch VP9 chroma preference. Only takes effect on the
-   *  next `connect()` Ã¢ÂÂ the choice is baked into the
+  /** rc.62 — switch VP9 chroma preference. Only takes effect on the
+   *  next `connect()` — the choice is baked into the
    *  `rc:session.request.chroma_pref` field. Older agents that don't
    *  understand the field ignore it and fall back to their own
    *  `ROOMLERD_VP9_CHROMA` default (= no-op). */
@@ -5905,7 +8539,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Send the current `rc:priority` dial over the control DC. Safe to call
-   *  while closed Ã¢ÂÂ no-op until open; the control `onopen` handler calls it so
+   *  while closed — no-op until open; the control `onopen` handler calls it so
    *  a reload re-emits the stored dial without user action. */
   function sendPriorityPreference() {
     const ch = channels.control
@@ -5913,12 +8547,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     try {
       ch.send(JSON.stringify(priorityWireMessage(priority.value)))
     } catch {
-      /* channel closed between check and send Ã¢ÂÂ drop */
+      /* channel closed between check and send — drop */
     }
   }
 
   /** Update the Priority dial, persist it, and push it to the agent. Unlike
-   *  the codec/transport picks, this takes effect LIVE Ã¢ÂÂ the agent re-resolves
+   *  the codec/transport picks, this takes effect LIVE — the agent re-resolves
    *  the relay resolution cap on the next encoded frame. */
   function setPriority(p: RcPriority) {
     priority.value = p
@@ -5933,32 +8567,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     persistLocalRelay(on)
   }
 
-  /** Probe the local enrolled agent's loopback TURN endpoint. Returns its
-   *  descriptor, or `null` on any failure (no local agent, feature off,
-   *  Private-Network-Access blocked, non-2xx, timeout) Ã¢ÂÂ all graceful, so a
-   *  host WITHOUT a local agent silently keeps the normal coturn path. Loopback
-   *  fetch is exempt from mixed-content blocking; the agent's endpoint must
-   *  answer the PNA CORS preflight for HTTPSÃ¢ÂÂlocalhost on newer Chrome. */
-  async function probeLocalRelay(): Promise<LocalRelayDescriptor | null> {
-    // Walk the candidate range Ã¢ÂÂ with multiple agents on the host the
-    // descriptor may be served on a fallback port. First valid
-    // descriptor wins (any agent's local TURN works for the relay).
-    for (const port of LOCAL_RELAY_PROBE_PORTS) {
-      const ctl = new AbortController()
-      const timer = setTimeout(() => ctl.abort(), 800)
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/rc-local-turn`, { signal: ctl.signal })
-        if (res.ok) {
-          const desc = parseLocalRelayDescriptor(await res.json())
-          if (desc) return desc
-        }
-      } catch {
-        // Nothing on this port Ã¢ÂÂ next.
-      } finally {
-        clearTimeout(timer)
-      }
-    }
-    return null
+  /** FR-121 — say which of its owner's devices this browser runs on (agent
+   *  ids), that it is none of them (`'none'`), or forget (`null`). Takes effect
+   *  on the next `connect()`. */
+  function setThisDevices(v: ThisDevices) {
+    const next = normalizeThisDevices(v)
+    thisDevices.value = next
+    thisDevicesLegacy = false
+    persistThisDevices(next)
   }
 
   /** The unified Codec picker as a computed over the four underlying refs.
@@ -5979,6 +8595,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       if (codecAgentId) persistCodecChoice(codecAgentId, choice)
     },
   })
+  // FR-135 R13 — the caption tells what the LAST connect runs instead of the
+  // pick. A new codec, chroma or dial is what the next connect reads, so the
+  // caption no longer describes it; `disconnect` clears it as well.
+  watch(
+    [codecChoice, priority],
+    () => {
+      rankNote.value = null
+    },
+    { flush: 'sync' },
+  )
 
   /** Persist-free twin of the `codecChoice` setter, used ONLY by the
    *  connect-time per-agent restore: writes the four refs directly so a
@@ -6000,7 +8626,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  arrives via `attachCanvasToWorker()`; once the canvas lands, it
    *  transfers control + the worker starts painting. Previously we
    *  waited for the canvas before installing the transform, which
-   *  looked like a race Ã¢ÂÂ some Chrome builds seem to lock frames
+   *  looked like a race — some Chrome builds seem to lock frames
    *  onto the default decoder when the transform is assigned after
    *  the track has already started producing. */
   function installWebCodecsTransform(receiver: RTCRtpReceiver): boolean {
@@ -6009,8 +8635,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     const TransformCtor = g.RTCRtpScriptTransform
     if (typeof TransformCtor !== 'function') return false
-    // Chrome (Ã¢ÂÂ¤ 131 at least) installs RTCRtpScriptTransform on an
-    // HEVC receiver without complaint but bypasses it Ã¢ÂÂ frames go
+    // Chrome (≤ 131 at least) installs RTCRtpScriptTransform on an
+    // HEVC receiver without complaint but bypasses it — frames go
     // straight to the default decoder and our TransformStream never
     // sees them. Observed 2026-04-24 on Intel UHD + real HEVC track:
     // `receiver.getStats()` showed framesReceived + framesDecoded
@@ -6023,11 +8649,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const codec = sdpCodec ?? receiverCodec
     if (codec === 'h265') {
       console.warn(
-        '[rc] webcodecs path skipped Ã¢ÂÂ Chrome does not forward HEVC frames to RTCRtpScriptTransform. Falling back to <video>. Use the Codec toolbar to force H.264 for a guaranteed WebCodecs path.',
+        '[rc] webcodecs path skipped — Chrome does not forward HEVC frames to RTCRtpScriptTransform. Falling back to <video>. Use the Codec toolbar to force H.264 for a guaranteed WebCodecs path.',
       )
       return false
     }
-    // rc.43 Ã¢ÂÂ Chrome 148+ regression: RTCRtpScriptTransform attaches +
+    // rc.43 — Chrome 148+ regression: RTCRtpScriptTransform attaches +
     // configure() reports success but encoded frames are never delivered
     // to the transformer's readable; the worker's 3 s watchdog catches it
     // and tears down, but Chrome also holds frames off the default path
@@ -6036,7 +8662,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // start.
     if (isChromeWithBrokenScriptTransform()) {
       console.warn(
-        '[rc] webcodecs path skipped Ã¢ÂÂ Chrome 148+ regressed RTCRtpScriptTransform frame delivery. Falling back to <video>. See useRemoteControl.ts::isChromeWithBrokenScriptTransform for details.',
+        '[rc] webcodecs path skipped — Chrome 148+ regressed RTCRtpScriptTransform frame delivery. Falling back to <video>. See useRemoteControl.ts::isChromeWithBrokenScriptTransform for details.',
       )
       return false
     }
@@ -6050,15 +8676,42 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       console.warn('[rc] worker construction failed', err)
       return false
     }
+    // #3566 — this worker's own measurement, so an answer from an older worker
+    // can never reach a newer one's.
+    let clockCal: ClockCalibration | null = null
     worker.onmessage = (ev) => {
       const msg = ev.data as Record<string, unknown>
       if (!msg || typeof msg.type !== 'string') return
+      if (clockCal?.onWorkerMessage(msg)) return
+      if (msg.type === 'bench-probe') {
+        onBenchProbe(msg.seq, msg.paintedAt, 'webcodecs')
+        return
+      }
+      // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
+      if (msg.type === PAINT_GAP_MARKED || msg.type === PAINT_GAP_CLOSED) {
+        if (holdGapPath === 'webcodecs' && worker === webcodecsWorker) {
+          if (msg.type === PAINT_GAP_MARKED) holdGap?.marked(msg.sinceMs)
+          else holdGap?.closed(msg.gapMs)
+        }
+        return
+      }
+      if (msg.type === 'request-keyframe') {
+        // FR-130 P2 — the worker rebuilt its decoder without the colour
+        // space and waits for a key frame to start it.
+        requestKeyframe()
+        return
+      }
       if (msg.type === 'first-frame' && typeof msg.width === 'number' && typeof msg.height === 'number') {
         mediaIntrinsicW.value = msg.width
         mediaIntrinsicH.value = msg.height
+        // FR-135 R13 (v3) — the transform's reach is what its retirement waits on.
+        sessionPaintedBy ??= 'transform'
         markConnect('first_frame')
         logConnectTiming('first-frame')
-        console.info('[rc] webcodecs first frame', msg.width, 'x', msg.height)
+        // FR-130 P2 — what the decoder says it produced (P3 reads it per session).
+        console.info('[rc] webcodecs first frame', msg.width, 'x', msg.height, '| decoded colour space', colorSpaceLabel(msg.colorSpace))
+      } else if (msg.type === 'colorspace-dropped') {
+        warnColorSpaceDropped('webcodecs', msg)
       } else if (msg.type === 'transform-active') {
         console.info('[rc] webcodecs transform active', msg)
       } else if (msg.type === 'first-encoded-frame' || msg.type === 'early-encoded-frame') {
@@ -6067,15 +8720,15 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         console.info('[rc] webcodecs heartbeat', msg)
       } else if (msg.type === 'watchdog') {
         // Chrome's RTCRtpScriptTransform silently drops frames for
-        // some codec/version combos (HEVC Ã¢ÂÂ¤ Chrome 131, also H.264
+        // some codec/version combos (HEVC ≤ Chrome 131, also H.264
         // in some 2026-04-26 builds). The default decoder still gets
-        // the frames via our pipeThrough Ã¢ÂÂ writable, so the
-        // <video> element would render fine Ã¢ÂÂ we just need to swap
+        // the frames via our pipeThrough → writable, so the
+        // <video> element would render fine — we just need to swap
         // the DOM. Tear down the worker; webcodecsActive flips to
         // false; the view's `isWebCodecsRender` computed reverts;
         // Vue mounts <video> and the existing srcObject watcher
         // wires the stream. No reconnect needed.
-        console.warn('[rc] webcodecs watchdog fired Ã¢ÂÂ auto-fallback to <video>', msg)
+        console.warn('[rc] webcodecs watchdog fired — auto-fallback to <video>', msg)
         stopWebCodecsPath()
       } else if (
         msg.type === 'decoder-error'
@@ -6084,12 +8737,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         || msg.type === 'reader-error'
         || msg.type === 'pipe-error'
       ) {
-        // rc.43 Ã¢ÂÂ pre-rc.43 we only logged. Decoder errors after a
+        // FR-132 P1 — counted on the agent, before the fallback below.
+        reportDecodeError('webcodecs', msg.type, msg.error, msg.codec ?? codec)
+        // rc.43 — pre-rc.43 we only logged. Decoder errors after a
         // successful configure() (Chrome 148 VP9 profile-1 path,
         // mid-session codec change) would leave the canvas blank with
         // no recovery. Tear down so the view re-mounts <video> and the
         // standard RTP path takes over.
-        console.warn('[rc] webcodecs worker error Ã¢ÂÂ auto-fallback to <video>', msg)
+        console.warn('[rc] webcodecs worker error — auto-fallback to <video>', msg)
         stopWebCodecsPath()
       }
     }
@@ -6097,7 +8752,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     try {
       ;(receiver as unknown as { transform: unknown }).transform = new TransformCtor(
         worker,
-        { codec },
+        // FR-130 P2 — `colorSpace` rides the options, not `init-canvas`: the
+        // worker configures its decoder when the transform starts, which can
+        // be before the canvas mounts. See `sessionColorSpace`.
+        { codec, colorSpace: sessionColorSpace },
       )
     } catch (err) {
       console.warn('[rc] setting receiver.transform failed', err)
@@ -6106,13 +8764,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     webcodecsWorker = worker
     webcodecsActive.value = true
+    // #3566 — its bench paint stamps go back on the page's clock.
+    clockCal = startWorkerClockCal(worker, 'webcodecs')
+    webcodecsClockCal = clockCal
     // If the canvas is already mounted, attach it now; otherwise
     // the watcher picks it up when it lands.
     if (webcodecsCanvasEl.value) {
       attachCanvasToWorker(webcodecsCanvasEl.value)
     }
     // Kick a getStats diagnostic to confirm whether RTP is actually
-    // flowing to this receiver Ã¢ÂÂ if bytesReceived rises but the
+    // flowing to this receiver — if bytesReceived rises but the
     // worker never posts `first-encoded-frame`, Chrome is dropping
     // frames before the transform.
     scheduleInboundRtpDiagnostic(receiver)
@@ -6133,7 +8794,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       return false
     }
     try {
-      webcodecsWorker.postMessage({ type: 'init-canvas', canvas: offscreen }, [offscreen])
+      webcodecsWorker.postMessage(
+        { type: 'init-canvas', canvas: offscreen, bench: sessionBench },
+        [offscreen],
+      )
       console.info('[rc] webcodecs: canvas attached to worker')
       return true
     } catch (err) {
@@ -6168,59 +8832,44 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   function stopWebCodecsPath() {
     webcodecsActive.value = false
+    webcodecsClockCal?.stop()
+    webcodecsClockCal = null
     if (!webcodecsWorker) return
     try { webcodecsWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
     try { webcodecsWorker.terminate() } catch { /* ignore */ }
     webcodecsWorker = null
   }
 
-  /** Boot the VP9-444 worker, open the `video-bytes` DataChannel, and
-   *  forward incoming binary messages to the worker. Called from
-   *  `connect()` only when the browser opted in to
-   *  `data-channel-vp9-444` AND VP9 profile 1 decode is supported.
-   *  Idempotent Ã¢ÂÂ a second call while a worker exists is a no-op
-   *  (wraps the existing channel + worker pair).
-   *
-   *  The worker self-decodes against an `OffscreenCanvas`. For Y.3
-   *  the canvas is synthetic (created here, never displayed); Y.4
-   *  hooks the view's `<canvas>` element via
-   *  `vp9_444CanvasEl` + a `transferControlToOffscreen()` swap.
-   *  Bytes still flow + frames still decode in the synthetic case,
-   *  which is what e2e + integration tests assert against.
-   *
-   *  Returns the worker handle so tests can drive it directly.
-   *
-   *  rc.190 Ã¢ÂÂ `codecOverride` reuses this whole path for AV1-over-DC
-   *  (`AV1_CODEC_STRING`): identical 13-byte wire framing, identical DC
-   *  label, the worker's VideoDecoder just gets a different codec
-   *  string. Only one DC video transport is active per session, so the
-   *  shared worker/stats plumbing can't collide. */
-  // Ã¢ÂÂÃ¢ÂÂ 2026-07-24 freeze triangulation (round 3) Ã¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂÃ¢ÂÂ
-  // Field: 3-5 s video freezes with a SILENT console Ã¢ÂÂ the worker-side stall
+  // ── 2026-07-24 freeze triangulation (round 3) ─────────────────────────────
+  // Field: 3-5 s video freezes with a SILENT console — the worker-side stall
   // detector needs chunks to arrive to run at all, so silence is ambiguous
   // between "bytes stopped arriving" (network/SCTP) and "the main thread was
   // blocked so nothing was forwarded" (jank). These two detectors split that:
 
-  /** Network-side delivery-gap detector. `dc.onmessage` runs on the main
-   *  thread as bytes come off SCTP; a multi-second silence here (logged once,
-   *  on resume) means bytes were NOT arriving Ã¢ÂÂ network/SCTP layer. */
-  let lastVideoDcMsgMs = 0
+  /** Network-side delivery-gap detector. On the relay `dc.onmessage` runs on
+   *  the main thread as bytes come off SCTP; a multi-second silence here
+   *  (logged once, on resume) means bytes were NOT arriving - network/SCTP
+   *  layer. With the channel in the worker (FR-135 R3) the worker keeps the
+   *  same clock (`createDeliveryGapClock`) and posts `video-channel-gap`, which
+   *  is logged with the same line. */
+  const videoDcGap = createDeliveryGapClock()
   function noteVideoDcDelivery() {
-    const now = performance.now()
-    if (lastVideoDcMsgMs > 0 && now - lastVideoDcMsgMs > 1500) {
-      console.warn(
-        '[rc] video DC delivery gap',
-        Math.round(now - lastVideoDcMsgMs),
-        'ms Ã¢ÂÂ no video bytes arrived from the network for this long',
-      )
-    }
-    lastVideoDcMsgMs = now
+    const gapMs = videoDcGap.note(performance.now())
+    if (gapMs !== null) warnVideoDcGap(gapMs)
+  }
+  function warnVideoDcGap(gapMs: number) {
+    console.warn(
+      '[rc] video DC delivery gap',
+      Math.round(gapMs),
+      'ms - no video bytes arrived from the network for this long',
+    )
   }
 
   /** Self-measuring main-thread jank detector. A 250 ms interval whose tick
-   *  arrives late by >1.5 s means the main thread (which also forwards DC
-   *  chunks to the worker) was blocked that long Ã¢ÂÂ the freeze is page jank,
-   *  not network and not the decoder. */
+   *  arrives late by >1.5 s means the main thread was blocked that long - the
+   *  freeze is page jank, not network and not the decoder. On the relay the
+   *  main thread also forwards the DC chunks to the worker, so they waited
+   *  too; with the channel in the worker (FR-135 R3) they did not. */
   let jankTimer: ReturnType<typeof setInterval> | null = null
   let jankLastTickMs = 0
   function startJankDetector() {
@@ -6233,7 +8882,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         console.warn(
           '[rc] MAIN-THREAD STALL ~',
           Math.round(gap),
-          'ms Ã¢ÂÂ the page (and DCÃ¢ÂÂworker chunk forwarding) was blocked this long',
+          dcChannelInWorker
+            ? 'ms - the page was blocked this long (the video channel is in the decode worker, so its chunks were not)'
+            : 'ms - the page (and DC-to-worker chunk forwarding) was blocked this long',
         )
       }
       jankLastTickMs = now
@@ -6248,7 +8899,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     stopLongTaskObserver()
   }
 
-  // P1 Ã¢ÂÂ main-thread long-task accounting. Counts blocking tasks Ã¢ÂÂ¥50 ms
+  // P1 — main-thread long-task accounting. Counts blocking tasks ≥50 ms
   // while a DC path is active; snapshotted into `decodeDiag` on each worker
   // stats window so main-thread jank sits next to the worker's hop timings
   // (the number that decides whether the fps ceiling is main-thread-bound).
@@ -6268,7 +8919,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       longTaskObserver.observe({ type: 'longtask', buffered: false })
       longTaskWindowStartMs = performance.now()
     } catch {
-      longTaskObserver = null // 'longtask' unsupported Ã¢ÂÂ diag shows zeros
+      longTaskObserver = null // 'longtask' unsupported — diag shows zeros
     }
   }
   function stopLongTaskObserver() {
@@ -6294,7 +8945,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     return { perSec, msPerSec }
   }
 
-  /** P1 Ã¢ÂÂ fold one worker stats window into `decodeDiag` for the diag HUD. */
+  /** P1 — fold one worker stats window into `decodeDiag` for the diag HUD. */
   function updateDecodeDiag(m: {
     paint?: HopWindow
     fwd?: HopWindow
@@ -6304,6 +8955,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     viewer?: HopWindow | null
     outGapMaxMs?: number
     decodeQueueSize?: number
+    backlogMs?: number
+    backlogMaxMs?: number
     framesDroppedBacklog?: number
     ctxMode?: string
   }) {
@@ -6318,6 +8971,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       probeRttMs: clockBest?.rttMs ?? null,
       outGapMaxMs: typeof m.outGapMaxMs === 'number' ? m.outGapMaxMs : 0,
       queue: typeof m.decodeQueueSize === 'number' ? m.decodeQueueSize : 0,
+      backlogMs: typeof m.backlogMs === 'number' ? m.backlogMs : 0,
+      backlogMaxMs: typeof m.backlogMaxMs === 'number' ? m.backlogMaxMs : 0,
       droppedTotal: typeof m.framesDroppedBacklog === 'number' ? m.framesDroppedBacklog : 0,
       ctxMode: typeof m.ctxMode === 'string' ? m.ctxMode : 'legacy',
       longTasksPerSec: lt.perSec,
@@ -6325,434 +8980,75 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
   }
 
-  function startVp9_444Path(codecOverride?: string): Worker | null {
-    if (vp9_444Worker) return vp9_444Worker
-    if (!pc) return null
-    let worker: Worker
-    try {
-      worker = new Worker(
-        new URL('../workers/rc-vp9-444-worker.ts', import.meta.url),
-        { type: 'module' },
-      )
-    } catch (err) {
-      console.warn('[rc] vp9-444 worker construction failed', err)
-      return null
-    }
-    worker.onmessage = (ev) => {
-      const msg = ev.data as Record<string, unknown> | undefined
-      if (!msg || typeof msg.type !== 'string') return
-      if (msg.type === 'request-keyframe') {
-        // rc.130 Ã¢ÂÂ worker dropped deltas on a decode backlog; ask the agent
-        // for a fresh IDR so it can resync.
-        requestKeyframe()
-        return
-      }
-      if (msg.type === 'first-frame'
-        && typeof msg.width === 'number'
-        && typeof msg.height === 'number') {
-        mediaIntrinsicW.value = msg.width
-        mediaIntrinsicH.value = msg.height
-        vp9_444FramesDecoded.value = Math.max(vp9_444FramesDecoded.value, 1)
-        markConnect('first_frame')
-        logConnectTiming('first-frame')
-        console.info('[rc] vp9-444 first frame', msg.width, 'x', msg.height)
-      } else if (msg.type === 'decoder-configured') {
-        // `pref` (round 3) = the hardwareAcceleration ACTUALLY passed to
-        // configure() Ã¢ÂÂ proves whether the roomler-rc-decode-pref A/B took.
-        // FR-80 — the worker's log prefix is a legacy name; `msg.codec` is
-        // the truth (this worker decodes VP9, AV1 and H.264). The pill reads
-        // it until the agent names its encoder.
-        dcDecoderCodec.value = typeof msg.codec === 'string' ? msg.codec : null
-        console.info('[rc] vp9-444 decoder configured', msg.codec, 'hwAccel:', msg.pref ?? 'no-preference')
-      } else if (msg.type === 'decoder-error'
-        || msg.type === 'decoder-configure-error'
-        || msg.type === 'decode-error') {
-        // rc.43 Ã¢ÂÂ Chrome 148 field repro: VideoDecoder.configure() with
-        // vp09.01.10.08 (profile 1, 4:4:4 8-bit) reports success but the
-        // first real frame errors out with "Unsupported configuration"
-        // and the decoder closes; every subsequent frame logs
-        // "Cannot call 'decode' on a closed codec" indefinitely. Pre-
-        // rc.43 just logged the warn Ã¢ÂÂ the canvas stayed blank until the
-        // user disconnected. Tear down so the view re-mounts <video> and
-        // the standard RTP H.264 track (which the agent sends in parallel
-        // to the DC path) renders normally.
-        console.warn('[rc] vp9-444 worker', msg.type, msg.error, 'Ã¢ÂÂ auto-fallback to <video>')
-        // Same ban-and-renegotiate as the HEVC handler: a pre-first-frame
-        // failure means the probe lied (this worker serves the vp9-444,
-        // av1 AND h264 DC transports - ban whichever THIS session
-        // negotiated, `sessionDcTransport`). Post-first-frame errors stay
-        // transient and keep today's behaviour.
-        const vp9NeverDecoded = vp9_444FramesDecoded.value === 0
-        const failedTransport = sessionDcTransport
-        stopVp9_444Path()
-        if (vp9NeverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
-          failedDcTransports.add(failedTransport)
-          // FR-77 — remembered per device × cell across page loads.
-          const failedCodec = cellCodecOfTransport(failedTransport)
-          if (codecAgentId && failedCodec) {
-            rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
-          }
-          console.warn(`[rc] ${failedTransport} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-          if (lastConnectArgs) scheduleReconnect()
-        }
-      } else if (msg.type === 'frame-rejected') {
-        console.warn('[rc] vp9-444 frame rejected', msg)
-      } else if (msg.type === 'awaiting-keyframe') {
-        // Round 3 Ã¢ÂÂ parity with the HEVC handler: these worker messages were
-        // silently dropped on the VP9 path, hiding gate activity from the
-        // console during field freezes.
-        console.info('[rc] vp9-444 awaiting keyframe Ã¢ÂÂ dropped', msg.dropped, 'delta(s) while gated')
-      } else if (msg.type === 'keyframe-acquired') {
-        console.info('[rc] vp9-444 keyframe acquired (dropped', msg.droppedBefore, 'delta(s) before it)')
-      } else if (msg.type === 'backlog-drop') {
-        console.warn('[rc] vp9-444 backlog drop Ã¢ÂÂ decode queue', msg.queue, 'Ã¢ÂÂ gate re-armed, resync IDR requested (total dropped', msg.dropped, ')')
-      } else if (msg.type === 'decode-stall') {
-        // 2026-07-24 Ã¢ÂÂ frames are arriving but the decoder produced no
-        // output for gapMs with work queued: a decoder/GPU-process stall,
-        // NOT transport and NOT the resync gate. Field-diagnosis marker.
-        console.warn('[rc] vp9-444 DECODE STALL Ã¢ÂÂ no decoder output for', msg.gapMs, 'ms; queue', msg.queue)
-      } else if (msg.type === 'decode-stall-recovered') {
-        console.warn('[rc] vp9-444 decode stall recovered after', msg.gapMs, 'ms')
-      } else if (msg.type === 'render-fallback') {
-        // P7 — GL unavailable/lost for good this session; the worker
-        // reverted to the byte-identical 2D paint path.
-        console.warn('[rc] vp9-444 FSR unavailable — 2D paint path:', msg.reason)
-      } else if (msg.type === 'frame-decoded') {
-        // Worker emits this for every decoded frame after the first.
-        // Driven by the worker's `output` callback, used by tests +
-        // view-side diagnostics.
-        vp9_444FramesDecoded.value++
-      } else if (msg.type === 'stats') {
-        // rc.35 Ã¢ÂÂ rolling-window bitrate / fps / resolution from the
-        // worker. Surfaces the actual DC-receive throughput so the
-        // operator can confirm rc.33's AIMD-driven bitrate target
-        // is pushing the link as expected.
-        const m = msg as {
-          bitrateBps?: number
-          fps?: number
-          width?: number
-          height?: number
-          bytesReceivedTotal?: number
-          framesDroppedBacklog?: number
-          decodeQueueSize?: number
-          framesDecodedTotal?: number
-          paint?: HopWindow
-          fwd?: HopWindow
-          decode?: HopWindow
-          // FR-15 — end-to-end paint age window (null until the
-          // rc:clock probe locks); rides the decodestat to the agent.
-          age?: HopWindow | null
-          outGapMaxMs?: number
-          ctxMode?: string
-          render?: string
-          renderW?: number
-          renderH?: number
-        }
-        updateRenderInfo(m)
-        vp9_444Stats.value = {
-          bitrateBps: typeof m.bitrateBps === 'number' ? m.bitrateBps : 0,
-          fps: typeof m.fps === 'number' ? m.fps : 0,
-          width: typeof m.width === 'number' ? m.width : 0,
-          height: typeof m.height === 'number' ? m.height : 0,
-          bytesReceivedTotal: typeof m.bytesReceivedTotal === 'number' ? m.bytesReceivedTotal : 0,
-        }
-        // P1 Ã¢ÂÂ the per-frame `frame-decoded` message is off by default; keep
-        // the diagnostics counter monotonic from the 1 s window total.
-        if (typeof m.framesDecodedTotal === 'number') {
-          vp9_444FramesDecoded.value = Math.max(vp9_444FramesDecoded.value, m.framesDecodedTotal)
-        }
-        updateDecodeDiag(m)
-        // rc.188 Ã¢ÂÂ feed the agent this viewer's real decode rate so it caps fps.
-        handleDecoderStats(m)
-      }
-    }
-    // rc.61 Ã¢ÂÂ pick the codec string based on the agent's advertised
-    // chroma format. `'yuv420'` Ã¢ÂÂ VP9 profile 0 (`vp09.00.10.08`),
-    // `'yuv444'` (default + pre-rc.61 agents) Ã¢ÂÂ profile 1
-    // (`vp09.01.10.08`). Mismatch with the bitstream the agent
-    // actually sends would leave the canvas blank.
-    //
-    // rc.62 Ã¢ÂÂ the user's `vp9Chroma` ref OVERRIDES the agent's
-    // advertised default when it's not `'auto'`. The same value was
-    // sent as `chroma_pref` in `rc:session.request`, so the agent
-    // emits the format we picked.
+  /** rc.61, rc.62, rc.190 — the VP9 codec string for the worker: an explicit
+   *  override wins (the auto-rank's or the HEVC fallback's forced 4:2:0, and
+   *  the AV1 and H.264 transports' own strings); else the user's `vp9Chroma`
+   *  when it is not `auto` (it went to the agent as `chroma_pref` in
+   *  `rc:session.request`, so the agent emits that format); else the agent's
+   *  advertised default. `yuv420` is profile 0 (`vp09.00.10.08`), anything
+   *  else, pre-rc.61 agents included, profile 1 (`vp09.01.10.08`). A mismatch
+   *  with the bitstream the agent actually sends leaves the canvas blank. */
+  function vp9DcCodec(codecOverride?: string): string {
     let effectiveChroma: string | undefined
     if (vp9Chroma.value === 'yuv420' || vp9Chroma.value === 'yuv444') {
       effectiveChroma = vp9Chroma.value
     } else {
       effectiveChroma = agent?.value?.capabilities?.vp9_chroma
     }
-    // rc.190 Ã¢ÂÂ an explicit codec override (the AV1 path) wins over the
-    // VP9 chroma-derived string.
-    const workerCodec =
-      codecOverride ?? (effectiveChroma === 'yuv420' ? 'vp09.00.10.08' : 'vp09.01.10.08')
-
-    // Synthetic OffscreenCanvas Ã¢ÂÂ keeps the worker fully wired even
-    // without a view-side canvas. Y.4 swaps in the visible canvas
-    // via vp9_444CanvasEl watcher below.
-    try {
-      const synthetic = new OffscreenCanvas(2, 2)
-      worker.postMessage(
-        {
-          type: 'init-canvas',
-          canvas: synthetic,
-          codec: workerCodec,
-          decodePref: storedDecodePref(),
-          ctxMode: storedCtxMode(),
-          perFrameMsg: storedPerFrameMsg(),
-          maxQueue: flowParams.maxQueue,
-          // FR-17 — negotiated per session; see `sessionChunkFraming`.
-          chunkFraming: sessionChunkFraming,
-          // P7 — FSR knobs (sticky across the visible-canvas re-init).
-          sharpen: sharpenMode.value,
-          sharpness: storedSharpness(),
-        },
-        [synthetic],
-      )
-    } catch (err) {
-      console.warn('[rc] vp9-444: synthetic OffscreenCanvas init failed', err)
-      try { worker.terminate() } catch { /* ignore */ }
-      return null
-    }
-    // Open the DC. Forward binary messages straight through to the
-    // worker as ArrayBuffer chunks (transferred, not copied).
-    let dc: RTCDataChannel
-    try {
-      // FR-17 stage B - unordered ONLY when this session negotiated
-      // framing; `videoDcOptions` enforces that pairing.
-      dc = pc.createDataChannel(
-        VP9_444_DC_LABEL,
-        videoDcOptions(sessionChunkFraming, storedUnorderedVideo()),
-      )
-    } catch (err) {
-      console.warn('[rc] vp9-444 DC creation failed', err)
-      try { worker.terminate() } catch { /* ignore */ }
-      return null
-    }
-    dc.binaryType = 'arraybuffer'
-    lastVideoDcMsgMs = 0 // fresh path Ã¢ÂÂ don't count the setup silence as a gap
-    startJankDetector()
-    dc.onmessage = (ev) => {
-      if (!(ev.data instanceof ArrayBuffer)) return
-      noteVideoDcDelivery()
-      try {
-        // P1 Ã¢ÂÂ sentAt stamps the mainÃ¢ÂÂworker forwarding hop (epoch-absolute).
-        worker.postMessage(
-          { type: 'chunk', bytes: ev.data, sentAt: performance.timeOrigin + performance.now() },
-          [ev.data],
-        )
-      } catch (err) {
-        console.warn('[rc] vp9-444 worker post failed', err)
-      }
-    }
-    dc.onopen = () => {
-      markConnect('dc_open')
-      console.info('[rc] vp9-444 DC opened')
-    }
-    dc.onclose = () => {
-      console.info('[rc] vp9-444 DC closed')
-    }
-    channels.videoBytes = dc
-    vp9_444Worker = worker
-    vp9_444Active.value = true
-    // FR-1 P7 — the clock offset may already be locked (probe started with
-    // the control DC); hand it to the fresh worker.
-    pushClockOffset()
-    return worker
+    return codecOverride ?? (effectiveChroma === 'yuv420' ? 'vp09.00.10.08' : 'vp09.01.10.08')
   }
 
-  function stopVp9_444Path() {
-    vp9_444Active.value = false
-    vp9_444FramesDecoded.value = 0
-    // P7 — drop the viewport reporter + render-path mirror with the path.
-    vp9ViewportCleanup?.()
-    vp9ViewportCleanup = null
-    renderInfo.value = null
-    if (!vp9_444Worker) return
-    try { vp9_444Worker.postMessage({ type: 'close' }) } catch { /* ignore */ }
-    try { vp9_444Worker.terminate() } catch { /* ignore */ }
-    vp9_444Worker = null
-  }
-
-  /** When the view mounts a real `<canvas>`, swap it in for the
-   *  synthetic OffscreenCanvas the worker started with. The worker
-   *  treats `init-canvas` as idempotent Ã¢ÂÂ second call replaces the
-   *  paint target. */
-  watch(vp9_444CanvasEl, (el) => {
-    vp9ViewportCleanup?.()
-    vp9ViewportCleanup = null
-    if (!el || !vp9_444Worker) return
-    try {
-      const off = el.transferControlToOffscreen()
-      vp9_444Worker.postMessage({ type: 'init-canvas', canvas: off }, [off])
-      // P7 — start reporting the element box for the FSR sizing policy.
-      vp9ViewportCleanup = startViewportReporter(el, vp9_444Worker)
-    } catch (err) {
-      console.warn('[rc] vp9-444: transferControlToOffscreen failed', err)
-    }
-  })
-
-  /** rc.78 Ã¢ÂÂ boot the HEVC worker, open the `video-bytes` DataChannel,
-   *  and forward incoming binary messages to the worker. Mirror of
-   *  `startVp9_444Path` for the HEVC transport. Called from
-   *  `connect()` only when the browser opted in to
-   *  `data-channel-hevc` AND `hevcSupported` resolved true.
+  /** FR-135 R3 — boot the one data-channel decode worker
+   *  (`rc-dc-worker.ts`), open the `video-bytes` DataChannel, and forward
+   *  incoming binary messages to the worker. Called from `connect()` when
+   *  this session asks for a data-channel transport (`transport`); `codec` is
+   *  the decoder's codec string for its cell, and `label` the name the path
+   *  goes by (`DcPathLabel`). Idempotent — a second call while a worker exists
+   *  is a no-op (wraps the existing channel + worker pair).
+   *
+   *  The worker self-decodes against an `OffscreenCanvas`: a synthetic one
+   *  (created here, never displayed) until the view mounts its `<canvas>`
+   *  and `dcCanvasEl`'s watcher swaps it in with `transferControlToOffscreen()`.
+   *  Bytes still flow + frames still decode in the synthetic case, which is
+   *  what e2e + integration tests assert against.
    *
    *  Returns the worker handle so tests can drive it directly. */
-  function startHevcPath(codecOverride?: string): Worker | null {
-    if (hevcWorker) return hevcWorker
+  function startDcPath(label: DcPathLabel, codec: string, transport: string): Worker | null {
+    if (dcWorker) return dcWorker
     if (!pc) return null
     let worker: Worker
     try {
       worker = new Worker(
-        new URL('../workers/rc-hevc-worker.ts', import.meta.url),
+        new URL('../workers/rc-dc-worker.ts', import.meta.url),
         { type: 'module' },
       )
     } catch (err) {
-      console.warn('[rc] hevc worker construction failed', err)
+      console.warn(`[rc] ${label} worker construction failed`, err)
       return null
     }
-    worker.onmessage = (ev) => {
-      const msg = ev.data as Record<string, unknown> | undefined
-      if (!msg || typeof msg.type !== 'string') return
-      if (msg.type === 'request-keyframe') {
-        // rc.130 Ã¢ÂÂ worker dropped deltas on a decode backlog; ask the agent
-        // for a fresh IDR so it can resync.
-        requestKeyframe()
-        return
-      }
-      if (msg.type === 'first-frame'
-        && typeof msg.width === 'number'
-        && typeof msg.height === 'number') {
-        mediaIntrinsicW.value = msg.width
-        mediaIntrinsicH.value = msg.height
-        hevcFramesDecoded.value = Math.max(hevcFramesDecoded.value, 1)
-        markConnect('first_frame')
-        logConnectTiming('first-frame')
-        // rc.100 Ã¢ÂÂ the worker now reports the CODED size as width/height and
-        // forwards coded/display/visibleRect for field diagnosis. Logging the
-        // gap localises the NVDEC HEVC dim mismatch (DEVBOX: agent
-        // encodes 2560ÃÂ1600 but display came out 1280ÃÂ720).
-        console.info(
-          '[rc] hevc first frame', msg.width, 'x', msg.height,
-          '| coded', msg.coded, 'display', msg.display, 'visible', msg.visible,
-          '| crop', msg.crop, 'rewrapped', msg.rewrapped,
-        )
-      } else if (msg.type === 'decoder-configured') {
-        // `pref` (round 3) Ã¢ÂÂ see the vp9-444 handler.
-        dcDecoderCodec.value = typeof msg.codec === 'string' ? msg.codec : null
-        console.info('[rc] hevc decoder configured', msg.codec, 'hwAccel:', msg.pref ?? 'no-preference')
-      } else if (msg.type === 'decoder-error'
-        || msg.type === 'decoder-configure-error'
-        || msg.type === 'decode-error') {
-        // Mid-session HEVC HW driver hiccup OR the decoder
-        // claimed support then rejected real bytes. Tear down so
-        // the view re-mounts <video> and the standard RTP path
-        // (which the agent sends in parallel) renders normally.
-        console.warn('[rc] hevc worker', msg.type, msg.error, 'Ã¢ÂÂ auto-fallback to <video>')
-        // A failure BEFORE the first decoded frame means the pre-connect
-        // probe was wrong for this browser, and it will be wrong again on
-        // the next rank (field: Edge, where MediaCapabilities says HEVC is
-        // hardware-smooth while WebCodecs refuses hev1) - ban the transport
-        // for this page and re-negotiate NOW instead of leaving a black
-        // canvas for the watchdog to find ~10 s later (a DC session's
-        // <video> has no parallel RTP samples, so this fallback renders
-        // nothing). A post-first-frame error is a transient (driver
-        // hiccup) - the same codec may work again on reconnect.
-        const hevcNeverDecoded = hevcFramesDecoded.value === 0
-        stopHevcPath()
-        if (hevcNeverDecoded) {
-          failedDcTransports.add('data-channel-hevc')
-          // FR-77 — remembered per device × cell (a Rext failure bans only
-          // the 4:4:4 cell; the 4:2:0 path is a different decoder profile).
-          if (codecAgentId) {
-            rememberCellFailure(codecAgentId, 'hevc', sessionCellChroma, globalThis.navigator?.userAgent ?? '')
-          }
-          console.warn('[rc] data-channel-hevc banned for this page (decoder failed before first frame) - reconnecting on the next-best transport')
-          if (lastConnectArgs) scheduleReconnect()
-        }
-      } else if (msg.type === 'frame-rejected') {
-        console.warn('[rc] hevc frame rejected', msg)
-      } else if (msg.type === 'awaiting-keyframe') {
-        // rc.103 Ã¢ÂÂ the leading-delta gate is dropping deltas while it waits
-        // for the first IDR (async-encoder DC-open race). Expected for a
-        // few frames right after "hevc DC opened"; a high/growing count
-        // means the agent isn't shipping an IDR (check encoder forced-idr).
-        console.info('[rc] hevc awaiting keyframe Ã¢ÂÂ dropped', msg.dropped, 'leading delta(s)')
-      } else if (msg.type === 'keyframe-acquired') {
-        console.info('[rc] hevc first keyframe acquired (dropped', msg.droppedBefore, 'leading delta(s))')
-      } else if (msg.type === 'backlog-drop') {
-        // Round 3 Ã¢ÂÂ was silently dropped; parity with the vp9-444 handler.
-        console.warn('[rc] hevc backlog drop Ã¢ÂÂ decode queue', msg.queue, 'Ã¢ÂÂ gate re-armed, resync IDR requested (total dropped', msg.dropped, ')')
-      } else if (msg.type === 'decode-stall') {
-        // 2026-07-24 Ã¢ÂÂ see the vp9-444 handler: decoder/GPU-process stall
-        // marker (frames arriving, work queued, no output for gapMs).
-        console.warn('[rc] hevc DECODE STALL Ã¢ÂÂ no decoder output for', msg.gapMs, 'ms; queue', msg.queue)
-      } else if (msg.type === 'decode-stall-recovered') {
-        console.warn('[rc] hevc decode stall recovered after', msg.gapMs, 'ms')
-      } else if (msg.type === 'render-fallback') {
-        // P7 — GL unavailable/lost for good this session; the worker
-        // reverted to the byte-identical 2D paint path.
-        console.warn('[rc] hevc FSR unavailable — 2D paint path:', msg.reason)
-      } else if (msg.type === 'frame-decoded') {
-        hevcFramesDecoded.value++
-      } else if (msg.type === 'stats') {
-        const m = msg as {
-          bitrateBps?: number
-          fps?: number
-          width?: number
-          height?: number
-          bytesReceivedTotal?: number
-          framesDroppedBacklog?: number
-          decodeQueueSize?: number
-          framesDecodedTotal?: number
-          paint?: HopWindow
-          fwd?: HopWindow
-          decode?: HopWindow
-          // FR-15 — end-to-end paint age window (null until the
-          // rc:clock probe locks); rides the decodestat to the agent.
-          age?: HopWindow | null
-          outGapMaxMs?: number
-          ctxMode?: string
-          render?: string
-          renderW?: number
-          renderH?: number
-        }
-        updateRenderInfo(m)
-        hevcStats.value = {
-          bitrateBps: typeof m.bitrateBps === 'number' ? m.bitrateBps : 0,
-          fps: typeof m.fps === 'number' ? m.fps : 0,
-          width: typeof m.width === 'number' ? m.width : 0,
-          height: typeof m.height === 'number' ? m.height : 0,
-          bytesReceivedTotal: typeof m.bytesReceivedTotal === 'number' ? m.bytesReceivedTotal : 0,
-        }
-        // P1 Ã¢ÂÂ see the vp9-444 handler.
-        if (typeof m.framesDecodedTotal === 'number') {
-          hevcFramesDecoded.value = Math.max(hevcFramesDecoded.value, m.framesDecodedTotal)
-        }
-        updateDecodeDiag(m)
-        // rc.188 Ã¢ÂÂ feed the agent this viewer's real decode rate so it caps fps.
-        handleDecoderStats(m)
-      }
-    }
-    // Synthetic OffscreenCanvas Ã¢ÂÂ keeps the worker fully wired even
-    // without a view-side canvas. rc.79+ swaps in the visible canvas
-    // via hevcCanvasEl watcher below.
+    worker.onmessage = (ev) => onDcWorkerMessage(worker, label, ev)
+    // Synthetic OffscreenCanvas — keeps the worker fully wired even
+    // without a view-side canvas. Y.4 swaps in the visible canvas
+    // via the dcCanvasEl watcher below.
     try {
       const synthetic = new OffscreenCanvas(2, 2)
       worker.postMessage(
         {
           type: 'init-canvas',
           canvas: synthetic,
-          // P7 — Rext 4:4:4 sessions override the Main-profile default
-          // (hev1.4.10.L153.B0 vs hev1.1.6.L153.B0); undefined keeps it.
-          codec: codecOverride,
+          codec,
           decodePref: storedDecodePref(),
           ctxMode: storedCtxMode(),
           perFrameMsg: storedPerFrameMsg(),
-          maxQueue: flowParams.maxQueue,
+          maxBacklogMs: flowParams.maxBacklogMs,
           // FR-17 — negotiated per session; see `sessionChunkFraming`.
           chunkFraming: sessionChunkFraming,
+          // FR-16 L4 — resolved per session; see `sessionBench`.
+          bench: sessionBench,
+          // FR-130 P2 — resolved per session; see `sessionColorSpace`.
+          colorSpace: sessionColorSpace,
+          // FR-135 R1 — resolved per session; see `sessionDecodeRecover`.
+          decodeRecover: sessionDecodeRecover,
           // P7 — FSR knobs (sticky across the visible-canvas re-init).
           sharpen: sharpenMode.value,
           sharpness: storedSharpness(),
@@ -6760,83 +9056,409 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         [synthetic],
       )
     } catch (err) {
-      console.warn('[rc] hevc: synthetic OffscreenCanvas init failed', err)
+      console.warn(`[rc] ${label}: synthetic OffscreenCanvas init failed`, err)
       try { worker.terminate() } catch { /* ignore */ }
       return null
     }
-    // Open the same `video-bytes` DC the VP9-444 path uses Ã¢ÂÂ the
-    // agent's `media_pump_hevc_dc` writes there based on the
-    // negotiated_transport. Browser opens unconditionally; the
-    // agent stays silent if it picked the WebRTC track instead.
+    // Open the DC. The browser opens it unconditionally; the agent pumps
+    // bytes through it only when its caps include the same transport, and
+    // stays silent if it picked the WebRTC track instead. Binary messages
+    // go straight through to the worker as ArrayBuffer chunks
+    // (transferred, not copied).
     let dc: RTCDataChannel
     try {
-      // FR-17 stage B - unordered ONLY when this session negotiated
-      // framing; `videoDcOptions` enforces that pairing.
-      dc = pc.createDataChannel(
-        VP9_444_DC_LABEL,
-        videoDcOptions(sessionChunkFraming, storedUnorderedVideo()),
-      )
+      // FR-148 P4b-2 - reliable and ordered, always: the unordered shape is
+      // `video-deadline`'s, below.
+      dc = pc.createDataChannel(VP9_444_DC_LABEL, videoDcOptions())
     } catch (err) {
-      console.warn('[rc] hevc DC creation failed', err)
+      console.warn(`[rc] ${label} DC creation failed`, err)
       try { worker.terminate() } catch { /* ignore */ }
       return null
     }
-    dc.binaryType = 'arraybuffer'
-    lastVideoDcMsgMs = 0 // fresh path Ã¢ÂÂ don't count the setup silence as a gap
-    startJankDetector()
-    dc.onmessage = (ev) => {
-      if (!(ev.data instanceof ArrayBuffer)) return
-      noteVideoDcDelivery()
+    // FR-148 P4b-2 (D55) - the second video channel, unordered with no
+    // retransmits, opened beside `video-bytes` in the same task whenever this
+    // session negotiated framing, so it rides the same offer. The agent picks
+    // one of the two per carrier, at a key frame (P4b-3); one that does not
+    // leaves it idle, and one without the label attaches it log-only. No
+    // opt-in and no capability: an idle channel costs one stream. Failing to
+    // open it costs nothing more: the session runs on `video-bytes` alone.
+    let deadline: RTCDataChannel | undefined
+    const deadlineOptions = videoDeadlineDcOptions(sessionChunkFraming)
+    if (deadlineOptions) {
       try {
-        // P1 Ã¢ÂÂ sentAt stamps the mainÃ¢ÂÂworker forwarding hop (epoch-absolute).
-        worker.postMessage(
-          { type: 'chunk', bytes: ev.data, sentAt: performance.timeOrigin + performance.now() },
-          [ev.data],
-        )
+        deadline = pc.createDataChannel(VIDEO_DEADLINE_DC_LABEL, deadlineOptions)
       } catch (err) {
-        console.warn('[rc] hevc worker post failed', err)
+        console.warn(`[rc] ${label} ${VIDEO_DEADLINE_DC_LABEL} DC creation failed - ${VP9_444_DC_LABEL} alone, as before`, err)
       }
     }
-    dc.onopen = () => {
-      markConnect('dc_open')
-      console.info('[rc] hevc DC opened')
+    // FR-135 R3 — the channel into the worker, in the task that made it (the
+    // only one in which a channel can move), where this browser can transfer
+    // one and this session asks. Refused, it is still the page's, untouched,
+    // and the relay below carries it as before. FR-148 P4b-2 — `video-deadline`
+    // goes with it, in the same message, or stays with it.
+    const refused = sessionDcWorker ? moveVideoChannelToWorker(worker, dc, deadline) : 'off'
+    videoDcGap.reset() // fresh path - don't count the setup silence as a gap
+    startJankDetector()
+    if (refused === null) {
+      // Its open, close and delivery gaps come back as worker messages
+      // (`onDcWorkerMessage`); the page's object is a closed husk now, so it
+      // stays out of `channels`, and the session's `pc.close()` closes the real one.
+      dcChannelInWorker = true
+      dcChannelMove.moved()
+      console.info(`[rc] ${label} video channel moved into the decode worker (roomler-rc-dc-worker)`)
+    } else {
+      dcChannelInWorker = false
+      if (sessionDcWorker) {
+        console.info(`[rc] ${label} video channel stays on the page, relayed to the worker: this browser refused to move it (${refused})`)
+      }
+      // One delivery-gap clock for both channels: the agent sends on one at a
+      // time, so a switch between them is no silence. FR-148 P4b-2 — a message
+      // off `video-deadline` is marked, so the worker reads it as the
+      // unordered channel's; one off `video-bytes` goes exactly as before.
+      const relay = (ev: MessageEvent, fromDeadline: boolean) => {
+        if (!(ev.data instanceof ArrayBuffer)) return
+        noteVideoDcDelivery()
+        try {
+          // P1 - sentAt stamps the main-to-worker forwarding hop (epoch-absolute).
+          const sentAt = performance.timeOrigin + performance.now()
+          worker.postMessage(
+            fromDeadline
+              ? { type: 'chunk', bytes: ev.data, sentAt, deadline: true }
+              : { type: 'chunk', bytes: ev.data, sentAt },
+            [ev.data],
+          )
+        } catch (err) {
+          console.warn(`[rc] ${label} worker post failed`, err)
+        }
+      }
+      dc.binaryType = 'arraybuffer'
+      dc.onmessage = (ev) => relay(ev, false)
+      dc.onopen = () => {
+        markConnect('dc_open')
+        console.info(`[rc] ${label} DC opened`)
+      }
+      dc.onclose = () => {
+        console.info(`[rc] ${label} DC closed`)
+      }
+      channels.videoBytes = dc
+      if (deadline) {
+        deadline.binaryType = 'arraybuffer'
+        deadline.onmessage = (ev) => relay(ev, true)
+        deadline.onopen = () => console.info(`[rc] ${label} ${VIDEO_DEADLINE_DC_LABEL} DC opened`)
+        deadline.onclose = () => console.info(`[rc] ${label} ${VIDEO_DEADLINE_DC_LABEL} DC closed`)
+        channels.videoDeadline = deadline
+      }
     }
-    dc.onclose = () => {
-      console.info('[rc] hevc DC closed')
-    }
-    channels.videoBytes = dc
-    hevcWorker = worker
-    hevcActive.value = true
+    dcWorker = worker
+    dcPathLabel = label
+    dcPathTransport = transport
+    dcActive.value = true
     // FR-1 P7 — the clock offset may already be locked (probe started with
     // the control DC); hand it to the fresh worker.
     pushClockOffset()
+    // #3566 — and measure the worker's clock against the page's, which that
+    // offset, `sentAt` and the bench's sends are on.
+    dcClockCal = startWorkerClockCal(worker, label)
     return worker
   }
 
-  function stopHevcPath() {
-    hevcActive.value = false
-    hevcFramesDecoded.value = 0
-    // P7 — drop the viewport reporter + render-path mirror with the path.
-    hevcViewportCleanup?.()
-    hevcViewportCleanup = null
-    renderInfo.value = null
-    if (!hevcWorker) return
-    try { hevcWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
-    try { hevcWorker.terminate() } catch { /* ignore */ }
-    hevcWorker = null
+  /** FR-135 R3 — the data-channel worker's messages, one handler for every
+   *  codec. `label` is the name the path goes by in the console, on
+   *  `rc:decode-error` and in the bench record. A message from a worker that
+   *  is no longer the active one belongs to a stopped path, and is dropped. */
+  function onDcWorkerMessage(worker: Worker, label: DcPathLabel, ev: MessageEvent) {
+    if (worker !== dcWorker) return
+    const msg = ev.data as Record<string, unknown> | undefined
+    if (!msg || typeof msg.type !== 'string') return
+    // #3566 — first, so the clock's answer is stamped before anything else runs.
+    if (dcClockCal?.onWorkerMessage(msg)) return
+    if (msg.type === 'bench-probe') {
+      onBenchProbe(msg.seq, msg.paintedAt, label)
+      return
+    }
+    // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
+    if (msg.type === PAINT_GAP_MARKED || msg.type === PAINT_GAP_CLOSED) {
+      if (holdGapPath === 'dc') {
+        if (msg.type === PAINT_GAP_MARKED) holdGap?.marked(msg.sinceMs)
+        else holdGap?.closed(msg.gapMs)
+      }
+      return
+    }
+    if (msg.type === 'viewer-hz') {
+      onViewerHz(msg.hz)
+      return
+    }
+    if (msg.type === 'request-keyframe') {
+      // rc.130 - worker dropped deltas on a decode backlog; ask the agent
+      // for a fresh IDR so it can resync.
+      requestKeyframe()
+      return
+    }
+    // FR-135 R3 — a moved channel's arrival, or its failure (`dcChannelMove`).
+    if (dcChannelMove.onWorkerMessage(msg.type)) return
+    if (msg.type === 'message-error') {
+      console.warn(`[rc] ${label} worker could not receive a message (messageerror)`)
+      return
+    }
+    // FR-135 R3 — the channel moved into the worker says what the page's own
+    // handlers say for a relayed one, with the same lines.
+    if (msg.type === 'video-channel-open') {
+      markConnect('dc_open')
+      console.info(`[rc] ${label} DC opened`)
+      return
+    }
+    if (msg.type === 'video-channel-closed') {
+      console.info(`[rc] ${label} DC closed`)
+      return
+    }
+    if (msg.type === 'video-channel-gap') {
+      if (typeof msg.gapMs === 'number') warnVideoDcGap(msg.gapMs)
+      return
+    }
+    if (msg.type === 'first-frame'
+      && typeof msg.width === 'number'
+      && typeof msg.height === 'number') {
+      mediaIntrinsicW.value = msg.width
+      mediaIntrinsicH.value = msg.height
+      dcFramesDecoded.value = Math.max(dcFramesDecoded.value, 1)
+      sessionPaintedBy ??= 'dc'
+      markConnect('first_frame')
+      logConnectTiming('first-frame')
+      // rc.100 - the worker reports the size it paints as width/height and
+      // forwards coded/display/visibleRect for field diagnosis. Logging the
+      // gap localises a decoder that misreports the geometry (DEVBOX: the
+      // agent encoded 2560x1600 HEVC and NVDEC's display came out 1280x720).
+      console.info(
+        `[rc] ${label} first frame`, msg.width, 'x', msg.height,
+        '| coded', msg.coded, 'display', msg.display, 'visible', msg.visible,
+        '| crop', msg.crop, 'rewrapped', msg.rewrapped,
+        // FR-130 P2 — what the decoder says it produced (P3 reads it per session).
+        '| decoded colour space', colorSpaceLabel(msg.colorSpace),
+      )
+    } else if (msg.type === 'colorspace-dropped') {
+      warnColorSpaceDropped(label, msg)
+    } else if (msg.type === 'decoder-configured') {
+      // `pref` (round 3) = the hardwareAcceleration ACTUALLY passed to
+      // configure() - proves whether the roomler-rc-decode-pref A/B took.
+      // FR-80 — `msg.codec` is the truth (the label is a path name, and
+      // `vp9-444` decodes VP9, AV1 and H.264). The pill reads it until the
+      // agent names its encoder.
+      dcDecoderCodec.value = typeof msg.codec === 'string' ? msg.codec : null
+      // FR-130 P2 — `colorSpace`: what configure() was told (none: the stream decides).
+      console.info(`[rc] ${label} decoder configured`, msg.codec, 'hwAccel:', msg.pref ?? 'no-preference', '| colour space', colorSpaceLabel(msg.colorSpace))
+    } else if (msg.type === 'decoder-error'
+      || msg.type === 'decoder-configure-error'
+      || msg.type === 'decode-error') {
+      // FR-148 P4b-6 step 6b — after the first frame, with the switch on, the
+      // path stays up: a decoder that failed past R1's budget, or a rebuilt
+      // one whose configure() threw, is restarted in place on the stall's
+      // ladder, at once or at its next step (`rcDecodeRestart.ts`). The agent
+      // counts the error as before.
+      if (sessionDecodeRecover && dcFramesDecoded.value > 0) {
+        console.warn(`[rc] ${label} worker`, msg.type, msg.error, '- restarting the decode path in place')
+        reportDecodeError(label, msg.type, msg.error, msg.codec ?? dcDecoderCodec.value)
+        onDecodeRestartStep(decodeRestart.error(Date.now()))
+        return
+      }
+      // The decoder claimed support then rejected real bytes (rc.43: Chrome
+      // 148 accepted vp09.01.10.08 at configure() and failed the first real
+      // frame with "Unsupported configuration"), or, with
+      // `roomler-rc-decode-recover=0`, it failed after its first frame. Stop
+      // the path either way.
+      console.warn(`[rc] ${label} worker`, msg.type, msg.error, '- auto-fallback to <video>')
+      // FR-132 P1 — counted on the agent, before the teardown below.
+      reportDecodeError(label, msg.type, msg.error, msg.codec ?? dcDecoderCodec.value)
+      const neverDecoded = dcFramesDecoded.value === 0
+      const failedTransport = dcPathTransport
+      stopDcPath()
+      // A failure BEFORE the first decoded frame means the pre-connect probe
+      // was wrong for this browser, and it will be wrong again on the next
+      // rank (field: Edge, where MediaCapabilities says HEVC is
+      // hardware-smooth while WebCodecs refuses hev1) - ban the transport for
+      // this page and re-negotiate NOW instead of leaving a black canvas for
+      // the watchdog to find ~10 s later (a DC session's <video> has no
+      // parallel RTP samples, so the fallback renders nothing). A
+      // post-first-frame error is a transient (driver hiccup) - the same
+      // codec may work again on reconnect.
+      if (neverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
+        banDcTransport(failedTransport)
+        console.warn(`[rc] ${failedTransport} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
+        if (lastConnectArgs) scheduleReconnect()
+      }
+    } else if (msg.type === 'decode-restarted') {
+      // FR-148 P4b-6 step 6b — the worker restarted its decode path in place
+      // and asked for a key frame. Its whole key frame count is the ladder's
+      // base for whether this restart is fed one; the agent counts it as a
+      // stage of its own (`restart`).
+      const why = decodeRestart.restarted(kfWholeSum(msg.kfWhole)) ?? 'stall'
+      if (typeof msg.framesDecoded === 'number') {
+        dcFramesDecoded.value = Math.max(dcFramesDecoded.value, msg.framesDecoded)
+      }
+      const bytes = bytesMoving(dcBytesGrewAtMs, Date.now()) ? 'moving' : 'still'
+      console.warn(
+        `[rc] ${label} decode path restarted in place - attempt ${msg.attempt}, why ${why}, bytes ${bytes}, pc ${pc?.connectionState ?? 'none'}`,
+      )
+      reportDecodeError(label, msg.type, `attempt ${msg.attempt}, why ${why}`, dcDecoderCodec.value)
+    } else if (msg.type === 'decode-recovering') {
+      // FR-135 R1 — the worker replaced the decoder and waits for the key
+      // frame it asked for. The path stays up. The agent still counts it.
+      console.warn(`[rc] ${label} decoder failed:`, msg.error, '- recovering in place, attempt', msg.attempt)
+      reportDecodeError(label, msg.type, msg.error, msg.codec ?? dcDecoderCodec.value)
+    } else if (msg.type === 'decode-recovered') {
+      console.info(`[rc] ${label} decode recovered in`, msg.ms, 'ms, attempts', msg.attempts)
+    } else if (msg.type === 'frame-rejected') {
+      console.warn(`[rc] ${label} frame rejected`, msg)
+    } else if (msg.type === 'awaiting-keyframe') {
+      // rc.103 - the leading-delta gate is dropping deltas while it waits
+      // for an IDR (the async-encoder DC-open race, a backlog drop, a chunk
+      // gap or a rebuilt decoder). Expected for a few frames; a high,
+      // growing count means the agent isn't shipping an IDR.
+      console.info(`[rc] ${label} awaiting keyframe - dropped`, msg.dropped, 'delta(s) while gated')
+    } else if (msg.type === 'keyframe-acquired') {
+      console.info(`[rc] ${label} keyframe acquired (dropped`, msg.droppedBefore, 'delta(s) before it)')
+    } else if (msg.type === 'backlog-drop') {
+      // FR-119 P2b-7 — the rule reads the backlog in ms; the queue is for context.
+      console.warn(`[rc] ${label} backlog drop - backlog`, msg.backlogMs, 'ms, decode queue', msg.queue, '- gate re-armed, resync IDR requested (total dropped', msg.dropped, ')')
+    } else if (msg.type === 'decode-stall') {
+      // 2026-07-24 - frames are arriving but the decoder produced no
+      // output for gapMs with work queued: a decoder/GPU-process stall,
+      // NOT transport and NOT the resync gate. Field-diagnosis marker.
+      console.warn(`[rc] ${label} DECODE STALL - no decoder output for`, msg.gapMs, 'ms; queue', msg.queue)
+    } else if (msg.type === 'decode-stall-recovered') {
+      console.warn(`[rc] ${label} decode stall recovered after`, msg.gapMs, 'ms')
+    } else if (msg.type === 'render-fallback') {
+      // P7 — GL unavailable/lost for good this session; the worker
+      // reverted to the byte-identical 2D paint path.
+      console.warn(`[rc] ${label} FSR unavailable — 2D paint path:`, msg.reason)
+    } else if (msg.type === 'frame-decoded') {
+      // The worker emits this for every decoded frame after the first, only
+      // under `roomler-rc-per-frame-msg` (P1).
+      dcFramesDecoded.value++
+    } else if (msg.type === 'stats') {
+      // rc.35 - rolling-window bitrate / fps / resolution from the
+      // worker. Surfaces the actual DC-receive throughput so the
+      // operator can confirm the agent's bitrate target is pushing the
+      // link as expected.
+      const m = msg as {
+        bitrateBps?: number
+        fps?: number
+        width?: number
+        height?: number
+        bytesReceivedTotal?: number
+        framesDroppedBacklog?: number
+        decodeQueueSize?: number
+        backlogMs?: number
+        backlogMaxMs?: number
+        framesDecodedTotal?: number
+        paint?: HopWindow
+        fwd?: HopWindow
+        decode?: HopWindow
+        // FR-15 — end-to-end paint age window (null until the
+        // rc:clock probe locks); rides the decodestat to the agent.
+        age?: HopWindow | null
+        outGapMaxMs?: number
+        ctxMode?: string
+        render?: string
+        renderW?: number
+        renderH?: number
+        kf?: unknown
+      }
+      updateRenderInfo(m)
+      const prevBytes = dcStats.value.bytesReceivedTotal
+      dcStats.value = {
+        bitrateBps: typeof m.bitrateBps === 'number' ? m.bitrateBps : 0,
+        fps: typeof m.fps === 'number' ? m.fps : 0,
+        width: typeof m.width === 'number' ? m.width : 0,
+        height: typeof m.height === 'number' ? m.height : 0,
+        bytesReceivedTotal: typeof m.bytesReceivedTotal === 'number' ? m.bytesReceivedTotal : 0,
+      }
+      if (dcStats.value.bytesReceivedTotal > 0) mediaDataArrived.value = true
+      // FR-148 P4b-6 step 6b — what the watchdog reads as bytes moving, and
+      // whether the restart in flight was fed a whole key frame.
+      if (dcStats.value.bytesReceivedTotal > prevBytes) dcBytesGrewAtMs = Date.now()
+      decodeRestart.noteKf(kfWholeSum(m.kf))
+      // P1 - the per-frame `frame-decoded` message is off by default; keep
+      // the diagnostics counter monotonic from the 1 s window total.
+      if (typeof m.framesDecodedTotal === 'number') {
+        dcFramesDecoded.value = Math.max(dcFramesDecoded.value, m.framesDecodedTotal)
+      }
+      updateDecodeDiag(m)
+      // rc.188 - feed the agent this viewer's real decode rate so it caps fps.
+      handleDecoderStats(m)
+    }
   }
 
-  watch(hevcCanvasEl, (el) => {
-    hevcViewportCleanup?.()
-    hevcViewportCleanup = null
-    if (!el || !hevcWorker) return
+  /** Ban `transport` for this page and remember its cell for this device
+   *  (FR-77: per device × cell across page loads; a Rext failure bans only the
+   *  4:4:4 cell, 4:2:0 being a different profile). A decoder that failed before
+   *  its first frame does this, and so does FR-148 P4b-6 step 6b's codec
+   *  verdict. */
+  function banDcTransport(transport: string) {
+    failedDcTransports.add(transport)
+    const failedCodec = cellCodecOfTransport(transport)
+    if (codecAgentId && failedCodec) {
+      rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
+    }
+    // FR-135 R13 — the picker reads the ban too (`failedCells`).
+    failedCellsSeen.value++
+  }
+
+  function stopDcPath() {
+    dcActive.value = false
+    dcFramesDecoded.value = 0
+    // FR-148 P4b-6 step 6b — the ladder and the byte clock are the path's.
+    decodeRestart.clear()
+    dcBytesGrewAtMs = null
+    // FR-135 R3 — the pill and the size hints read these while a path is up;
+    // the next path, of any codec, starts from nothing rather than this one's.
+    dcStats.value = { bitrateBps: 0, fps: 0, width: 0, height: 0, bytesReceivedTotal: 0 }
+    // P7 — drop the viewport reporter + render-path mirror with the path.
+    dcViewportCleanup?.()
+    dcViewportCleanup = null
+    renderInfo.value = null
+    dcPathLabel = null
+    dcPathTransport = null
+    // FR-135 R3 — a channel in the worker goes with it: terminating the worker
+    // stops it being read, as a relayed one stops being read once its worker
+    // is gone, and the session's `pc.close()` closes either.
+    dcChannelInWorker = false
+    dcChannelMove.stop()
+    dcClockCal?.stop()
+    dcClockCal = null
+    if (!dcWorker) return
+    try { dcWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
+    try { dcWorker.terminate() } catch { /* ignore */ }
+    dcWorker = null
+  }
+
+  /** FR-135 R3 — the page moved the channel and the worker did not take it
+   *  (no `video-channel-attached` in time, or `messageerror`). The page kept no
+   *  copy, so this session has no picture: stop the path, relay on every later
+   *  session of this page, and reconnect now rather than at the watchdog. */
+  function onVideoChannelMoveFailed(why: string) {
+    if (!dcWorker || !dcChannelInWorker) return
+    const label = dcPathLabel ?? 'dc'
+    dcWorkerMoveFailed = true
+    console.warn(`[rc] ${label} video channel moved into the decode worker, but ${why} - relaying it on the page from now on, and reconnecting`)
+    stopDcPath()
+    if (lastConnectArgs) scheduleReconnect()
+  }
+
+  /** When the view mounts a real `<canvas>`, swap it in for the
+   *  synthetic OffscreenCanvas the worker started with. The worker
+   *  treats `init-canvas` as idempotent - second call replaces the
+   *  paint target. */
+  watch(dcCanvasEl, (el) => {
+    dcViewportCleanup?.()
+    dcViewportCleanup = null
+    if (!el || !dcWorker) return
     try {
       const off = el.transferControlToOffscreen()
-      hevcWorker.postMessage({ type: 'init-canvas', canvas: off }, [off])
+      dcWorker.postMessage({ type: 'init-canvas', canvas: off }, [off])
       // P7 — start reporting the element box for the FSR sizing policy.
-      hevcViewportCleanup = startViewportReporter(el, hevcWorker)
+      dcViewportCleanup = startViewportReporter(el, dcWorker)
     } catch (err) {
-      console.warn('[rc] hevc: transferControlToOffscreen failed', err)
+      console.warn(`[rc] ${dcPathLabel ?? 'dc'}: transferControlToOffscreen failed`, err)
     }
   })
 
@@ -6863,8 +9485,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         stats.value = snap.next
         statsPrevBytes = snap.bytes
         statsPrevTsMs = snap.tsMs
+        // FR-148 P4b-3b — from the same report: no second getStats().
+        statsRelay = selectedRelayProtocol(report)
       } catch {
-        /* getStats() can reject during teardown Ã¢ÂÂ just wait for next tick */
+        /* getStats() can reject during teardown — just wait for next tick */
       }
     }, STATS_POLL_MS)
   }
@@ -6887,13 +9511,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     if (!Number.isFinite(id) || !Number.isFinite(w) || !Number.isFinite(h) || typeof b64 !== 'string') {
       return
     }
-    // Skip if we already have this shape cached Ã¢ÂÂ agent should only
+    // Skip if we already have this shape cached — agent should only
     // send it on change but defensive.
     if (cursor.value.shapes.has(id)) return
     try {
       const bgra = base64ToBytes(b64)
       if (bgra.length < w * h * 4) return
-      // Swizzle BGRA Ã¢ÂÂ RGBA for ImageData. Done in-place on a copy
+      // Swizzle BGRA → RGBA for ImageData. Done in-place on a copy
       // so the original buffer is reusable.
       const rgba = new Uint8ClampedArray(w * h * 4)
       for (let i = 0; i < w * h; i++) {
@@ -6912,7 +9536,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       shapes.set(id, { bitmap, hotspotX: hx, hotspotY: hy, css: cssKw })
       cursor.value = { ...cursor.value, shapes }
     } catch {
-      /* decode failed Ã¢ÂÂ skip this shape update */
+      /* decode failed — skip this shape update */
     }
   }
 
@@ -6923,6 +9547,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     statsPrevBytes = 0
     statsPrevTsMs = 0
+    statsRelay = null
     stats.value = { ...EMPTY_STATS }
   }
 
@@ -6944,7 +9569,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       rcUnsubs.push(ws.onRcMessage(t, h))
     }
     on('rc:session.created', (msg) => {
-      // Only accept while we actually have a request in flight Ã¢ÂÂ a
+      // Only accept while we actually have a request in flight — a
       // late/stale create must not resurrect an abandoned attempt.
       // (2026-08-05 winhost-a wedge) ...but don't LEAK a rejected create:
       // the server holds a live session pinned to the agent until someone
@@ -6962,6 +9587,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         msg,
         sessionId.value,
         lastConnectArgs?.agentId ?? null,
+        externalMode,
       )
       if (action === 'ignore') return
       if (action === 'terminate') {
@@ -6983,6 +9609,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       }
       requestSent = false
       sessionId.value = msg.session_id
+      // FR-138 — the server calls this session resumable (`resume_secs`): it
+      // may be held. The request is answered, so nothing is left to replace.
+      hold.arm(msg.session_id, holdWindowFor(msg.resume_secs, externalMode))
+      replacesId = null
       // Multi-user P3: the server reports the EFFECTIVE grant, which the
       // single-INPUT-holder rule may have narrowed (another live session
       // already drives this host). Absent from pre-P3 servers = treat as
@@ -6996,15 +9626,47 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // opened only now (see `openRecordChannel` for why never in connect()).
       const recordChannel = openRecordChannel(pc, channels, perms)
       if (recordChannel) recording.attach(recordChannel as unknown as RecordChannel)
+      // FR-99 P1c — the same for privacy mode: the grant, the server's reason
+      // when it stripped the bit, and the channel only on a grant holding it.
+      privacyGranted.value = grantHoldsPrivacy(perms)
+      privacyRefused.value = typeof msg.privacy_refused === 'string' ? msg.privacy_refused : null
+      // FR-101 P2c — and what the session policy refused, each with why.
+      featuresRefused.value = parseFeaturesRefused(msg.features_refused)
+      const privacyChannel = openPrivacyChannel(pc, channels, perms)
+      if (privacyChannel) privacy.attach(privacyChannel as unknown as PrivacyChannel)
       if (!inputGranted.value) {
         console.info(
           '[rc] session is VIEW-EFFECTIVE: another session already holds input on this host',
         )
       }
+      clipboardGranted.value = grantAllowsClipboard(perms)
+      if (!clipboardGranted.value && dropClipboardChannel(channels)) {
+        console.info('[rc] no CLIPBOARD in the grant: the clipboard channel is closed')
+      }
       markConnect('session_created')
       // FR-34 — a fresh attempt starts un-locked-known; the agent tells us
       // via rc:consent.pending if the host is locked.
       hostLocked.value = false
+      // #2810 — and who its consent asks, so the wait and a consent end are
+      // worded for the person actually asked.
+      consentAsks.value = parseConsentAsks(msg.consent_asks)
+      // FR-121 — the relays of the devices this browser runs on, handed over
+      // because the request named them. Added before the offer, which waits
+      // for `rc:ready`, so the first gathering already includes them.
+      localRelayRefused.value =
+        typeof msg.local_relay_refused === 'string' ? msg.local_relay_refused : null
+      const handed = handedLocalRelays(msg)
+      if (handed.length > 0 && pc) {
+        try {
+          pc.setConfiguration(withLocalRelays(pc.getConfiguration(), handed))
+          console.info(
+            '[rc] local-relay TURN handed over by the server',
+            handed.map((d) => d.overlay_ip).join(', '),
+          )
+        } catch (e) {
+          console.warn('[rc] could not add the handed-over local relay', e)
+        }
+      }
       phase.value = 'awaiting_consent'
       // Consent is human-paced on Prompt-mode devices; the SERVER owns
       // that timeout (consent_timeout). Ours only covers requesting/
@@ -7025,6 +9687,22 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       ) {
         hostLocked.value = true
       }
+    })
+    // FR-52 P4e — the server refused the external session ask itself: the
+    // login was already spent or expired, the device went away or is busy, or
+    // an org gate closed since the login. It answers `rc:extauth.result`, not
+    // `rc:error`, and nothing follows — so this is the end of the attempt.
+    on('rc:extauth.result', (msg) => {
+      if (!externalMode || phase.value !== 'requesting' || !externalAuth) return
+      if (msg.attempt_id != null && msg.attempt_id !== externalAuth.attemptId) return
+      if (msg.refused === undefined || msg.refused === null) return
+      // FR-115 P3b — the slot count's refusal carries the server's own words
+      // (who holds the slot, on which device); every other reason does not.
+      failWith(
+        msg.refused === 'session_limit' && typeof msg.message === 'string' && msg.message
+          ? msg.message
+          : friendlyExtauthRefusal(msg.refused, msg.retry_after_secs),
+      )
     })
     on('rc:ready', async (msg) => {
       // (2026-08-05 winhost-a wedge) NEVER drop rc:ready silently: the server
@@ -7055,14 +9733,60 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       markConnect('ready')
       phase.value = 'negotiating'
       armSignalingTimeout()
+      // FR-52 P5 (F3) — an external session's relay is charged to the device's
+      // org, on the credentials this frame carries. Before the offer, whose
+      // gathering is the first to use them, so no allocation is ever made on
+      // the uncharged pre-fetch.
+      if (externalMode) {
+        try {
+          livePc.setConfiguration(withSessionIceServers(livePc.getConfiguration(), msg.ice_servers))
+        } catch (e) {
+          console.warn('[rc] could not take the session TURN credentials', e)
+        }
+      }
       try {
         const offer = await livePc.createOffer()
         await livePc.setLocalDescription(offer)
-        ws.sendRaw({
+        const offerFrame: Record<string, unknown> = {
           t: 'rc:sdp.offer',
           session_id: msg.session_id,
           sdp: offer.sdp,
-        })
+        }
+        // FR-52 P4e — an external session's offer is SEALED: a MAC over this
+        // browser's DTLS certificate, under the key only this page and the
+        // device hold. The device refuses an external offer without it.
+        if (externalMode) {
+          if (!externalAuth) throw new Error(EXTERNAL_LOGIN_GONE)
+          offerFrame.extauth_mac = await transportMac(
+            externalAuth.appKey,
+            'offer',
+            sdpFingerprint(offer.sdp ?? ''),
+          )
+        }
+        // FR-100 P2a — an in-org session asks the device to SIGN its answer:
+        // a fresh nonce rides the offer, and what was asked is kept to judge
+        // the answer by. An offer naming no single certificate asks nothing;
+        // the device could not sign against it either.
+        peerAuthAsked = null
+        peerAuth.value = null
+        const askedSid = typeof msg.session_id === 'string' ? msg.session_id : sessionId.value
+        const offerFingerprint = peerAuthPlan ? singleFingerprint(offer.sdp ?? '') : null
+        if (peerAuthPlan && askedSid && offerFingerprint !== null) {
+          const nonce = newPeerAuthNonce()
+          peerAuthAsked = { ...peerAuthPlan, sessionId: askedSid, nonce, offerFingerprint }
+          // FR-100 P2b — and this browser signs the offer with its own key,
+          // for the device to judge (P1c). A key store that hangs past 1.5 s
+          // is not waited for: the offer then only asks.
+          offerFrame.peer_auth = await offerAsk({
+            nonce,
+            sessionId: askedSid,
+            agentId: peerAuthPlan.agentId,
+            userId: peerAuthPlan.userId,
+            offerFingerprint,
+            pair: peerAuthKey ? await withinMs(peerAuthKey, 1500) : null,
+          })
+        }
+        ws.sendRaw(offerFrame)
         markConnect('offer_sent')
       } catch (e) {
         failWith((e as Error).message || 'createOffer failed')
@@ -7071,8 +9795,90 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     on('rc:sdp.answer', async (msg) => {
       if (!pc) return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
+      // The peer this answer is for. Checking the answer awaits, and a
+      // teardown (or a whole new attempt) can land meanwhile: an answer is
+      // applied only to the peer that made the offer it answers.
+      const answerPc = pc
       markConnect('answer')
       try {
+        // FR-52 P4e — an external session's answer must carry the DEVICE's
+        // seal over its own DTLS certificate, checked BEFORE the description
+        // is applied: once applied, DTLS would pin whatever certificate the
+        // answer named, and an answer that cannot prove the login's key may
+        // have been written by whoever relays the signalling. No seal, no
+        // session — and the server is told, so the device's slot frees.
+        if (externalMode) {
+          const sealed =
+            externalAuth !== null &&
+            typeof msg.extauth_mac === 'string' &&
+            (await verifyTransportMac(
+              externalAuth.appKey,
+              'answer',
+              sdpFingerprint(String(msg.sdp ?? '')),
+              msg.extauth_mac,
+            ))
+          if (!sealed) {
+            if (sessionId.value) {
+              ws.sendRaw({
+                t: 'rc:terminate',
+                session_id: sessionId.value,
+                reason: 'controller_hangup',
+              })
+            }
+            failWith(EXTERNAL_ANSWER_UNSEALED)
+            return
+          }
+        }
+        // FR-100 P2a — when this page asked the device to sign its answer,
+        // judge the signature BEFORE the description is applied, as the
+        // external check above does: the key this browser pinned for the
+        // device, signing over THIS session, is what makes the answer the
+        // device's. A first key is pinned; another key, or a signature that
+        // does not verify, ends the attempt here. Unsigned proceeds, and says
+        // so: a pod from before the field existed drops it mid-roll.
+        if (peerAuthAsked) {
+          const asked = peerAuthAsked
+          peerAuthAsked = null
+          const pins = peerAuthPins()
+          const pinned = pins.get(asked.userId, asked.agentId)
+          const verdict = await judgePeerAuth({
+            asked,
+            sessionId: asked.sessionId,
+            agentId: asked.agentId,
+            userId: asked.userId,
+            answerFingerprint: singleFingerprint(String(msg.sdp ?? '')),
+            answerPeerAuth: msg.peer_auth,
+            pinned,
+          })
+          const signedBy = 'key' in verdict ? verdict.key : null
+          const judged: PeerAuthJudgement = {
+            verdict,
+            userId: asked.userId,
+            agentId: asked.agentId,
+            fingerprint: signedBy ? await peerAuthFingerprint(signedBy) : null,
+            pinnedFingerprint: pinned ? await peerAuthFingerprint(pinned) : null,
+          }
+          if (pc !== answerPc) return // torn down while the signature was checked
+          peerAuth.value = judged
+          if (applyPeerAuthVerdict(verdict, pins, asked.userId, asked.agentId) === 'refuse') {
+            console.warn('[rc] peer-auth: the device answer was refused:', verdict.kind)
+            if (sessionId.value) {
+              ws.sendRaw({
+                t: 'rc:terminate',
+                session_id: sessionId.value,
+                reason: 'controller_hangup',
+              })
+            }
+            failWith(
+              verdict.kind === 'key-changed'
+                ? peerAuthKeyChangedMessage(judged.pinnedFingerprint, judged.fingerprint)
+                : PEER_AUTH_BAD_SIGNATURE,
+            )
+            return
+          }
+        }
+        // Torn down while the seal or the signature was being checked.
+        if (!pc || pc !== answerPc) return
         await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
         remoteDescriptionSet = true
         // Flush any ICE that arrived early.
@@ -7099,27 +9905,47 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       try {
         await pc.addIceCandidate(init)
       } catch {
-        /* ignore Ã¢ÂÂ happens on stale candidates during teardown */
+        /* ignore — happens on stale candidates during teardown */
       }
+    })
+    // FR-138 — the device's control socket dropped and the server keeps the
+    // session: hold it, and ask for it back once a second until the device
+    // has claimed it. An older viewer ignores this and redials as today.
+    on('rc:session.detached', (msg) => {
+      if (phase.value !== 'connected') return
+      if (typeof msg.session_id !== 'string' || msg.session_id !== sessionId.value) return
+      hold.detached(msg.session_id, msg.resume_by)
+    })
+    // FR-138 — the claim was accepted: the session goes on as it was.
+    on('rc:session.resumed', (msg) => {
+      if (typeof msg.session_id !== 'string' || msg.session_id !== sessionId.value) return
+      const s = hold.resumed(msg.session_id)
+      if (s) onHoldEnd(s)
     })
     on('rc:terminate', (msg) => {
       // While the ladder timer is pending every terminate refers to a
-      // session we already abandoned Ã¢ÂÂ ignore.
+      // session we already abandoned — ignore.
       if (phase.value === 'reconnecting') return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
-      // Involuntary endings (agent WS displacement Ã¢ÂÂ the classic
-      // "host joined a VPN" symptom Ã¢ÂÂ or a transient agent error)
+      // FR-138 — the device's `rc:ended` may have said this end first.
+      if (!claimEnd(typeof msg.session_id === 'string' && msg.session_id ? msg.session_id : sessionId.value)) return
+      // FR-138 — a held session's end, the answer to a rejoin included: the
+      // hold's record says why, and the rest is today's.
+      endHold(typeof msg.reason === 'string' ? msg.reason : 'terminate')
+      // Involuntary endings (agent WS displacement — the classic
+      // "host joined a VPN" symptom — or a transient agent error)
       // auto-re-create the session instead of dumping the operator
-      // to a dead viewer. Deliberate endings stay terminal.
-      if (
-        isRetryableTerminateReason(msg.reason)
-        && lastConnectArgs
-        && phase.value !== 'idle'
-        && phase.value !== 'closed'
-        && phase.value !== 'error'
-      ) {
-        console.info('[rc] session ended (', msg.reason, ') Ã¢ÂÂ auto-reconnecting')
-        // Server already ended the session Ã¢ÂÂ don't send a redundant
+      // to a dead viewer. Deliberate endings stay terminal. And a session
+      // this page already failed keeps its error (`terminateAction`).
+      const action = terminateAction({
+        phase: phase.value,
+        retryable: isRetryableTerminateReason(msg.reason, msg.limit),
+        canReplay: !!lastConnectArgs,
+      })
+      if (action === 'keep-error') return
+      if (action === 'reconnect') {
+        console.info('[rc] session ended (', msg.reason, ') — auto-reconnecting')
+        // Server already ended the session — don't send a redundant
         // terminate for it.
         scheduleReconnect({ notifyServer: false })
         return
@@ -7142,7 +9968,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         // FR-27 - a non-nominal end gets a sentence, not the enum name. The
         // mapping returns null for every nominal reason, so the set of
         // reasons that surface is the set that has something to say.
-        const friendly = friendlyEndReason(msg.reason)
+        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value)
         if (friendly) error.value = friendly
       }
       teardown()
@@ -7184,10 +10010,27 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         scheduleReconnect({ notifyServer: false })
         return
       }
-      // Ladder pending Ã¢ÂÂ errors are stale fallout from the abandoned
+      // Ladder pending → errors are stale fallout from the abandoned
       // session (e.g. session_not_found for our own hangup). Ignore.
       if (phase.value === 'reconnecting') return
       if (!sessionGateAllows(msg.session_id, sessionId.value)) return
+      // FR-138 — while a session is held, the page sends nothing but its
+      // rejoins, so an error now is the server refusing one: it will not
+      // resume this session. Redial, naming what the redial replaces, rather
+      // than fail a session whose pixels may still flow.
+      if (hold.holding()) {
+        const code = typeof msg.code === 'string' ? msg.code : 'unknown'
+        console.warn('[rc] FR-138: rc:error (', code, ') while the session is held - redialing')
+        endHold(code)
+        scheduleReconnect({ notifyServer: false })
+        return
+      }
+      // #2251 - and once the server has ENDED this session, an error scoped to
+      // it is fallout of frames in flight, never news: the end said why.
+      if (isFalloutOfEndedSession(phase.value, msg.session_id, sessionId.value)) {
+        console.info('[rc] rc:error (', msg.code, ') for a session already ended - ignoring')
+        return
+      }
       // #1045 — while `awaiting_consent` the SERVER owns the timeout and a
       // human is at the host prompt. An un-scoped transient here (an
       // agent_offline bounced by our own hangup for a PRIOR session while the
@@ -7222,9 +10065,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // Mid-ladder transients (agent_busy while the old slot frees,
       // agent_offline while the agent WS flaps back) advance the
       // ladder instead of killing it. First-connect errors still fail
-      // fast Ã¢ÂÂ reconnectAttempt is 0 outside a reconnect cycle.
+      // fast — reconnectAttempt is 0 outside a reconnect cycle.
       if (isRetryableRcErrorCode(msg.code) && reconnectAttempt.value > 0 && lastConnectArgs) {
-        console.info('[rc] transient signalling error (', msg.code, ') Ã¢ÂÂ retrying')
+        console.info('[rc] transient signalling error (', msg.code, ') — retrying')
         scheduleReconnect({ notifyServer: false })
         return
       }
@@ -7239,6 +10082,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   function failWith(message: string) {
+    // FR-138 — a hold this failure ends, and nothing left to replace.
+    endHold('error')
+    replacesId = null
     error.value = message
     phase.value = 'error'
     cancelReconnect()
@@ -7249,6 +10095,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // terminator to release. teardown() bumps `connectGen`, so a connect()
     // still in its pre-flight stops at its next check.
     requestSent = false
+    // FR-52 P4e — a failed external session's login is spent either way.
+    forgetExternalAuth()
     teardown()
   }
 
@@ -7274,10 +10122,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   /**
    * Schedule the next reconnect attempt according to
    * `RC_RECONNECT_LADDER_MS`. Cancels any prior schedule (no
-   * stacking). After `RC_RECONNECT_LADDER_MS.length` attempts have
-   * elapsed without a 'connected' transition resetting the counter,
-   * gives up and calls `failWith` so the operator sees the failure
-   * instead of a hung "reconnecting" UI.
+   * stacking). Past the ladder it retries every
+   * `RC_RECONNECT_STEADY_MS` (`nextReconnectDelayMs`) and never gives
+   * up on its own (rc.23); only a missing replay argument fails it.
    *
    * The PC is torn down at schedule time (not retry time) so any
    * lingering ICE / track listeners don't fire on the dead PC while
@@ -7288,6 +10135,22 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
+    }
+    // FR-52 P4e — every automatic retry funnels through here, and an EXTERNAL
+    // session takes none: its login opened exactly one session, and another
+    // costs the password again — retrying would only spend guesses on a
+    // request the server would refuse (spec, open decision 10). The server is
+    // still told, so the device's slot frees.
+    if (externalMode) {
+      if (opts?.notifyServer !== false && sessionId.value) {
+        ws.sendRaw({
+          t: 'rc:terminate',
+          session_id: sessionId.value,
+          reason: 'controller_hangup',
+        })
+      }
+      failWith(EXTERNAL_SESSION_ENDED)
+      return
     }
     // Without the original connect args we can't retry.
     if (!lastConnectArgs) {
@@ -7301,22 +10164,37 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // session id is still known. A recorder that already painted is a
     // drop, reported at first paint; logConnectTiming just releases it.
     if (connectTiming) logConnectTiming('retried')
-    // Free the agent's session slot BEFORE retrying: the default
-    // max_simultaneous_sessions is 1, and the agent only notices a
-    // dead peer on its own timeout Ã¢ÂÂ without this hangup the fresh
+    // Free the agent's session slot BEFORE retrying: a device allows two
+    // sessions unless set to fewer (`rc_max_sessions`), and the agent only notices a
+    // dead peer on its own timeout — without this hangup the fresh
     // request bounces off `agent_busy` for many seconds. Skipped
     // (notifyServer: false) when the trigger was the server ending
     // the session itself.
-    if (opts?.notifyServer !== false && sessionId.value) {
+    // FR-138 D5 = A — skipped too for a session the server has told this page
+    // is detached (`rc:session.detached`, not resumed since), this redial
+    // included when the hold's own deadline started it. Its device is away,
+    // so the session ended on the device's side, and the redial's `replaces`
+    // records that (`agent_disconnect`, inferred) and gives the org's slot
+    // back before the request's gate. A hangup would free nothing the device
+    // can hear, and wrote `controller_hangup` for a session nobody hung up
+    // (#3604, AC4 cell (d)). A person's Disconnect still says it (`disconnect`).
+    if (opts?.notifyServer !== false && sessionId.value && !hold.deviceDetached(sessionId.value)) {
       ws.sendRaw({
         t: 'rc:terminate',
         session_id: sessionId.value,
         reason: 'controller_hangup',
       })
     }
+    // FR-138 — a transport signal during a hold keeps today's meaning: the
+    // peer failed. A session the server may hold keeps its id, as the
+    // `replaces` of every request until one is answered: the hangup above
+    // goes nowhere while this page's socket is down, and is not sent for a
+    // detached session (spec §4.4, §4.5).
+    endHold('transport')
+    if (!externalMode && sessionId.value && hold.resumable(sessionId.value)) replacesId = sessionId.value
     sessionId.value = null
     const attemptIdx = reconnectAttempt.value
-    // rc.23 Ã¢ÂÂ nextReconnectDelayMs always returns a positive delay
+    // rc.23 — nextReconnectDelayMs always returns a positive delay
     // now; the loop only exits when the operator clicks Disconnect
     // (which sets lastConnectArgs = null and falls into the failWith
     // above) or the peer transitions back to 'connected'. Removes
@@ -7327,24 +10205,48 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // count it, and let the dead-air ladder raise the floor on the delay.
     // `Math.max` so a genuinely flapping-but-working session keeps the fast
     // ladder — only the frameless case is slowed.
-    if (!mediaEverFlowed && phase.value === 'connected') {
+    if (
+      isDeadAir({
+        mediaEverFlowed,
+        connected: phase.value === 'connected',
+        // P2d-2 — a session that ended while the agent said it waited for
+        // the person at the screen was not dead air either.
+        agentSaidNoPixels: mediaUnavailable.value !== null || mediaWaiting.value !== null,
+      })
+    ) {
       deadAirStreak.value += 1
     }
     const deadAir = deadAirDelayMs(deadAirStreak.value)
     const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir)
     if (deadAir > 0) {
+      // This attempt's plan, not one the redial kept: the path has to be working now.
+      const planKnown = mediaPlanEpoch > 0
       console.warn(
         '[rc] no media on the last',
         deadAirStreak.value,
         'attempts — backing off',
         delay,
-        'ms. The device likely has no usable network path to this browser.',
+        planKnown
+          ? 'ms. The control channel carried its plan, so the path to this browser works.'
+          : 'ms. The device likely has no usable network path to this browser.',
       )
-      notice.value = `No video from this device after ${deadAirStreak.value} attempts — retrying every ${Math.round(delay / 1000)}s. Its network may be blocking the connection.`
+      notice.value = deadAirNotice(deadAirStreak.value, delay, planKnown)
     }
     reconnectAttempt.value = attemptIdx + 1
     phase.value = 'reconnecting'
+    // FR-93 P5j — a computer going to sleep keeps saying so through the redial.
+    const kept = waitKeptAcrossReconnect(mediaWaiting.value, Date.now())
+    // FR-135 R2 — so is why this page has no picture, until one comes.
+    const keptStop = mediaStop.value
+    const keptSilent = mediaSilent.value
+    const keptDataArrived = keptSilent && mediaDataArrived.value
+    const keptPlan = keptStop || keptSilent ? mediaPlan.value : null
     teardown()
+    if (kept) mediaWaiting.value = kept
+    mediaStop.value = keptStop
+    mediaSilent.value = keptSilent
+    mediaDataArrived.value = keptDataArrived
+    mediaPlan.value = keptPlan
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
       fireReconnectAttempt()
@@ -7377,6 +10279,85 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /**
+   * #3582 - what a reload for a new build reads from this viewer and asks of
+   * it (`utils/staleBuildWatch.ts`; RemoteControl.vue registers it). The one
+   * thing it may take over is the redial: the session is already cut, so a
+   * reload that resumes it costs the person about the page's load time, and
+   * the host no consent the redial would not have asked for. `holdRedial`
+   * stops the pending retry so no request leaves a page that is unloading;
+   * `releaseRedial` re-arms the ladder, its backoff kept, if no reload came.
+   */
+  let redialHeldForReload = false
+  /** FR-138 — what a reload's resume replaces: the held session a redial
+   *  names, or the live session itself when the server may hold it. A page
+   *  that unloads cannot hang up, and the server may keep a resumable session
+   *  past its viewer's socket. */
+  function withReloadReplaces(args: RcResumeArgs): RcResumeArgs {
+    const replaces = sessionId.value && hold.resumable(sessionId.value) ? sessionId.value : replacesId
+    return replaces ? { ...args, replaces } : args
+  }
+  // When the session last ended (closed or failed): its notice is on the page.
+  let sessionEndedAt = Number.NEGATIVE_INFINITY
+  watch(phase, (p, prev) => {
+    if ((p === 'closed' || p === 'error') && p !== prev) sessionEndedAt = Date.now()
+  })
+  const reloadSurface: RcReloadSurface = {
+    state: () =>
+      rcReloadState({
+        phase: phase.value,
+        redialPending: reconnectTimer !== null || redialHeldForReload,
+        hasArgs: lastConnectArgs !== null,
+        external: externalMode,
+        // What lives only in this page's memory: a transfer the redial would
+        // resume (rc.19), a recording's download.
+        work:
+          transfers.value.some((t) => t.status === 'queued' || t.status === 'running' || t.status === 'reconnecting')
+          || recording.download.value?.status === 'active'
+          || recording.download.value?.status === 'paused',
+        endedRecently: Date.now() - sessionEndedAt < RC_ENDED_HOLD_MS,
+        asksConsent: consentAsks.value !== null,
+      }),
+    resumeArgs: () => (externalMode || !lastConnectArgs ? null : withReloadReplaces({ ...lastConnectArgs })),
+    userId: () => opts?.userId?.() ?? null,
+    holdRedial: (): RcResumeArgs | null => {
+      if (externalMode || phase.value !== 'reconnecting' || reconnectTimer === null || !lastConnectArgs) return null
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+      redialHeldForReload = true
+      return withReloadReplaces({ ...lastConnectArgs })
+    },
+    releaseRedial: () => {
+      if (!redialHeldForReload) return
+      redialHeldForReload = false
+      if (phase.value === 'reconnecting' && reconnectTimer === null && lastConnectArgs) scheduleReconnect({ notifyServer: false })
+    },
+  }
+
+  /**
+   * #3582 - the load after a reload for a new build resumes the session that
+   * reload took over, through the redial's own ladder and not as a first
+   * connect. A first connect starts the ladder at 0, and `rc:error` retries
+   * `agent_offline` / `agent_busy` only past it (`isRetryableRcErrorCode` in
+   * the `rc:error` handler): a tab that reloaded while its device restarted
+   * for an update would have stopped on the first `agent_offline`, where its
+   * redial keeps trying. The session worked until the reload, so its record
+   * is `after_drop`, out of FR-22's first-attempt numbers. Never external:
+   * none is ever handed over.
+   */
+  function resumeAfterReload(args: RcResumeArgs) {
+    if (externalMode) return
+    if (phase.value !== 'idle' && phase.value !== 'closed' && phase.value !== 'error') return
+    lastConnectArgs = { agentId: args.agentId, permissions: args.permissions, orgId: args.orgId }
+    // FR-138 — the session the reloaded page's redial replaced, if it did.
+    replacesId = typeof args.replaces === 'string' && /^[0-9a-f]{24}$/.test(args.replaces) ? args.replaces : null
+    endedBy.value = null
+    sessionEverPainted = true
+    reconnectAttempt.value = Math.max(reconnectAttempt.value, 1)
+    phase.value = 'reconnecting'
+    fireReconnectAttempt()
+  }
+
+  /**
    * Resolve true the moment the signalling socket reports 'connected',
    * or false after `timeoutMs`. Used by the rc pre-flight so the
    * session request never fires into a CONNECTING socket.
@@ -7403,7 +10384,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   // Signalling transport watch: the moment the WS comes back while a
-  // ladder timer is pending, retry immediately Ã¢ÂÂ the backoff exists to
+  // ladder timer is pending, retry immediately — the backoff exists to
   // pace attempts against a dead server, not to penalise a recovered
   // one. (Attempts fired while the WS is down send into the void and
   // get re-laddered by the signalling timeout, so this also shortens
@@ -7414,13 +10395,31 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       if (s === 'connected' && phase.value === 'reconnecting' && reconnectTimer !== null) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
-        console.info('[rc] signalling restored Ã¢ÂÂ retrying immediately')
+        console.info('[rc] signalling restored — retrying immediately')
         fireReconnectAttempt()
       }
     },
   )
 
+  // FR-138 — the page's own socket, for the hold: its loss while a resumable
+  // session is live starts one, and its return (`ws:reconnected`, the store's
+  // status first) asks the server for the session back at once. Synchronous,
+  // so the rejoin goes out on the socket that just opened, before anything else.
+  watch(
+    () => ws.status,
+    (s, prev) => {
+      if (s === 'connected' && prev !== 'connected') hold.socketUp()
+      else if (s !== 'connected' && prev === 'connected' && phase.value === 'connected') hold.socketDown()
+    },
+    { flush: 'sync' },
+  )
+
   function teardown() {
+    // FR-138 — whatever ends the session ends its hold, and the session is no
+    // longer one to hold.
+    endHold('teardown')
+    hold.disarm()
+    videoPaintMark.reset()
     // #1631 - invalidate any connect() still in its pre-flight (see
     // `connectGen`): the peer it would build belongs to a state that just
     // ended. Every teardown path - disconnect(), failWith(), a scoped
@@ -7436,9 +10435,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // FR-1 P7 — clock sync is per-connection (a reconnect may land on a
     // restarted agent process with a fresh epoch).
     resetClockSync()
+    // FR-16 L4 — the run's last batch, filed under what named it at its start (#4664).
+    stopBench()
     stopWebCodecsPath()
-    stopVp9_444Path()
-    stopHevcPath()
+    stopDcPath()
     for (const ch of Object.values(channels)) {
       try { ch.close() } catch { /* ignore */ }
     }
@@ -7461,23 +10461,44 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     hasMedia.value = false
     remoteDescriptionSet = false
     pendingRemoteIce.length = 0
+    // FR-100 P2a — what the next attempt asks is decided afresh. The verdict
+    // (`peerAuth`) stays: the error view reads it after a refusal.
+    peerAuthPlan = null
+    peerAuthAsked = null
+    peerAuthKey = null
     cursor.value = { pos: null, shapes: new Map() }
     mediaIntrinsicW.value = 0
     mediaIntrinsicH.value = 0
     hostLocked.value = false
+    hostLockedInput.value = 'suppressed'
+    keepBusy.value = null
+    displayMatchState.value = null
     currentDesktop.value = 'Default'
     videoInfo.value = null
+    // FR-148 AC33 — the next session's agent says its own carrier, or never.
+    sessionCarrier.value = undefined
     // FR-80 — a host whose permission was restored must not keep showing
     // yesterday's reason, and the pill must not carry the last session's
     // codec into one that has not named its own yet.
     mediaUnavailable.value = null
+    audioUnavailable.value = null
+    mediaWaiting.value = null
+    mediaPlan.value = null
+    mediaPlanEpoch = 0
+    mediaStop.value = null
+    mediaSilent.value = false
+    mediaDataArrived.value = false
+    sessionPainted = false
+    inputReach.value = null
+    idleEndsAt.value = null
     dcDecoderCodec.value = null
+    dcDecoderHw = null
     remoteLayout.value = null
     localClipboardBridge.value = null
     localClipboardBridgePort.value = null
   }
 
-  // Phase 5 Ã¢ÂÂ admin break-glass reason for the NEXT `connect()`. The UI sets it
+  // Phase 5 — admin break-glass reason for the NEXT `connect()`. The UI sets it
   // (via a confirm dialog) before a forced session; `connect` reads it into the
   // `rc:session.request` and clears it. The server ignores it unless the caller
   // is a validated `ADMINISTRATOR`.
@@ -7510,22 +10531,29 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     ) {
       return // already active
     }
+    // FR-52 P4e — an external viewer starts only from a login in hand.
+    if (externalMode && !externalAuth) {
+      failWith(EXTERNAL_LOGIN_GONE)
+      return
+    }
     // #1631 - this attempt's generation, re-checked after every suspension
     // below. Taken AFTER the guard: a call rejected above must not touch it,
     // the attempt it would have displaced is still the live one.
     const gen = ++connectGen
     // Capture the original call so a later 'failed' can replay it.
-    // Don't clobber on an isReconnect call Ã¢ÂÂ that path already has
+    // Don't clobber on an isReconnect call — that path already has
     // the right args from the original user click.
     if (!isReconnect) {
       lastConnectArgs = { agentId, permissions, orgId }
+      // FR-138 — a fresh request replaces nothing; only a redial does.
+      replacesId = null
       // FR-27 P10 - a fresh request is the operator's answer to "the person
       // at the device ended it"; the notice has done its job.
       endedBy.value = null
       // New user-initiated connect - a later retry in THIS cycle must not
       // inherit "the session worked once" from the previous one.
       sessionEverPainted = false
-      // Fresh user-initiated connect Ã¢ÂÂ reset reconnect state.
+      // Fresh user-initiated connect → reset reconnect state.
       cancelReconnect()
     }
     error.value = null
@@ -7541,15 +10569,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // exactly the case that reproduced with no snackbar.
     connectTiming = beginAttempt(reconnectAttempt.value + 1, sessionEverPainted)
     attemptErrorCode = null
+    // FR-135 R13 (v3) — each attempt says its own row and its own painter.
+    sessionPaintedBy = null
+    sessionPick = null
     armVisibilityTiming()
     // Per-ATTEMPT, not per-user-connect: each retry has to earn "media
     // flowed" again, otherwise one good session would excuse every frameless
     // one that followed it.
     mediaEverFlowed = false
     inputGranted.value = true // until rc:session.created reports otherwise
+    clipboardGranted.value = true // likewise
     // FR-85 P3c — a recording is granted per session, never carried over.
     recordGranted.value = false
     recordRefused.value = null
+    // FR-99 P1c — and so is privacy mode; the last session's channel is gone.
+    privacyGranted.value = false
+    privacyRefused.value = null
+    privacy.detach()
+    // FR-101 P2c — each session is told its own refusals.
+    featuresRefused.value = {}
     // P6 — fresh session, fresh multi-user state.
     controlState.value = null
     peerCursors.value = {}
@@ -7590,18 +10628,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // don't want a stale value from a different agent leaking in.
     resolutionAgentId = agentId
     if (resolutionUserPickedThisSession) {
-      // rc.190 (A1) Ã¢ÂÂ the user picked a resolution BEFORE connecting (the
+      // rc.190 (A1) — the user picked a resolution BEFORE connecting (the
       // dropdown next to Connect). Keep it, and persist it now that we
       // finally know which agent it belongs to. Pre-fix this line
       // unconditionally overwrote the pick with the stored value
-      // ('original' by old default) Ã¢ÂÂ the "initial resolution selection
+      // ('original' by old default) — the "initial resolution selection
       // in the dropdown doesn't work" field bug.
       persistResolution(agentId, resolution.value)
     } else {
       resolution.value = readStoredResolution(agentId)
     }
 
-    // Per-agent codec override Ã¢ÂÂ same shape as the resolution block above,
+    // Per-agent codec override — same shape as the resolution block above,
     // including its rc.190 guard: a pick made BEFORE connect wins over the
     // stored override (and is persisted now that the agent is known); the
     // restore path is persist-FREE so agent X's override never rewrites the
@@ -7630,22 +10668,30 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const allBrowserCaps = inspectBrowserVideoCodecs()
     const browserCaps = filterCapsByPreference(allBrowserCaps, preferredCodec.value)
     if (allBrowserCaps.length > 0) {
-      // Surface both lists in the console Ã¢ÂÂ useful when debugging
+      // Surface both lists in the console — useful when debugging
       // "why didn't H.265 negotiate" on a session. Shown as the raw
-      // browser list Ã¢ÂÂ© forced preference Ã¢ÂÂ sent list.
+      // browser list ∩ forced preference → sent list.
       console.info(
         '[rc] browser codecs:',
         allBrowserCaps.join(', '),
         preferredCodec.value ? `(forced ${preferredCodec.value})` : '',
-        'Ã¢ÂÂ sending to agent:',
+        '→ sending to agent:',
         browserCaps.join(', '),
       )
     }
 
     // Pull TURN creds before creating the PC so the first gather uses them.
+    // FR-115 P4b — charged to the device's org; an external session names
+    // neither id (its device is a connect code here), so this one stays
+    // uncharged and `rc:ready` replaces it before the first gathering (FR-52
+    // P5, F3).
     let iceServers: IceServer[] = []
     try {
-      const creds = await api.get<TurnCredsResponse>('/turn/credentials')
+      const creds = await api.get<TurnCredsResponse>(
+        externalMode
+          ? '/turn/credentials'
+          : turnCredsPath(agentId, expectedOrgTid(orgId, location.pathname)),
+      )
       iceServers = creds.ice_servers
     } catch {
       // Fall back to a public STUN if the server has none configured.
@@ -7659,14 +10705,53 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // (loopback is never firewall-blocked, unlike this corp browser's direct/
     // coturn UDP) and forward its descriptor to the server (below) so the REMOTE
     // agent relays through it too. Graceful no-op on any host without one.
-    let localRelay: LocalRelayDescriptor | null = null
-    if (localRelayEnabled.value) {
-      localRelay = await probeLocalRelay()
-      if (localRelay) {
-        iceServers = [localRelayIceServer(localRelay), ...iceServers]
+    let localRelays: LocalRelayDescriptor[] = []
+    // FR-52 P4e — never for an external session: its frame cannot carry a
+    // relay descriptor (F4), and a relay on THIS host's mesh could not reach a
+    // device in someone else's organization anyway.
+    // FR-121 — and once this browser knows which of its owner's devices it
+    // runs on, it names them and the server hands their relays over on
+    // `rc:session.created`: no request to 127.0.0.1, so nothing for Chrome's
+    // local-network permission to prompt for or refuse.
+    const relayPlan = localRelayPlan({
+      enabled: localRelayEnabled.value,
+      external: externalMode,
+      thisDevices: thisDevices.value,
+      target: agentId,
+    })
+    let localRelayFrom = relayPlan.kind === 'from' ? relayPlan.devices : []
+    localRelayRefused.value = null
+    // FR-121 P3b (#2774) — a browser paired before P3b names one device: on a
+    // computer with several agents, whichever happened to answer first. It
+    // looks once for the others, only where the device list in view vouches
+    // for its device and looking cannot prompt.
+    const lookAgain =
+      mayLookAgain({
+        planKind: relayPlan.kind,
+        legacy: thisDevicesLegacy,
+        thisDevices: thisDevices.value,
+        ownsDevice: opts?.ownsDevice,
+      }) && (await loopbackProbeIsSilent(queryPermission))
+    if (relayPlan.kind === 'probe' || lookAgain) {
+      const found = await probeLocalRelays()
+      // FR-121 — a probe that found the person's own devices answers the
+      // question for good: the next connect names them and does not probe.
+      const choice = relayChoiceAfterProbe({
+        lookAgain,
+        thisDevices: thisDevices.value,
+        legacy: thisDevicesLegacy,
+        found,
+        ownsDevice: opts?.ownsDevice,
+        target: agentId,
+      })
+      if (choice.store !== undefined) setThisDevices(choice.store)
+      localRelays = choice.probed
+      localRelayFrom = choice.named
+      if (localRelays.length > 0) {
+        iceServers = [...localRelays.map(localRelayIceServer), ...iceServers]
         console.info(
-          '[rc] local-relay TURN discovered on this host Ã¢ÂÂ relaying via local agent overlay',
-          localRelay.overlay_ip,
+          '[rc] local-relay TURN discovered on this host, relaying via local agent overlay',
+          localRelays.map((d) => d.overlay_ip).join(', '),
         )
       }
     }
@@ -7693,7 +10778,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // `remoteAudioStream` to a hidden <audio autoplay> element; if
       // the browser blocks autoplay-with-sound we flip
       // `audioAutoplayBlocked` so the view can offer a one-click unmute.
-      // Return early Ã¢ÂÂ none of the video/WebCodecs plumbing below
+      // Return early — none of the video/WebCodecs plumbing below
       // applies to an audio track.
       if (ev.track.kind === 'audio') {
         remoteAudioStream.value = new MediaStream([ev.track])
@@ -7704,13 +10789,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // restarts / renegotiations, leaving dead tracks attached to the
       // MediaStream; the <video> element would render the wrong one.
       // Current agent doesn't renegotiate, but if it ever does this
-      // would regress silently Ã¢ÂÂ replacement is idempotent for the
+      // would regress silently — replacement is idempotent for the
       // single-track case we have today.
       remoteStream.value = new MediaStream([ev.track])
       hasMedia.value = true
       // Try the WebCodecs bypass first when the user opted in AND the
       // browser supports it. If the canvas hasn't mounted yet (common
-      // Ã¢ÂÂ ontrack fires in 'negotiating' while the canvas is gated on
+      // — ontrack fires in 'negotiating' while the canvas is gated on
       // 'connected'), stash the receiver; the watcher on
       // webcodecsCanvasEl below picks it up as soon as the canvas
       // mounts.
@@ -7736,7 +10821,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           receiver.jitterBufferTarget = 0
           receiver.playoutDelayHint = 0
         } catch { /* best-effort */ }
-        // Install the transform EAGERLY Ã¢ÂÂ canvas is attached later
+        // Install the transform EAGERLY — canvas is attached later
         // when it mounts. This gets Chrome's RTP pipeline routing
         // frames to our worker from the first packet; waiting for
         // the canvas mount (phase === 'connected') meant the default
@@ -7746,7 +10831,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           return
         }
         // Install failed (no RTCRtpScriptTransform, worker throw,
-        // etc.) Ã¢ÂÂ fall through to classic <video> path.
+        // etc.) — fall through to classic <video> path.
       }
       // Tell the browser we care about latency, not playback smoothness.
       // Chromium enforces a soft ~80 ms floor regardless, but asking
@@ -7760,12 +10845,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           playoutDelayHint?: number | null
         }
         receiver.jitterBufferTarget = 0
-        // Firefox + non-standard Chromium hint Ã¢ÂÂ belt-and-braces with
+        // Firefox + non-standard Chromium hint — belt-and-braces with
         // jitterBufferTarget. Same intent: "decode + display as fast
         // as possible; I'd rather see stutter than lag."
         receiver.playoutDelayHint = 0
       } catch {
-        // Best-effort Ã¢ÂÂ browser will use its own adaptive default.
+        // Best-effort — browser will use its own adaptive default.
       }
       // contentHint tells the compositor this is motion (not detail),
       // which switches Chrome's <video> internal smoothing off and
@@ -7779,7 +10864,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
     pc.onicecandidate = (ev) => {
       if (!sessionId.value) return
-      // Note: null candidate signals end-of-gather Ã¢ÂÂ skip it.
+      // FR-138 — nothing to trickle to while the session is held: no pod
+      // routes it until the rejoin is answered, and the error a pod would
+      // answer with is no news about this peer.
+      if (hold.holding()) return
+      // Note: null candidate signals end-of-gather — skip it.
       if (!ev.candidate) return
       ws.sendRaw({
         t: 'rc:ice',
@@ -7797,6 +10886,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       if (state === 'connected') {
         markConnect('pc_connected')
         phase.value = 'connected'
+        // FR-138 — a resumable session that goes live while this page's socket
+        // is down is held from here: its return asks for it back.
+        if (ws.status !== 'connected') hold.socketDown()
+        // FR-93 P5j — a session that connects is a computer that woke.
+        if (isKeptSleepNotice(mediaWaiting.value, Date.now())) mediaWaiting.value = null
         // Stand down the pending retry timer, but KEEP the attempt counters:
         // reaching `connected` is not proof the session works. A pair with no
         // usable ICE candidate connects every time and then sits in dead air
@@ -7806,7 +10900,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         // which still gives a long-lived session that drops at hour 5 its
         // 250 ms first retry — that session had media.
         cancelReconnect({ keepAttempts: true })
-        // A recovered ICE flap lands back here Ã¢ÂÂ stand down the
+        // A recovered ICE flap lands back here — stand down the
         // sustained-'disconnected' fuse and the negotiation timeout,
         // and start watching media progress.
         clearPcDisconnectedTimer()
@@ -7822,7 +10916,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           pcDisconnectedTimer = setTimeout(() => {
             pcDisconnectedTimer = null
             if (pc?.connectionState === 'disconnected') {
-              console.warn('[rc] peer sat in \'disconnected\' past grace Ã¢ÂÂ re-creating session')
+              console.warn('[rc] peer sat in \'disconnected\' past grace — re-creating session')
               scheduleReconnect()
             }
           }, RC_PC_DISCONNECTED_GRACE_MS)
@@ -7844,13 +10938,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
     // Declare we want to *receive* video from the agent. Without this line
     // the offer has no m=video section, so the agent's answer can't include
-    // one either Ã¢ÂÂ ontrack never fires and hasMedia stays false. See the
+    // one either — ontrack never fires and hasMedia stays false. See the
     // peer-side mirror in agents/roomlerd/src/peer.rs (add_track).
     pc.addTransceiver('video', { direction: 'recvonly' })
 
     // Opt-in host audio: declare a recvonly audio transceiver so the
     // offer carries an m=audio section the agent can answer with its
-    // Opus track. Only when the user asked for it Ã¢ÂÂ otherwise no audio
+    // Opus track. Only when the user asked for it — otherwise no audio
     // m-line is offered and the agent adds no audio track (mirrors the
     // `audio_enabled` request flag). The agent still gates on its own
     // `AgentCaps.audio` advertising `"opus"`, so this is a safe no-op
@@ -7859,7 +10953,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       pc.addTransceiver('audio', { direction: 'recvonly' })
     }
 
-    // Create the four data channels up front per architecture doc ÃÂ§5.
+    // Create the four data channels up front per architecture doc §5.
     // Reliability profiles match the doc: unreliable+unordered for input,
     // reliable+ordered for everything else.
     channels.input = pc.createDataChannel('input', {
@@ -7867,22 +10961,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       maxRetransmits: 0,
     })
     channels.control = pc.createDataChannel('control', { ordered: true })
+    // #2638 - a request held for an earlier session's channel never carries
+    // over into this one.
+    heldDisplayMatch.clear()
     // Cursor channel: reliable + ordered because a dropped `cursor:
     // shape` message would leave the browser unable to render the
-    // current cursor. Position-only updates would also be fine
-    // unordered, but muxing both on one channel means we use the
-    // stricter policy.
+    // current cursor, and since #4679 a `cursor:pos` goes out only when
+    // the pointer changes (a still one once a second), so a lost or
+    // late one would hold the pointer at an old place until the next.
     channels.cursor = pc.createDataChannel('cursor', { ordered: true })
     channels.clipboard = pc.createDataChannel('clipboard', { ordered: true })
-    // v2 Ã¢ÂÂ the clipboard DC carries binary PNG frames; without an
+    // v2 — the clipboard DC carries binary PNG frames; without an
     // explicit binaryType some browsers deliver Blobs (the files DC
-    // defends both, the video DCs pin arraybuffer Ã¢ÂÂ same here).
+    // defends both, the video DCs pin arraybuffer — same here).
     channels.clipboard.binaryType = 'arraybuffer'
     channels.clipboard.onopen = () => {
       if (clipboardAutoSyncEnabled.value) {
-        // v2.2 Ã¢ÂÂ probe the local bridge FIRST (it decides whether we
+        // v2.2 — probe the local bridge FIRST (it decides whether we
         // ask the remote for native events), then subscribe + start
-        // the localÃ¢ÂÂremote triggers. The probe is a ~1.5 s loopback
+        // the local→remote triggers. The probe is a ~1.5 s loopback
         // fetch; subscribing after it means the `native` event opt-in
         // reflects real availability. Re-fires on the fresh DC after a
         // reconnect.
@@ -7915,7 +11012,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // (one active outgoing transfer at a time).
     channels.files.onmessage = (ev) => {
       if (typeof ev.data !== 'string') {
-        // Binary frame Ã¢ÂÂ route to the active download's writable
+        // Binary frame — route to the active download's writable
         // or Blob accumulator. If no active download, drop (would
         // be a protocol violation; agent shouldn't send binaries
         // without a preceding files:offer).
@@ -7928,7 +11025,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         if (data instanceof ArrayBuffer) {
           appendDownloadChunk(entry, data)
         } else if (data instanceof Blob) {
-          // Async path; we don't await Ã¢ÂÂ entries are kept in arrival
+          // Async path; we don't await — entries are kept in arrival
           // order via the same await chain.
           void data.arrayBuffer().then((buf) => appendDownloadChunk(entry, buf))
         }
@@ -7946,7 +11043,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         entries?: DirEntry[]
         bytes?: number
         message?: string
-        /** rc.19 files:resumed reply Ã¢ÂÂ server-authoritative offset
+        /** rc.19 files:resumed reply — server-authoritative offset
          *  the browser should re-pump from. */
         accepted_offset?: number
       }
@@ -7956,34 +11053,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         return
       }
       const id = typeof msg.id === 'string' ? msg.id : ''
-      // Directory listing replies are demuxed by req_id, not id.
-      if (msg.t === 'files:dir-list') {
-        const reqId = typeof msg.req_id === 'string' ? msg.req_id : ''
-        const pending = settleDirRequest(reqId)
-        if (pending) {
-          pending.resolve({
-            path: String(msg.path ?? ''),
-            parent: typeof msg.parent === 'string' ? msg.parent : null,
-            entries: Array.isArray(msg.entries) ? msg.entries : [],
-          })
-        }
-        return
-      } else if (msg.t === 'files:dir-error') {
-        const reqId = typeof msg.req_id === 'string' ? msg.req_id : ''
-        const pending = settleDirRequest(reqId)
-        if (pending) {
-          pending.reject(new Error(String(msg.message ?? 'agent dir error')))
-        }
-        return
-      }
+      // Directory listing replies are demuxed by req_id, not id (`remoteDirListing.ts`).
+      if (dirListing.onFilesMessage(msg)) return
       if (msg.t === 'files:complete') {
         const entry = settleEntry(id)
         if (entry?.kind === 'upload') {
-          patchTransfer(id, { status: 'complete', bytes: Number(msg.bytes ?? 0) })
+          patchTransfer(id, { t: 'complete', bytes: Number(msg.bytes ?? 0) })
           entry.resolve({ path: String(msg.path ?? ''), bytes: Number(msg.bytes ?? 0) })
         }
       } else if (msg.t === 'files:error') {
-        const errMsg = String(msg.message ?? 'agent error')
+        const errMsg = String(msg.message ?? 'roomlerd error')
         // rc.19: if a resume handshake is waiting on this id, route
         // the error THERE first. The wrapper falls back to a fresh
         // `files:begin` with a new id (see uploadOneResumable).
@@ -7999,7 +11078,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         // Errors can land for either an upload OR a download.
         const entry = settleEntry(id)
         if (!entry) return
-        patchTransfer(id, { status: 'error', error: errMsg })
+        patchTransfer(id, { t: 'fail', error: errMsg })
         if (entry.kind === 'upload') {
           entry.reject(new Error(errMsg))
         } else {
@@ -8012,20 +11091,24 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           entry.reject(new Error(errMsg))
         }
       } else if (msg.t === 'files:progress') {
-        const bytes = Number(msg.bytes ?? 0)
-        patchTransfer(id, { status: 'running', bytes })
-        // rc.19: each progress envelope is a durable-bytes ack
-        // (agent calls sync_data per 1 MiB before emitting).
-        // Update the upload entry so a future resume request
-        // claims the right offset.
+        // #3726 — an upload's bar is what the device has written: its
+        // `files:progress` (every 256 KiB), the same count a resume asks
+        // to start from (rc.19). The send loop's own offset is no longer a
+        // second writer: it runs up to 4 MiB ahead (what sits in the
+        // channel's buffer), and between the two the bar went back and
+        // forth (field: 13 → 1 → 22 → 4 → 25 %). A download's progress is
+        // the device's send count, which the browser's own count
+        // (`appendDownloadChunk`) already says, so it moves nothing.
         const entry = filesRegistry.get(id)
         if (entry?.kind === 'upload') {
+          const bytes = Number(msg.bytes ?? 0)
           entry.bytesAcked = bytes
+          patchTransfer(id, { t: 'bytes', bytes })
         }
       } else if (msg.t === 'files:resumed') {
-        // rc.19: agent Ã¢ÂÂ browser reply confirming the byte offset
+        // rc.19: agent → browser reply confirming the byte offset
         // from which to re-pump. Routed via pendingResumePromises
-        // (NOT filesRegistry) Ã¢ÂÂ the entry is currently in
+        // (NOT filesRegistry) — the entry is currently in
         // 'pending-resume' state and we hand control back to the
         // resume wrapper via this waiter.
         const waiter = pendingResumePromises.get(id)
@@ -8035,7 +11118,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           waiter.resolve(Number(msg.accepted_offset ?? 0))
         }
       } else if (msg.t === 'files:accepted') {
-        patchTransfer(id, { status: 'running' })
+        // An accept that lands after the person's Cancel moves nothing:
+        // `moveTransfer` keeps a settled row where it is.
+        patchTransfer(id, { t: 'start' })
       } else if (msg.t === 'files:offer') {
         const entry = filesRegistry.get(id)
         if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
@@ -8044,7 +11129,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         entry.mime = typeof msg.mime === 'string' ? msg.mime : undefined
         activeDownloadId = id
         patchTransfer(id, {
-          status: 'running',
+          t: 'start',
           name: entry.name,
           total: entry.expectedSize,
         })
@@ -8069,7 +11154,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           () => {
             const settled = settleEntry(id)
             if (settled?.kind === 'download') {
-              patchTransfer(id, { status: 'complete', bytes: totalBytes })
+              patchTransfer(id, { t: 'complete', bytes: totalBytes })
               settled.resolve({ name: entry.name, bytes: totalBytes })
             }
           },
@@ -8077,7 +11162,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             const settled = settleEntry(id)
             if (settled?.kind === 'download') {
               const errMsg = err instanceof Error ? err.message : String(err)
-              patchTransfer(id, { status: 'error', error: errMsg })
+              patchTransfer(id, { t: 'fail', error: errMsg })
               settled.reject(new Error(errMsg))
             }
           }
@@ -8090,11 +11175,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // entries are deferred to 'pending-resume' state so the
     // `uploadOneResumable` wrapper can issue `files:resume` after
     // the WebRTC peer reconnects (handled by `scheduleReconnect`).
-    // Downloads still fail-fast Ã¢ÂÂ host Ã¢ÂÂ browser resume is future
+    // Downloads still fail-fast — host → browser resume is future
     // work.
     channels.files.onclose = () => {
       activeDownloadId = null
-      // Reject any in-flight resume handshakes Ã¢ÂÂ the new DC will
+      // Reject any in-flight resume handshakes — the new DC will
       // get a fresh waiter.
       for (const [id, w] of Array.from(pendingResumePromises.entries())) {
         clearTimeout(w.timer)
@@ -8106,17 +11191,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const entry = filesRegistry.get(id)
         if (!entry || entry.status === 'settled') continue
         if (entry.kind === 'upload' && supportsResume.value) {
-          // Defer settle Ã¢ÂÂ the uploadOneResumable wrapper is awaiting
+          // Defer settle — the uploadOneResumable wrapper is awaiting
           // the next `phase === 'connected'` and will issue
           // `files:resume`. Transition to 'pending-resume' so a
           // late files:complete on a stale DC can't double-settle.
           entry.status = 'pending-resume'
-          patchTransfer(id, { status: 'reconnecting', error: 'waiting for reconnect' })
+          patchTransfer(id, { t: 'reconnect', detail: 'waiting for reconnect' })
           continue
         }
         const settled = settleEntry(id)
         if (!settled) continue
-        patchTransfer(id, { status: 'error', error: errMsg })
+        patchTransfer(id, { t: 'fail', error: errMsg })
         if (settled.kind === 'upload') {
           settled.reject(new Error(errMsg))
         } else if (settled.kind === 'download') {
@@ -8136,8 +11221,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // are keyed by the req_id we stamp on outbound `clipboard:read`
     // messages so interleaved reads resolve independently.
     const pendingClipboardReadChunks = new Map<number, string>()
-    // v2 Ã¢ÂÂ chunked change-event reassembly (keyed by event_id) and the
-    // inbound agentÃ¢ÂÂbrowser rich stream (image OR html Ã¢ÂÂ one at a
+    // v2 — chunked change-event reassembly (keyed by event_id) and the
+    // inbound agent→browser rich stream (image OR html — one at a
     // time; the agent serializes them). A 15 s inactivity timer drops
     // half streams.
     const pendingClipboardEventChunks = new Map<string, string>()
@@ -8169,7 +11254,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       }, 15_000)
     }
     /** Resolve a completed rich stream: answer to a rich read (req_id)
-     *  or unsolicited change event Ã¢ÂÂ apply locally. */
+     *  or unsolicited change event → apply locally. */
     const finishInboundClipRich = (content: RemoteClipContent, reqId: number | null) => {
       if (reqId != null && content.kind !== 'text') {
         const rich = pendingClipboardRichReads.get(reqId)
@@ -8188,7 +11273,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     channels.clipboard.onmessage = (ev) => {
       if (typeof ev.data !== 'string') {
-        // v2 Ã¢ÂÂ binary frame for the announced inbound rich stream.
+        // v2 — binary frame for the announced inbound rich stream.
         if (!inboundClipRich) return
         const data = ev.data as ArrayBuffer | Blob
         const size = data instanceof Blob ? data.size : data.byteLength
@@ -8354,7 +11439,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           const blob = new Blob(rich.chunks, { type: 'image/png' })
           finishInboundClipRich({ kind: 'image', blob, w: rich.w, h: rich.h }, rich.reqId)
         } else if (rich.kind === 'html') {
-          // html Ã¢ÂÂ decode the combined bytes and split at the declared
+          // html — decode the combined bytes and split at the declared
           // html length (both halves are UTF-8 strings).
           void new Blob(rich.chunks).arrayBuffer().then((buf) => {
             const bytes = new Uint8Array(buf)
@@ -8364,7 +11449,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             finishInboundClipRich({ kind: 'html', html, text }, rich.reqId)
           })
         } else {
-          // native Ã¢ÂÂ split rtf ++ html ++ text at the declared lengths
+          // native — split rtf ++ html ++ text at the declared lengths
           // (rtf is raw bytes; html/text are UTF-8 strings).
           void new Blob(rich.chunks).arrayBuffer().then((buf) => {
             const bytes = new Uint8Array(buf) as Uint8Array<ArrayBuffer>
@@ -8387,7 +11472,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         pendingClipboardReadChunks.delete(reqId)
         pending.resolve(typeof msg.text === 'string' ? msg.text : '')
       } else if (msg.t === 'clipboard:content-chunk') {
-        // rc.44 Ã¢ÂÂ chunked read reply. The agent splits long clipboard
+        // rc.44 — chunked read reply. The agent splits long clipboard
         // text into multiple envelopes, each carrying the same
         // `req_id`. Accumulate by req_id; resolve on `last: true`.
         const reqId = typeof msg.req_id === 'number' ? msg.req_id : null
@@ -8398,8 +11483,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const acc = (pendingClipboardReadChunks.get(reqId) ?? '') + chunk
         // Defensive cap: don't let a buggy / malicious agent OOM us
         // by streaming endless chunks. The .length here is UTF-16
-        // code-unit count, which is Ã¢ÂÂ¤ the UTF-8 byte length for any
-        // input Ã¢ÂÂ so capping at CLIPBOARD_MAX_BYTES is conservative.
+        // code-unit count, which is ≤ the UTF-8 byte length for any
+        // input — so capping at CLIPBOARD_MAX_BYTES is conservative.
         if (acc.length > CLIPBOARD_MAX_BYTES) {
           clearTimeout(pending.timer)
           pendingClipboardReads.delete(reqId)
@@ -8417,7 +11502,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           pending.resolve(acc)
         }
       } else if (msg.t === 'clipboard:error') {
-        // v2 Ã¢ÂÂ a failed id-stamped write settles its ack waiter (the
+        // v2 — a failed id-stamped write settles its ack waiter (the
         // deferred Ctrl+V flushes; pasting the old content beats
         // hanging the keystroke on a write that will never land).
         settleClipboardAck(msg.id)
@@ -8426,20 +11511,26 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const rich = pendingClipboardRichReads.get(reqId)
         if (rich) {
           pendingClipboardRichReads.delete(reqId)
-          rich.reject(new Error(msg.message || 'agent clipboard error'))
+          rich.reject(new Error(msg.message || 'roomlerd clipboard error'))
         }
         const pending = pendingClipboardReads.get(reqId)
         if (!pending) return
         clearTimeout(pending.timer)
         pendingClipboardReads.delete(reqId)
         pendingClipboardReadChunks.delete(reqId)
-        pending.reject(new Error(msg.message || 'agent clipboard error'))
+        pending.reject(new Error(msg.message || 'roomlerd clipboard error'))
       }
     }
 
-    // Subscribe to the cursor DC. The agent pumps `cursor:pos` /
-    // `cursor:shape` / `cursor:hide` at ~30 Hz; decode shape bitmaps
-    // eagerly so the paint loop is a zero-copy `drawImage`.
+    // Subscribe to the cursor DC. The agent polls its pointer every 8 ms and
+    // sends what changed (#4679): `cursor:shape` when the pointer changes
+    // image, `cursor:pos` when it moves, changes image or shows again (and
+    // once a second while it stays still), `cursor:hide` once. Shape bitmaps
+    // decode eagerly so the paint is a zero-copy `drawImage`.
+    // FR-109 P3 — a new cursor channel knows nothing yet about a hidden cursor,
+    // nor whether this host's tracker sees a pointer at all.
+    hostCursorHidden.value = false
+    hostCursorTracked = false
     channels.cursor.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return
       let msg: { t?: string } & Record<string, unknown>
@@ -8453,8 +11544,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const x = Number(msg.x)
         const y = Number(msg.y)
         if (Number.isFinite(id) && Number.isFinite(x) && Number.isFinite(y)) {
-          cursor.value = { ...cursor.value, pos: { id, x, y } }
+          // #4679 — an identical position assigns nothing, so nothing that
+          // reads the cursor runs again for it.
+          const next = cursorAfterPos(cursor.value, { id, x, y })
+          if (next !== cursor.value) cursor.value = next
         }
+        hostCursorTracked = true
+        onHostCursorShown()
       } else if (msg.t === 'cursor:peer') {
         // P6 — another session's pointer (ghost cursor), name-tagged,
         // normalized 0..1 per monitor, throttled agent-side to ~30 Hz.
@@ -8474,44 +11570,61 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           }
         }
       } else if (msg.t === 'cursor:shape') {
+        hostCursorTracked = true
         void applyCursorShape(msg)
       } else if (msg.t === 'cursor:hide') {
         cursor.value = { ...cursor.value, pos: null }
+        hostCursorHidden.value = true
       }
     }
 
     installRcHandlers()
 
-    // Flag the first open so the input pump can start queuing.
-    channels.input.onopen = () => { inputChannelOpen.value = true }
-    channels.input.onclose = () => { inputChannelOpen.value = false }
+    // Flag the first open so the input pump can start queuing. FR-16 L4:
+    // the bench probe rides this channel, so it starts and stops with it.
+    channels.input.onopen = () => {
+      inputChannelOpen.value = true
+      startBench()
+    }
+    channels.input.onclose = () => {
+      inputChannelOpen.value = false
+      stopBench()
+    }
 
     // Re-send the restored quality preference as soon as the control
-    // channel opens Ã¢ÂÂ otherwise the agent would stay at its default
+    // channel opens — otherwise the agent would stay at its default
     // after a page reload that had set a non-default preference.
     channels.control.onopen = () => {
       sendQualityPreference()
       sendResolutionPreference()
-      // rc.199 Ã¢ÂÂ re-emit the stored Priority dial so a reloaded session
+      // #2638 - the display-match request the session made before this
+      // channel opened (the per-connect re-send of the stored preference).
+      const dm = heldDisplayMatch.take()
+      if (dm) sendDisplayMatch(dm.value)
+      // rc.199 — re-emit the stored Priority dial so a reloaded session
       // restores the operator's sharpness/smoothness choice without a click.
       sendPriorityPreference()
+      // FR-119 P1 — re-ask for the stored frame rate (agents with fps-high only).
+      sendFrameRatePreference()
+      // FR-135 R2 — a re-created session's agent has not heard this screen's rate.
+      sendViewerHz()
     }
     // The control DC closing while the session still reports
     // 'connected' means the transport died under us (SCTP teardown
     // races pc.connectionState by seconds in Chrome). Every other
-    // exit path Ã¢ÂÂ disconnect(), failWith(), scheduleReconnect() Ã¢ÂÂ
+    // exit path — disconnect(), failWith(), scheduleReconnect() —
     // moves `phase` off 'connected' BEFORE teardown closes the
     // channels, so this only fires on genuine mid-session death.
     channels.control.onclose = () => {
       if (phase.value === 'connected') {
-        console.warn('[rc] control channel closed mid-session Ã¢ÂÂ re-creating session')
+        console.warn('[rc] control channel closed mid-session — re-creating session')
         scheduleReconnect()
       }
     }
-    // Agent Ã¢ÂÂ browser control messages. Recognised:
-    //   - `rc:host_locked` (boolean) Ã¢ÂÂ the agent flips this on/off
+    // Agent → browser control messages. Recognised:
+    //   - `rc:host_locked` (boolean) — the agent flips this on/off
     //     as `lock_state.rs` observes desktop transitions (0.2.3+).
-    //   - `rc:desktop_changed` (string name) Ã¢ÂÂ the SYSTEM-context
+    //   - `rc:desktop_changed` (string name) — the SYSTEM-context
     //     worker emits this after every `try_change_desktop`
     //     Switched, so the viewer shows e.g. "On Winlogon" while
     //     the operator drives the lock screen (0.3.0+).
@@ -8519,8 +11632,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // same parse-by-`t` switch. Unknown `t` values are dropped
     // silently; older agents emitted nothing here, so backward-
     // compat is automatic.
+    // FR-138 — the peer this channel belongs to: an `rc:ended` it says late
+    // must not end the session a redial opened since.
+    const controlPc = pc
     channels.control.onmessage = (ev) => {
-      // rc.23 hotfix Ã¢ÂÂ trace every inbound control envelope to the
+      // rc.23 hotfix — trace every inbound control envelope to the
       // browser console so the field can see, via DevTools, exactly
       // which messages the agent is sending. Helps diagnose
       // "rc:logs-fetch.reply never arrived" reports without requiring
@@ -8528,7 +11644,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // working). Truncated to first 200 chars so a huge logs
       // payload doesn't blow up the console.
       //
-      // Uses `console.log` (not debug) intentionally Ã¢ÂÂ Chrome
+      // Uses `console.log` (not debug) intentionally — Chrome
       // DevTools' default level filter hides `debug` and the field
       // report 2026-05-13 was "no console logs at all" because of
       // that filter, not because the messages were absent.
@@ -8536,20 +11652,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         // eslint-disable-next-line no-console
         console.log(
           '[rc:control] inbound:',
-          ev.data.length > 200 ? ev.data.slice(0, 200) + 'Ã¢ÂÂ¦' : ev.data
+          ev.data.length > 200 ? ev.data.slice(0, 200) + '…' : ev.data
         )
       }
       const parsed = parseControlInbound(ev.data)
       if (parsed?.kind === 'host_locked') {
         hostLocked.value = parsed.locked
+        hostLockedInput.value = parsed.input
+      } else if (parsed?.kind === 'keep_busy') {
+        keepBusy.value = parsed.state
+      } else if (parsed?.kind === 'display_match') {
+        displayMatchState.value = parsed.state
       } else if (parsed?.kind === 'clock_echo') {
         // FR-1 P7 — clock probe round trip complete; fold the sample.
         handleClockEcho(parsed.t0, parsed.agentUs)
       } else if (parsed?.kind === 'desktop_changed') {
         currentDesktop.value = parsed.name
       } else if (parsed?.kind === 'layout') {
-        // rc.227 Ã¢ÂÂ keyboard-layout snapshot; drives the toolbar chip
-        // + the Settings picker. Old agents never send it Ã¢ÂÂ the ref
+        // rc.227 — keyboard-layout snapshot; drives the toolbar chip
+        // + the Settings picker. Old agents never send it → the ref
         // stays null and the UI self-hides.
         remoteLayout.value = {
           activeHkl: parsed.activeHkl,
@@ -8557,19 +11678,77 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           installed: parsed.installed,
         }
       } else if (parsed?.kind === 'video_info') {
-        // rc.87 Ã¢ÂÂ the agent told us its real encoder. Drives the
+        // rc.87 — the agent told us its real encoder. Drives the
         // honest stats badge (replaces the hardcoded "VP9 4:4:4 SW").
         videoInfo.value = parsed.info
         console.info('[rc] video-info', parsed.info)
+      } else if (parsed?.kind === 'carrier') {
+        // FR-148 AC33 — the agent's record of this session's carrier, at the
+        // channel's open, after the record and at each change.
+        sessionCarrier.value = parsed.carrier
+      } else if (parsed?.kind === 'media_plan') {
+        onMediaPlan(parsed.plan)
       } else if (parsed?.kind === 'media_unavailable') {
         // FR-80 — the host cannot capture. Surfaced on the canvas, because
         // the alternative the operator had was a black rectangle and a
         // stall that names nothing.
         mediaUnavailable.value = parsed.reason
+        // FR-93 P2d-2 — a wait that ended without an answer ends here: this
+        // message says why, and replaces the "waiting" notice on the canvas.
+        mediaWaiting.value = null
         console.warn(
           `[rc] the host cannot capture its screen (${parsed.reason.code}) — ${parsed.reason.hint}`,
           parsed.reason.detail,
         )
+        // FR-93 — this arrived over the control channel, so the path to the
+        // device works: earlier frameless attempts were not a network
+        // problem, and a notice saying they were must not sit over the reason.
+        deadAirStreak.value = 0
+        reconnectAttempt.value = 0
+        notice.value = null
+      } else if (parsed?.kind === 'audio_unavailable') {
+        // FR-97 P3c-1 — the host sends no sound this session, and says why.
+        // The view puts it on the audio control and says it once.
+        audioUnavailable.value = parsed.reason
+        console.warn(
+          `[rc] the host sends no sound (${parsed.reason.code}) — ${parsed.reason.hint}`,
+          parsed.reason.detail,
+        )
+      } else if (parsed?.kind === 'media_waiting') {
+        // FR-93 P2d-2 — the host is asking the person at its screen to share
+        // it. The deadline is set HERE, on this browser's clock.
+        mediaWaiting.value = {
+          for: parsed.for,
+          deadlineMs: Date.now() + parsed.waitsMs,
+          hint: parsed.hint,
+        }
+        mediaWaitingSinceMs = Date.now()
+        // FR-135 R0c — the pumps send nothing while capture waits, so the
+        // decode worker must not count the gap across the hold as a freeze.
+        dcWorker?.postMessage({ type: 'media-hold' })
+        console.info(
+          `[rc] the host is waiting for the person at the screen (${parsed.for}), up to ${Math.round(parsed.waitsMs / 1000)} s`,
+        )
+        // Like FR-80's notice, this came over the control channel, so the
+        // path to the device works: earlier frameless attempts were not a
+        // network problem.
+        deadAirStreak.value = 0
+        reconnectAttempt.value = 0
+        notice.value = null
+      } else if (parsed?.kind === 'ended') {
+        // FR-138 — the session ended while the server could not tell this
+        // page, and the device said so peer to peer, on this peer's channel.
+        onDeviceEnded(parsed.reason, parsed.limit, controlPc)
+      } else if (parsed?.kind === 'idle') {
+        // FR-101 P4b-2b — the device's idle limit: a countdown on this
+        // browser's clock, or its withdrawal (there was activity).
+        idleEndsAt.value = parsed.endsInMs === null ? null : Date.now() + parsed.endsInMs
+      } else if (parsed?.kind === 'input_reach') {
+        // FR-93 P1 — the mouse and keyboard will not reach the whole desktop.
+        // Said on screen, because the alternative was input that went nowhere
+        // with nothing anywhere saying so.
+        inputReach.value = parsed.reach
+        console.warn(`[rc] input reaches ${parsed.reach.reach} of this desktop — ${parsed.reach.reason}`)
       } else if (parsed?.kind === 'control_state') {
         // P6 - arbiter state: participants rail + exclusive floor. Prune
         // ghost cursors of sessions that left.
@@ -8651,11 +11830,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // support keeps the UX boring rather than broken.
     sessionDcTransport = null
     let preferredTransport: RcVideoTransport | null = null
-    // rc.186 Ã¢ÂÂ set to 'yuv420' when we fall back from software-HEVC to VP9
+    // rc.186 — set to 'yuv420' when we fall back from software-HEVC to VP9
     // so the fallback lands on VP9 profile 0 (hardware-decoded), overriding
     // the user's chroma choice for the fallback session only.
     let chromaOverride: string | null = null
-    // P2 Ã¢ÂÂ the avc1 codec string the H.264-DC worker should configure with
+    // P2 — the avc1 codec string the H.264-DC worker should configure with
     // (probe-ladder result); null when H.264-DC isn't in play.
     let h264DcCodec: string | null = null
     // P7 — true when the hevc-444 pick passed BOTH Rext gates (browser
@@ -8681,14 +11860,69 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const hevc444Remembered = remembered.has('hevc:yuv444')
     const vp9_444Remembered = remembered.has('vp9:yuv444')
     const h264_444Remembered = remembered.has('h264:yuv444')
-    if (videoTransport.value === 'auto') {
-      // rc.190 (A3) Ã¢ÂÂ HWÃÂHW auto-rank. A codec is only smooth when it's
+    const sessionTransport = transportForSession(videoTransport.value, agent?.value?.capabilities)
+    if (sessionTransport !== videoTransport.value) {
+      console.info(
+        `[rc] ${videoTransport.value} not advertised by this agent — running the auto rank for this session.`,
+      )
+    }
+    // FR-135 R13 — one rank over the device's cells: the picker's rows, so a
+    // pick the picker offers is the pick that runs, and the row carries the
+    // decoder's string and the request's chroma. Under this browser's
+    // `roomler-rc-rank-legacy=1` the readings below run as they always have.
+    const rankLegacy = storedRankLegacy()
+    rankArm.value = rankLegacy ? 'legacy' : 'one'
+    rankNote.value = null
+    let rankPick: RankPick | null = null
+    if (!rankLegacy) {
+      // Awaited whole, as the legacy probes are, so the rank never reads a
+      // pending answer.
+      const table = await probeDecodes()
+      decodeTable.value = table
+      const rankCaps = agent?.value?.capabilities
+      const chosen = pickerFromChoice(codecChoice.value)
+      rankPick = pickRow(
+        rankRows({
+          cells: cellsFromCaps(rankCaps),
+          dc: dcCodecsFromCaps(rankCaps),
+          table,
+          failed: failedCells(codecAgentId),
+          capsLoaded: !!rankCaps,
+        }),
+        {
+          codec: chosen.codec,
+          chroma: chosen.chroma,
+          priority: priority.value,
+          // `roomler-rc-h264-rtp` maps a plain H.264 pick to the track.
+          rtpOnly: sessionTransport === 'webrtc',
+        },
+      )
+      const row = rankPick.row
+      if (row.transport !== 'webrtc') {
+        preferredTransport = row.transport
+        // The request's chroma is the row's, sent where it always has been:
+        // always for VP9, and for HEVC and H.264 at 4:4:4.
+        if (row.codec === 'vp9') chromaOverride = row.chroma
+        hevcRextPick = row.codec === 'hevc' && row.chroma === 'yuv444'
+        h264_444Pick = row.codec === 'h264' && row.chroma === 'yuv444'
+        if (row.codec === 'h264') h264DcCodec = row.string
+      }
+      viewerDecodeHw.value = row.decHw
+      console.info(
+        `[rc] one rank → ${row.transport === 'webrtc' ? 'webrtc' : `${row.transport} ${row.chroma} ${row.string}`} (rung ${rankPick.rung})`,
+      )
+      if (rankPick.reason) {
+        rankNote.value = { transport: row.transport, codec: row.codec, chroma: row.chroma, reason: rankPick.reason }
+        console.info(`[rc] the session does not run the pick (${codecChoice.value}): ${rankPick.reason}`)
+      }
+    } else if (sessionTransport === 'auto') {
+      // rc.190 (A3) — HW×HW auto-rank. A codec is only smooth when it's
       // hardware on BOTH ends (field: VP9 is SW-encoded on non-Intel
       // hosts; HEVC/AV1 can be SW-decoded on weak viewers). Cross the
       // agent's advertised encoders with this browser's MediaCapabilities
       // and pick the best pair; explicit user picks skip this entirely.
       const caps = agent?.value?.capabilities
-      const [av1Hw, hevcHw, hevcDec, vp9Hw, vp9Dec, h264Hw, h264Codec, hevcRext, h264High444] = await Promise.all([
+      const [av1Hw, hevcHw, hevcDec, vp9Hw, vp9Dec, h264Hw, h264Codec, hevcRext, h264High444, vp9Dec420] = await Promise.all([
         probeAv1Hw(),
         probeHevcHw(),
         probeHevcDec(),
@@ -8698,6 +11932,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         probeH264Dc(),
         probeHevcRext(),
         probeH264High444(),
+        probeVp9_420(),
       ])
       vp9_444Supported.value = vp9Dec
       hevcSupported.value = hevcDec
@@ -8729,7 +11964,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         viewerHevcDecodable: hevcDec,
         viewerVp9Hw: vp9Hw && !failedDcTransports.has('data-channel-vp9-444'),
         viewerVp9Decodable: vp9Dec && !failedDcTransports.has('data-channel-vp9-444'),
-        // P2 Ã¢ÂÂ H.264-DC needs both the HW-smooth verdict AND an accepted
+        // #2231 — profile 0 alone (Firefox) takes the VP9 DataChannel at 4:2:0
+        // when the RTP track has no H.264 for it.
+        viewerVp9_420Decodable: vp9Dec420 && !failedDcTransports.has('data-channel-vp9-444'),
+        viewerRtpH264: allBrowserCaps.length === 0 || allBrowserCaps.includes('h264'),
+        // P2— H.264-DC needs both the HW-smooth verdict AND an accepted
         // Annex-B avc1 config (the worker configures with the latter).
         viewerH264Hw: h264Hw && h264Codec !== null
           && !failedDcTransports.has('data-channel-h264'),
@@ -8765,14 +12004,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
               : pick.transport === 'data-channel-h264'
                 ? (h264_444Pick ? false : h264Hw)
                 : null
-      console.info(`[rc] auto transport Ã¢ÂÂ ${pick.transport ?? 'webrtc'} (${pick.reason})`)
-    } else if (videoTransport.value === 'data-channel-h264') {
-      // P2 Ã¢ÂÂ explicit H.264 pick. Prefer the DC + WebCodecs pipeline when
+      console.info(`[rc] auto transport → ${pick.transport ?? 'webrtc'} (${pick.reason})`)
+    } else if (sessionTransport === 'data-channel-h264') {
+      // P2 — explicit H.264 pick. Prefer the DC + WebCodecs pipeline when
       // BOTH ends support it: the agent must advertise the transport (old
-      // agents don't Ã¢ÂÂ the legacy RTP track + <video> is exactly what they
+      // agents don't → the legacy RTP track + <video> is exactly what they
       // will send), and this browser must accept a description-less
       // Annex-B avc1 config (probe ladder). On either miss we stay on the
-      // RTP path silently Ã¢ÂÂ same behaviour as before P2.
+      // RTP path silently — same behaviour as before P2.
       const h264Caps = agent?.value?.capabilities
       const agentHasH264Dc = (h264Caps?.transports ?? []).includes('data-channel-h264')
       const codec = agentHasH264Dc ? await probeH264Dc() : null
@@ -8807,17 +12046,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         }
       } else if (failedDcTransports.has('data-channel-h264')) {
         console.info(
-          '[rc] data-channel-h264 dropped Ã¢ÂÂ its decoder failed on real bytes earlier this page. Falling back to the RTP track.',
+          '[rc] data-channel-h264 dropped — its decoder failed on real bytes earlier this page. Falling back to the RTP track.',
         )
       } else {
         console.info(
           agentHasH264Dc
-            ? '[rc] data-channel-h264 dropped Ã¢ÂÂ WebCodecs Annex-B avc1 decode unsupported here. Falling back to the RTP track.'
-            : '[rc] data-channel-h264 not advertised by this agent Ã¢ÂÂ using the legacy RTP track.',
+            ? '[rc] data-channel-h264 dropped — WebCodecs Annex-B avc1 decode unsupported here. Falling back to the RTP track.'
+            : '[rc] data-channel-h264 not advertised by this agent — using the legacy RTP track.',
         )
       }
-    } else if (videoTransport.value === 'data-channel-av1') {
-      // rc.190 Ã¢ÂÂ explicit AV1 pick. Chromium always has dav1d SW decode,
+    } else if (sessionTransport === 'data-channel-av1') {
+      // rc.190 — explicit AV1 pick. Chromium always has dav1d SW decode,
       // so gate only on decodability; the badge surfaces HW vs SW truth.
       const decodable = av1Supported.value || (await probeAv1Dec())
       av1Supported.value = decodable
@@ -8826,23 +12065,26 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         viewerDecodeHw.value = await isAv1HwDecodeSupported()
       } else if (failedDcTransports.has('data-channel-av1')) {
         console.info(
-          '[rc] data-channel-av1 dropped Ã¢ÂÂ its decoder failed on real bytes earlier this page. Falling back to webrtc.',
+          '[rc] data-channel-av1 dropped — its decoder failed on real bytes earlier this page. Falling back to webrtc.',
         )
       } else {
         console.info(
-          '[rc] preferred_transport=data-channel-av1 dropped Ã¢ÂÂ WebCodecs AV1 decode unsupported here. Falling back to webrtc.',
+          '[rc] preferred_transport=data-channel-av1 dropped — WebCodecs AV1 decode unsupported here. Falling back to webrtc.',
         )
       }
-    } else if (videoTransport.value === 'data-channel-vp9-444') {
+    } else if (sessionTransport === 'data-channel-vp9-444') {
       const supported = vp9_444Supported.value || (await probeVp9_444())
       vp9_444Supported.value = supported
-      if (supported && !failedDcTransports.has('data-channel-vp9-444')) {
+      // #2231 — profile 0 only (Firefox): the DataChannel still runs, at 4:2:0.
+      const profile0Only = !supported && (await probeVp9_420())
+      if ((supported || profile0Only) && !failedDcTransports.has('data-channel-vp9-444')) {
         preferredTransport = 'data-channel-vp9-444'
         viewerDecodeHw.value = await isVp9HwDecodeSupported()
         // FR-77 — chroma "Auto" on an explicit VP9 pick follows the Priority
         // dial (it used to send nothing, which the agent reads as profile 1);
-        // a remembered profile-1 decode failure pins 4:2:0.
-        if (vp9_444Remembered) {
+        // a remembered profile-1 decode failure pins 4:2:0, and so does a
+        // browser that decodes only profile 0.
+        if (vp9_444Remembered || profile0Only) {
           chromaOverride = 'yuv420'
         } else if (vp9Chroma.value === 'auto') {
           chromaOverride = resolveChroma('auto', priority.value, true)
@@ -8853,22 +12095,22 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         }
       } else if (failedDcTransports.has('data-channel-vp9-444')) {
         console.info(
-          '[rc] data-channel-vp9-444 dropped Ã¢ÂÂ its decoder failed on real bytes earlier this page. Falling back to webrtc.',
+          '[rc] data-channel-vp9-444 dropped — its decoder failed on real bytes earlier this page. Falling back to webrtc.',
         )
       } else {
         console.info(
-          '[rc] preferred_transport=data-channel-vp9-444 dropped Ã¢ÂÂ VideoDecoder.isConfigSupported(vp09.01.10.08) returned false. Falling back to webrtc.',
+          '[rc] preferred_transport=data-channel-vp9-444 dropped — VideoDecoder.isConfigSupported(vp09.01.10.08) returned false. Falling back to webrtc.',
         )
       }
-    } else if (videoTransport.value === 'data-channel-hevc') {
-      // rc.78 Ã¢ÂÂ HEVC over DataChannel (Option B). rc.186 Ã¢ÂÂ require
+    } else if (sessionTransport === 'data-channel-hevc') {
+      // rc.78 — HEVC over DataChannel (Option B). rc.186 — require
       // HARDWARE + real-time-smooth decode, not just "decodable":
       // `isConfigSupported` returns true even for software / too-slow HEVC,
       // and a weak iGPU then hangs at 1080p+/40fps (field: Iris Xe backs up
-      // Ã¢ÂÂ keyframe spiral Ã¢ÂÂ 1-2 s hang, while VP9 4:2:0 is smooth on the
+      // → keyframe spiral → 1-2 s hang, while VP9 4:2:0 is smooth on the
       // same device). `isHevcHwDecodeSupported()` gates on MediaCapabilities
       // `smooth` + `powerEfficient`. On failure we fall back to VP9 4:2:0
-      // (profile 0 = universal fixed-function HW decode) Ã¢ÂÂ NOT VP9-444
+      // (profile 0 = universal fixed-function HW decode) — NOT VP9-444
       // (profile 1), which is ALSO software-decoded and would hang too.
       const decodable = hevcSupported.value || (await probeHevcDec())
       hevcSupported.value = decodable
@@ -8905,14 +12147,19 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           }
         }
       } else {
-        const vp9Ok = vp9_444Supported.value || (await probeVp9_444())
-        vp9_444Supported.value = vp9Ok
-        const fallback = vp9Ok && !failedDcTransports.has('data-channel-vp9-444')
+        const profile1 = vp9_444Supported.value || (await probeVp9_444())
+        vp9_444Supported.value = profile1
+        // #2231 — this fallback always runs at 4:2:0, so profile 0 is enough.
+        const vp9Ok = profile1 || (await probeVp9_420())
+        // #3167 — a fallback the agent does not offer is the same black session.
+        const fallback = vp9Ok
+          && !failedDcTransports.has('data-channel-vp9-444')
+          && transportForSession('data-channel-vp9-444', agent?.value?.capabilities) !== 'auto'
         if (fallback) {
           console.info(
             decodable
-              ? '[rc] data-channel-hevc dropped Ã¢ÂÂ HEVC decode is software / not real-time-smooth here (MediaCapabilities.smooth/powerEfficient). Falling back to VP9 4:2:0 (hardware).'
-              : '[rc] data-channel-hevc dropped Ã¢ÂÂ HEVC decode unsupported. Falling back to VP9 4:2:0.',
+              ? '[rc] data-channel-hevc dropped — HEVC decode is software / not real-time-smooth here (MediaCapabilities.smooth/powerEfficient). Falling back to VP9 4:2:0 (hardware).'
+              : '[rc] data-channel-hevc dropped — HEVC decode unsupported. Falling back to VP9 4:2:0.',
           )
           preferredTransport = 'data-channel-vp9-444'
           // Force 4:2:0 (VP9 profile 0, hardware-decoded); 4:4:4 (profile 1)
@@ -8942,6 +12189,47 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     sessionChunkFraming =
       preferredTransport !== null
       && (agent?.value?.capabilities?.video ?? []).includes('chunk-framing')
+    // FR-16 L4 — the same rule for the bench probe: on only when the agent
+    // will answer it, decided before any worker is told.
+    sessionBenchMode = benchSessionMode(storedBenchMode(), agent?.value?.capabilities?.video)
+    sessionBench = sessionBenchMode !== null
+    // FR-130 P2 — tell the decoders the colour space the agent converted with,
+    // on every session from every agent (open decision 2): every agent so far
+    // converts the captured BGRA with BT.601 at limited range and advertises
+    // nothing about it, and for VP9 the decoder config is the only fix
+    // (Chrome's WebCodecs ignores VP9's own description). Off only under this
+    // browser's kill switch, `roomler-rc-colorspace=off`.
+    // ⚠️ The hook: an agent that ever converts otherwise would advertise a
+    // token in `AgentCaps.video` (FR-130 adds none), and it would be read
+    // into `agentConvertsBt601Limited` here, turning the override off for
+    // that agent so its stream's own description decides.
+    const agentConvertsBt601Limited = true
+    sessionColorSpace = agentConvertsBt601Limited && storedColorSpaceOverride()
+    if (!sessionColorSpace) {
+      console.info('[rc] decoder colour space: not set this session (roomler-rc-colorspace=off) - each stream\'s own description decides (FR-130 P2)')
+    }
+    // FR-135 R1 — on every session, off only under this browser's kill switch.
+    sessionDecodeRecover = storedDecodeRecover()
+    if (!sessionDecodeRecover) {
+      console.info('[rc] decode recovery: off this session (roomler-rc-decode-recover=0) - a decode error stops the path and the watchdog re-creates the session (FR-135 R1)')
+    }
+    // FR-135 R3 — off unless this browser turned it on, until S11 decides, and
+    // off for the rest of the page once a move has failed on it.
+    sessionDcWorker = storedDcWorker() && !dcWorkerMoveFailed
+    if (dcWorkerMoveFailed && storedDcWorker()) {
+      console.info('[rc] video channel: relayed by the page this session - a move into the decode worker failed earlier on this page (roomler-rc-dc-worker)')
+    }
+    // #3566 — each decode worker's clock is measured against the page's on every
+    // session, and not under this browser's kill switch.
+    sessionClockCal = storedClockCal()
+    if (!sessionClockCal) {
+      console.info('[rc] decode worker clocks: not measured this session (roomler-rc-clock-cal=0) - each worker reads the page\'s timestamps on its own clock, as before #3566')
+    }
+    if (sessionBenchMode === 'probe') {
+      console.info('[rc] bench mode: the agent advertised `bench`; probing once the input channel opens (FR-16 L4)')
+    } else if (sessionBenchMode === 'target') {
+      console.info('[rc] bench mode: target — probing with pointer moves onto the host\'s `roomlerd probe-target` window (FR-16 L4)')
+    }
 
     // Everything above this point - the local-relay probe and the
     // browser's MediaCapabilities decode probes - runs before a single
@@ -8952,29 +12240,36 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // If we're advertising the data-channel transport, open the DC +
     // worker NOW so the channel lands in the SDP offer. The agent
     // will only actually pump bytes through it when its caps include
-    // the same transport, so opening it speculatively is harmless on
-    // older agents (they ignore the channel entirely).
-    if (preferredTransport === 'data-channel-vp9-444') {
-      // rc.190 Ã¢ÂÂ when the pick forced 4:2:0 (auto-rank / HEVC fallback),
+    // the same transport. An older agent ignores the channel, and a session
+    // it then sends over the RTP track is black until the watchdog gives up;
+    // an agent with a plan says so, and `onMediaPlan` shows the track (FR-135 R2).
+    // FR-135 R3 — one worker for every DC transport; what differs is the
+    // codec string and the name the path goes by (`DcPathLabel`).
+    if (rankPick && preferredTransport !== null && rankPick.row.string !== null) {
+      // FR-135 R13 — the row's string: the profile the worker configures is
+      // the chroma the request asks for, by construction.
+      startDcPath(preferredTransport === 'data-channel-hevc' ? 'hevc' : 'vp9-444', rankPick.row.string, preferredTransport)
+    } else if (preferredTransport === 'data-channel-vp9-444') {
+      // rc.190 - when the pick forced 4:2:0 (auto-rank / HEVC fallback),
       // configure the worker for profile 0 explicitly so the codec
       // string matches the bitstream the agent will emit, instead of
       // deriving from the user's chroma pref (which may say 4:4:4).
-      startVp9_444Path(chromaOverride === 'yuv420' ? 'vp09.00.10.08' : undefined)
+      startDcPath('vp9-444', vp9DcCodec(chromaOverride === 'yuv420' ? 'vp09.00.10.08' : undefined), preferredTransport)
     } else if (preferredTransport === 'data-channel-hevc') {
       // P7 — the Rext pick reconfigures the worker's VideoDecoder with the
       // Rext codec string (same Annex-B no-description contract; only the
       // profile fields differ).
-      startHevcPath(hevcRextPick ? HEVC_REXT_CODEC_STRING : undefined)
+      startDcPath('hevc', hevcRextPick ? HEVC_REXT_CODEC_STRING : HEVC_MAIN_CODEC_STRING, preferredTransport)
     } else if (preferredTransport === 'data-channel-av1') {
-      // rc.190 Ã¢ÂÂ AV1 rides the SAME wire format + worker as VP9-over-DC
+      // rc.190 - AV1 rides the SAME wire format + worker as VP9-over-DC
       // (13-byte length-prefix framing; the worker's VideoDecoder just
-      // gets the AV1 codec string). No separate worker file needed.
-      startVp9_444Path(AV1_CODEC_STRING)
+      // gets the AV1 codec string).
+      startDcPath('vp9-444', AV1_CODEC_STRING, preferredTransport)
     } else if (preferredTransport === 'data-channel-h264') {
-      // P2 Ã¢ÂÂ H.264 rides the same worker via the avc1 codec override
-      // (the AV1 precedent). The probe ladder already picked the codec
-      // string this browser accepts.
-      startVp9_444Path(h264DcCodec ?? H264_DC_CODEC_CANDIDATES[0])
+      // P2 - H.264 rides the same worker via the avc1 codec string (the AV1
+      // precedent). The probe ladder already picked the codec string this
+      // browser accepts.
+      startDcPath('vp9-444', h264DcCodec ?? H264_DC_CODEC_CANDIDATES[0], preferredTransport)
     }
 
     // Kick off the rc:* handshake. browser_caps lets the agent pick
@@ -8984,18 +12279,50 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // browser would like to use; the agent honours it only if its
     // own AgentCaps.transports contains the same entry, otherwise
     // falls back to the legacy WebRTC video track silently.
-    const requestPayload: Record<string, unknown> = {
-      t: 'rc:session.request',
-      agent_id: agentId,
-      permissions,
-      browser_caps: browserCaps,
+    // FR-99 P1c — PRIVACY is asked for only when THIS device serves it: the
+    // page's agent, and only if it is the one being asked (a device switch
+    // can race the request).
+    const askedCaps = agent?.value?.id === agentId ? agent.value.capabilities : undefined
+    // FR-52 P4e — an EXTERNAL session asks with its own frame: the device by
+    // connect code and the verified login it spends — never an agent id, and
+    // with no `local_relay` or `override_reason` to carry (F4). Everything
+    // after this point (transport, chroma, framing, audio) means the same in
+    // both frames. An outsider's page reads no device row, so it has no caps
+    // to ask PRIVACY on, and an outsider is never granted it anyway (FR-52
+    // decision 13: the server strips it, and so does the device). Its grant
+    // is what it asked, under the org's ceiling.
+    const requestPayload: Record<string, unknown> =
+      externalMode && externalAuth
+        ? {
+            t: 'rc:extauth.session',
+            connect_code: externalAuth.connectCode,
+            attempt_id: externalAuth.attemptId,
+            permissions,
+            browser_caps: browserCaps,
+            // FR-115 P3b — whose session slots it takes, when chosen.
+            ...(externalAuth.chargeOrg ? { charge_org: externalAuth.chargeOrg } : {}),
+          }
+        : {
+            t: 'rc:session.request',
+            agent_id: agentId,
+            permissions: withPrivacyAsked(permissions, askedCaps),
+            browser_caps: browserCaps,
+          }
+    // loopback-TURN corp-relay (Phase 2): forward the probed descriptors so the
+    // Hub adds `turn:{overlay_ip}:{turn_port}` to the REMOTE agent's ICE
+    // servers; it reaches each TURN over the overlay (WFP-permitted). FR-121 -
+    // or name this browser's devices, and the server answers on
+    // `rc:session.created`. Absent, the Hub pushes nothing extra, so old
+    // servers/agents are unaffected; an older server reads the first of each
+    // list alone (P3b). Never on an external session's frame (F4).
+    if (!externalMode) {
+      Object.assign(requestPayload, localRelayRequestFields(localRelays, localRelayFrom))
     }
-    // loopback-TURN corp-relay (Phase 2): forward the probed descriptor so the
-    // Hub adds `turn:{overlay_ip}:{turn_port}` to the REMOTE agent's ICE servers
-    // Ã¢ÂÂ it reaches that TURN over the overlay (WFP-permitted). Absent Ã¢ÂÂ the Hub
-    // pushes nothing extra, so old servers/agents are unaffected.
-    if (localRelay) {
-      requestPayload.local_relay = localRelay
+    // FR-138 — a redial of a held session names it, so the server ends it
+    // before its capacity gate: a held session never costs its own viewer the
+    // slot. Absent on every other request, as before (spec §4.4).
+    if (!externalMode && replacesId && /^[0-9a-f]{24}$/.test(replacesId)) {
+      requestPayload.replaces = replacesId
     }
     sessionDcTransport = preferredTransport
     // FR-77 — which chroma cell this session runs in (mirrors the chroma_pref
@@ -9010,13 +12337,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           : preferredTransport === 'data-channel-h264' && h264_444Pick
             ? 'yuv444'
             : 'yuv420'
+    // FR-135 R13 (`rc.connect` v3) — the row this attempt runs, under either rank.
+    const pickedCodec = cellCodecOfTransport(preferredTransport)
+    sessionPick = pickedCodec ? `dc:${pickedCodec}:${sessionCellChroma}` : 'rtp:h264'
     if (preferredTransport) {
       requestPayload.preferred_transport = preferredTransport
-      // rc.62 Ã¢ÂÂ chroma_pref is only meaningful on the
-      // data-channel-vp9-444 transport (rc.190 narrowed the send to it Ã¢ÂÂ
+      // rc.62 — chroma_pref is only meaningful on the
+      // data-channel-vp9-444 transport (rc.190 narrowed the send to it —
       // HEVC/AV1 sessions are 4:2:0 by construction and ignore it). Omit
       // when the user picks `'auto'` (= let agent decide via its env
-      // var). rc.186 Ã¢ÂÂ a `chromaOverride` (from the software-HEVC Ã¢ÂÂ VP9
+      // var). rc.186 — a `chromaOverride` (from the software-HEVC → VP9
       // 4:2:0 fallback OR the rc.190 auto-rank) wins unconditionally so
       // the pick lands on the hardware-decoded profile 0 even if the
       // user left chroma on 'auto' or '4:4:4'.
@@ -9047,22 +12377,29 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         requestPayload.chunk_framing = true
       }
     }
-    // Opt-in host audio Ã¢ÂÂ `audio_enabled: true` (omitted when off so
+    // Opt-in host audio → `audio_enabled: true` (omitted when off so
     // pre-audio agents/servers keep the silent-by-default behaviour via
     // `#[serde(default)]`). Field name locked by a unit test on
     // `audioRequestFields`.
     Object.assign(requestPayload, audioRequestFields(audioEnabled.value))
-    // Phase 5 Ã¢ÂÂ admin break-glass. A non-empty reason asks the server to skip
+    // Phase 5 — admin break-glass. A non-empty reason asks the server to skip
     // consent; it's honoured ONLY if the server validates the caller as an
     // ADMINISTRATOR who isn't the owner (a non-admin's value is ignored). One-
     // shot: cleared after send so a later normal Connect isn't a silent force.
-    if (overrideReason.value.trim()) {
+    if (overrideReason.value.trim() && !externalMode) {
       requestPayload.override_reason = overrideReason.value.trim()
     }
     // #1631 - a request we abandoned to this same agent may still be
     // answered, and that answer is now OURS: the hub coalesces a same-socket,
     // same-agent request onto the live session. Stop the terminator first.
     abandonedRequests.disarm(agentId)
+    // FR-100 P2a — whether this attempt's offer asks the device to sign its
+    // answer, decided for the agent this request names. P2b — and, when it
+    // asks, this browser's key starts loading now, while consent runs.
+    peerAuthPlan = planPeerAuth(agentId)
+    peerAuthKey = peerAuthPlan
+      ? controllerKeyFor(peerAuthPlan.userId, indexedDbKeyBackend())
+      : null
     ws.sendRaw(requestPayload)
     requestSent = true
     markConnect('request_sent')
@@ -9070,6 +12407,27 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // Abandon-and-retry if the server never answers the request (WS
     // died mid-send, pod restart, ...). Cleared by rc:session.created.
     armSignalingTimeout()
+  }
+
+  /**
+   * FR-52 P4e — start an EXTERNAL session on `auth`, the login the `/connect`
+   * page just completed. Only on an instance created with `{ external: true }`.
+   *
+   * The login is spent by this one session: when it ends, its key is zeroed
+   * and another session needs the password again. System audio rides the
+   * grant (`AUDIO`) for an outsider, so asking for it is asking for the bit.
+   */
+  async function connectExternal(auth: ExternalSessionAuth) {
+    if (!externalMode) throw new Error('connectExternal on a viewer that is not external')
+    if (phase.value !== 'idle' && phase.value !== 'closed' && phase.value !== 'error') return
+    forgetExternalAuth()
+    externalAuth = auth
+    const permissions = `VIEW | INPUT | CLIPBOARD | FILES${audioEnabled.value ? ' | AUDIO' : ''}`
+    // FR-135 R13 — the key connect remembers this device's failed cells
+    // under; the picker reads them under the same one.
+    const deviceKey = `ext:${auth.connectCode}`
+    externalDeviceKey.value = deviceKey
+    return connect(deviceKey, permissions, false, undefined)
   }
 
   function disconnect() {
@@ -9084,6 +12442,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         ? (lastConnectArgs?.agentId ?? null)
         : null
     requestSent = false
+    // FR-138 — the person's own hangup ends a hold, and replaces nothing.
+    endHold('controller_hangup')
+    replacesId = null
     // Operator-initiated teardown must override any pending
     // reconnect timer; otherwise a reconnect could fire after the
     // user already dismissed the viewer, racing the WS rc:terminate
@@ -9094,10 +12455,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // evidence a timeout would have produced.
     logConnectTiming('closed')
     lastConnectArgs = null
+    // FR-52 P4e — the operator hung up: the login's key goes with the session.
+    forgetExternalAuth()
     // End of this agent's session: later picker changes are global-only
     // until the next connect() names an agent again.
     codecAgentId = null
     codecUserPickedThisSession = false
+    // FR-135 R13 — the caption describes the session that just ended.
+    rankNote.value = null
     if (sessionId.value && pc) {
       ws.sendRaw({
         t: 'rc:terminate',
@@ -9117,7 +12482,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // but a view that unmounts with no attempt live never armed one; this
     // is the belt for the DC-never-opened class below.
     disarmVisibilityTiming()
-    // Defensive Ã¢ÂÂ disconnect() closes the DC which stops the triggers
+    // Defensive — disconnect() closes the DC which stops the triggers
     // via onclose, but a DC that never opened has no onclose to fire.
     stopClipboardSyncTriggers()
   })
@@ -9125,15 +12490,15 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   /**
    * Attach mouse/keyboard/wheel listeners to a surface element (typically
    * the video container). Coordinates sent to the agent are normalised in
-   * `[0,1]` per the architecture doc ÃÂ§6, so the agent can resolve them
+   * `[0,1]` per the architecture doc §6, so the agent can resolve them
    * against its current resolution.
    *
    * `options.onFilesPasted` is called when the operator hits Ctrl+V over
    * the viewer with files in their OS clipboard. The composable defers
    * the Ctrl+V keystroke until the `paste` event fires (a fraction of a
-   * millisecond later) and decides: files Ã¢ÂÂ call onFilesPasted, no
-   * keystroke forwarded; text Ã¢ÂÂ mirror to host clipboard via existing
-   * `setAgentClipboard` + emit deferred Ctrl+V; empty Ã¢ÂÂ emit deferred
+   * millisecond later) and decides: files → call onFilesPasted, no
+   * keystroke forwarded; text → mirror to host clipboard via existing
+   * `setAgentClipboard` + emit deferred Ctrl+V; empty → emit deferred
    * Ctrl+V as a fallback.
    *
    * Returns a detach function the caller should invoke before unmounting.
@@ -9152,12 +12517,21 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
        *  activation `@click` and navigated away. */
       focusAnchor?: HTMLElement
       /** Called after a Ctrl+C-over-viewer auto-mirror attempt.
-       *  `ok === true`  Ã¢ÂÂ text written to `navigator.clipboard` OK.
-       *  `ok === false` Ã¢ÂÂ browser refused `writeText` (no permission /
+       *  `ok === true`  → text written to `navigator.clipboard` OK.
+       *  `ok === false` → browser refused `writeText` (no permission /
        *  no user-gesture chain); caller shows a snackbar with the
        *  text + a manual Copy button so the operator can still get
        *  the content. */
       onClipboardMirrored?: (text: string, ok: boolean) => void
+      /** FR-111 — a two-finger pinch on the stage: zoom the viewer's own
+       *  picture by `factor` around the client point (`cx`, `cy`). Nothing is
+       *  sent to the host. */
+      onPinchZoom?: (factor: number, cx: number, cy: number) => void
+      /** FR-111 decision 4 — two fingers moving together in direct mode, by
+       *  (`dx`, `dy`) px (positive scrolls down/right). The view returns true
+       *  when it consumed them, panning a picture larger than the stage; only
+       *  otherwise do they scroll the host. */
+      onTwoFingerScroll?: (dx: number, dy: number) => boolean
     }
   ): () => void {
     // Locate the <video> once, fall back gracefully if the layout changes.
@@ -9165,24 +12539,36 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       (surface.querySelector('video') as HTMLVideoElement | null) ??
       (surface.firstElementChild as HTMLVideoElement | null)
     const clamp01 = (n: number) => Math.min(Math.max(n, 0), 1)
+    // FR-16 L4 — the bench sampler finds the `<video>` in here.
+    benchSurface = surface
+    // FR-109 — and Pointer Lock locks it.
+    relativeSurface = surface
+    // FR-109 P3 — the auto-switch's kill switch, read once per attach.
+    try {
+      relativeAutoOff = relativeAutoSwitchedOff(globalThis.localStorage)
+    } catch {
+      relativeAutoOff = false
+    }
+    relativeAutoSuppressed = false
+    swallowedButton = null
 
     /**
      * Returns [0,1]-normalised coordinates relative to the *visible video
-     * content* Ã¢ÂÂ not the outer .video-frame. The `<video>` uses
+     * content* — not the outer .video-frame. The `<video>` uses
      * `object-fit: contain`, which letterboxes the stream when the display
      * aspect ratio differs from the source (e.g. 2560x1600 viewport showing
      * a 3840x2160 agent). Without this correction, clicks land at the wrong
      * pixel on the remote, and clicks in the letterbox bars get clamped to
      * the edge instead of being ignored.
      */
-    // rc.57 Ã¢ÂÂ mouse-offset diagnostic counter. Logs the first 50
+    // rc.57 — mouse-offset diagnostic counter. Logs the first 50
     // pointer-derived normalisation calls of THIS session at INFO
     // level so we can verify that the browser-side intrinsic dims
     // (videoElement.videoWidth/Height after the agent's auto-downscale
     // rebuild) match what the agent expects. The Crystal-Clear-OFF
     // H.264 path on WINHOST-A still mis-positions and we suspect a
-    // race between the SDP-advertised native dims (1920ÃÂ1200) and
-    // the actual first frame (1280ÃÂ800 post-downscale) Ã¢ÂÂ this log
+    // race between the SDP-advertised native dims (1920×1200) and
+    // the actual first frame (1280×800 post-downscale) — this log
     // captures intrinsicW/H + renderRect + computed norm so a single
     // session reproduces the bug AND surfaces the root cause.
     //
@@ -9196,26 +12582,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       ev: PointerEvent | MouseEvent | WheelEvent,
     ): { x: number; y: number; insideVideo: boolean } {
       const video = findVideo()
-      // VP9-444 mode: the `<video>` is hidden + unfed (the agent's
+      // Data-channel mode: the `<video>` is hidden + unfed (the agent's
       // pump routed encoded frames to the `video-bytes` DC instead of
       // the WebRTC track), so `video.videoWidth` is 0. The visible
-      // surface is the `<canvas>` painted by rc-vp9-444-worker, and
+      // surface is the `<canvas>` painted by rc-dc-worker, and
       // its intrinsic dimensions (the agent's encode resolution) are
       // already cached in `mediaIntrinsicW/H` from the worker's
-      // `first-frame` message. Use that instead Ã¢ÂÂ without it the
+      // `first-frame` message. Use that instead - without it the
       // letterbox math hits divide-by-zero and every pointer event
       // gets mapped to NaN, dropping all clicks/moves silently.
       // Same shape applies to the WebCodecs render path (the canvas
       // there also reports via `first-frame`), but in that path the
       // `<video>` is also fed the RTP track so videoWidth is non-zero
-      // anyway Ã¢ÂÂ falling through to the canvas path is harmless.
-      // rc.95 Ã¢ÂÂ HEVC-over-DC is a canvas path too (rc-hevc-worker reports
-      // dims via `first-frame` Ã¢ÂÂ mediaIntrinsicW/H). It was MISSING here,
-      // so HEVC sessions mapped input against the now-hidden `<video>`'s
-      // videoWidth=0 (the sibling of the RemoteControl.vue `<video>`
-      // v-show omission that black-screened HEVC). Include it.
-      const useCanvasDims =
-        vp9_444Active.value || webcodecsActive.value || hevcActive.value
+      // anyway - falling through to the canvas path is harmless.
+      // rc.95 - HEVC-over-DC is a canvas path too; it was once MISSING
+      // here, so HEVC sessions mapped input against the now-hidden
+      // `<video>`'s videoWidth=0 (the sibling of the RemoteControl.vue
+      // `<video>` v-show omission that black-screened HEVC). Since FR-135
+      // R3 every data-channel codec is the one `dcActive`.
+      const useCanvasDims = dcActive.value || webcodecsActive.value
       const intrinsicW = useCanvasDims
         ? mediaIntrinsicW.value
         : (video?.videoWidth ?? 0)
@@ -9223,7 +12608,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         ? mediaIntrinsicH.value
         : (video?.videoHeight ?? 0)
       // In `original` / `custom` scale modes the surface element is
-      // sized to its own intrinsic pixels (ÃÂ custom scale) Ã¢ÂÂ there's
+      // sized to its own intrinsic pixels (× custom scale) — there's
       // no letterboxing inside it, so map directly against its
       // bounding rect. In `adaptive` mode the element fills the stage
       // and `object-fit: contain` letterboxes internally, so we need
@@ -9259,17 +12644,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         path = 'letterbox'
       }
 
-      // rc.57 Ã¢ÂÂ diagnostic dump (first 50 events of this session). Search
+      // rc.57 — diagnostic dump (first 50 events of this session). Search
       // browser console for `[rc] mouse-offset diag` to triage misposition
       // reports. Compare `intrinsicW/H` against the agent log's reported
       // capture width/height; mismatch identifies the auto-downscale race.
       if (mouseOffsetDiagCount < MOUSE_OFFSET_DIAG_LIMIT) {
         const seq = mouseOffsetDiagCount++
-        // rc.101 Ã¢ÂÂ log the canvas's ACTUAL rendered rect. `renderRect` is
+        // rc.101 — log the canvas's ACTUAL rendered rect. `renderRect` is
         // only computed in the direct (non-letterbox) path; in adaptive
         // letterbox mode it's null. If `canvasRectW/H` reads the backing-
-        // store size (e.g. 2560ÃÂ1600) instead of the frame size, the canvas
-        // isn't constrained to its container Ã¢ÂÂ CSS sizing bug (the rc.101
+        // store size (e.g. 2560×1600) instead of the frame size, the canvas
+        // isn't constrained to its container → CSS sizing bug (the rc.101
         // overflow symptom on NEO16). When constrained it should equal the
         // frame box (object-fit letterboxes the bitmap inside it).
         const elRect = renderEl?.getBoundingClientRect() ?? null
@@ -9284,9 +12669,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           mediaIntrinsicH: mediaIntrinsicH.value,
           intrinsicW,
           intrinsicH,
-          vp9_444Active: vp9_444Active.value,
+          dcActive: dcActive.value,
+          dcPath: dcPathLabel,
           webcodecsActive: webcodecsActive.value,
-          hevcActive: hevcActive.value,
           renderElTag: renderEl?.tagName ?? null,
           renderRectW: renderRect?.width ?? null,
           renderRectH: renderRect?.height ?? null,
@@ -9306,8 +12691,27 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
 
     function onPointerMove(ev: PointerEvent) {
+      // FR-111 — a finger's moves are the recognizer's to read.
+      if (isGestureTouch(ev)) {
+        touchStep('move', ev)
+        return
+      }
+      // FR-109 — under Pointer Lock the position is frozen and only the
+      // deltas mean anything; they go out as `mouse_rel` at the input gap.
+      if (relativeMouse.value) {
+        relAcc.add(ev.movementX, ev.movementY)
+        scheduleRel()
+        return
+      }
       const { x, y, insideVideo } = normalisedXY(ev)
       if (!insideVideo) return
+      // FR-93 — every synthetic button-up reuses this (`releaseHeldInputs` on
+      // blur or a hidden tab, and a drag that ends outside the picture), so it
+      // must follow the POINTER. Updated on press and release only, it held
+      // the press point: on the FR-93 lab a tab closed mid-drag let go at
+      // (0.5,0.5) after the drag had reached (0.6,0.6), and the host's cursor
+      // snapped back to where the drag began.
+      lastPointerNorm = { x, y }
       pendingMove = { x, y, mon: 0 }
       schedulePendingMove()
     }
@@ -9326,16 +12730,82 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
     function onPointerDown(ev: PointerEvent) {
       ev.preventDefault()
+      // FR-111 — a finger presses nothing yet: the recognizer decides what it
+      // is (a tap, a drag, a long press, half of a two-finger gesture). One
+      // landing outside the picture starts nothing, as a mouse press there
+      // does, but a second finger during a gesture still counts.
+      if (isGestureTouch(ev)) {
+        // In trackpad mode the whole stage is the pad, letterbox included.
+        const pad = touchMode.value === 'trackpad'
+        if (!pad && !normalisedXY(ev).insideVideo && !touchActive()) return
+        if (!touchActive()) {
+          touchWheel.reset()
+          padPointer = null
+        }
+        try { surface.setPointerCapture(ev.pointerId) } catch { /* noop */ }
+        touchStep('down', ev)
+        return
+      }
+      // FR-109 — relative mode presses where the host's pointer is. The
+      // motion gathered so far goes first, so the press lands after it.
+      if (relativeMouse.value) {
+        flushRel()
+        const btn = browserButton(ev.button)
+        sendInput(relativeButtonMessage(btn, true))
+        heldInputs.button(btn, true)
+        pointerPresses.press(ev.pointerId, btn)
+        return
+      }
       const { x, y, insideVideo } = normalisedXY(ev)
       if (!insideVideo) return
+      // FR-109 P3 — the host hid its cursor (an app captured the pointer):
+      // this click enters relative mode. It is the gesture Pointer Lock needs,
+      // not input: forwarded, an absolute press would first jump the captured
+      // pointer to where the click happened.
+      if (shouldAutoEnterRelative({
+        allowed: relativeMouseAllowed.value,
+        autoOff: relativeAutoOff,
+        cursorHidden: hostCursorHidden.value,
+        cursorTracked: hostCursorTracked,
+        hostLocked: hostLocked.value,
+        suppressed: relativeAutoSuppressed,
+        relativeActive: relativeMouse.value,
+        inputGranted: inputGranted.value,
+      })) {
+        swallowedButton = browserButton(ev.button)
+        relativeMouseAuto.value = true
+        void enterRelativeMouse().then((ok) => {
+          if (!ok) relativeMouseAuto.value = false
+        })
+        return
+      }
       cancelPendingMove()
       surface.setPointerCapture(ev.pointerId)
       lastPointerNorm = { x, y }
       sendInput({ t: 'mouse_button', btn: browserButton(ev.button), down: true, x, y, mon: 0 })
       heldInputs.button(browserButton(ev.button), true)
+      pointerPresses.press(ev.pointerId, browserButton(ev.button))
     }
 
     function onPointerUp(ev: PointerEvent) {
+      if (isGestureTouch(ev)) {
+        try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
+        touchStep('up', ev)
+        return
+      }
+      pointerPresses.end(ev.pointerId)
+      // FR-109 P3 — the button-up of the click that entered relative mode.
+      if (swallowedButton !== null && browserButton(ev.button) === swallowedButton) {
+        swallowedButton = null
+        return
+      }
+      if (relativeMouse.value) {
+        flushRel()
+        const btn = browserButton(ev.button)
+        sendInput(relativeButtonMessage(btn, false))
+        heldInputs.button(btn, false)
+        return
+      }
       try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
       const { x, y, insideVideo } = normalisedXY(ev)
       cancelPendingMove()
@@ -9352,15 +12822,56 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       heldInputs.button(btn, false)
     }
 
+    // FR-111 — a browser that takes a pointer over (a touch drag read as a pan
+    // or a zoom, a system gesture) ends it with `pointercancel` and never sends
+    // `pointerup`. The press is already on the host, so it must still be let
+    // go, or the host's button stays down and the next touch's moves become a
+    // drag (P0 measured exactly that). A cancel's position is not worth
+    // trusting: release at the last point the pointer reached.
+    function onPointerCancel(ev: PointerEvent) {
+      if (isGestureTouch(ev)) {
+        touchCancel(ev.pointerId)
+        return
+      }
+      const btn = pointerPresses.end(ev.pointerId)
+      if (btn === undefined) return
+      if (relativeMouse.value) {
+        flushRel()
+      } else {
+        try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
+        cancelPendingMove()
+      }
+      sendInput(releaseForCancelledPointer(btn, relativeMouse.value, lastPointerNorm))
+      heldInputs.button(btn, false)
+    }
+
+    // #2367 — the agent turns a pixel wheel into 100 px steps and rounds every
+    // frame on its own, so the few-pixel frames of a precision trackpad or a
+    // high-resolution wheel scrolled nothing (10 × 20 px reached the host as
+    // no wheel at all). Pixel-mode events are gathered and sent as whole steps,
+    // like FR-111's touch scroll; a pause drops the carry, so a stopped scroll
+    // leaves nothing behind for the next one.
+    const pixelWheel = createWheelSteps()
+    let pixelWheelIdle: ReturnType<typeof setTimeout> | null = null
     function onWheel(ev: WheelEvent) {
       ev.preventDefault()
       // Browser uses positive Y for down; agent does the same.
-      sendInput({
-        t: 'mouse_wheel',
-        dx: ev.deltaX,
-        dy: ev.deltaY,
-        mode: ev.deltaMode === 0 ? 'pixel' : ev.deltaMode === 1 ? 'line' : 'page',
-      })
+      if (ev.deltaMode !== 0) {
+        sendInput({
+          t: 'mouse_wheel',
+          dx: ev.deltaX,
+          dy: ev.deltaY,
+          mode: ev.deltaMode === 1 ? 'line' : 'page',
+        })
+        return
+      }
+      const step = pixelWheel.add(ev.deltaX, ev.deltaY)
+      if (step) sendInput({ t: 'mouse_wheel', dx: step.dx, dy: step.dy, mode: 'pixel' })
+      if (pixelWheelIdle !== null) clearTimeout(pixelWheelIdle)
+      pixelWheelIdle = setTimeout(() => {
+        pixelWheelIdle = null
+        pixelWheel.reset()
+      }, WHEEL_CARRY_IDLE_MS)
     }
 
     // Track whether the pointer is currently over the remote-viewer
@@ -9391,25 +12902,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
              defence-in-depth */
         }
       } else if (document.activeElement instanceof HTMLElement) {
-        // No anchor given by caller Ã¢ÂÂ just blur. Active element ends
+        // No anchor given by caller — just blur. Active element ends
         // up on <body>; harmless.
         document.activeElement.blur()
       }
     }
     function onPointerLeave() { pointerInside = false }
 
-    // Phase 5 (file-DC v2) Ã¢ÂÂ deferred Ctrl+V over viewer.
+    // Phase 5 (file-DC v2) — deferred Ctrl+V over viewer.
     //
     // When the operator hits Ctrl+V with the pointer over the viewer,
     // we don't immediately forward the keystroke. The browser fires
     // a `paste` event microseconds later; we use that to decide:
-    //   - Files in clipboard  Ã¢ÂÂ upload them; the remote app does
+    //   - Files in clipboard  → upload them; the remote app does
     //     NOT receive a Ctrl+V keystroke (that wasn't the operator's
-    //     intent Ã¢ÂÂ they meant "upload these files").
-    //   - Text in clipboard   Ã¢ÂÂ mirror to the host clipboard via
+    //     intent — they meant "upload these files").
+    //   - Text in clipboard   → mirror to the host clipboard via
     //     the existing `clipboard:write` + emit the deferred Ctrl+V
     //     so the remote app's paste sees the right text.
-    //   - Empty clipboard     Ã¢ÂÂ emit the deferred Ctrl+V as a normal
+    //   - Empty clipboard     → emit the deferred Ctrl+V as a normal
     //     keystroke (operator intent unclear; preserve current
     //     behaviour).
     //
@@ -9422,15 +12933,250 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // The keyup is also intercepted while a deferral is active so we
     // don't emit a stray V-up against an un-down'd V on the agent.
     let pendingCtrlV: { mods: number; timer: ReturnType<typeof setTimeout> | null } | null = null
-    const KEY_V_HID = 0x19
 
     // Every HID key / pointer button we press on the host is recorded here
     // and force-released when this window loses focus (alt-tab, minimize,
     // OS-level steal) — see createHeldInputTracker for the stuck-Alt story.
     const heldInputs = createHeldInputTracker()
-    // Last normalized pointer position — synthetic button-ups reuse it so
-    // releasing a stuck drag doesn't teleport the host cursor.
+    // FR-111 — which button each pointer pressed on the host, so a pointer the
+    // browser cancels (a touch drag it took over as a pan) still lets go of
+    // exactly that button, and one that pressed nothing releases nothing.
+    const pointerPresses = createPointerPressTracker()
+    // Last normalized pointer position inside the picture — synthetic
+    // button-ups reuse it so releasing a stuck drag doesn't teleport the host
+    // cursor. ⚠️ Every pointer MOVE updates it (onPointerMove), not only a
+    // press: a press-only value is exactly the teleport this exists to avoid.
     let lastPointerNorm = { x: 0.5, y: 0.5 }
+
+    // FR-111 P1 — a finger goes through the gesture recognizer (direct mode:
+    // tap, drag, long press, two-finger tap / scroll, pinch); a mouse or a pen
+    // keeps the paths above. `roomler-rc-touch=legacy` sends a finger down the
+    // mouse's path, as before FR-111.
+    const touchGestures = createDirectGestures()
+    // A two-finger scroll's pixels, let out as whole agent wheel steps: the
+    // agent rounds every frame on its own, so a few pixels each would scroll
+    // nothing (the field showed exactly that).
+    const touchWheel = createWheelSteps()
+    const touchGesturesOn = stageTouchAction((() => {
+      try {
+        return globalThis.localStorage
+      } catch {
+        return null
+      }
+    })()) === 'none'
+    let longPressTimer: ReturnType<typeof setTimeout> | null = null
+    function isGestureTouch(ev: PointerEvent): boolean {
+      return touchGesturesOn && ev.pointerType === 'touch' && !relativeMouse.value
+    }
+    function touchSample(ev: PointerEvent): TouchSample {
+      const { x, y } = normalisedXY(ev)
+      return {
+        id: ev.pointerId,
+        px: ev.clientX,
+        py: ev.clientY,
+        nx: Math.min(1, Math.max(0, x)),
+        ny: Math.min(1, Math.max(0, y)),
+        t: performance.now(),
+      }
+    }
+    function runGestures(actions: GestureAction[]) {
+      for (const a of actions) {
+        switch (a.kind) {
+          case 'press':
+            cancelPendingMove()
+            lastPointerNorm = { x: a.x, y: a.y }
+            sendInput({ t: 'mouse_button', btn: a.btn, down: true, x: a.x, y: a.y, mon: 0 })
+            heldInputs.button(a.btn, true)
+            break
+          case 'move':
+            lastPointerNorm = { x: a.x, y: a.y }
+            pendingMove = { x: a.x, y: a.y, mon: 0 }
+            schedulePendingMove()
+            break
+          case 'release':
+            cancelPendingMove()
+            sendInput({ t: 'mouse_button', btn: a.btn, down: false, x: a.x, y: a.y, mon: 0 })
+            heldInputs.button(a.btn, false)
+            break
+          case 'wheel': {
+            // FR-111 decision 4 — a picture zoomed past the stage is panned by
+            // the two fingers; the host scrolls only when it fits.
+            if (options?.onTwoFingerScroll?.(a.dx, a.dy)) break
+            const step = touchWheel.add(a.dx, a.dy)
+            if (step) sendInput({ t: 'mouse_wheel', dx: step.dx, dy: step.dy, mode: 'pixel' })
+            break
+          }
+          case 'zoom':
+            options?.onPinchZoom?.(a.factor, a.cx, a.cy)
+            break
+        }
+      }
+      armTouchTimer()
+    }
+
+    // FR-111 P2 — trackpad mode. The finger moves the host's pointer; its
+    // travel is measured in the picture's own normalised space, so letterbox
+    // and zoom are already accounted for.
+    const trackpad = createTrackpadGestures()
+    /** For an agent without `mouse-rel`: where the host's pointer is, seeded
+     *  from the last `cursor:pos` when a gesture starts, then moved by the
+     *  finger. */
+    let padPointer: { x: number; y: number } | null = null
+    function hostPointerNorm(): { x: number; y: number } {
+      const pos = cursor.value.pos
+      const w = mediaIntrinsicW.value
+      const h = mediaIntrinsicH.value
+      if (pos && w > 0 && h > 0) return { x: clamp01(pos.x / w), y: clamp01(pos.y / h) }
+      return { ...lastPointerNorm }
+    }
+    /** A finger's travel in CSS pixels, as a share of the picture. */
+    function padTravel(dx: number, dy: number): { x: number; y: number } {
+      const r = surface.getBoundingClientRect()
+      const cx = r.left + r.width / 2
+      const cy = r.top + r.height / 2
+      const a = normalisedXY({ clientX: cx, clientY: cy } as MouseEvent)
+      const b = normalisedXY({ clientX: cx + dx, clientY: cy + dy } as MouseEvent)
+      return { x: b.x - a.x, y: b.y - a.y }
+    }
+    function runTrackpad(actions: TrackpadAction[]) {
+      // An agent that takes `mouse_rel` (FR-109) gets the travel as motion and
+      // presses where its pointer is; an older one gets absolute moves from
+      // the pointer's last known position.
+      const rel = relativeMouseAllowed.value
+      for (const a of actions) {
+        switch (a.kind) {
+          case 'pointer': {
+            const t = padTravel(a.dx, a.dy)
+            if (rel) {
+              relAcc.add(t.x * mediaIntrinsicW.value, t.y * mediaIntrinsicH.value)
+              scheduleRel()
+            } else {
+              const p = padPointer ?? hostPointerNorm()
+              padPointer = { x: clamp01(p.x + t.x), y: clamp01(p.y + t.y) }
+              lastPointerNorm = { ...padPointer }
+              pendingMove = { x: padPointer.x, y: padPointer.y, mon: 0 }
+              schedulePendingMove()
+            }
+            break
+          }
+          case 'press':
+          case 'release': {
+            const down = a.kind === 'press'
+            if (rel) {
+              flushRel()
+              sendInput(relativeButtonMessage(a.btn, down))
+            } else {
+              const p = padPointer ?? hostPointerNorm()
+              cancelPendingMove()
+              sendInput({ t: 'mouse_button', btn: a.btn, down, x: p.x, y: p.y, mon: 0 })
+            }
+            heldInputs.button(a.btn, down)
+            break
+          }
+          case 'wheel': {
+            const step = touchWheel.add(a.dx, a.dy)
+            if (step) sendInput({ t: 'mouse_wheel', dx: step.dx, dy: step.dy, mode: 'pixel' })
+            break
+          }
+          case 'zoom':
+            options?.onPinchZoom?.(a.factor, a.cx, a.cy)
+            break
+        }
+      }
+      armTouchTimer()
+    }
+
+    /** Re-arm the long-press / hold timer for whatever the current mode's
+     *  recognizer waits on now. */
+    function armTouchTimer() {
+      if (longPressTimer !== null) {
+        clearTimeout(longPressTimer)
+        longPressTimer = null
+      }
+      const pad = touchMode.value === 'trackpad'
+      const due = pad ? trackpad.deadline() : touchGestures.deadline()
+      if (due !== null) {
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null
+          if (pad) runTrackpad(trackpad.tick(performance.now()))
+          else runGestures(touchGestures.tick(performance.now()))
+        }, Math.max(0, due - performance.now()) + 5)
+      }
+    }
+
+    // FR-111 P3 — the on-screen controls' presses. A key goes out as the
+    // keyboard's frame would (Ctrl as Cmd on a Mac host, FR-13); a mouse
+    // button and the stick take the trackpad's two paths. What they hold is
+    // tracked like any other press, so a blur or a detach lets go of it, and
+    // a release for something already let go is dropped.
+    const controlKeys = new Map<number, number>() // the usage pressed → the usage sent
+    const controlBtns = new Set<MouseBtn>()
+    const stageControls: ControlsSink = {
+      key(code, down) {
+        if (down === controlKeys.has(code)) return
+        let sent = code
+        if (down) {
+          if (hostIsMac.value && ctrlAsCmd.value && (code === 0xe0 || code === 0xe4)) sent = 0xe3
+          controlKeys.set(code, sent)
+        } else {
+          sent = controlKeys.get(code) ?? code
+          controlKeys.delete(code)
+        }
+        heldInputs.key(sent, down)
+        sendInput({ t: 'key', code: sent, down, mods: modsOf(controlKeys.values()) })
+      },
+      button(btn, down) {
+        if (down === controlBtns.has(btn)) return
+        if (down) controlBtns.add(btn)
+        else controlBtns.delete(btn)
+        if (relativeMouseAllowed.value) {
+          flushRel()
+          sendInput(relativeButtonMessage(btn, down))
+        } else {
+          const p = padPointer ?? hostPointerNorm()
+          cancelPendingMove()
+          sendInput({ t: 'mouse_button', btn, down, x: p.x, y: p.y, mon: 0 })
+        }
+        heldInputs.button(btn, down)
+      },
+      move(dx, dy) {
+        if (relativeMouseAllowed.value) {
+          relAcc.add(dx, dy)
+          scheduleRel()
+          return
+        }
+        const w = mediaIntrinsicW.value
+        const h = mediaIntrinsicH.value
+        if (w <= 0 || h <= 0) return
+        const p = padPointer ?? hostPointerNorm()
+        padPointer = { x: clamp01(p.x + dx / w), y: clamp01(p.y + dy / h) }
+        lastPointerNorm = { ...padPointer }
+        pendingMove = { x: padPointer.x, y: padPointer.y, mon: 0 }
+        schedulePendingMove()
+      },
+      begin() {
+        padPointer = null
+      },
+      end() {
+        padPointer = null
+      },
+      width: () => mediaIntrinsicW.value,
+    }
+    controlsSink = stageControls
+
+    /** One touch event, to the current mode's recognizer. */
+    function touchStep(kind: 'down' | 'move' | 'up', ev: PointerEvent) {
+      const p = touchSample(ev)
+      if (touchMode.value === 'trackpad') runTrackpad(trackpad[kind](p))
+      else runGestures(touchGestures[kind](p))
+    }
+    function touchCancel(id: number) {
+      if (touchMode.value === 'trackpad') runTrackpad(trackpad.cancel(id))
+      else runGestures(touchGestures.cancel(id))
+    }
+    function touchActive(): boolean {
+      return touchMode.value === 'trackpad' ? trackpad.active() : touchGestures.active()
+    }
 
     function releaseHeldInputs() {
       // A pending Ctrl+V deferral must not fire its 50 ms fallback AFTER
@@ -9439,15 +13185,23 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
       pendingCtrlV = null
       const held = heldInputs.releaseAll()
+      // FR-111 P3 — this lets go of the on-screen controls' presses too, so
+      // the overlay's own release later is a duplicate and is dropped.
+      controlKeys.clear()
+      controlBtns.clear()
       for (const btn of held.buttons) {
-        sendInput({
-          t: 'mouse_button',
-          btn,
-          down: false,
-          x: lastPointerNorm.x,
-          y: lastPointerNorm.y,
-          mon: 0,
-        })
+        // FR-109 — in relative mode there is no position to go back to: the
+        // host app owns the cursor, so let go where it is.
+        sendInput(relativeMouse.value
+          ? relativeButtonMessage(btn, false)
+          : {
+              t: 'mouse_button',
+              btn,
+              down: false,
+              x: lastPointerNorm.x,
+              y: lastPointerNorm.y,
+              mon: 0,
+            })
       }
       for (const code of held.keys) {
         sendInput({ t: 'key', code, down: false, mods: 0 })
@@ -9459,49 +13213,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       const mods = pendingCtrlV.mods
       if (pendingCtrlV.timer) clearTimeout(pendingCtrlV.timer)
       pendingCtrlV = null
-      sendInput({ t: 'key', code: KEY_V_HID, down: true, mods })
-      sendInput({ t: 'key', code: KEY_V_HID, down: false, mods })
-    }
-
-    function isCtrlVOverViewer(ev: KeyboardEvent): boolean {
-      // Locked fullscreen counts as "over the viewer": pointerInside
-      // is driven by pointerenter/leave on the surface and can be
-      // stale right after entering fullscreen via the toolbar button
-      // (which sits OUTSIDE the fullscreen target). Without this, the
-      // locked-mode preventDefault-everything policy would suppress
-      // the paste event and degrade Ctrl+V to a stale-clipboard flush.
-      if (!pointerInside && !keyboardLockActive.value) return false
-      if (ev.code !== 'KeyV') return false
-      if (!(ev.ctrlKey || ev.metaKey)) return false
-      // If focus is in an INPUT / TEXTAREA / contenteditable element,
-      // the operator is editing a page text field Ã¢ÂÂ let the native
-      // paste flow happen there; don't intercept.
-      const target = ev.target as Element | null
-      if (target) {
-        const tag = target.tagName
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return false
-        const editable = (target as HTMLElement).isContentEditable
-        if (editable) return false
-      }
-      return true
-    }
-
-    /** Ctrl+C over viewer (rc.18 P5). Mirrors the Ctrl+V helper's
-     *  carve-out for page-text-field focus so the operator's normal
-     *  copy-from-form-field doesn't get hijacked. */
-    function isCtrlCOverViewer(ev: KeyboardEvent): boolean {
-      // Same locked-fullscreen carve-out as isCtrlVOverViewer.
-      if (!pointerInside && !keyboardLockActive.value) return false
-      if (ev.code !== 'KeyC') return false
-      if (!(ev.ctrlKey || ev.metaKey)) return false
-      const target = ev.target as Element | null
-      if (target) {
-        const tag = target.tagName
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return false
-        const editable = (target as HTMLElement).isContentEditable
-        if (editable) return false
-      }
-      return true
+      // #3046: with the person's Ctrl already up, the agent presses what `mods`
+      // names, so on a Mac host that has to say Cmd.
+      const hostMods = translateModsForHost(mods, hostIsMac.value && ctrlAsCmd.value)
+      for (const frame of deferredPasteFrames(hostMods)) sendInput(frame)
     }
 
     /** Schedule a 25 ms-delayed read of the host's clipboard + mirror
@@ -9513,10 +13228,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      *  `writeText` is refused by the browser's user-gesture policy)
      *  the caller's `onClipboardMirrored(text, false)` fires so the
      *  parent component can surface a snackbar with a manual Copy
-     *  button Ã¢ÂÂ keeps the operator's intent reachable.
+     *  button — keeps the operator's intent reachable.
      */
     function scheduleClipboardMirror() {
-      // v2 Ã¢ÂÂ when change events are flowing, the agent pushes the
+      // v2 — when change events are flowing, the agent pushes the
       // fresh copy the instant its clipboard changes; the delayed
       // read-back mirror is redundant (and its writeText would fight
       // the event's own apply).
@@ -9530,7 +13245,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       const delayMs = 25
       setTimeout(() => {
         // Fire-and-forget. We deliberately don't await in the
-        // keydown handler Ã¢ÂÂ the host needs to process Ctrl+C before
+        // keydown handler — the host needs to process Ctrl+C before
         // its clipboard reflects the copy.
         getAgentClipboard()
           .then(async (text: string) => {
@@ -9548,148 +13263,102 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             options?.onClipboardMirrored?.(text, ok)
           })
           .catch(() => {
-            // Agent didn't respond, DC closed, etc. Ã¢ÂÂ silent drop;
+            // Agent didn't respond, DC closed, etc. — silent drop;
             // the operator's local clipboard stays unchanged, same
             // as pre-rc.18 behaviour.
           })
       }, delayMs)
     }
 
+    // The key path's EFFECTS, applied by `applyKeyRoute` to the verdict of
+    // `routeKeyEvent` — both pure, at the end of this file, where the spec's
+    // matrix and the soft-keyboard harness (`ui/e2e-harness/`) lock them.
+    const keyEffects: KeyRouteEffects = {
+      send: sendInput,
+      // FR-13 (#789): on a mac host, rewrite Ctrl→Cmd (0xe0/0xe4→0xe3) unless
+      // the operator disabled translation. The held tracker records the
+      // SUBSTITUTED code so focus-loss release matches what the host believes
+      // is down.
+      hostKeyCode: (code, down) =>
+        translateModifierForHost(code, down, hostIsMac.value && ctrlAsCmd.value, ctrlSubState),
+      held: (code, down) => heldInputs.key(code, down),
+      heldCount: () => heldInputs.size(),
+      releaseHeld: releaseHeldInputs,
+      sendCtrlAltDel,
+      // Phase 5 (file-DC v2) — the deferred Ctrl+V: the keystroke waits for the
+      // `paste` event (`onPaste` below decides: files → upload, text → mirror
+      // to the host's clipboard then flush, nothing → flush). The 50 ms timer
+      // flushes it as a plain Ctrl+V when no paste event comes (an empty
+      // clipboard, a denied read).
+      deferPaste(mods) {
+        if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
+        const timer = setTimeout(() => {
+          flushPendingCtrlV()
+        }, DEFERRED_PASTE_FALLBACK_MS)
+        pendingCtrlV = { mods, timer }
+      },
+      // rc.18: after a Ctrl+C aimed at the host, mirror its clipboard back to
+      // the browser.
+      mirrorClipboard: scheduleClipboardMirror,
+    }
+
     function onKey(ev: KeyboardEvent, down: boolean) {
-      // Ctrl+Alt+End (RDP convention) / literal Ctrl+Alt+Del Ã¢ÂÂ
-      // canonical SAS sequence via sendCtrlAltDel(). Swallow BOTH key
-      // directions so no stray End/Delete HID events reach the host;
-      // `ev.repeat` guard fires the SAS exactly once per held chord.
-      // Gated on driving intent: pointer over the viewer OR locked
-      // fullscreen (where pointerInside can be stale until the first
-      // boundary event). Must run BEFORE the Ctrl+V deferral Ã¢ÂÂ the
-      // chords are disjoint but the ordering keeps this hot path
-      // first-match.
-      if (
-        isRemoteSasChord(ev, (k) => ev.getModifierState(k)) &&
-        (pointerInside || keyboardLockActive.value)
-      ) {
-        ev.preventDefault()
-        ev.stopPropagation()
-        if (down && !ev.repeat) sendCtrlAltDel()
-        return
-      }
-
-      // Ctrl+V deferral path. Keep preventDefault on keydown so the
-      // subsequent `paste` event fires (and so the browser doesn't
-      // run a default for the V key). Skip the normal sendInput path
-      // Ã¢ÂÂ flushPendingCtrlV / paste handler will emit the keystroke
-      // if the clipboard didn't have files.
-      if (isCtrlVOverViewer(ev)) {
-        // CRITICAL: do NOT call ev.preventDefault() on this keydown.
-        // Per HTML spec, preventDefault on a keydown that would
-        // trigger paste suppresses the subsequent `paste` event
-        // entirely Ã¢ÂÂ `clipboardData` is never delivered to our
-        // listener and the deferred-keystroke design degenerates
-        // into "always flush as plain Ctrl+V" (rc.12-rc.15 bug).
-        // Field repro rc.15 2026-05-07: Ctrl+V never uploads files.
-        //
-        // Instead: stash pendingCtrlV (skip the sendInput keystroke
-        // forwarding) and let the browser's natural paste pipeline
-        // fire. The window-level `paste` listener decides Ã¢ÂÂ files Ã¢ÂÂ
-        // upload, text Ã¢ÂÂ clipboard:write + flush keystroke, empty
-        // clipboard Ã¢ÂÂ 50 ms timer flushes as normal Ctrl+V.
-        //
-        // Keystroke forwarding is suppressed by the `return` below
-        // (we exit before `sendInput`); the host won't see Ctrl+V
-        // until the paste handler explicitly flushes it.
-        if (down) {
-          if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
-          const mods =
-            (ev.ctrlKey ? 1 : 0) |
-            (ev.shiftKey ? 2 : 0) |
-            (ev.altKey ? 4 : 0) |
-            (ev.metaKey ? 8 : 0)
-          const timer = setTimeout(() => {
-            // Paste didn't fire (empty clipboard / browser denied
-            // the read) Ã¢ÂÂ flush as a normal Ctrl+V keystroke so
-            // the operator's chord still reaches the remote app.
-            flushPendingCtrlV()
-          }, 50)
-          pendingCtrlV = { mods, timer }
-        }
-        // rc.18: stop propagation so a focused nav-drawer item
-        // doesn't ALSO see the Ctrl+V and trigger its own
-        // keyboard-activation. Capture-phase keydown means we run
-        // before the focused element's bubble-phase handlers.
-        if (pointerInside || keyboardLockActive.value) ev.stopPropagation()
-        // keyup with a pending deferral: don't emit a stray V-up.
-        // The flush path emits both down + up together.
-        return
-      }
-
-      const action = decideKeyAction(ev, down, (k) => ev.getModifierState(k))
-      if (action.kind === 'drop') return
-      if (shouldPreventDefault(ev, pointerInside, keyboardLockActive.value)) ev.preventDefault()
-      // rc.18: stop propagation when pointer is over viewer so a
-      // focused page button / nav-drawer item doesn't ALSO see this
-      // keystroke and fire its own keyboard-activation `@click`. The
-      // capture-phase registration of this listener (see below) means
-      // stopPropagation here cuts the bubble path before any focused
-      // descendant runs its handler. Locked fullscreen counts too.
-      if (pointerInside || keyboardLockActive.value) ev.stopPropagation()
-      if (action.kind === 'text') {
-        sendInput({ t: 'key_text', text: action.text })
-      } else {
-        // FR-13 (#789): on a mac host, rewrite Ctrl→Cmd (0xe0/0xe4→0xe3)
-        // unless the operator disabled translation. The held tracker
-        // records the SUBSTITUTED code so focus-loss release matches what
-        // the host believes is down.
-        const code = translateModifierForHost(
-          action.code,
-          action.down,
-          hostIsMac.value && ctrlAsCmd.value,
-          ctrlSubState,
-        )
-        sendInput({ t: 'key', code, down: action.down, mods: action.mods })
-        heldInputs.key(code, action.down)
-      }
-      // rc.18: after a Ctrl+C-over-viewer is forwarded to the host,
-      // schedule the auto-mirror of the host's clipboard back to the
-      // browser. Only fire on `down` (Ctrl+C produces a down event;
-      // we don't want to fire twice on up). Carve-outs (focus inside
-      // INPUT/TEXTAREA/contenteditable) live in isCtrlCOverViewer.
-      if (down && isCtrlCOverViewer(ev)) {
-        scheduleClipboardMirror()
-      }
+      applyKeyRoute(
+        routeKeyEvent(
+          ev,
+          down,
+          {
+            pointerInside,
+            keyboardLocked: keyboardLockActive.value,
+            keyboardPaused: keyboardPaused.value,
+            surface,
+          },
+          (k) => ev.getModifierState(k),
+        ),
+        ev,
+        keyEffects,
+      )
     }
 
     function onPaste(ev: ClipboardEvent) {
-      // Only respond if we deferred a Ctrl+V keystroke. Native paste
-      // events that come from elsewhere (e.g. an editable field
-      // outside the deferral path) keep their default handling.
-      if (!pendingCtrlV) return
-      const dt = ev.clipboardData
-      if (!dt) {
+      // `routeDeferredPaste` (pure, at the end of this file) decides, and
+      // CONSUMES the event when the deferral has it (#2888): the harness and
+      // the spec run the same decision, so its `preventDefault` is not a copy
+      // that can drift from this one. A paste with no deferral pending is not
+      // ours: an editable field outside the deferral path keeps its default.
+      const route = routeDeferredPaste(
+        ev,
+        pendingCtrlV !== null,
+        options?.onFilesPasted !== undefined,
+      )
+      if (route.kind === 'ignore') return
+      if (route.kind === 'taken') {
+        // The drawer uploaded it (#2910): the chord is spent, the host gets
+        // no Ctrl+V and the files go nowhere else.
+        if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
+        pendingCtrlV = null
+        return
+      }
+      if (route.kind === 'flush') {
         flushPendingCtrlV()
         return
       }
-
-      // Files take precedence Ã¢ÂÂ operator intent is "upload these".
-      if (dt.files && dt.files.length > 0 && options?.onFilesPasted) {
-        ev.preventDefault()
-        if (pendingCtrlV.timer) clearTimeout(pendingCtrlV.timer)
+      if (route.kind === 'files') {
+        // Files take precedence — the operator meant "upload these"; the
+        // remote app gets no Ctrl+V keystroke.
+        if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
         pendingCtrlV = null
-        const files: File[] = []
-        for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
-        options.onFilesPasted(files)
+        options?.onFilesPasted?.(route.files)
         return
       }
-
-      // Text path: mirror to host clipboard so the remote app's
-      // paste sees the right content, then emit the Ctrl+V keystroke.
-      const text = dt.getData('text') ?? ''
-      // v2.1 Ã¢ÂÂ rich paste: the paste event exposes text/html
-      // SYNCHRONOUSLY (no clipboard.read() needed). When the agent
-      // takes html, ship both formats so the remote app pastes
-      // formatting (tables, bold, web images), ack-gated like text.
-      const html = dt.getData('text/html') ?? ''
-      // v2.2 Ã¢ÂÂ full fidelity via the local bridge: read the machine's
+      // Text path: mirror to the host clipboard so the remote app's paste
+      // sees the right content, then emit the Ctrl+V keystroke. v2.1 — rich
+      // paste: the paste event exposes text/html SYNCHRONOUSLY (no
+      // clipboard.read() needed). When the agent takes html, ship both
+      // formats so the remote app pastes formatting (tables, bold, web
+      // images), ack-gated like text.
+      const { text, html } = route
+      // v2.2 — full fidelity via the local bridge: read the machine's
       // RTF (embedded images the paste event can't carry) and ship it,
       // ack-gated. Only when both ends support native AND a local
       // bridge is present; else fall through to html/text.
@@ -9724,7 +13393,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
                 sent = true
               }
             }
-            // Bridge had no RTF / oversized / failed Ã¢ÂÂ html fallback
+            // Bridge had no RTF / oversized / failed → html fallback
             // (still ack-gated) so the paste isn't downgraded to text.
             if (!sent && supportsClipboardHtml.value) {
               const built = buildClipboardHtmlFrames(html, text)
@@ -9775,7 +13444,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             })()
             return
           }
-          // Oversized html Ã¢ÂÂ fall through to the plain-text path.
+          // Oversized html → fall through to the plain-text path.
         }
       }
       if (text) {
@@ -9795,8 +13464,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             return
           }
           try {
-            // rc.44 Ã¢ÂÂ `sendClipboardWriteOverDc` picks the legacy
-            // single-envelope shape for Ã¢ÂÂ¤12 KB texts (back-compat
+            // rc.44 — `sendClipboardWriteOverDc` picks the legacy
+            // single-envelope shape for ≤12 KB texts (back-compat
             // with older agents) or splits into `clipboard:write-chunk`
             // envelopes for larger texts to stay under the SCTP
             // `max_message_size` ceiling.
@@ -9804,11 +13473,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             clipboardEchoGate.recordPushed(hash)
             trackClipboardWrite(hash, id)
             if (supportsClipboardAck.value) {
-              // v2 Ã¢ÂÂ flush the deferred keystroke only after the agent
+              // v2 — flush the deferred keystroke only after the agent
               // confirms the OS clipboard write. Without this gate the
               // keystroke (unordered input DC) routinely beat the
               // write (ordered clipboard DC + worker-thread hop) and
-              // the remote app pasted the STALE clipboard Ã¢ÂÂ the field
+              // the remote app pasted the STALE clipboard — the field
               // -reported multiline corruption. The 50 ms empty-
               // clipboard timer must not fire in between: the ack
               // path owns the flush now.
@@ -9822,7 +13491,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
               return
             }
           } catch {
-            /* dropped Ã¢ÂÂ host clipboard stays unchanged but we still
+            /* dropped — host clipboard stays unchanged but we still
                forward the keystroke; remote app pastes whatever was
                there before. */
           }
@@ -9839,6 +13508,29 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const onWindowBlurInput = () => releaseHeldInputs()
     const onVisibilityInput = () => {
       if (globalThis.document.visibilityState === 'hidden') releaseHeldInputs()
+    }
+    // FR-109 — Pointer Lock came or went: the control, Esc, a lost focus.
+    // Leaving it sends the motion still gathered and lets go of any held
+    // button where the pointer is, before moves turn absolute again (an
+    // absolute button-up would throw the host's cursor to the old position).
+    const onPointerLockChange = () => {
+      const locked = globalThis.document.pointerLockElement === surface
+      if (locked === relativeMouse.value) return
+      if (!locked) {
+        flushRel()
+        relAcc.reset()
+        for (const btn of heldInputs.releaseButtons()) {
+          sendInput(relativeButtonMessage(btn, false))
+        }
+        // FR-109 P3 — the person left an auto-entered lock while the cursor
+        // is still hidden (Esc): no re-entry on the next click until the
+        // cursor shows again, or a hidden cursor would trap them.
+        if (relativeMouseAuto.value) {
+          relativeMouseAuto.value = false
+          if (hostCursorHidden.value) relativeAutoSuppressed = true
+        }
+      }
+      relativeMouse.value = locked
     }
 
     // Disable the OS-native context menu so right-click forwards cleanly.
@@ -9858,11 +13550,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     }
     surface.addEventListener('pointerdown', onPointerDown)
     surface.addEventListener('pointerup', onPointerUp)
+    surface.addEventListener('pointercancel', onPointerCancel)
     surface.addEventListener('pointerenter', onPointerEnter)
     surface.addEventListener('pointerleave', onPointerLeave)
     surface.addEventListener('wheel', onWheel, { passive: false })
     surface.addEventListener('contextmenu', onContextMenu)
-    // Paste handler must be on `window` (or a focusable surface) Ã¢ÂÂ
+    // Paste handler must be on `window` (or a focusable surface) —
     // attaching to `surface` only fires when surface itself is the
     // event target, which doesn't happen for keyboard-driven paste.
     // Window-level listener with our own pendingCtrlV gating means
@@ -9870,17 +13563,28 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     window.addEventListener('paste', onPaste)
     window.addEventListener('blur', onWindowBlurInput)
     document.addEventListener('visibilitychange', onVisibilityInput)
+    document.addEventListener('pointerlockchange', onPointerLockChange)
     // rc.18: register on CAPTURE phase so we run BEFORE any focused
     // element's bubble-phase handlers. Combined with the per-handler
     // `stopPropagation` when pointer is inside, this stops a focused
     // nav-drawer item from receiving Enter/Space/etc. while the
     // operator is driving the remote. Outside the viewer the
     // stopPropagation is gated off, so normal browser shortcuts
-    // (Tab navigation, Esc closing dialogs) still work.
+    // (Tab navigation, Esc closing dialogs) still work. The price of
+    // the capture phase is that a key typed into one of the page's own
+    // inputs arrives here first too — `onKey` steps aside for those
+    // (`isViewerOwnInput`, #2869).
     window.addEventListener('keydown', onKeyDown, { capture: true })
     window.addEventListener('keyup', onKeyUp, { capture: true })
+    // FR-111 P4b-2 — pausing the keyboard lets go of what it holds on the
+    // host: the key-ups of a chord held at that moment will go to the dialog.
+    const stopPauseWatch = watch(keyboardPaused, (paused) => {
+      if (paused) releaseHeldInputs()
+    })
 
     return () => {
+      stopPauseWatch()
+      if (benchSurface === surface) benchSurface = null
       surface.removeEventListener('pointermove', onPointerMove)
       if ('onpointerrawupdate' in surface) {
         surface.removeEventListener(
@@ -9890,17 +13594,34 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       }
       surface.removeEventListener('pointerdown', onPointerDown)
       surface.removeEventListener('pointerup', onPointerUp)
+      surface.removeEventListener('pointercancel', onPointerCancel)
       surface.removeEventListener('pointerenter', onPointerEnter)
       surface.removeEventListener('pointerleave', onPointerLeave)
       surface.removeEventListener('wheel', onWheel)
       surface.removeEventListener('contextmenu', onContextMenu)
       window.removeEventListener('paste', onPaste)
+      if (longPressTimer !== null) clearTimeout(longPressTimer)
+      if (pixelWheelIdle !== null) clearTimeout(pixelWheelIdle)
       // Release anything still held on the host BEFORE the channels close
       // (detach mid-chord must not leave a stuck modifier behind).
       releaseHeldInputs()
+      if (controlsSink === stageControls) controlsSink = null
       window.removeEventListener('blur', onWindowBlurInput)
       document.removeEventListener('visibilitychange', onVisibilityInput)
-      // Same `capture: true` as the add Ã¢ÂÂ required for matching.
+      // FR-109 — the surface is going: so is its lock, and relative mode.
+      document.removeEventListener('pointerlockchange', onPointerLockChange)
+      exitRelativeMouse()
+      if (relTimer !== null) {
+        clearTimeout(relTimer)
+        relTimer = null
+      }
+      relAcc.reset()
+      relativeMouse.value = false
+      relativeMouseAuto.value = false
+      relativeAutoSuppressed = false
+      swallowedButton = null
+      if (relativeSurface === surface) relativeSurface = null
+      // Same `capture: true` as the add — required for matching.
       window.removeEventListener('keydown', onKeyDown, { capture: true })
       window.removeEventListener('keyup', onKeyUp, { capture: true })
       // Drop any in-flight deferral; otherwise its 50 ms timer would
@@ -9918,7 +13639,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Send the browser's clipboard text to the agent's OS clipboard.
-   *  Fire-and-forget. Requires user gesture Ã¢ÂÂ `navigator.clipboard.
+   *  Fire-and-forget. Requires user gesture — `navigator.clipboard.
    *  readText()` throws in non-gesture contexts. Call from a button
    *  click handler. Resolves to `true` on best-effort send, `false`
    *  if the clipboard DC isn't open or reading the browser clipboard
@@ -9933,10 +13654,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       return false
     }
     try {
-      // rc.44 Ã¢ÂÂ chunks large payloads to avoid SCTP `ErrChunk`.
+      // rc.44 — chunks large payloads to avoid SCTP `ErrChunk`.
       const { id } = sendClipboardWriteOverDc(ch, text)
       clipboardEchoGate.recordPushed(hashClipboardText(text))
-      // v2 Ã¢ÂÂ wait for the agent's write-ack so the button's success
+      // v2 — wait for the agent's write-ack so the button's success
       // toast reflects the OS clipboard actually being written (1 s
       // timeout fallback keeps old agents on the fire-and-forget
       // semantics).
@@ -9966,7 +13687,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingClipboardReads.delete(reqId)
-        reject(new Error('agent did not respond to clipboard:read within 5s'))
+        reject(new Error('roomlerd did not respond to clipboard:read within 5s'))
       }, 5000)
       pendingClipboardReads.set(reqId, { resolve, reject, timer })
       try {
@@ -9979,7 +13700,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     })
   }
 
-  /** v2 Ã¢ÂÂ rich clipboard read: like [`getAgentClipboard`] but also
+  /** v2 — rich clipboard read: like [`getAgentClipboard`] but also
    *  accepts an IMAGE or HTML reply when the host clipboard holds one
    *  and the agent advertises the matching cap. Resolves with a tagged
    *  union; `{kind:'text', text:''}` means the host clipboard is
@@ -10010,7 +13731,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       // relay can legitimately take a while.
       const timer = setTimeout(() => {
         cleanup()
-        reject(new Error('agent did not respond to clipboard:read within 15s'))
+        reject(new Error('roomlerd did not respond to clipboard:read within 15s'))
       }, 15_000)
       function cleanup() {
         clearTimeout(timer)
@@ -10052,7 +13773,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  the SCTP buffer. Resolves with the final path + byte count
    *  reported by the agent. Rejects on agent error or DC close.
    *
-   *  Internal Ã¢ÂÂ the public surface is `uploadFiles(files)` (queue) and
+   *  Internal — the public surface is `uploadFiles(files)` (queue) and
    *  the back-compat `uploadFile(file)` shim. Reads agent replies via
    *  the persistent `files` DC listener registered at channel-create
    *  time (see `filesRegistry`). */
@@ -10066,7 +13787,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const pct = file.size === 0 ? 100 : Math.round((offset / file.size) * 100)
     const err = new Error(
       `files channel closed mid-upload at ${pct}% (${offset}/${file.size} bytes). ` +
-        `Most likely the remote agent restarted (auto-update / crash / network drop).`
+        `Most likely roomlerd on the host restarted (auto-update / crash / network drop).`
     )
     ;(err as Error & { [k: string]: unknown })[CHANNEL_CLOSED_TAG] = true
     return err
@@ -10076,7 +13797,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /**
-   * Inner pump Ã¢ÂÂ sends raw chunks from `file.slice(startOffset)` over
+   * Inner pump — sends raw chunks from `file.slice(startOffset)` over
    * the LIVE `channels.files` DC (re-read every invocation, NOT
    * captured at construction). Throws a channel-closed sentinel when
    * the DC dies; caller handles retry via `uploadOneResumable`.
@@ -10092,10 +13813,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     // `failed to handle_inbound: ErrChunk` warnings + silent drop on
     // the agent side. Sub-32-KiB files succeeded (single chunk fits
     // comfortably), 1 MiB files failed (16 chunks each at the
-    // boundary). Drop to 16 KiB Ã¢ÂÂ 4ÃÂ margin, well within both SCTP
+    // boundary). Drop to 16 KiB — 4× margin, well within both SCTP
     // implementations' guaranteed-unfragmented size + matches what
     // RustDesk + most browser-based file-transfer libraries use.
-    // The trade-off is ~3ÃÂ more send() calls per MB, but each
+    // The trade-off is ~3× more send() calls per MB, but each
     // call is sub-microsecond and the SCTP layer pipelines them.
     const CHUNK = 16 * 1024
     let offset = startOffset
@@ -10127,7 +13848,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       const end = Math.min(offset + CHUNK, file.size)
       const slice = file.slice(offset, end)
       const buf = await slice.arrayBuffer()
-      // Re-read after the await Ã¢ÂÂ readyState can flip during the
+      // Re-read after the await — readyState can flip during the
       // ArrayBuffer materialisation.
       const ch2 = channels.files
       if (!ch2 || ch2.readyState !== 'open') {
@@ -10139,8 +13860,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       } catch {
         throw makeChannelClosedError(file, offset)
       }
+      // #3726 — no row write here: `offset` counts what was handed to the
+      // channel, up to 4 MiB of it still in the browser's buffer. The row
+      // reads the device's `files:progress` instead (one writer).
       offset = end
-      patchTransfer(id, { status: 'running', bytes: offset })
     }
     if (isCancelled()) return
     const ch = channels.files
@@ -10163,11 +13886,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    */
   function waitForConnected(timeoutMs: number = 30_000): Promise<boolean> {
     if (phase.value === 'connected') return Promise.resolve(true)
-    // rc.23 Ã¢ÂÂ pass `Number.POSITIVE_INFINITY` to wait indefinitely
+    // rc.23 — pass `Number.POSITIVE_INFINITY` to wait indefinitely
     // for the next 'connected' transition. `setTimeout(fn, Infinity)`
     // is implementation-defined (most engines clamp to ~2^31-1 ms
-    // Ã¢ÂÂ 25 days) so we just skip the timer instead. The settle path
-    // is the phase watcher below Ã¢ÂÂ phases 'closed' / 'error' / 'idle'
+    // ≈ 25 days) so we just skip the timer instead. The settle path
+    // is the phase watcher below — phases 'closed' / 'error' / 'idle'
     // still resolve false so the caller can detect operator-cancel.
     return new Promise((resolve) => {
       const wantTimer = Number.isFinite(timeoutMs)
@@ -10196,18 +13919,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /**
-   * rc.23 hotfix Ã¢ÂÂ wait for `channels.files` to be open. Necessary
+   * rc.23 hotfix — wait for `channels.files` to be open. Necessary
    * companion to {@link waitForConnected} for the resume loop:
    * `phase = 'connected'` only means the WebRTC PeerConnection is
    * up, not that the file DC has re-opened. When the agent drops
    * the file DC mid-transfer but keeps the peer alive (some failure
    * modes do this), `runOnce` throws "channel closed" synchronously,
    * `waitForConnected` returns true immediately, the loop re-enters,
-   * throws again Ã¢ÂÂ tight async loop that burns CPU and freezes the
+   * throws again — tight async loop that burns CPU and freezes the
    * tab. Field repro on the field-test host 2026-05-12 (CV.pdf upload + rc.23
-   * web on rc.23 agent Ã¢ÂÂ tab had to be killed).
+   * web on rc.23 agent → tab had to be killed).
    *
-   * `pollIntervalMs` defaults to 250 Ã¢ÂÂ cheap; the DC opens once per
+   * `pollIntervalMs` defaults to 250 — cheap; the DC opens once per
    * resume cycle so we don't pay a steady cost. `timeoutMs` defaults
    * to `Number.POSITIVE_INFINITY` so the loop matches the parent
    * "DC always stays open" contract; finite caps are useful only
@@ -10255,7 +13978,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    * Pre-rc.19 behaviour preserved for non-resume agents: the
    * `supportsResume.value === false` branch falls through to a
    * single fresh-begin attempt with the original fail-fast error.
+   *
+   * #2929 — every upload source (a files paste, a drop on the stage or
+   * on the drawer, the toolbar's file picker, the drawer's Upload here;
+   * a folder arrives only by a drop) ends here,
+   * so this is where uploads queue: a transfer shows in the panel at
+   * once, as 'queued', and sends its `files:begin` only on its turn.
    */
+  const takeUploadPlace = createUploadQueue()
   function uploadOne(
     file: File,
     relPath?: string,
@@ -10266,8 +13996,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       return Promise.reject(new Error('files channel not open'))
     }
     const id = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const place = takeUploadPlace()
 
-    return new Promise((resolve, reject) => {
+    const upload = new Promise<{ path: string; bytes: number }>((resolve, reject) => {
       const entry: UploadEntry = {
         kind: 'upload',
         status: 'pending',
@@ -10291,12 +14022,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         status: 'queued',
       })
 
-      // Local error Ã¢ÂÂ settle the registry entry ourselves and reject.
+      // Local error → settle the registry entry ourselves and reject.
       // (Agent-side errors arrive via the persistent listener.)
       const localFail = (err: Error) => {
         const settled = settleEntry(id)
         if (settled) {
-          patchTransfer(id, { status: 'error', error: err.message })
+          patchTransfer(id, { t: 'fail', error: err.message })
           settled.reject(err)
         }
       }
@@ -10328,8 +14059,8 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
       // rc.19: send `files:resume { id, offset }` and await the
       // matching `files:resumed { id, accepted_offset }` (or
-      // `files:error` Ã¢ÂÂ reject the waiter, wrapper falls back to a
-      // fresh `files:begin` with a NEW id). 10 s timeout Ã¢ÂÂ way more
+      // `files:error` → reject the waiter, wrapper falls back to a
+      // fresh `files:begin` with a NEW id). 10 s timeout — way more
       // than the agent's local lookup + truncate + reopen.
       function sendResume(ch: RTCDataChannel, offset: number): Promise<number> {
         return new Promise<number>((resolveResume, rejectResume) => {
@@ -10361,11 +14092,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         try {
           ch.send(JSON.stringify({ t: 'files:cancel', id }))
         } catch {
-          /* DC closed between check and send Ã¢ÂÂ agent's 24h sweep cleans the partial */
+          /* DC closed between check and send — agent's 24h sweep cleans the partial */
         }
       }
 
-      // rc.23 Ã¢ÂÂ infinite retry. The DC effectively stays "open" from
+      // rc.23 — infinite retry. The DC effectively stays "open" from
       // the operator's POV: every drop triggers a resume on the next
       // 'connected' transition; the loop only exits when the operator
       // cancels via Cancel button (which settles the registry entry)
@@ -10392,20 +14123,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         }
 
         if (attempt === 0) {
-          // First attempt Ã¢ÂÂ fresh begin.
+          // First attempt — fresh begin.
           if (!sendBegin(ch)) return
           // Transition the entry back to 'pending' (it might have been
           // 'pending-resume' if this is a fresh-id fallback after a
           // resume error).
           if (e.kind === 'upload') e.status = 'pending'
-          patchTransfer(id, { status: 'running' })
+          patchTransfer(id, { t: 'start' })
         } else {
           // Resume attempt. supportsResume is already guaranteed
           // true by the catch-block guard below.
-          patchTransfer(id, {
-            status: 'reconnecting',
-            error: `attempt ${attempt + 1}`,
-          })
+          patchTransfer(id, { t: 'reconnect', detail: `attempt ${attempt + 1}` })
           // Transition back to 'pending' so files:complete settles
           // through the normal path.
           if (e.kind === 'upload') e.status = 'pending'
@@ -10413,7 +14141,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           const accepted = await sendResume(ch, requested)
           startOffset = accepted
           if (e.kind === 'upload') e.bytesAcked = accepted
-          patchTransfer(id, { status: 'running', bytes: startOffset })
+          // #3726 — the row reads the device's accepted offset, which may
+          // be below what it showed: that is where the device's copy ends.
+          // A Cancel during the handshake stays: `moveTransfer` keeps a
+          // cancelled row where it is, and the pump below sends nothing.
+          patchTransfer(id, { t: 'resume', offset: startOffset })
         }
         await innerPump(file, startOffset, id)
         // files:end is sent by innerPump on success; the listener
@@ -10424,7 +14156,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         while (attempt < MAX_ATTEMPTS) {
           try {
             await runOnce()
-            return // success Ã¢ÂÂ listener resolves via files:complete
+            return // success — listener resolves via files:complete
           } catch (err) {
             const e = filesRegistry.get(id)
             if (!e || e.status === 'settled') return // settled by listener
@@ -10433,13 +14165,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
               localFail(err instanceof Error ? err : new Error(String(err)))
               return
             }
-            // Channel closed mid-flight with resume cap Ã¢ÂÂ wait for
+            // Channel closed mid-flight with resume cap — wait for
             // reconnect and retry.
-            patchTransfer(id, {
-              status: 'reconnecting',
-              error: `attempt ${attempt + 1}`,
-            })
-            // rc.23 Ã¢ÂÂ wait forever for the peer to come back. The
+            patchTransfer(id, { t: 'reconnect', detail: `attempt ${attempt + 1}` })
+            // rc.23 — wait forever for the peer to come back. The
             // resume loop is the operator's "DC stays open" promise;
             // legacy 30 s timeout could fire while the agent was
             // being installer-restarted by msiexec (5-90 s window
@@ -10448,12 +14177,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             // operator-cancel path.
             const e2 = filesRegistry.get(id)
             if (!e2 || e2.status === 'settled') return
-            // rc.23 hotfix Ã¢ÂÂ bound the retry rate to prevent a tight
+            // rc.23 hotfix — bound the retry rate to prevent a tight
             // async loop when the file DC is closed but the peer is
             // still 'connected'. Without this delay, `runOnce` throws
             // "channel closed" synchronously, `waitForConnected`
             // returns true immediately (phase already 'connected'),
-            // we retry, throw again Ã¢ÂÂ thousands of iterations per
+            // we retry, throw again — thousands of iterations per
             // second pin a CPU core and freeze the browser tab. Field
             // repro on the field-test host 2026-05-12 (CV.pdf upload). Backstop
             // delay also gives the agent breathing room to reopen
@@ -10463,7 +14192,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
                 ? RC_RECONNECT_LADDER_MS[attempt]
                 : RC_RECONNECT_STEADY_MS
             await new Promise((r) => setTimeout(r, backoffMs))
-            // Re-check settled after the sleep Ã¢ÂÂ operator may have
+            // Re-check settled after the sleep — operator may have
             // cancelled while we were waiting.
             const e3 = filesRegistry.get(id)
             if (!e3 || e3.status === 'settled') return
@@ -10479,7 +14208,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
               localFail(new Error('reconnect wait returned without connecting (defensive)'))
               return
             }
-            // rc.23 hotfix Ã¢ÂÂ also wait for the file DC to re-open.
+            // rc.23 hotfix — also wait for the file DC to re-open.
             // `phase === 'connected'` is necessary but not sufficient:
             // if the agent dropped just the file DC, the peer never
             // transitions, and `runOnce` would throw on entry without
@@ -10493,18 +14222,32 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
             attempt += 1
           }
         }
-        // MAX_ATTEMPTS is Infinity in rc.23 Ã¢ÂÂ this is unreachable but
+        // MAX_ATTEMPTS is Infinity in rc.23 — this is unreachable but
         // kept as a defensive surface so a future regression flips
         // MAX_ATTEMPTS without leaving the loop able to silently exit.
         sendCancelBestEffort()
         localFail(new Error('resumable upload exited the infinite-retry loop unexpectedly'))
       }
 
-      void runResumable()
+      // #2929 — begin only once every earlier upload has settled. A
+      // reconnect may be under way by then, so wait for the channel too;
+      // a cancel while queued has settled the entry, and the turn sends
+      // nothing.
+      void place.turn.then(async () => {
+        const e = filesRegistry.get(id)
+        if (!e || e.status === 'settled') return
+        if (!(await waitForFilesChannel())) {
+          localFail(new Error('files channel not open'))
+          return
+        }
+        await runResumable()
+      })
     })
+    upload.then(place.done, place.done)
+    return upload
   }
 
-  /** Public single-file upload Ã¢ÂÂ back-compat shim retained so existing
+  /** Public single-file upload — back-compat shim retained so existing
    *  E2E tests + 0.2.x call sites keep working. New code should call
    *  `uploadFiles([file])` directly. */
   function uploadFile(file: File): Promise<{ path: string; bytes: number }> {
@@ -10512,7 +14255,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   // --------------------------------------------------------------
-  // Downloads (host Ã¢ÂÂ browser) Ã¢ÂÂ Phase 2 of file-DC v2.
+  // Downloads (host → browser) — Phase 2 of file-DC v2.
 
   // Hard cap on the Blob fallback path (no showSaveFilePicker) so a
   // misbehaving server can't OOM the tab by streaming gigabytes of
@@ -10527,8 +14270,9 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   function appendDownloadChunk(entry: DownloadEntry, buf: ArrayBuffer) {
     if (entry.status === 'settled') return
     entry.bytesReceived += buf.byteLength
+    // #3726 — a download's ONE byte count: what has arrived here.
     patchTransfer(entry === filesRegistry.get(activeDownloadId ?? '') ? (activeDownloadId as string) : '', {
-      status: 'running',
+      t: 'bytes',
       bytes: entry.bytesReceived,
     })
     if (entry.saveMode === 'stream' && entry.writable) {
@@ -10552,7 +14296,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           const settled = settleEntry(id)
           if (settled?.kind === 'download') {
             const msg = `download exceeds ${Math.round(DOWNLOAD_BLOB_HARD_CAP / (1024 * 1024 * 1024))} GiB browser-memory cap (use Chrome for streaming downloads)`
-            patchTransfer(id, { status: 'error', error: msg })
+            patchTransfer(id, { t: 'fail', error: msg })
             settled.reject(new Error(msg))
           }
           activeDownloadId = null
@@ -10625,7 +14369,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const fallbackName = suggestedName ?? path.split(/[\\/]/).pop() ?? 'download.bin'
 
     // Try to open showSaveFilePicker FIRST (before any await past the
-    // user gesture) Ã¢ÂÂ browsers require this. If unavailable, fall
+    // user gesture) — browsers require this. If unavailable, fall
     // back to the Blob path; if the user cancels the picker, throw.
     let writable: SaveWritable | null = null
     let saveMode: DownloadEntry['saveMode'] = 'pending'
@@ -10643,7 +14387,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         writable = await handle.createWritable()
         saveMode = 'stream'
       } catch (e) {
-        // User cancelled or picker errored Ã¢ÂÂ propagate as user-facing
+        // User cancelled or picker errored — propagate as user-facing
         // error so the UI can show "Download cancelled".
         throw e instanceof Error ? e : new Error(String(e))
       }
@@ -10680,7 +14424,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const settled = settleEntry(id)
         if (settled?.kind === 'download') {
           const msg = e instanceof Error ? e.message : String(e)
-          patchTransfer(id, { status: 'error', error: msg })
+          patchTransfer(id, { t: 'fail', error: msg })
           if (writable) void writable.abort(msg).catch(() => {})
           settled.reject(new Error(msg))
         }
@@ -10689,7 +14433,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
   }
 
   /** Download an entire folder from the host as a streaming zip.
-   *  Same `files:offer` Ã¢ÂÂ binary chunks Ã¢ÂÂ `files:eof` envelope as
+   *  Same `files:offer` → binary chunks → `files:eof` envelope as
    *  `downloadFile`, but the agent zips on the fly with no temp
    *  disk and `size` arrives as `null` (unknown until end-of-stream).
    *
@@ -10716,7 +14460,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
       .showSaveFilePicker
     if (typeof showSavePicker !== 'function') {
       throw new Error(
-        'Folder downloads require Chrome / Edge (need streaming disk writes Ã¢ÂÂ Firefox / Safari fallback would OOM on large zips)'
+        'Folder downloads require Chrome / Edge (need streaming disk writes — Firefox / Safari fallback would OOM on large zips)'
       )
     }
     const id = `dlf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -10768,7 +14512,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const settled = settleEntry(id)
         if (settled?.kind === 'download') {
           const msg = e instanceof Error ? e.message : String(e)
-          patchTransfer(id, { status: 'error', error: msg })
+          patchTransfer(id, { t: 'fail', error: msg })
           if (writable) void writable.abort(msg).catch(() => {})
           settled.reject(new Error(msg))
         }
@@ -10776,28 +14520,43 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     })
   }
 
-  /** Ask the agent to cancel an in-flight download. Best-effort: the
-   *  agent flips its AtomicBool and the next chunk-loop iteration
-   *  exits. The Promise rejects via the resulting `files:error`. */
+  /** Cancel a download (#3726). The row reads Cancelled at once, as an
+   *  upload's does, and the Promise rejects with a cancel. The device is
+   *  asked to stop (`files:cancel`); since #1730 it stops its pump and
+   *  answers nothing, so the viewer settles the transfer itself. It used
+   *  to wait for a `files:error` that never came: the row stayed running
+   *  and the save target stayed open. The save target is aborted, as for
+   *  a failed download, and a Blob download drops what it held. What the
+   *  device had already sent arrives after this and is dropped:
+   *  `activeDownloadId` no longer names the transfer, and its entry is
+   *  settled, so nothing writes to the aborted target. */
   function cancelDownload(id: string): void {
+    const entry = filesRegistry.get(id)
+    if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
+    const settled = settleEntry(id)
+    if (settled?.kind !== 'download') return
+    if (id === activeDownloadId) activeDownloadId = null
+    if (settled.writable) void settled.writable.abort('cancelled').catch(() => {})
+    settled.blobs = []
     const ch = channels.files
-    if (!ch || ch.readyState !== 'open') return
-    try {
-      ch.send(JSON.stringify({ t: 'files:cancel', id }))
-    } catch {
-      /* dropped */
+    if (ch && ch.readyState === 'open') {
+      try {
+        ch.send(JSON.stringify({ t: 'files:cancel', id }))
+      } catch {
+        /* dropped: the channel is closing, and its close stops the pump */
+      }
     }
+    patchTransfer(id, { t: 'cancel' })
+    settled.reject(transferCancelledError())
   }
 
-  /** Cancel an in-flight upload. Settles the registry entry locally
-   *  (rejects the Promise + flags the Transfer panel row as
-   *  cancelled). The browser-side `pump()` loop checks `readyState`
-   *  + the entry status before each chunk send, so by settling here
-   *  the next iteration short-circuits and stops sending bytes. The
-   *  agent will see the DC stay open with no more chunks; eventually
-   *  its existing short-transfer-on-end logic / DC-close cleanup
-   *  handles the half-uploaded file (left on disk under Downloads/
-   *  for the operator to delete or resume manually).
+  /** Cancel an upload (#3726). Settles the registry entry locally: the
+   *  row reads Cancelled and stays so, and `uploadFiles` reports a
+   *  cancel, not a failure. The pump checks the entry before each chunk,
+   *  so it sends no more. The device is not told (no `files:cancel`): it
+   *  still writes and acknowledges what was in flight, and those late
+   *  `files:progress` frames move nothing (`moveTransfer`); the partial
+   *  waits in staging for the agent's startup sweep (older than 24 h).
    *
    *  Symmetric with `cancelDownload` so the Transfers panel can
    *  render a single "Cancel" affordance regardless of direction. */
@@ -10806,14 +14565,14 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     if (!entry || entry.kind !== 'upload' || entry.status === 'settled') return
     const settled = settleEntry(id)
     if (settled?.kind === 'upload') {
-      patchTransfer(id, { status: 'cancelled', error: 'cancelled by operator' })
-      settled.reject(new Error('cancelled by operator'))
+      patchTransfer(id, { t: 'cancel' })
+      settled.reject(transferCancelledError())
     }
   }
 
   /** Cancel a transfer regardless of direction. Convenience for the
    *  Transfers panel UI which doesn't need to know upload vs
-   *  download Ã¢ÂÂ it just calls `cancelTransfer(id)` per row. */
+   *  download — it just calls `cancelTransfer(id)` per row. */
   function cancelTransfer(id: string): void {
     const entry = filesRegistry.get(id)
     if (!entry) return
@@ -10821,84 +14580,25 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     else cancelDownload(id)
   }
 
-  // --------------------------------------------------------------
-  // Directory listing (Phase 3 of file-DC v2).
-  //
-  // Request/response keyed by req_id, like the clipboard:read flow.
-  // 5 s timeout rejects stale requests so the drawer doesn't spin
-  // forever if the host is unreachable or the agent lacks the new
-  // capability (old 0.2.x agents will simply not reply).
-
-  type DirEntry = {
-    name: string
-    is_dir: boolean
-    size: number | null
-    mtime_unix: number | null
-  }
-  type DirListing = {
-    path: string
-    parent: string | null
-    entries: DirEntry[]
-  }
-  const pendingDirRequests = new Map<
-    string,
-    { resolve: (l: DirListing) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
-  >()
-  function settleDirRequest(reqId: string): {
-    resolve: (l: DirListing) => void
-    reject: (e: Error) => void
-  } | null {
-    const p = pendingDirRequests.get(reqId)
-    if (!p) return null
-    clearTimeout(p.timer)
-    pendingDirRequests.delete(reqId)
-    return { resolve: p.resolve, reject: p.reject }
-  }
-
-  /** List a directory on the host. `path` is the absolute host path;
-   *  empty string / "~" / "/" enumerates roots (logical drives on
-   *  Windows; "/" on Unix). Resolves with the listing or rejects on
-   *  timeout / dir-error. */
-  function listDir(path: string): Promise<DirListing> {
-    const ch = channels.files
-    if (!ch || ch.readyState !== 'open') {
-      return Promise.reject(new Error('files channel not open'))
-    }
-    const reqId = `ls-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    return new Promise<DirListing>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (pendingDirRequests.has(reqId)) {
-          pendingDirRequests.delete(reqId)
-          reject(new Error('list_dir timed out (5 s) Ã¢ÂÂ host may not support remote browse'))
-        }
-      }, 5_000)
-      pendingDirRequests.set(reqId, { resolve, reject, timer })
-      try {
-        ch.send(JSON.stringify({ t: 'files:dir', req_id: reqId, path }))
-      } catch (e) {
-        clearTimeout(timer)
-        pendingDirRequests.delete(reqId)
-        reject(e instanceof Error ? e : new Error(String(e)))
-      }
-    })
-  }
+  // Directory listing: its request, wait and answers (#4121, `remoteDirListing.ts`).
+  const dirListing = createDirListing({ channels, hasDirPages: () => agentSendsDirPages(agent?.value) })
+  const listDir = dirListing.listDir
 
   /** Upload multiple files sequentially. Each file is queued through
    *  `uploadOne`; the queue continues on individual failures so a
    *  bad file doesn't sink the rest. Resolves with one result per
    *  input file (in order) carrying either the agent-reported path +
-   *  bytes (success) or an error message (failure).
+   *  bytes (success) or an error message (failure), `cancelled` when
+   *  the person cancelled it (#3726).
    *
-   *  Accepts either bare `File` items (flat upload Ã¢ÂÂ file lands in
-   *  Downloads/) or `{ file, relPath }` pairs (folder upload Ã¢ÂÂ agent
+   *  Accepts either bare `File` items (flat upload — file lands in
+   *  Downloads/) or `{ file, relPath }` pairs (folder upload — agent
    *  recreates the directory structure under Downloads/<root>/).
-   *  Mixing is allowed Ã¢ÂÂ useful when a drag&drop event has both
+   *  Mixing is allowed — useful when a drag&drop event has both
    *  individual files and one or more folders. */
-  type UploadResult =
-    | { ok: true; name: string; path: string; bytes: number }
-    | { ok: false; name: string; error: string }
+  type UploadResult = UploadOutcome
   // `relPath` carries the folder-upload structure (file-DC v2.1).
-  // `destPath` is the path-targeted upload root (file-DC v2.2) Ã¢ÂÂ when
+  // `destPath` is the path-targeted upload root (file-DC v2.2) — when
   // set, the file lands under `<destPath>/`. The two stack: a folder
   // dropped onto a host directory recreates the source structure
   // under that target dir.
@@ -10921,11 +14621,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const r = await uploadOne(f, relPath, destPath)
         results.push({ ok: true, name: reportName, path: r.path, bytes: r.bytes })
       } catch (e) {
-        results.push({
-          ok: false,
-          name: reportName,
-          error: e instanceof Error ? e.message : String(e),
-        })
+        // #3726 — a Cancel the person chose is reported as one.
+        results.push(
+          isTransferCancelled(e)
+            ? { ok: false, name: reportName, error: 'cancelled', cancelled: true }
+            : { ok: false, name: reportName, error: e instanceof Error ? e.message : String(e) },
+        )
       }
     }
     return results
@@ -10939,8 +14640,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
    *  walk at 5000 files / 32 levels of depth to refuse pathological
    *  inputs (huge `node_modules` etc.) before they swamp the queue.
    *
-   *  Returns `null` on entries that aren't directories (caller
-   *  should treat as a single file via `entry.file()`). */
+   *  Callers pass a dropped folder and its own name as `rootName`.
+   *
+   *  #3725 — each entry carries its OWN path: the dropped folder is
+   *  `rootName`, and a child is its parent's path plus its name, so a
+   *  file reads `<folder>/<file>` or `<folder>/<sub>/<file>`. The walk
+   *  used to seed the folder with its name as the parent's path and
+   *  then append its name again for its children, so every file
+   *  landed one level too deep (`<folder>/<folder>/<file>`), and the
+   *  device places exactly the `rel_path` it is given. An empty
+   *  subfolder adds nothing: no message makes a folder on the device. */
   type FolderWalkEntry = { file: File; relPath: string }
   async function walkFolderEntry(
     entry: FileSystemEntry,
@@ -10949,10 +14658,10 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     const out: FolderWalkEntry[] = []
     const MAX_FILES = 5000
     const MAX_DEPTH = 32
-    type Pending = { entry: FileSystemEntry; relParent: string; depth: number }
-    const queue: Pending[] = [{ entry, relParent: rootName, depth: 0 }]
+    type Pending = { entry: FileSystemEntry; path: string; depth: number }
+    const queue: Pending[] = [{ entry, path: rootName, depth: 0 }]
     while (queue.length > 0) {
-      const { entry: cur, relParent, depth } = queue.shift() as Pending
+      const { entry: cur, path, depth } = queue.shift() as Pending
       if (depth > MAX_DEPTH) continue
       if (cur.name.startsWith('.')) continue // skip dotfiles / dotdirs
       if (cur.isFile) {
@@ -10960,12 +14669,12 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
         const f: File = await new Promise((resolve, reject) =>
           fileEntry.file(resolve, reject)
         )
-        out.push({ file: f, relPath: `${relParent}/${cur.name}` })
+        out.push({ file: f, relPath: path })
         if (out.length >= MAX_FILES) break
       } else if (cur.isDirectory) {
         const dirEntry = cur as FileSystemDirectoryEntry
         const reader = dirEntry.createReader()
-        // readEntries pages Ã¢ÂÂ keep calling until it returns an empty array.
+        // readEntries pages — keep calling until it returns an empty array.
         let batch: FileSystemEntry[] = []
         do {
           batch = await new Promise<FileSystemEntry[]>((resolve, reject) =>
@@ -10974,7 +14683,7 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
           for (const child of batch) {
             queue.push({
               entry: child,
-              relParent: `${relParent}/${cur.name}`,
+              path: `${path}/${child.name}`,
               depth: depth + 1,
             })
           }
@@ -10986,23 +14695,16 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
 
   /** Send Ctrl+Alt+Del to the remote. The browser can't capture this
    *  key combo (the OS intercepts first), so callers typically wire
-   *  this to a dedicated toolbar button. Emits the three down events
-   *  in the canonical order (CtrlÃ¢ÂÂAltÃ¢ÂÂDel) followed by releases in
-   *  reverse, matching the native SAS ordering. */
+   *  this to a dedicated toolbar button. FR-97 P4a: to an agent that
+   *  sends Windows' secure attention sequence, one `sas` frame, which
+   *  the lock and sign-in screens answer; to any other, the three keys
+   *  in the native order (`ctrlAltDelFrames`). */
   function sendCtrlAltDel() {
     const ch = channels.input
     if (!ch || ch.readyState !== 'open') return
-    // HID usage codes: LeftCtrl=0xe0, LeftAlt=0xe2, Delete=0x4c
-    // mods bitfield: ctrl=1, shift=2, alt=4, meta=8
-    const send = (msg: Record<string, unknown>) => {
-      try { ch.send(JSON.stringify(msg)) } catch { /* dropped */ }
+    for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) {
+      try { ch.send(JSON.stringify(frame)) } catch { /* dropped */ }
     }
-    send({ t: 'key', code: 0xe0, down: true, mods: 1 })
-    send({ t: 'key', code: 0xe2, down: true, mods: 1 | 4 })
-    send({ t: 'key', code: 0x4c, down: true, mods: 1 | 4 })
-    send({ t: 'key', code: 0x4c, down: false, mods: 1 | 4 })
-    send({ t: 'key', code: 0xe2, down: false, mods: 1 })
-    send({ t: 'key', code: 0xe0, down: false, mods: 0 })
   }
 
   return {
@@ -11017,14 +14719,23 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     hasMedia,
     inputChannelOpen,
     inputGranted,
+    clipboardGranted,
     recordGranted,
     recordRefused,
     recording,
+    privacyGranted,
+    privacyRefused,
+    privacy,
+    featuresRefused,
+    /** FR-100 P2a — the verdict on the last answer this page asked a device to sign. */
+    peerAuth,
+    trustPeerAuthKey,
     stats,
     quality,
     setQuality,
     cursor,
     connect,
+    connectExternal,
     disconnect,
     /**
      * Current auto-reconnect attempt counter. 0 = not reconnecting;
@@ -11034,9 +14745,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      * `phase === 'reconnecting'`.
      */
     reconnectAttempt,
+    /** #3582 - what a reload for a new build reads from this viewer and asks of it. */
+    reloadSurface,
+    /** #3582 - the load after that reload resumes the session it took over, through the redial's ladder. */
+    resumeAfterReload,
+    /** FR-138 - the session rides out the loss of its control socket (spec §4.5). */
+    sessionHeld,
+    /** FR-138 - the view's `<video>` frame callback: a frame presented, for `rc.resume`'s `gap_ms`. */
+    notePaint,
     lastTtffMs,
     /**
-     * S3 Ã¢ÂÂ sub-connected health. Non-null while `phase ===
+     * S3 — sub-connected health. Non-null while `phase ===
      * 'connected'` but something is off: 'transport_unstable' (pc
      * left 'connected'), 'media_stalled' (keyframe probe
      * outstanding), 'signalling_offline' (WS down; media may still
@@ -11052,11 +14771,46 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      * padlock overlay frame.
      */
     hostLocked,
-    /** rc.87 Ã¢ÂÂ real encoder info from the agent (`rc:video-info`).
+    /** #2810 — who this session's consent asks; `null` = host wording. */
+    consentAsks,
+    /** FR-97 P3b — what the lock screen does with input: the chip says it. */
+    hostLockedInput,
+    keepBusy,
+    setKeepBusy,
+    /** FR-108 — the device's answer to the latest display-match request. */
+    displayMatchState,
+    /** FR-109 — relative mode: true while the stage holds Pointer Lock. */
+    relativeMouse,
+    /** FR-109 P3 — the lock was taken by the auto-switch (the host hid its
+     *  cursor), not from the toolbar. */
+    relativeMouseAuto,
+    /** FR-111 P4b-2 — set while a viewer dialog takes typing. */
+    keyboardPaused,
+    enterRelativeMouse,
+    exitRelativeMouse,
+    setRelativeMouseAllowed,
+    touchMode,
+    setTouchMode,
+    /** FR-111 P3 — where the on-screen controls press. */
+    touchControlsSink,
+    /** rc.87 — real encoder info from the agent (`rc:video-info`).
      *  Null on the legacy track / libvpx paths (no message); the
      *  badge falls back to a selection-derived label then. */
     videoInfo,
+    /** FR-148 AC33 — the agent's `rc:carrier`, which {@link pathWord} reads. */
+    sessionCarrier,
     mediaUnavailable,
+    mediaPlan,
+    mediaStop,
+    mediaSilent,
+    mediaDataArrived,
+    viewerHz,
+    // FR-97 P3c-1 — why this session's audio track carries no sound, or null.
+    audioUnavailable,
+    mediaWaiting,
+    inputReach,
+    // FR-101 P4b-2b — the device's idle countdown (epoch ms, or null).
+    idleEndsAt,
     dcDecoderCodec,
     // P6 — multi-user: arbiter state, ghost cursors, floor control.
     controlState,
@@ -11076,18 +14830,18 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      */
     currentDesktop,
     /**
-     * rc.23 Ã¢ÂÂ diagnostic surface. `agentLogs` holds the last
+     * rc.23 — diagnostic surface. `agentLogs` holds the last
      * `rc:logs-fetch.reply` (null until first fetch); the UI renders
      * `lines` in a scrolling pre-block. `agentLogsLoading` flips
      * true while a request is in flight (drives a spinner).
-     * `fetchAgentLogs(linesCount)` triggers a new request Ã¢ÂÂ operator
+     * `fetchAgentLogs(linesCount)` triggers a new request — operator
      * calls this from a toolbar button or auto-fetches when the log
      * dialog opens.
      */
     agentLogs,
     agentLogsLoading,
     fetchAgentLogs,
-    // rc.NEXT Ã¢ÂÂ remote app selection & launch (virtual-desktop hosts).
+    // rc.NEXT — remote app selection & launch (virtual-desktop hosts).
     remoteWindows,
     launchableApps,
     appsCoverage,
@@ -11116,17 +14870,17 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      *  per-session toggle the toolbar renders for mac hosts only. */
     hostIsMac,
     ctrlAsCmd,
-    /** rc.227 Ã¢ÂÂ remote keyboard-layout state (null on old agents /
+    /** rc.227 — remote keyboard-layout state (null on old agents /
      *  non-Windows hosts) + the manual switch sender. */
     remoteLayout,
     setRemoteLayout,
     sendClipboardToAgent,
     getAgentClipboard,
-    /** v2 Ã¢ÂÂ text-or-image read (falls back to text-only on old
+    /** v2 — text-or-image read (falls back to text-only on old
      *  agents). The Get-clipboard button uses this when the agent
      *  advertises the `images` cap. */
     getAgentClipboardRich,
-    /** v2 Ã¢ÂÂ clipboard auto-sync toggle (persisted; default ON) +
+    /** v2 — clipboard auto-sync toggle (persisted; default ON) +
      *  the permission-blocked latch the view surfaces as a snackbar. */
     clipboardAutoSyncEnabled,
     setClipboardAutoSyncEnabled,
@@ -11134,13 +14888,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     supportsClipboardEvents,
     supportsClipboardImages,
     supportsClipboardHtml,
-    /** v2.2 Ã¢ÂÂ remote agent speaks RTF, and whether this machine has a
-     *  local bridge to reach its own RTF clipboard (the WordÃ¢ÂÂWord
+    /** v2.2 — remote agent speaks RTF, and whether this machine has a
+     *  local bridge to reach its own RTF clipboard (the Word↔Word
      *  full-fidelity path). `canUseNativeClipboard` = both true. */
     supportsClipboardNative,
     localClipboardBridge,
     canUseNativeClipboard,
-    /** v2.2 Ã¢ÂÂ write a native (RTF) payload to THIS machine's clipboard
+    /** v2.2 — write a native (RTF) payload to THIS machine's clipboard
      *  via the local bridge. Used by the manual Get button so the view
      *  doesn't need bridge access. Returns true on success. */
     writeLocalNativeClipboard,
@@ -11163,6 +14917,11 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     setScaleCustomPercent,
     resolution,
     setResolution,
+    /** FR-119 P1 — the frame-rate pick, its options, and the agent's answer. */
+    frameRate,
+    frameRateChoices,
+    frameRateAnswer,
+    setFrameRate,
     renderPath,
     setRenderPath,
     webcodecsSupported,
@@ -11172,13 +14931,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
     mediaIntrinsicH,
     videoTransport,
     setVideoTransport,
-    /** rc.190 Ã¢ÂÂ WebCodecs AV1 decode availability (gates the AV1 toggle). */
+    /** rc.190 — WebCodecs AV1 decode availability (gates the AV1 toggle). */
     av1Supported,
-    /** rc.191 Ã¢ÂÂ display-match sender (agent switches its display mode to
+    /** rc.191 — display-match sender (agent switches its display mode to
      *  fit the viewer's stage; null restores). View owns the toggle. */
     sendDisplayMatch,
-    /** rc.190 Ã¢ÂÂ whether this viewer HW-decodes the active session's codec
-     *  (null = unknown / webrtc). The viewer half of the HWÃÂHW badge. */
+    /** rc.190 — whether this viewer HW-decodes the active session's codec
+     *  (null = unknown / webrtc). The viewer half of the HW×HW badge. */
     viewerDecodeHw,
     /** Opt-in "receive host audio" flag (per-browser, persisted).
      *  Drives the recvonly audio transceiver + `audio_enabled` request
@@ -11193,13 +14952,13 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      *  click unmute affordance that calls `resumeAudioPlayback`. */
     audioAutoplayBlocked,
     resumeAudioPlayback,
-    /** rc.62 Ã¢ÂÂ user's VP9 chroma preference ('auto' | 'yuv420' |
+    /** rc.62 — user's VP9 chroma preference ('auto' | 'yuv420' |
      *  'yuv444'). Drives the `chroma_pref` field of
-     *  `rc:session.request` AND the vp9-444 worker's codec string
-     *  selection. */
+     *  `rc:session.request` AND the VP9 codec string the data-channel
+     *  worker is given (`vp9DcCodec`). */
     vp9Chroma,
     setVp9Chroma,
-    /** rc.199 Ã¢ÂÂ the viewer "Priority" dial + its setter (live; sent over the
+    /** rc.199 — the viewer "Priority" dial + its setter (live; sent over the
      *  control DC). Balanced / Sharper (relay-cap override) / Smoother. */
     priority,
     setPriority,
@@ -11213,36 +14972,43 @@ export function useRemoteControl(agent?: Ref<Agent | null>) {
      *  preferredCodec+renderPath). Read for the picker's value; assign to
      *  apply a choice. Replaces the 4 transport toggles + 2 dropdowns. */
     codecChoice,
+    /** FR-135 R13 — the picker's verdicts, one per cell, from the rows connect
+     *  picks from (the feed before R13 under `roomler-rc-rank-legacy=1`); the
+     *  arm in force; why the last connect does not run the pick; and this
+     *  browser's twelve decode answers. */
+    cellVerdicts,
+    rankArm,
+    rankNote,
+    decodeTable,
     /** loopback-TURN corp-relay opt-in (Phase 2, default OFF) + its setter.
      *  When on, `connect()` probes the local agent's loopback TURN and relays
-     *  through it Ã¢ÂÂ bypasses the capped far-coturn relay on corp networks. */
+     *  through it — bypasses the capped far-coturn relay on corp networks. */
     localRelayEnabled,
     setLocalRelayEnabled,
+    thisDevices,
+    setThisDevices,
+    localRelayRefused,
     vp9_444Supported,
-    vp9_444Active,
-    vp9_444FramesDecoded,
-    vp9_444Stats,
-    vp9_444CanvasEl,
+    /** FR-135 R3 — the one data-channel path, whatever its codec: whether it
+     *  is up, its decoded frames, its 1 s stats, and the canvas it paints. */
+    dcActive,
+    dcFramesDecoded,
+    dcStats,
+    dcCanvasEl,
     /** P7 — whether this browser decodes HEVC Rext 4:4:4 (gates the
      *  "HEVC · crisp text (4:4:4)" picker entry with the agent's
      *  hevc_chroma caps). */
     hevcRextSupported,
     h264High444Supported,
-    /** rc.78 — HEVC over DataChannel (Option B). Same shape as the
-     *  VP9-444 fields above; view can branch on which is active to
-     *  decide which canvas/HUD to render. */
+    /** rc.78 — whether this browser decodes HEVC over the data channel. */
     hevcSupported,
-    hevcActive,
-    hevcFramesDecoded,
-    hevcStats,
-    hevcCanvasEl,
-    /** P1 Ã¢ÂÂ per-hop pipeline diagnostics for the diag HUD
+    /** P1 — per-hop pipeline diagnostics for the diag HUD
      *  (localStorage roomler-rc-diag-hud=1). */
     decodeDiag,
   }
 }
 
-/** Small base64 Ã¢ÂÂ Uint8Array helper. atob + TextDecoder would work
+/** Small base64 → Uint8Array helper. atob + TextDecoder would work
  *  but base64 decodes to a binary string that atob(str).charCodeAt(i)
  *  handles correctly; use the direct loop. Exported for tests. */
 export function base64ToBytes(b64: string): Uint8Array {
@@ -11258,7 +15024,7 @@ export function base64ToBytes(b64: string): Uint8Array {
  * stripped to short names ("h264", "h265", "av1", "vp9", "vp8").
  *
  * Returns an empty array on browsers that don't expose
- * `getCapabilities` (older Safari/iOS) Ã¢ÂÂ the agent then falls back to
+ * `getCapabilities` (older Safari/iOS) — the agent then falls back to
  * H.264-only. Each codec is reported once even if the browser
  * advertises multiple profile-level-id variants of it.
  *
@@ -11281,7 +15047,7 @@ export function inspectBrowserVideoCodecs(): string[] {
     const name = mime.slice('video/'.length)
     // Filter to the codecs the agent's negotiation cares about.
     // RTX (retransmission), red (FEC), ulpfec, flexfec are RTP
-    // mechanism codecs Ã¢ÂÂ not what we'd negotiate as the primary
+    // mechanism codecs — not what we'd negotiate as the primary
     // video codec.
     if (['h264', 'h265', 'av1', 'vp9', 'vp8'].includes(name)) {
       seen.add(name)
@@ -11315,7 +15081,7 @@ export function extractStatsSnapshot(
   const codecMap = new Map<string, string>()
 
   report.forEach((raw) => {
-    // RTCStatsReport is typed loosely Ã¢ÂÂ narrow via `type`.
+    // RTCStatsReport is typed loosely — narrow via `type`.
     const s = raw as { type?: string } & Record<string, unknown>
     if (s.type === 'inbound-rtp' && (s as { kind?: string }).kind === 'video') {
       bytes = typeof s.bytesReceived === 'number' ? s.bytesReceived : 0
@@ -11329,7 +15095,7 @@ export function extractStatsSnapshot(
     }
   })
 
-  // mimeType shape: "video/H264" Ã¢ÂÂ strip the prefix for display.
+  // mimeType shape: "video/H264" → strip the prefix for display.
   const mime = codecMap.get(codecId) || ''
   const codec = mime.replace(/^video\//i, '')
 
@@ -11344,6 +15110,68 @@ export function extractStatsSnapshot(
     bytes,
     tsMs,
   }
+}
+
+/** FR-148 P4b-3b (D58) — what carries this viewer's own TURN relay. */
+export type RelayProtocol = 'udp' | 'tcp' | 'tls'
+
+/**
+ * FR-148 P4b-3b (D58) — the transport of this viewer's own TURN relay, for
+ * the agent's pick of the video channel. The agent can read only its own end
+ * of the pair, so a browser that reaches TURN only over TCP or TLS (behind a
+ * proxy that passes port 443 alone) must say so, on `rc:decodestat`'s `relay`.
+ *
+ * The `relayProtocol` of the selected pair's local candidate, when that
+ * candidate's `candidateType` is `relay`: exactly `udp`, `tcp` or `tls`, and
+ * `null` in every other case (no selected pair, a local candidate that is no
+ * relay, a relay with no `relayProtocol`, or any other value). The selected
+ * pair is the one a `transport` report names in `selectedCandidatePairId`
+ * (Chromium's shape); when no `transport` report names one, the
+ * `candidate-pair` whose `selected` is `true` (Firefox's shape). Pure over one
+ * report: the 500 ms stats poll calls it on the report it already reads.
+ */
+export function selectedRelayProtocol(report: RTCStatsReport): RelayProtocol | null {
+  let named: string | undefined
+  let flagged: Record<string, unknown> | undefined
+  for (const raw of report.values()) {
+    const s = raw as Record<string, unknown>
+    if (s.type === 'transport') {
+      const id = s.selectedCandidatePairId
+      if (named === undefined && typeof id === 'string' && id !== '') named = id
+    } else if (s.type === 'candidate-pair' && s.selected === true) {
+      flagged ??= s
+    }
+  }
+  const pair = named !== undefined ? (report.get(named) as Record<string, unknown> | undefined) : flagged
+  if (!pair || pair.type !== 'candidate-pair' || typeof pair.localCandidateId !== 'string') return null
+  const local = report.get(pair.localCandidateId) as Record<string, unknown> | undefined
+  if (!local || local.type !== 'local-candidate' || local.candidateType !== 'relay') return null
+  const p = local.relayProtocol
+  return p === 'udp' || p === 'tcp' || p === 'tls' ? p : null
+}
+
+/** FR-148 P4b-6 — the frame order's counts, by name (`rc-frame-order.ts`). */
+const DECODE_STAT_ORDER_KEYS = ['gaps_unordered', 'held', 'late_discardable', 'lost_discardable'] as const
+
+/**
+ * FR-148 P4b-6 — the frame order's counts as `rc:decodestat` carries them, in
+ * `order`: exactly the four, each a non-negative integer clamped to a safe
+ * integer, and only while any of them is non-zero. `null`, so no key, for
+ * anything else, as for `kf`. The page puts them on with the switch on alone
+ * (`sendDecodeStat`).
+ */
+export function decodeStatOrder(v: unknown): Record<string, number> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  const src = v as Record<string, unknown>
+  const out: Record<string, number> = {}
+  let any = false
+  for (const key of DECODE_STAT_ORDER_KEYS) {
+    const n = src[key]
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return null
+    out[key] = Math.min(n, Number.MAX_SAFE_INTEGER)
+    if (n > 0) any = true
+  }
+  return any ? out : null
 }
 
 /**
@@ -11371,24 +15199,24 @@ function browserButton(n: number): 'left' | 'right' | 'middle' | 'back' | 'forwa
  *     that the local browser would otherwise intercept (Ctrl+A select
  *     all, Ctrl+C/V/X clipboard, Ctrl+Z/Y undo/redo, Ctrl+F find,
  *     Ctrl+S save, Ctrl+P print, Ctrl+R reload). Outside the video
- *     the controller keeps normal browser UX Ã¢ÂÂ Ctrl+T to open a tab,
- *     Ctrl+W to close it, etc. Ã¢ÂÂ when NOT keyboard-locked.
+ *     the controller keeps normal browser UX — Ctrl+T to open a tab,
+ *     Ctrl+W to close it, etc. — when NOT keyboard-locked.
  *
- *  3. Locked fullscreen (`keyboardLocked` Ã¢ÂÂ the Keyboard Lock API is
+ *  3. Locked fullscreen (`keyboardLocked` — the Keyboard Lock API is
  *     active): suppress the local default for EVERY forwarded key so
  *     Alt+Tab / Win / Ctrl+W / Ctrl+T / F-keys act on the REMOTE.
- *     Escape is safe to suppress here Ã¢ÂÂ exiting fullscreen under
+ *     Escape is safe to suppress here — exiting fullscreen under
  *     Keyboard Lock is the browser's press-AND-HOLD gesture, which
  *     preventDefault cannot cancel; short Esc taps forward cleanly.
  *     IME events never reach this decision (`decideKeyAction` drops
  *     them first in `onKey`).
  *
  *  Ctrl+Alt+Del is reserved by the OS and cannot be intercepted by the
- *  browser Ã¢ÂÂ it's exposed via the dedicated toolbar button plus the
+ *  browser — it's exposed via the dedicated toolbar button plus the
  *  RDP-convention Ctrl+Alt+End chord (see [`isRemoteSasChord`]).
  *  Exported so unit tests can lock the policy. */
 export function shouldPreventDefault(
-  ev: KeyboardEvent,
+  ev: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'altKey' | 'metaKey'>,
   pointerInside: boolean,
   keyboardLocked = false,
 ): boolean {
@@ -11414,7 +15242,7 @@ export function shouldPreventDefault(
  *  Ctrl+Alt+Del to the remote (the literal chord is OS-reserved and
  *  never reaches the page on Windows viewers; on Linux/macOS viewers
  *  it CAN arrive, so accept it too). AltGraph carve-out: German and
- *  other AltGr layouts report ctrlKey+altKey while typing Ã¢ÂÂ AltGr+End
+ *  other AltGr layouts report ctrlKey+altKey while typing — AltGr+End
  *  must not fire a SAS. Meta excluded so Win+Ctrl+Alt combos don't
  *  trigger. Exported for the spec's chord matrix. */
 export function isRemoteSasChord(
@@ -11426,7 +15254,71 @@ export function isRemoteSasChord(
   return ev.code === 'End' || ev.code === 'Delete'
 }
 
-/** Structural shape of the (Chromium-only) Keyboard Lock API Ã¢ÂÂ
+/** Is this key event's target one of the viewer's OWN inputs — the files
+ *  drawer's path field, a dialog's text field, a select, a slider — so
+ *  that the key belongs to that control and never to the host (#2869)?
+ *
+ *  The key listener sits on `window` in the CAPTURE phase (rc.18: a
+ *  focused page button must not see Enter while the operator drives the
+ *  host), so it also sees a key typed into the drawer's path field before
+ *  the field does — and forwarded it: Ctrl+A, a path and Enter typed into
+ *  the drawer replaced the text of the note focused on a Mac host. When
+ *  this returns true the listener steps aside entirely: no forward, no
+ *  `preventDefault`, no `stopPropagation`.
+ *
+ *  What counts as the viewer's own: an `input` (any type), a `textarea`,
+ *  a `select`, anything contenteditable, and the ARIA widgets that take
+ *  typing or arrow keys (`textbox`, `searchbox`, `combobox`, `spinbutton`,
+ *  `slider`). Buttons, list items and the page body are NOT — a key with
+ *  one of those focused is the host's, as it always was (the stage takes
+ *  the focus back on pointer-enter anyway).
+ *
+ *  ⚠️ Two editable targets are the HOST's, never the viewer's own, and a
+ *  blanket "skip editable targets" would break phones:
+ *   - anything inside the stage (`surface`) — the remote picture itself;
+ *   - the soft keyboard's off-screen textarea (`MobileKeyboard.vue`,
+ *     marked `data-rc-capture`, `isSoftKeyboardTarget`). Its typed text
+ *     reaches the host through its own `input` handler, but its KEYDOWNS
+ *     are forwarded by this listener on purpose: a Backspace on an
+ *     always-empty textarea raises no `input` event, and a hardware
+ *     keyboard's chords (Ctrl+C) never do — the keydown is the only way
+ *     either reaches the host. And one owner per key (#2888,
+ *     `routeKeyEvent`): every HID frame the listener forwards has its
+ *     default prevented and its propagation stopped, so the textarea never
+ *     also types it; a printable character with no chord is the textarea's
+ *     alone, whose `input` handler applies the toolbar's sticky modifiers.
+ *
+ *  Pure and exported for vitest (the composable itself cannot be
+ *  instantiated in a spec). */
+export function isViewerOwnInput(target: EventTarget | null, surface: Element | null): boolean {
+  if (!(target instanceof Element)) return false
+  if (surface && surface.contains(target)) return false
+  if (target.closest(RC_CAPTURE_SELECTOR)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  // `isContentEditable` is the browser's answer (inherits from the editing
+  // host); the attribute walk is for jsdom, which never implements it.
+  if ((target as HTMLElement).isContentEditable === true) return true
+  if (
+    target.closest(
+      '[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]',
+    )
+  ) {
+    return true
+  }
+  switch (target.getAttribute('role')) {
+    case 'textbox':
+    case 'searchbox':
+    case 'combobox':
+    case 'spinbutton':
+    case 'slider':
+      return true
+    default:
+      return false
+  }
+}
+
+/** Structural shape of the (Chromium-only) Keyboard Lock API —
  *  lib.dom.d.ts doesn't ship it. */
 type KeyboardLockApi = {
   lock?: (keyCodes?: string[]) => Promise<void>
@@ -11456,12 +15348,12 @@ function kbdCodeToHid(code: string): number | null {
   // Letter row.
   if (code.startsWith('Key') && code.length === 4) {
     const ch = code.charCodeAt(3) - 'A'.charCodeAt(0)
-    if (ch >= 0 && ch <= 25) return 0x04 + ch // a..z Ã¢ÂÂ 0x04..0x1d
+    if (ch >= 0 && ch <= 25) return 0x04 + ch // a..z → 0x04..0x1d
   }
   // Digit row.
   if (code.startsWith('Digit') && code.length === 6) {
     const d = code.charCodeAt(5) - '0'.charCodeAt(0)
-    // HID: 1..9 Ã¢ÂÂ 0x1e..0x26, 0 Ã¢ÂÂ 0x27
+    // HID: 1..9 → 0x1e..0x26, 0 → 0x27
     if (d === 0) return 0x27
     if (d >= 1 && d <= 9) return 0x1e + d - 1
   }
@@ -11490,7 +15382,7 @@ function kbdCodeToHid(code: string): number | null {
   if (code === 'MetaRight') return 0xe7
   // Punctuation row. HID usages from "Keyboard/Keypad" Page (0x07).
   // These mostly reach the agent via KeyText now (printable + no
-  // chord Ã¢ÂÂ see onKey), but we still need HID codes for the chord
+  // chord — see onKey), but we still need HID codes for the chord
   // path: e.g. Ctrl+, in some IDEs binds to "settings", which only
   // works if we forward the keypress with the chord modifier rather
   // than typing a literal ','. Without these mappings, those chords
@@ -11525,7 +15417,7 @@ function kbdCodeToHid(code: string): number | null {
   if (code === 'NumpadDecimal') return 0x63
   if (code.startsWith('Numpad') && code.length === 7) {
     const d = code.charCodeAt(6) - '0'.charCodeAt(0)
-    // HID Numpad 1..9 Ã¢ÂÂ 0x59..0x61, Numpad 0 Ã¢ÂÂ 0x62.
+    // HID Numpad 1..9 → 0x59..0x61, Numpad 0 → 0x62.
     if (d === 0) return 0x62
     if (d >= 1 && d <= 9) return 0x59 + d - 1
   }
@@ -11557,7 +15449,7 @@ export function letterboxedNormalise(
   const clamp01 = (n: number) => Math.min(Math.max(n, 0), 1)
 
   if (!videoWidth || !videoHeight || !frame.width || !frame.height) {
-    // No aspect ratio yet Ã¢ÂÂ fall back to frame-relative coords.
+    // No aspect ratio yet — fall back to frame-relative coords.
     const x = (clientX - frame.left) / Math.max(frame.width, 1)
     const y = (clientY - frame.top) / Math.max(frame.height, 1)
     return { x: clamp01(x), y: clamp01(y), insideVideo: true }
@@ -11591,14 +15483,14 @@ export function letterboxedNormalise(
 
 /**
  * Pure helper for `original` / `custom` scale modes where the `<video>`
- * element is rendered without letterboxing Ã¢ÂÂ at its intrinsic size or
+ * element is rendered without letterboxing — at its intrinsic size or
  * with a uniform CSS scale. Coordinates map directly against the
  * video element's bounding rect (which already includes scroll
  * offset and the custom CSS scale), normalised to `[0,1]` relative to
  * that rect.
  *
  * Unlike `letterboxedNormalise` this doesn't need to know the
- * intrinsic `videoWidth/videoHeight` Ã¢ÂÂ the bounding rect already
+ * intrinsic `videoWidth/videoHeight` — the bounding rect already
  * reflects the rendered size after scroll + scale, so a point at
  * normalised `(0.5, 0.5)` is always the middle of the remote frame.
  */
@@ -11623,20 +15515,130 @@ export function directVideoNormalise(
   }
 }
 
+/** #4679 — the cursor state after a `cursor:pos` for `pos`: the state itself
+ *  when it already shows that image at that place, so an identical message
+ *  changes nothing (a device from before #4679 sends one on every 8 ms poll,
+ *  and a newer one re-states a still pointer once a second); otherwise a new
+ *  state at `pos`. A position while none is held (the first one, or the
+ *  first after a `cursor:hide`) is always taken. */
+export function cursorAfterPos(state: RcCursor, pos: { id: number; x: number; y: number }): RcCursor {
+  const held = state.pos
+  if (held && held.id === pos.id && held.x === pos.x && held.y === pos.y) return state
+  return { ...state, pos }
+}
+
+/** Where the remote cursor overlay puts a source pixel `(x, y)`:
+ *  `(offsetX + x * sx, offsetY + y * sy)` in `.video-frame`'s own pixels. */
+export interface RcCursorMapping {
+  sx: number
+  sy: number
+  offsetX: number
+  offsetY: number
+}
+
+/** #4679 — map an agent-source pixel to the logical coordinate space of
+ *  `.video-frame`, which the cursor canvas, the synthetic badge and the ghost
+ *  cursors are placed in, from the stage's measured CSS box and the decoded
+ *  frame's size. The view passes its reactive copies of both (`stageCss`,
+ *  `rc.mediaIntrinsicW/H`), never the page's own sizes, so a layout change
+ *  re-places a drawn pointer with no new message. Scale-mode aware:
+ *
+ *  - `adaptive`: the picture fills the frame with `object-fit: contain`, and
+ *    the letterbox math gives the scale factor and any letterbox padding.
+ *  - `original`: the picture at 1:1, anchored to the frame's top-left
+ *    (flex-start). Scale 1, no offsets. If the frame is scrolled the
+ *    transform stays in logical space, so it tracks the content.
+ *  - `custom`: scale `customPct / 100`, no offsets (the same anchor).
+ *
+ *  An unknown frame size (no decoded frame yet) maps 1:1. */
+export function remoteCursorMapping(m: {
+  stageW: number
+  stageH: number
+  frameW: number
+  frameH: number
+  mode: RcScaleMode
+  customPct: number
+}): RcCursorMapping {
+  const { stageW: fw, stageH: fh, frameW: srcW, frameH: srcH } = m
+  if (!srcW || !srcH) {
+    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  }
+  if (m.mode === 'original') {
+    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  }
+  if (m.mode === 'custom') {
+    const pct = m.customPct / 100
+    return { sx: pct, sy: pct, offsetX: 0, offsetY: 0 }
+  }
+  // Adaptive: letterbox bars on the axis where the aspect ratios disagree.
+  const vAR = srcW / srcH
+  const fAR = fw / fh
+  let visibleW: number
+  let visibleH: number
+  let offsetX: number
+  let offsetY: number
+  if (vAR > fAR) {
+    visibleW = fw
+    visibleH = fw / vAR
+    offsetX = 0
+    offsetY = (fh - visibleH) / 2
+  } else {
+    visibleW = fh * vAR
+    visibleH = fh
+    offsetX = (fw - visibleW) / 2
+    offsetY = 0
+  }
+  return {
+    sx: visibleW / srcW,
+    sy: visibleH / srcH,
+    offsetX,
+    offsetY,
+  }
+}
+
+/** #4679 — paint the drawn pointer's bitmap on its overlay canvas whenever
+ *  the cursor state, the canvas element or the canvas's size changes. It runs
+ *  after the render (`flush: 'post'`): the render patches the canvas's
+ *  `width` and `height` for an image of another size, and setting either
+ *  clears a canvas, so a paint before the patch was wiped, and only the next
+ *  message used to paint it again. Returns the watch's stop handle. */
+export function watchRemoteCursorPaint(
+  cursor: Readonly<Ref<RcCursor>>,
+  canvas: Readonly<Ref<HTMLCanvasElement | null>>,
+  size: Readonly<Ref<{ w: number; h: number }>>,
+): WatchStopHandle {
+  return watch(
+    () => {
+      const p = cursor.value.pos
+      return [p?.id ?? null, canvas.value, size.value.w, size.value.h] as const
+    },
+    ([id, el]) => {
+      if (!el || id == null) return
+      const shape = cursor.value.shapes.get(id)
+      if (!shape) return
+      const ctx = el.getContext('2d')
+      if (!ctx) return
+      ctx.clearRect(0, 0, el.width, el.height)
+      ctx.drawImage(shape.bitmap, 0, 0)
+    },
+    { flush: 'post' },
+  )
+}
+
 /**
  * Outcome of routing a `KeyboardEvent` to either the layout-agnostic
  * `KeyText` path or the existing HID `Key` path. Pure function so the
  * decision tree is unit-testable without standing up the full
  * composable.
  *
- * `text`  Ã¢ÂÂ printable single character with no real-chord modifiers
+ * `text`  — printable single character with no real-chord modifiers
  *           active. Forwarded to the agent as
- *           `InputMsg::KeyText { text }` Ã¢ÂÂ `enigo.text` Ã¢ÂÂ VK_PACKET on
+ *           `InputMsg::KeyText { text }` → `enigo.text` → VK_PACKET on
  *           Windows. Layout-agnostic on the remote.
- * `key`   Ã¢ÂÂ chord, named key (Enter/F1/ArrowUp), Tab, or any printable
+ * `key`   — chord, named key (Enter/F1/ArrowUp), Tab, or any printable
  *           release that already had its keydown emitted as `text`.
  *           Forwarded as `InputMsg::Key { code, down, mods }`.
- * `drop`  Ã¢ÂÂ IME composition events, printable keyup whose keydown was
+ * `drop`  — IME composition events, printable keyup whose keydown was
  *           already a `text` (the agent press+releases atomically),
  *           and unmapped codes.
  */
@@ -11650,7 +15652,7 @@ export type KeyDecision =
  * `KeyboardEvent`. Encapsulates:
  *   - IME composition guard (drop)
  *   - AltGr-aware "real chord" classification
- *   - Printable single-char Ã¢ÂÂ `KeyText` (layout-agnostic)
+ *   - Printable single-char → `KeyText` (layout-agnostic)
  *   - Tab carve-out (stays HID for focus traversal)
  *   - Suppress keyup for printable+nochord (matched keydown was atomic)
  *   - Fallback to HID via `kbdCodeToHid`
@@ -11684,7 +15686,7 @@ export function decideKeyAction(
     return { kind: 'text', text: ev.key }
   }
   if (!down && isPrintableSingleChar) {
-    // KeyText is press+release atomic on the agent Ã¢ÂÂ no release event.
+    // KeyText is press+release atomic on the agent — no release event.
     return { kind: 'drop' }
   }
 
@@ -11729,6 +15731,660 @@ export function translateModifierForHost(
     return 0xe3
   }
   return code
+}
+
+/** #3046: the same substitution for the `mods` bits of a chord that has no
+ * modifier key of its own for `translateModifierForHost` to rewrite: the soft
+ * keyboard's sticky Ctrl. */
+export function translateModsForHost(mods: number, enabled: boolean): number {
+  return enabled && mods & 0x01 ? (mods & ~0x01) | 0x08 : mods
+}
+
+/** The attribute that marks an editable element as a capture surface of the
+ *  HOST's — the soft keyboard's off-screen textarea (`MobileKeyboard.vue`).
+ *  `isViewerOwnInput` and `isSoftKeyboardTarget` both read it, so the two
+ *  cannot disagree about one element. */
+export const RC_CAPTURE_SELECTOR = '[data-rc-capture]'
+
+/** Is this key event's target the soft keyboard's capture textarea (anything
+ *  marked `data-rc-capture`)? Such a key is the HOST's, and the window
+ *  listener is its ONE owner (#2888) — see `routeKeyEvent`. */
+export function isSoftKeyboardTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest(RC_CAPTURE_SELECTOR) !== null
+}
+
+/** The fields of a `KeyboardEvent` that `routeKeyEvent` reads — a Pick, so a
+ *  spec can route a real jsdom event and the harness a real browser one. */
+export type RoutableKeyEvent = Pick<
+  KeyboardEvent,
+  | 'key'
+  | 'code'
+  | 'ctrlKey'
+  | 'altKey'
+  | 'metaKey'
+  | 'shiftKey'
+  | 'isComposing'
+  | 'keyCode'
+  | 'repeat'
+  | 'target'
+>
+
+/** What the viewer knows when a key arrives, besides the event itself. */
+export interface KeyRouteState {
+  /** The pointer is over the stage (`pointerenter` / `pointerleave`). On a
+   *  touch screen this is false between taps: a finger leaves when it lifts. */
+  pointerInside: boolean
+  /** Keyboard Lock is active (locked fullscreen, Chromium). */
+  keyboardLocked: boolean
+  /** A dialog has taken over the typing (FR-111 P4b-2, `keyboardPaused`). */
+  keyboardPaused: boolean
+  /** The stage the input is attached to; `null` in a bare spec. */
+  surface: Element | null
+}
+
+/** `onKey`'s verdict on one key event, as data: what reaches the host, and
+ *  whether the browser's default and the event's propagation are stopped.
+ *  `applyKeyRoute` carries it out; `routeKeyEvent` decides it. Both are pure
+ *  and exported, so the spec's matrix and the soft-keyboard harness
+ *  (`ui/e2e-harness/`) run the production decision, not a copy of it. */
+export type KeyRoute =
+  /** Left to whoever else wants it: nothing sent, no `preventDefault`, no
+   *  `stopPropagation`. `paused`: a dialog has the typing (FR-111 P4b-2).
+   *  `viewer-own`: one of the viewer's own inputs has it (#2869) — and what
+   *  the host still holds is let go. `soft-keyboard`: a printable character
+   *  aimed at the soft keyboard's textarea, which types it through its
+   *  `input` handler (#2888). `drop`: nothing to send (an IME keydown, a
+   *  printable key's release, a `code` with no HID usage). */
+  | { kind: 'untouched'; why: 'paused' | 'viewer-own' | 'soft-keyboard' | 'drop' }
+  /** Ctrl+Alt+End (RDP convention) / a literal Ctrl+Alt+Del: both key
+   *  directions are swallowed so no stray End or Delete reaches the host;
+   *  `fire` is true once per held chord (the first, non-repeat keydown). */
+  | { kind: 'sas'; fire: boolean }
+  /** Ctrl+V / Cmd+V aimed at the host — DEFERRED (file-DC v2, Phase 5). The
+   *  keydown stashes `mods` and waits for the `paste` event; the keyup is
+   *  swallowed (the flush emits down + up together). ⚠️ Never
+   *  `preventDefault` this keydown: per the HTML spec that suppresses the
+   *  `paste` event entirely, and the deferral degenerates into "always flush
+   *  a plain Ctrl+V" (rc.12–rc.15; field repro rc.15, 2026-05-07: Ctrl+V
+   *  never uploaded files). */
+  | { kind: 'ctrl-v'; down: boolean; mods: number; stopPropagation: boolean }
+  /** A printable character with no real chord: `InputMsg::KeyText`. */
+  | {
+      kind: 'text'
+      text: string
+      preventDefault: boolean
+      stopPropagation: boolean
+      mirrorClipboard: boolean
+    }
+  /** A HID key frame: a chord, a named key, Tab, a modifier. `code` is the
+   *  usage BEFORE the mac Ctrl→Cmd substitution (`KeyRouteEffects.hostKeyCode`). */
+  | {
+      kind: 'key'
+      code: number
+      down: boolean
+      mods: number
+      preventDefault: boolean
+      stopPropagation: boolean
+      mirrorClipboard: boolean
+    }
+
+/** Ctrl+V / Cmd+V aimed at the host: the chord the viewer DEFERS until the
+ *  `paste` event says what the clipboard holds (files → upload, text →
+ *  mirror then paste, nothing → a plain Ctrl+V). `driving` is "the operator
+ *  is driving the host": the pointer over the stage, a locked fullscreen
+ *  (where `pointerInside` can be stale right after entering fullscreen via
+ *  the toolbar button, which sits OUTSIDE the fullscreen target — without
+ *  it the locked-mode preventDefault-everything policy would suppress the
+ *  paste event and degrade Ctrl+V to a stale-clipboard flush), or the soft
+ *  keyboard's textarea as the target (#2888).
+ *
+ *  A page text field's own Ctrl+V never reaches this: `routeKeyEvent`
+ *  stepped aside for the viewer's own inputs first (#2869). The soft
+ *  keyboard's textarea does reach it and is the host's — its paste is the
+ *  deferral's, and `onPaste` consumes the event so the textarea never also
+ *  types the clipboard. Until #2888 an editable target was carved out here,
+ *  which sent the textarea's Ctrl+V as a plain keystroke AND let the paste
+ *  land in it: the host pasted, then typed the browser's clipboard too. */
+export function isDeferredPasteChord(
+  ev: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey'>,
+  driving: boolean,
+): boolean {
+  if (!driving) return false
+  if (ev.code !== 'KeyV') return false
+  return ev.ctrlKey || ev.metaKey
+}
+
+/** Ctrl+C / Cmd+C aimed at the host (rc.18): forwarded like any chord, and
+ *  the host's clipboard is then mirrored back to the browser. The same
+ *  `driving` as the paste chord, with the same reasoning about editable
+ *  targets. */
+export function isCopyChord(
+  ev: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey'>,
+  driving: boolean,
+): boolean {
+  if (!driving) return false
+  if (ev.code !== 'KeyC') return false
+  return ev.ctrlKey || ev.metaKey
+}
+
+/** The modifier bitfield of the wire's `Key` frame: 0x01 Ctrl, 0x02 Shift,
+ *  0x04 Alt, 0x08 Meta. */
+function modifierBits(ev: Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey'>): number {
+  return (ev.ctrlKey ? 1 : 0) | (ev.shiftKey ? 2 : 0) | (ev.altKey ? 4 : 0) | (ev.metaKey ? 8 : 0)
+}
+
+/**
+ * Decide what one key event does — the whole of `onKey`'s policy, pure.
+ *
+ * In order:
+ *  1. a paused keyboard (a dialog has the typing) leaves the event alone;
+ *  2. a key typed into one of the viewer's OWN inputs is that input's
+ *     (`isViewerOwnInput`, #2869);
+ *  3. the SAS chord, when the operator is driving the host;
+ *  4. the deferred Ctrl+V, when driving (`isDeferredPasteChord`);
+ *  5. `decideKeyAction`: IME and unmapped keys are dropped, a printable
+ *     character becomes text, everything else a HID frame;
+ *  6. `shouldPreventDefault` says whether the browser's own handling of the
+ *     key is suppressed; propagation is stopped whenever the operator is
+ *     driving (rc.18: a focused page button must not ALSO see the key).
+ *
+ * "Driving" is the pointer over the stage, a locked fullscreen, or — #2888 —
+ * the soft keyboard's textarea as the target. There every key has ONE owner:
+ *
+ *  | the listener…                           | the textarea's own path carries  |
+ *  |-----------------------------------------|----------------------------------|
+ *  | forwards a HID frame (a named key, a    | nothing — no `input` event, and  |
+ *  | chord, a modifier): default prevented,  | `onKeyDown` never runs           |
+ *  | propagation stopped                     |                                  |
+ *  | leaves a printable character (no chord) | the character, through `input` — |
+ *  | or a dead key UNTOUCHED                 | with the toolbar's sticky        |
+ *  | (`soft-keyboard`)                       | Ctrl / Alt / Win applied; a dead |
+ *  |                                         | key composes with the next, and  |
+ *  |                                         | `compositionend` carries the     |
+ *  |                                         | composed character               |
+ *  | drops (IME, `keyCode` 229, a `code` it  | the typed text, the composition, |
+ *  | cannot map): untouched                  | the code-less Enter / Tab /      |
+ *  |                                         | Backspace / Delete (#2909)       |
+ *  | defers Ctrl+V: default NOT prevented    | nothing — `onPaste` consumes the |
+ *  | (the paste event must fire)             | paste event                      |
+ *
+ * ⚠️ The printable character is the TEXTAREA's on purpose. `MobileKeyboard.vue`'s
+ * `input` handler is the only code that turns an armed toolbar modifier into a
+ * chord (`consumeModBits`) — the one chord mechanism a phone has — and iOS's
+ * software keyboard fires real keydowns (`key` "a", no `code`) for every
+ * letter, so a listener that forwarded printable keydowns as text would own
+ * the phone's own typing and leave the armed modifier for the next key.
+ *
+ * The `getModifierState` parameter is split out so a spec can drive
+ * `AltGraph` without a real DOM event (`KeyboardEventInit` has no such field).
+ */
+export function routeKeyEvent(
+  ev: RoutableKeyEvent,
+  down: boolean,
+  state: KeyRouteState,
+  getModifierState: (key: string) => boolean = () => false,
+): KeyRoute {
+  if (state.keyboardPaused) return { kind: 'untouched', why: 'paused' }
+  if (isViewerOwnInput(ev.target, state.surface)) return { kind: 'untouched', why: 'viewer-own' }
+  // #2888 — a key aimed at the soft keyboard's textarea is the host's, with
+  // ONE owner: for a HID frame this listener — driving, like a key over the
+  // stage, and its browser default prevented whatever the key (below), so the
+  // textarea never ALSO receives the newline or the pasted text that
+  // `MobileKeyboard.vue`'s `input` handler would type a second time; for a
+  // printable character the textarea itself (further down).
+  const softKeyboard = isSoftKeyboardTarget(ev.target)
+  const driving = state.pointerInside || state.keyboardLocked || softKeyboard
+  // Before the Ctrl+V deferral: the chords are disjoint, the ordering keeps
+  // this hot path first-match.
+  if (driving && isRemoteSasChord(ev, getModifierState)) {
+    return { kind: 'sas', fire: down && !ev.repeat }
+  }
+  if (isDeferredPasteChord(ev, driving)) {
+    return { kind: 'ctrl-v', down, mods: modifierBits(ev), stopPropagation: driving }
+  }
+  const action = decideKeyAction(ev, down, getModifierState)
+  // Dropped BEFORE any preventDefault: what this listener does not send, the
+  // soft keyboard's own `input` / `compositionend` path still carries.
+  if (action.kind === 'drop') return { kind: 'untouched', why: 'drop' }
+  // #2888 — a printable character aimed at the soft keyboard's textarea is
+  // the TEXTAREA's: left untouched, the browser inserts it and the
+  // component's `input` handler types it, applying the toolbar's sticky
+  // Ctrl / Alt / Win (`consumeModBits`) — the one chord mechanism a phone
+  // has, and the path iOS's software keyboard (real keydowns, no `code`)
+  // types through. Forwarding it here would type it once but leave the
+  // armed modifier for the next key.
+  if (action.kind === 'text' && softKeyboard) return { kind: 'untouched', why: 'soft-keyboard' }
+  // A dead key (´, ¨, ^ — `key` "Dead") is the textarea's as well: on a viewer
+  // whose browser composes dead keys (macOS, Linux, iPadOS Safari — the
+  // tablet case) a prevented dead keydown kills the composition, and ´ then
+  // e reaches the host as HID(dead) + "e" instead of "é"; left alone, the
+  // composed character arrives through `compositionend`, with no spurious
+  // HID frame for the dead key's position. The stage keeps forwarding dead
+  // keys as the HID usage of their position: nothing composes there, and
+  // the host's own layout does.
+  if (ev.key === 'Dead' && softKeyboard) return { kind: 'untouched', why: 'soft-keyboard' }
+  const preventDefault =
+    softKeyboard || shouldPreventDefault(ev, state.pointerInside, state.keyboardLocked)
+  // Only on the down: a chord produces one keydown, and the mirror must not
+  // fire twice on the up.
+  const mirrorClipboard = down && isCopyChord(ev, driving)
+  if (action.kind === 'text') {
+    return { kind: 'text', text: action.text, preventDefault, stopPropagation: driving, mirrorClipboard }
+  }
+  return {
+    kind: 'key',
+    code: action.code,
+    down: action.down,
+    mods: action.mods,
+    preventDefault,
+    stopPropagation: driving,
+    mirrorClipboard,
+  }
+}
+
+/** What `applyKeyRoute` reaches for — the viewer's side effects, as the
+ *  composable wires them in `attachInput`, or as a spec or the harness
+ *  records them. */
+export interface KeyRouteEffects {
+  /** `sendInput`: one frame to the input data channel. */
+  send(msg: Record<string, unknown>): void
+  /** The usage the host should see for this one — FR-13's Ctrl→Cmd
+   *  substitution on a mac host (`translateModifierForHost`). */
+  hostKeyCode(code: number, down: boolean): number
+  /** The held-input tracker: what is down on the host, for a blur to let go. */
+  held(code: number, down: boolean): void
+  heldCount(): number
+  /** `releaseHeldInputs`: let go of everything the host still holds. */
+  releaseHeld(): void
+  sendCtrlAltDel(): void
+  /** Stash the deferred Ctrl+V with its modifier bits and arm the 50 ms
+   *  fallback flush. */
+  deferPaste(mods: number): void
+  /** `scheduleClipboardMirror`: read the host's clipboard back after a copy. */
+  mirrorClipboard(): void
+}
+
+/** Carry out a `KeyRoute` on the event and the host. This is the one place
+ *  the verdict becomes `preventDefault` / `stopPropagation` / a frame — the
+ *  composable's `onKey` and the harness both call it, so neither can drift
+ *  from the other. */
+export function applyKeyRoute(
+  route: KeyRoute,
+  ev: Pick<KeyboardEvent, 'preventDefault' | 'stopPropagation'>,
+  fx: KeyRouteEffects,
+): void {
+  switch (route.kind) {
+    case 'untouched':
+      // #2869 — a chord begun over the stage and finished in one of the
+      // viewer's own fields must not leave its modifier down on the host. (A
+      // pause let go when it began: the watch on `keyboardPaused`.)
+      if (route.why === 'viewer-own' && fx.heldCount() > 0) fx.releaseHeld()
+      return
+    case 'sas':
+      ev.preventDefault()
+      ev.stopPropagation()
+      if (route.fire) fx.sendCtrlAltDel()
+      return
+    case 'ctrl-v':
+      // CRITICAL: no `ev.preventDefault()` here — see `KeyRoute`. The host sees
+      // no Ctrl+V until the paste handler (or the fallback timer) flushes it.
+      if (route.down) fx.deferPaste(route.mods)
+      // rc.18: a focused nav-drawer item must not ALSO see the chord and fire
+      // its own keyboard activation; the capture-phase registration puts this
+      // listener first.
+      if (route.stopPropagation) ev.stopPropagation()
+      return
+    case 'text':
+    case 'key':
+      if (route.preventDefault) ev.preventDefault()
+      // rc.18: the capture-phase registration means stopping here cuts the
+      // bubble path before any focused descendant runs its handler.
+      if (route.stopPropagation) ev.stopPropagation()
+      if (route.kind === 'text') {
+        fx.send({ t: 'key_text', text: route.text })
+      } else {
+        const code = fx.hostKeyCode(route.code, route.down)
+        fx.send({ t: 'key', code, down: route.down, mods: route.mods })
+        fx.held(code, route.down)
+      }
+      if (route.mirrorClipboard) fx.mirrorClipboard()
+      return
+  }
+}
+
+/** The deferred Ctrl+V's fallback: how long the viewer waits for the `paste`
+ *  event before flushing the keystroke as a plain Ctrl+V — some browsers fire
+ *  no paste event for an empty or a denied clipboard. Below the human
+ *  keystroke-perception threshold, well above paste-event scheduling. */
+export const DEFERRED_PASTE_FALLBACK_MS = 50
+
+/** USB HID usage of the V key (`kbdCodeToHid('KeyV')`). */
+const KEY_V_HID = 0x19
+
+/** The frames a deferred Ctrl+V's flush sends: one press, down then up, with
+ *  the modifier bits the chord carried. The composable's `flushPendingCtrlV`
+ *  and the harness send exactly these. */
+export function deferredPasteFrames(mods: number): Record<string, unknown>[] {
+  return [
+    { t: 'key', code: KEY_V_HID, down: true, mods },
+    { t: 'key', code: KEY_V_HID, down: false, mods },
+  ]
+}
+
+/** What a `paste` event means to the deferred Ctrl+V (file-DC v2, Phase 5):
+ *  `ignore` — no deferral is pending, the paste is someone else's (an editable
+ *  field's own); `flush` — no `clipboardData` at all, send the plain Ctrl+V;
+ *  `files` — the operator meant "upload these", no keystroke; `content` — the
+ *  text and html to mirror to the host before the keystroke (the caller's
+ *  clipboard channels decide how); `taken` — another window `paste` listener
+ *  already consumed it (the viewer's files drawer, #2910): drop the deferred
+ *  chord, no keystroke and no second upload. */
+export type DeferredPasteRoute =
+  | { kind: 'ignore' }
+  | { kind: 'flush' }
+  | { kind: 'files'; files: File[] }
+  | { kind: 'content'; text: string; html: string }
+  | { kind: 'taken' }
+
+/** Decide what the deferred Ctrl+V does with its `paste` event — and CONSUME
+ *  the event when the deferral has it. The `preventDefault` lives here, in
+ *  the one function `onPaste`, the harness and the spec all call, so it can
+ *  never be a copy that drifts (#2888): with the soft keyboard's textarea
+ *  focused (a hardware Ctrl+V on a tablet) the browser would otherwise also
+ *  insert the clipboard text there, and `MobileKeyboard.vue`'s `input`
+ *  handler would type it on the host on top of the flushed Ctrl+V. With
+ *  nothing editable focused the default does nothing anyway. Pure apart from
+ *  that one call, which is the point.
+ *
+ *  A paste someone already prevented is `taken` (#2910): the viewer's files
+ *  drawer listens on `window` too, registered at mount — before
+ *  `attachInput` registers `onPaste` — so with the drawer open it runs FIRST
+ *  and uploads a files paste into the drawer's directory. Acting on the same
+ *  event again uploaded every file a second time, into the default folder. */
+export function routeDeferredPaste(
+  ev: Pick<ClipboardEvent, 'clipboardData' | 'preventDefault' | 'defaultPrevented'>,
+  pending: boolean,
+  canUpload: boolean,
+): DeferredPasteRoute {
+  if (!pending) return { kind: 'ignore' }
+  if (ev.defaultPrevented) return { kind: 'taken' }
+  ev.preventDefault()
+  const dt = ev.clipboardData
+  if (!dt) return { kind: 'flush' }
+  if (dt.files && dt.files.length > 0 && canUpload) {
+    const files: File[] = []
+    for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
+    return { kind: 'files', files }
+  }
+  return { kind: 'content', text: dt.getData('text') ?? '', html: dt.getData('text/html') ?? '' }
+}
+
+/** The files drawer's half of a `paste` (#2910): the files to upload into the
+ *  drawer's directory, or `null` when the paste is not the drawer's — the
+ *  drawer is shut, the clipboard holds no files, the target is an editable
+ *  field (the drawer's own path input), or another `paste` listener already
+ *  consumed it. With `routeDeferredPaste`'s `taken` that is one owner per
+ *  paste, whichever of the two window listeners runs first: today the drawer's
+ *  (registered at mount, before `attachInput`), and `defaultPrevented` keeps
+ *  it right if that order ever flips. */
+export function drawerPasteFiles(
+  ev: Pick<ClipboardEvent, 'clipboardData' | 'defaultPrevented' | 'target'>,
+  drawerOpen: boolean,
+): File[] | null {
+  if (!drawerOpen || ev.defaultPrevented) return null
+  const dt = ev.clipboardData
+  if (!dt || !dt.files || dt.files.length === 0) return null
+  const target = ev.target as Element | null
+  if (target) {
+    const tag = target.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return null
+    if ((target as HTMLElement).isContentEditable) return null
+  }
+  const files: File[] = []
+  for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
+  return files
+}
+
+/** A place in the upload queue: `turn` resolves once every upload placed
+ *  before this one has settled, and `done` is called when this one settles. */
+export type UploadPlace = { turn: Promise<void>; done: () => void }
+
+/** One upload on the wire at a time, per session (#2929). The agent keeps ONE
+ *  active transfer per files channel: a `files:begin` while another is open
+ *  replaces it, both uploads' chunks land in the second, and both fail (field,
+ *  2026-10-26: two uploads started 9 ms apart, and neither arrived).
+ *
+ *  Each upload takes a place. The next place's turn waits for this place's
+ *  turn AND its `done`, so an upload cancelled while still queued (its `done`
+ *  called before its turn) cannot let the one behind it start while an
+ *  earlier upload is still on the wire. Pure, so a spec drives it without a
+ *  session. */
+export function createUploadQueue(): () => UploadPlace {
+  let tail: Promise<void> = Promise.resolve()
+  return () => {
+    const turn = tail
+    let done!: () => void
+    const settled = new Promise<void>((resolve) => {
+      done = resolve
+    })
+    tail = turn.then(() => settled)
+    return { turn, done }
+  }
+}
+
+/** Where a row of the Transfers panel stands. */
+export type TransferStatus =
+  | 'queued'
+  | 'running'
+  /** rc.19: the channel closed mid-upload and the device can resume; the
+   *  upload waits for the peer to come back to send `files:resume`. The
+   *  panel reads "Reconnecting — attempt N". */
+  | 'reconnecting'
+  | 'complete'
+  | 'error'
+  | 'cancelled'
+
+/** A row of the Transfers panel (`transfers`). */
+export interface TransferRow {
+  id: string
+  kind: 'upload' | 'download'
+  name: string
+  bytes: number
+  total: number | null
+  status: TransferStatus
+  error?: string
+}
+
+/** What may move a Transfers row (#3726), each from one place:
+ *  - `start`: an upload's `files:begin` went out, the device accepted it
+ *    (`files:accepted`), or it offered a download (`files:offer`, with the
+ *    download's name and size);
+ *  - `bytes`: the transfer's ONE byte count. For an upload, what the device
+ *    has written (its `files:progress`), never the send loop's offset, which
+ *    runs up to 4 MiB ahead in the channel's buffer. For a download, what has
+ *    arrived in the browser, never the device's send count;
+ *  - `reconnect`: the channel dropped and the upload waits to resume;
+ *  - `resume`: the resume path runs it again from the device's accepted offset;
+ *  - `complete`, `fail`: the transfer ended, or failed;
+ *  - `cancel`: the person's Cancel. */
+export type TransferMove =
+  | { t: 'start'; name?: string; total?: number | null }
+  | { t: 'bytes'; bytes: number }
+  | { t: 'reconnect'; detail: string }
+  | { t: 'resume'; offset: number }
+  | { t: 'complete'; bytes: number }
+  | { t: 'fail'; error: string }
+  | { t: 'cancel' }
+
+/** A settled row leaves the panel 10 s later. */
+export function transferSettled(status: TransferStatus): boolean {
+  return status === 'complete' || status === 'error' || status === 'cancelled'
+}
+
+/** The one place a Transfers row moves (#3726). Returns `row` itself when
+ *  the move does not apply, so the caller can tell nothing changed.
+ *  - Complete and cancelled are final. The device still writes and
+ *    acknowledges what was in flight when the person pressed Cancel, and
+ *    those late frames put the row back to running (field: 0.4 s after a
+ *    Cancel the row read "20% — 99.8 MB" again, its Cancel button back). No
+ *    later progress, accept, error or resume moves it now.
+ *  - A failed row runs again only through the resume path (`resume`), never
+ *    on a late frame from the attempt that failed.
+ *  - While a transfer runs its bytes never move back. Its one writer only
+ *    grows; this holds the bar if a frame ever comes out of order. The one
+ *    step back is `resume`: the row then reads the device's accepted offset,
+ *    after it read Reconnecting, because the device's copy ends there and
+ *    the upload goes on from there. */
+export function moveTransfer(row: TransferRow, move: TransferMove): TransferRow {
+  if (row.status === 'complete' || row.status === 'cancelled') return row
+  if (row.status === 'error' && move.t !== 'resume') return row
+  switch (move.t) {
+    case 'start':
+      if (row.status === 'running' && move.name === undefined && move.total === undefined) return row
+      return {
+        ...row,
+        status: 'running',
+        error: undefined,
+        name: move.name ?? row.name,
+        total: move.total === undefined ? row.total : move.total,
+      }
+    case 'bytes':
+      return row.status === 'running' && move.bytes > row.bytes ? { ...row, bytes: move.bytes } : row
+    case 'reconnect':
+      return row.status === 'reconnecting' && row.error === move.detail
+        ? row
+        : { ...row, status: 'reconnecting', error: move.detail }
+    case 'resume':
+      return { ...row, status: 'running', bytes: move.offset, error: undefined }
+    case 'complete':
+      return { ...row, status: 'complete', bytes: move.bytes, error: undefined }
+    case 'fail':
+      return { ...row, status: 'error', error: move.error }
+    case 'cancel':
+      return { ...row, status: 'cancelled', error: undefined }
+  }
+}
+
+/** Marks the rejection of a transfer the person cancelled. */
+const TRANSFER_CANCELLED_TAG = '__rc_transfer_cancelled__'
+
+/** The rejection of a transfer the person cancelled (#3726), so that
+ *  `uploadFiles` and the view say "cancelled", never "failed". */
+export function transferCancelledError(): Error {
+  const err = new Error('Cancelled')
+  ;(err as Error & { [k: string]: unknown })[TRANSFER_CANCELLED_TAG] = true
+  return err
+}
+
+/** Whether `e` is a transfer the person cancelled (#3726). */
+export function isTransferCancelled(e: unknown): boolean {
+  return !!(e && typeof e === 'object' && (e as Record<string, unknown>)[TRANSFER_CANCELLED_TAG])
+}
+
+/** One file's outcome from `uploadFiles`. `cancelled`: the person cancelled
+ *  it (#3726), which is said as a cancel, never as a failure. */
+export type UploadOutcome =
+  | { ok: true; name: string; path: string; bytes: number }
+  | { ok: false; name: string; error: string; cancelled?: boolean }
+
+/** A host path as compared: no Windows verbatim prefix (`\\?\`), forward
+ *  slashes, no trailing slash, and case-folded when it is a Windows path (a
+ *  drive letter or a UNC root), whose names are case-insensitive. */
+function comparableHostPath(p: string): string {
+  let s = p.replace(/^(\\\\|\/\/)\?[\\/]/, '').replace(/\\/g, '/')
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1)
+  return /^[A-Za-z]:(\/|$)/.test(s) || s.startsWith('//') ? s.toLowerCase() : s
+}
+
+/** Whether a file the agent completed at `path` landed inside `destPath`,
+ *  the folder it was asked to land in (#2930). The agent refuses a
+ *  `dest_path` it may not write (a root or SYSTEM service writes only inside
+ *  the active user's profile, FR-84 D4) and falls back to Downloads, saying
+ *  so only in its own log, so the viewer learns it from `path`. Both are the
+ *  agent's canonical form (the drawer only shows a folder the agent listed),
+ *  so a prefix test on whole segments is exact: `/tmp/x` does not hold
+ *  `/tmp/xy/f`. */
+export function uploadLandedIn(path: string, destPath: string): boolean {
+  const dir = comparableHostPath(destPath)
+  const file = comparableHostPath(path)
+  return file.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
+}
+
+/** The folder a file landed in, for a person to read: `path` without the
+ *  `name` it was uploaded as (a folder upload's name is its relative path,
+ *  so its whole tree comes off) and without a verbatim prefix: `\\?\C:\x`
+ *  reads `C:\x`, `\\?\UNC\srv\sh\x` reads `\\srv\sh\x`. A root keeps its
+ *  separator: `/`, `C:\`. */
+function uploadLandingFolder(path: string, name: string): string {
+  const shown = path.replace(/^(\\\\|\/\/)\?([\\/])UNC[\\/]/i, '$2$2').replace(/^(\\\\|\/\/)\?[\\/]/, '')
+  let cut = shown.length
+  for (let depth = name.split('/').filter(Boolean).length || 1; depth > 0; depth--) {
+    const at = Math.max(shown.lastIndexOf('/', cut - 1), shown.lastIndexOf('\\', cut - 1))
+    if (at < 0) return shown
+    cut = at === 0 || (at === 2 && shown[1] === ':') ? at + 1 : at
+  }
+  return shown.slice(0, cut)
+}
+
+/** What the viewer tells the person when `uploadFiles` returns. Before
+ *  #2930 a file the host had put in Downloads, instead of the folder the
+ *  person chose, was reported as a plain success; before #3048 a success
+ *  did not say where the file landed; before #3726 a Cancel the person
+ *  chose read "Upload failed: cancelled by operator". A cancel is said as
+ *  one: on its own as `info`, beside other outcomes as "; N cancelled". */
+export function uploadOutcomeMessage(
+  results: UploadOutcome[],
+  requested: number,
+  destPath?: string,
+): { level: 'success' | 'warning' | 'error' | 'info'; text: string } {
+  const ok = results.filter((r): r is Extract<UploadOutcome, { ok: true }> => r.ok)
+  const notOk = results.filter((r): r is Extract<UploadOutcome, { ok: false }> => !r.ok)
+  const cancelled = notOk.filter((r) => r.cancelled)
+  const failed = notOk.filter((r) => !r.cancelled)
+  const andCancelled = cancelled.length > 0 ? `; ${cancelled.length} cancelled` : ''
+  if (failed.length > 0) {
+    const first = failed[0]
+    if (ok.length === 0) {
+      return {
+        level: 'error',
+        text:
+          (failed.length === 1
+            ? `Upload failed: ${first.error}`
+            : `${failed.length} uploads failed (first: ${first.name} — ${first.error})`) + andCancelled,
+      }
+    }
+    return {
+      level: 'error',
+      text: `Uploaded ${ok.length}/${requested} — ${failed.length} failed (e.g. ${first.name}: ${first.error})${andCancelled}`,
+    }
+  }
+  if (ok.length === 0 && cancelled.length > 0) {
+    return {
+      level: 'info',
+      text: cancelled.length === 1 ? `Upload cancelled: ${cancelled[0].name}` : `${cancelled.length} uploads cancelled`,
+    }
+  }
+  const elsewhere = destPath ? ok.filter((r) => !uploadLandedIn(r.path, destPath)) : []
+  if (destPath && elsewhere.length > 0) {
+    const folder = uploadLandingFolder(elsewhere[0].path, elsewhere[0].name)
+    const what =
+      ok.length === 1
+        ? `${ok[0].name} to ${folder}`
+        : elsewhere.length === ok.length
+          ? `${ok.length} files to ${folder}`
+          : `${ok.length} files, ${elsewhere.length} of them to ${folder}`
+    return { level: 'warning', text: `Uploaded ${what} instead: the host refused ${destPath}${andCancelled}` }
+  }
+  // #3048 — where it landed, by path. On a machine-wide Windows install that
+  // is the signed-in person's Downloads, which may be on a share.
+  const folders = ok.map((r) => uploadLandingFolder(r.path, r.name)).filter(Boolean)
+  const count = new Set(folders.map(comparableHostPath)).size
+  const where =
+    count === 0 ? '' : count === 1 ? ` to ${folders[0]}` : ` to ${count} folders (first: ${folders[0]})`
+  return {
+    level: 'success',
+    text: (ok.length === 1 ? `Uploaded ${ok[0].name}${where}` : `Uploaded ${ok.length} files${where}`) + andCancelled,
+  }
 }
 
 export { browserButton, kbdCodeToHid }

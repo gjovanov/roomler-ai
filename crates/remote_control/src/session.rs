@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::consent::ConsentSlot;
 use crate::error::{Error, Result};
-use crate::models::{ConsentMode, EndReason, SessionPhase, SessionStats};
+use crate::models::{ConsentMode, EndReason, RcOverlayMode, SessionPhase, SessionStats};
 use crate::permissions::Permissions;
 use crate::signaling::{LocalRelayDescriptor, ServerMsg};
 
@@ -53,15 +53,20 @@ pub struct LiveSession {
     /// Loopback-TURN corp-relay (Phase 2). Set from the controller's
     /// `rc:session.request` when its browser discovered a local-agent TURN; the
     /// Hub reads it back in `forward_offer` to append `turn:{overlay_ip}:{port}`
-    /// to the REMOTE agent's ICE servers. `None` for every session that didn't
+    /// to the REMOTE agent's ICE servers. Empty for every session that didn't
     /// forward one (the default). See [`LocalRelayDescriptor`].
-    pub local_relay: Option<LocalRelayDescriptor>,
+    ///
+    /// FR-121 P3b (#2774) — every relay of the browser's computer, in the
+    /// order the request gave them, at most `LOCAL_RELAYS_MAX`: one computer
+    /// can run several enrolled agents, and each has its own overlay path to
+    /// the target.
+    pub local_relays: Vec<LocalRelayDescriptor>,
 
     /// #1882 — the device's `AccessPolicy.rc_overlay`, resolved at session
-    /// create. `forward_offer` hands the agent the overlay `local_relay` TURN
-    /// only when this is `true`: with the overlay off, an overlay relay is a
-    /// candidate the agent would only discard.
-    pub rc_overlay: bool,
+    /// create (FR-128: `auto` is already `off` for an agent that cannot decide
+    /// it). `forward_offer` hands the agent the overlay `local_relays` TURN
+    /// unless it is `off`: under `auto` the agent may yet take it.
+    pub rc_overlay: RcOverlayMode,
 
     /// Multi-region relay: the region FROZEN at session create (load-aware
     /// pick over the agent's home + RTT-ordered prefs). Frozen so all three
@@ -93,6 +98,57 @@ pub struct LiveSession {
     /// session (#1045) is answered with the same reason: the effective grant
     /// it repeats lacks RECORD, and a bare `None` would read as "never asked".
     pub record_refused: Option<&'static str>,
+
+    /// FR-99 — why `Permissions::PRIVACY` was stripped from this grant
+    /// (`device_cannot_curtain`, `break_glass`, `device_not_opted_in`). Kept
+    /// for a coalesced duplicate request, exactly as [`Self::record_refused`].
+    pub privacy_refused: Option<&'static str>,
+
+    /// FR-101 P2 — the session features the policy took out of this grant,
+    /// feature → reason (`files` → `org_policy_off`). Kept for a coalesced
+    /// duplicate request, exactly as [`Self::record_refused`]. Empty = none.
+    pub features_refused: std::collections::BTreeMap<&'static str, &'static str>,
+
+    /// FR-101 P4b — the org's maximum session length, armed as a timer when
+    /// the session goes live and TAKEN then, so a renegotiation cannot arm a
+    /// second. `None` = no limit (or already armed).
+    pub max_duration: Option<std::time::Duration>,
+
+    /// FR-101 P4b-2 — the idle limit the viewer was told (`SessionCreated.
+    /// idle_secs`): set only when the device keeps it. Kept for a coalesced
+    /// duplicate request, exactly as [`Self::record_refused`].
+    pub idle_secs: Option<u32>,
+
+    /// FR-52 P5 — opened by an external login (`Request.external`), so a
+    /// revocation ends this session and leaves one the same account holds as a
+    /// member of the org alone. The device binds the login; this only tells the
+    /// Hub's own sessions apart.
+    pub external: bool,
+
+    /// FR-138 — the row's fencing number (`RemoteSession::attach_seq`) as this
+    /// hub holds it: 0 for a session created here, the committed number for
+    /// one a claim resumed here. Every write the hub decides on its own (a
+    /// detach, an end it decides) carries it and applies only while the row
+    /// is still at it, so a hub that no longer holds the session cannot detach
+    /// or end one another pod resumed.
+    pub attach_seq: u32,
+
+    /// FR-138 — the window this session's viewer was told it may hold the
+    /// session for (`rc:session.created`'s `resume_secs`): set when the
+    /// session is created while the device's connection holds a window, and
+    /// on a session a device's claim rebuilt. `None` = never held: its
+    /// viewer's socket loss ends it, as before FR-138.
+    pub resume_secs: Option<u32>,
+
+    /// FR-138 — counts the viewer's comings and goings on a session it may
+    /// hold: bumped when its socket goes and when it rejoins. The timer a
+    /// departure arms ends the session only if nothing moved since.
+    pub controller_gen: u32,
+
+    /// FR-138 — when the hold for the viewer ends unless it rejoins: set
+    /// when its socket goes and when a device's claim rebuilds the session.
+    /// A rejoin the gate could not decide is told it (`rc:session.detached`).
+    pub held_until: Option<DateTime>,
 }
 
 impl LiveSession {
@@ -121,12 +177,21 @@ impl LiveSession {
             consent_mode: ConsentMode::Prompt,
             watchers: HashMap::new(),
             controller_tx: Some(controller_tx),
-            local_relay: None,
-            rc_overlay: false,
+            local_relays: Vec::new(),
+            rc_overlay: RcOverlayMode::Off,
             relay_region: None,
             offer_seen: false,
             pending_request: None,
             record_refused: None,
+            privacy_refused: None,
+            features_refused: Default::default(),
+            max_duration: None,
+            idle_secs: None,
+            external: false,
+            attach_seq: 0,
+            resume_secs: None,
+            controller_gen: 0,
+            held_until: None,
         };
         (s, waiter)
     }
@@ -156,6 +221,77 @@ impl LiveSession {
 
     pub fn is_terminal(&self) -> bool {
         self.phase == SessionPhase::Closed
+    }
+
+    /// Admit the controller's SDP offer: only in `Negotiating`, and only once.
+    ///
+    /// An offer is the controller's reply to `rc:ready`, which goes out when
+    /// consent is GRANTED (`AwaitingConsent → Negotiating`), and the agent
+    /// builds a peer from whatever offer reaches it. So this is where consent
+    /// is enforced for the media path: an offer admitted in `AwaitingConsent`
+    /// streamed the screen while the host's prompt was still up, and a second
+    /// offer rebuilt the agent's peer after its per-session grant had been
+    /// consumed by the first — under the DEFAULT grant, so a view-only session
+    /// came back with input and clipboard. Every controller the server ships
+    /// sends exactly one offer, on `rc:ready`.
+    pub fn admit_offer(&mut self) -> Result<()> {
+        if self.phase != SessionPhase::Negotiating {
+            return Err(Error::BadPhase(self.id.to_hex(), phase_name(self.phase)));
+        }
+        if self.offer_seen {
+            return Err(Error::BadPhase(self.id.to_hex(), "offer_already_forwarded"));
+        }
+        self.offer_seen = true;
+        Ok(())
+    }
+
+    /// FR-138 — a session a claim resumed on this hub, rebuilt from its row:
+    /// live since `started_at`, its consent given and its offer answered long
+    /// ago, so neither can happen again (no consent slot, `offer_seen`), at
+    /// the fencing number the claim committed. It has no controller until its
+    /// viewer rejoins, and the hub that rebuilds it sets the window its
+    /// viewer may take to rejoin (`resume_secs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resumed(
+        id: ObjectId,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        controller_user_id: ObjectId,
+        permissions: Permissions,
+        created_at: DateTime,
+        started_at: DateTime,
+        attach_seq: u32,
+    ) -> Self {
+        Self {
+            id,
+            agent_id,
+            tenant_id,
+            controller_user_id,
+            permissions,
+            phase: SessionPhase::Active,
+            created_at,
+            started_at: Some(started_at),
+            stats: SessionStats::default(),
+            consent_slot: None,
+            consent_mode: ConsentMode::Prompt,
+            watchers: HashMap::new(),
+            controller_tx: None,
+            local_relays: Vec::new(),
+            rc_overlay: RcOverlayMode::Off,
+            relay_region: None,
+            offer_seen: true,
+            pending_request: None,
+            record_refused: None,
+            privacy_refused: None,
+            features_refused: Default::default(),
+            max_duration: None,
+            idle_secs: None,
+            external: false,
+            attach_seq,
+            resume_secs: None,
+            controller_gen: 0,
+            held_until: None,
+        }
     }
 }
 
@@ -218,5 +354,21 @@ mod tests {
         let mut s = fixture();
         s.transition(SessionPhase::Closed).unwrap();
         assert!(s.transition(SessionPhase::Active).is_err());
+    }
+
+    #[test]
+    fn an_offer_is_admitted_only_after_consent_and_only_once() {
+        let mut s = fixture();
+        s.transition(SessionPhase::AwaitingConsent).unwrap();
+        assert!(s.admit_offer().is_err(), "before consent");
+        assert!(
+            !s.offer_seen,
+            "a refused offer does not stand the reaper down"
+        );
+        s.transition(SessionPhase::Negotiating).unwrap();
+        s.admit_offer().unwrap();
+        assert!(s.admit_offer().is_err(), "a second offer");
+        s.transition(SessionPhase::Active).unwrap();
+        assert!(s.admit_offer().is_err(), "a re-offer on a live session");
     }
 }

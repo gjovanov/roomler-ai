@@ -7,15 +7,15 @@ members = [
     "crates/remote_control",
     "crates/localapi",
     "crates/agent-core",
-    # FR-90 — Hive on the device: transcript events, the replica store, the
-    # stream-json adapter, the launch spec. Daemon-side only (MPL).
-    "crates/hive-node",
     "crates/tunnel-core",
     # P5 — the webrtc-ice fork's substance (TURNS/TCP Conn adapter), extracted
     # so the vendored tree is a mechanical patch. Consumed by tunnel-core AND
     # (via path dep) the vendored webrtc-ice's gather arm.
     "crates/tcp-turn-conn",
     "crates/roomler-setup-core",
+    # #3403 — the one way a test reads its own log lines (a dev-dependency of
+    # every crate whose tests do; root clippy.toml refuses any other way).
+    "crates/log-capture",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",
@@ -30,9 +30,6 @@ members = [
     "crates/modules/fleet",
     "crates/modules/remote",
     "crates/modules/network",
-    # FR-90 — agent sessions, the server side: the session record and its
-    # lifecycle, never what is in a session.
-    "crates/modules/hive",
 
     "crates/api",
     "crates/tests",
@@ -40,6 +37,8 @@ members = [
     "agents/roomlerd",
     "agents/roomler-desktop",
     "agents/roomler-cli-shim",
+    "agents/roomlerdw",
+    "agents/roomler-msi-ca",
     "agents/roomler-setup",
     "agents/roomler-cli",
 ]
@@ -54,6 +53,8 @@ exclude = [
     # SCTP `a_rwnd` (was hardcoded to 0 = 1 MiB upstream default).
     # Needed for roomler native-to-native peers to advertise
     # 8 MiB so DC throughput stays link-bound at high BDP.
+    # FR-101: plus `set_dtls_cipher_suites`, so a remote-desktop session
+    # can drop the AES-256-CBC-SHA suites upstream's DTLS default carries.
     "crates/vendored/webrtc",
     # Vendored upstream minus the on-drop NetworkList registry deletion —
     # see the wintun-bindings patch note above [patch.crates-io].
@@ -141,9 +142,9 @@ exclude = [
 # bounds the loop by the chunk. Second delta (#1856): upstream's write
 # loop closed the association on ANY failed send, so one EHOSTUNREACH
 # (a route absent for 3 ms) killed every DataChannel of a remote-desktop
-# session; ours drops the packet and lets SCTP retransmit it. One
-# canonical diff: crates/vendored/webrtc-sctp.patch
-# (scripts/revendor-webrtc-sctp.sh).
+# session; ours drops the packet and lets SCTP retransmit it. The later
+# deltas are listed atop crates/vendored/webrtc-sctp/Cargo.toml. One canonical
+# diff: crates/vendored/webrtc-sctp.patch (scripts/revendor-webrtc-sctp.sh).
 [patch.crates-io]
 rtp = { path = "crates/vendored/rtp" }
 webrtc-ice = { path = "crates/vendored/webrtc-ice" }
@@ -153,7 +154,7 @@ wintun-bindings = { path = "crates/vendored/wintun-bindings" }
 scrap = { path = "crates/vendored/scrap" }
 
 [workspace.package]
-version = "0.4.124"
+version = "0.4.246"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 
@@ -229,10 +230,6 @@ genpdf = "0.2"
 
 # File handling
 tempfile = "3"
-
-# FR-90 Hive — the device-side replica store and its event hash chain
-rusqlite = { version = "0.40", features = ["bundled"] }
-blake3 = "1.8"
 
 # Redis
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
@@ -323,4 +320,80 @@ enigo = "0.6"
 # NSPasteboard). Used by the clipboard data-channel handler on the
 # agent side. No system deps required on Windows/macOS; Linux pulls
 # `x11rb` which we already have from `enigo`.
-arboard = { version = "3", default-features = false }
+# #3671 — exact: the clipboard worker's rebuild after an X server restart
+# (agents/roomlerd/src/clipboard.rs, `x11_follow`) relies on arboard 3.6.1's
+# handle-counting `Drop` (src/platform/linux/x11.rs, `MIN_OWNERS`). An upgrade
+# re-reads that Drop, and CI's negative control
+# (`x11_real_without_the_second_handle_the_clipboard_stays_on_the_dead_server`)
+# says when the rule changed.
+arboard = { version = "=3.6.1", default-features = false }
+
+# FR-6 wave 23 (#773): the crypto crates build optimized even in the dev and
+# test profiles. Unoptimized, one `Argon2::default()` hash or verify took
+# 0.5-0.9 s in the integration suite, and `seed_tenant` does four (register +
+# login, twice), so password hashing was most of the suite's 30 minutes:
+# `auth_tests::health_check_returns_ok` took 1.1 s, a register 2.1 s, a
+# register + login 2.5 s (PR run 39305102217). These crates are small, change
+# rarely and are never stepped through, so optimizing them costs a few seconds
+# of build once. Release builds are untouched; the list covers the arithmetic
+# under each scheme too (crypto-bigint, primeorder, num-bigint-dig).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.opaque-ke]
+opt-level = 3
+[profile.dev.package.voprf]
+opt-level = 3
+[profile.dev.package.elliptic-curve]
+opt-level = 3
+[profile.dev.package.primeorder]
+opt-level = 3
+[profile.dev.package.p256]
+opt-level = 3
+[profile.dev.package.p384]
+opt-level = 3
+[profile.dev.package.ecdsa]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3

@@ -25,7 +25,7 @@ negotiates down to something that actually works rather than failing.
 
 :::os
 @windows
-The broadest support of the three. On startup the agent probes what the machine
+The broadest support of the three. On startup the daemon probes what the machine
 can really do and advertises only what succeeded.
 
 - **Media Foundation H.264** — the built-in hardware path.
@@ -40,29 +40,30 @@ roomlerd run --encoder software   # skip hardware entirely
 ```
 
 @macos
-:::warning Encoding is software-only on macOS today
-The hardware-encoder dispatch covers NVIDIA, Intel and AMD; **VideoToolbox is
-not wired up**, so Apple Silicon encodes in software (openh264 for H.264,
-libvpx for the VP9 4:4:4 path).
+Apple Silicon encodes **H.264 and HEVC in hardware**, through Apple's
+VideoToolbox. A Mac also offers software H.264 (openh264) and the VP9 4:4:4
+path (libvpx), which is software on every Mac.
 
-It works well for normal desktop use. It is a real limit for high-resolution,
-high-motion content, and it is stated here rather than left to be discovered.
+:::note What a Mac does not have
+There is no AV1 hardware encoder on any shipping Mac (Apple has announced
+none), and VideoToolbox's HEVC has no 4:4:4 profile, so full-color text
+sessions use the software VP9 4:4:4 path.
 :::
 
 @linux
 NVIDIA, Intel and AMD hardware encoders are used where the driver provides them,
 with software as the floor.
 
-The agent's capability probe runs in a **separate process** on purpose: a
+The daemon's capability probe runs in a **separate process** on purpose: a
 graphics driver that faults while being probed then takes down the probe rather
-than the agent. Before that, a bad driver could restart the agent straight back
+than the daemon. Before that, a bad driver could restart the daemon straight back
 into the same probe — a crash loop rather than a degraded machine.
 :::
 
 ## Why a probe rather than a list
 
 Reporting a codec as available because the hardware *ought* to support it is how
-you get a session that negotiates a format and then produces nothing. The agent
+you get a session that negotiates a format and then produces nothing. The daemon
 therefore encodes an actual frame with each candidate at startup and advertises
 only what worked.
 
@@ -87,15 +88,17 @@ are typically an order of magnitude better. Check the indicator first.
 
 ## Browser-side decoding
 
-The viewer uses a **low-latency decode path** in Chromium that bypasses the
-video element's built-in buffering.
+Where the browser supports it, the viewer uses a **low-latency decode path** that
+bypasses the video element's built-in buffering. It checks for the pieces it needs
+(WebCodecs and encoded transforms) and falls back to the video element where they
+are missing.
 
-:::warning Why Chromium specifically
+:::warning Why Chromium is the recommendation
 A normal `<video>` element enforces a jitter buffer of roughly 80 ms regardless
 of what you ask for, which is a large share of a remote-control latency budget.
-Decoding frames directly and painting them avoids it. That path is a Chromium
-capability, which is why the viewer targets Chromium even though the rest of the
-product is browser-agnostic.
+Decoding frames directly and painting them avoids it. Chromium browsers are where
+that path has had the most testing, so they give the best experience. Safari and
+Firefox run the viewer too, with less testing so far.
 :::
 
 ## What a good session looks like

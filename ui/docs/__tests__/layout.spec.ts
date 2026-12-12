@@ -141,8 +141,14 @@ describe('the head', () => {
     expect(html).toContain('<meta property="og:image:alt" content="')
   })
 
-  it('loads the same first-party analytics as the SPA', () => {
-    expect(render({})).toContain('<script defer data-domain="roomler.ai" src="https://purestat.ai/js/purestat.js"></script>')
+  it('loads the hosted-only analytics loader the build published, never the tracker itself (FR-102)', () => {
+    const analytics = '/docs/assets/analytics.9999999999.js'
+    const html = renderPage({ nav: [], page: base, assets: { ...assets, analytics } }, new Set())
+    expect(html).toContain(`<script src="${analytics}" defer data-src="https://purestat.ai/js/purestat.js" data-domain="roomler.ai" data-hosts="roomler.ai,www.roomler.ai"></script>`)
+    expect(html).not.toMatch(/<script[^>]*\ssrc="https:\/\/purestat\.ai/) // `\ssrc`: the loader carries data-src
+    // Without a published loader (ANALYTICS = null), nothing at all.
+    expect(render({})).not.toMatch(/<script[^>]*data-hosts=/)
+    expect(render({}).toLowerCase()).not.toContain('purestat')
   })
 
   it('emits ONE graph, published by G ROX EOOD, never "G ROX LTD"', () => {
@@ -159,5 +165,27 @@ describe('the head', () => {
   it('describes a listing as a CollectionPage, and drops a one-item breadcrumb', () => {
     const json = JSON.parse(render({ slug: 'index', url: '/docs/' }).match(/<script type="application\/ld\+json">(.*?)<\/script>/)![1]!)
     expect(json['@graph'].map((n: { '@type': string }) => n['@type'])).toEqual(['Organization', 'CollectionPage'])
+  })
+})
+
+describe('the brand', () => {
+  it('links the favicon set, each reused name versioned past the old icon cached `immutable` for a year', () => {
+    const html = render({})
+    expect(html).toContain('<link rel="icon" href="/favicon.ico?v=2" sizes="48x48">')
+    expect(html).toContain('<link rel="icon" href="/favicon.svg?v=3" type="image/svg+xml">')
+    expect(html).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">')
+    expect(html).toContain('<link rel="manifest" href="/site.webmanifest">')
+    expect(html).not.toContain('href="/favicon.svg"')
+  })
+
+  it('puts the logo in the top bar when the build published one, and the word when not', () => {
+    const logo = '/docs/assets/roomler-logo.4444444444.svg'
+    const withLogo = renderPage({ nav: [], page: base, assets: { ...assets, logo } }, new Set())
+    const top = withLogo.slice(withLogo.indexOf('<header class="topbar">'), withLogo.indexOf('</header>'))
+    expect(top).toContain(
+      `<a class="brand" href="/docs/"><img class="brand__logo" src="${logo}" alt="Roomler" width="113" height="32"><span class="brand__docs">Docs</span></a>`,
+    )
+    expect(top).not.toContain('brand__mark')
+    expect(render({})).toContain('<span class="brand__mark">Roomler</span>')
   })
 })

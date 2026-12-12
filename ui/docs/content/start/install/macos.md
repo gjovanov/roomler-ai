@@ -1,11 +1,11 @@
 ---
 title: Install on macOS
-description: Install the Roomler agent on macOS, grant the two privacy permissions it needs, and add the root half if you want the machine on the private mesh.
+description: Install the Roomler daemon on macOS, grant the two privacy permissions it needs, and add the root half if you want the machine on the private mesh.
 tags: [install, macos, getting-started, enrollment, permissions]
 order: 11
 ---
 
-macOS is the one platform where the agent runs as **two processes**, and it is
+macOS is the one platform where the daemon runs as **two processes**, and it is
 worth understanding why before you install — otherwise the second half looks
 like a bug rather than a requirement.
 
@@ -48,9 +48,20 @@ curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- \
   --server https://roomler.ai --name "$(hostname)"
 ```
 
-**Or download the wizard:**
-
-[Roomler Setup for macOS](https://roomler.ai/api/setup/macos)
+:::note Or use the graphical installer, with no token to copy
+[Roomler Setup](https://roomler.ai/api/setup/macos) installs both halves behind
+one administrator password, and the Mac joins as the two devices above. Safari
+saves the download as a `.tar`: open it, open the folder it makes, then open
+**Roomler Setup** and confirm macOS's question about an app from the internet.
+**Be accessed — this Mac** is already selected; untick **Join the overlay network**
+under Advanced options for screen sharing alone. Click **Set up in the browser**,
+then at [roomler.ai/pair](https://roomler.ai/pair) sign in or create an account,
+type the eight-letter code the wizard shows, check the device the page shows and
+click **Approve**. Go back to the wizard, which may be behind your browser: it
+names who approved the device and into which organization. Click **Install** and
+answer the administrator prompt. A code lasts 15 minutes; when it runs out,
+**Start again** gives you a new one.
+:::
 
 `--daemon-token` is what installs the root LaunchDaemon *and* turns the overlay
 on — installing that half is itself the opt-in. Without it the Mac never joins
@@ -68,17 +79,25 @@ The screen streams as **wallpaper only**, and injected keys and clicks are
 shows a desktop with no windows, this is why.
 :::
 
-Open **System Settings → Privacy & Security** and enable **Roomler Daemon**
+Open **System Settings → Privacy & Security** and enable **roomlerd**
 under both:
 
 :::steps
 1. **Screen & System Audio Recording** — without it, capture returns the desktop picture and nothing else.
-2. **Accessibility** — without it, your keyboard and mouse input is dropped on the floor.
+2. **Accessibility**, which macOS 27 calls **Device Control and Data Access** — without it, your keyboard and mouse input is dropped on the floor.
+:::
+
+:::note Turn on roomlerd, not Roomler
+A **Roomler** entry, if a list shows one, is the menu-bar app, and its toggle
+changes nothing. On macOS 27, Privacy & Security has no Accessibility row: the
+input grant is listed under **Device Control and Data Access**. The
+**Accessibility** page in the sidebar is a different one, for assistive
+settings.
 :::
 
 You do not have to hunt for these. The **Roomler menu-bar app** names whichever
 grant is missing and gives you a button per permission that opens the right
-pane. The agent also probes both at startup, logs what is missing, and reports
+pane. The daemon also probes both at startup, logs what is missing, and reports
 it to the server — so the device list shows *"No screen access"* / *"No input
 access"* rather than letting you discover it by connecting to a blank desktop.
 
@@ -99,9 +118,9 @@ installer tells you when this has happened rather than leaving you to find out.
 | Path | What it is |
 |---|---|
 | `/Applications/Roomler.app` | The **menu-bar companion** — status, routes, and the permissions panel. No Dock tile. The only Roomler icon you should see. |
-| `/Library/Roomler/roomlerd.app` | The agent itself. A background service with nothing to launch, so deliberately not in `/Applications` — but still a bundle, because the two privacy grants attach to a bundle identity. |
+| `/Library/Roomler/roomlerd.app` | The daemon itself. A background service with nothing to launch, so deliberately not in `/Applications` — but still a bundle, because the two privacy grants attach to a bundle identity. |
 | `/usr/local/bin/roomler` | The CLI. |
-| `/usr/local/bin/roomlerd` | The agent on `PATH`, for `roomlerd enroll` and `--version`. A symlink into the bundle, not a second copy. |
+| `/usr/local/bin/roomlerd` | The daemon on `PATH`, for `roomlerd enroll` and `--version`. A symlink into the bundle, not a second copy. |
 
 Configuration lives at `/etc/roomler/config.toml` for the root half.
 
@@ -118,28 +137,31 @@ without `sudo` before assuming anything is broken.
 
 Being explicit rather than letting you discover these:
 
-- **Video encoding is software-only on Apple Silicon.** The hardware-encoder dispatch covers NVIDIA, Intel and AMD; VideoToolbox is not wired up, so H.264 uses a software encoder.
+- **No AV1.** H.264 and HEVC encode in hardware, through VideoToolbox, but Apple ships no AV1 encoder, so a Mac does not offer AV1.
 - **Remote audio capture** is not available.
-- **Per-org network adapters** (one Mac in several organizations, each with its own adapter) are not available.
+- **Per-org network adapters** (one Mac in several organizations, each with its own adapter) are built but not yet verified on a Mac.
 
 ## Uninstall
 
 ```bash
-launchctl bootout "gui/$(id -u)/com.roomler.agent"
-launchctl bootout "gui/$(id -u)/com.roomler.desktop"
-sudo launchctl bootout system/com.roomler.daemon    # if the root half is installed
-sudo launchctl bootout system/com.roomler.update    # the update helper
-rm -f ~/Library/LaunchAgents/com.roomler.{agent,desktop}.plist
-sudo rm -f /Library/LaunchDaemons/com.roomler.{daemon,update}.plist
-sudo rm -rf /Library/Roomler /Applications/Roomler.app \
-            /usr/local/bin/roomler /usr/local/bin/roomlerd /etc/roomler
-
-# The privacy grants are bound to the binary you just deleted. Clearing them
-# means a fresh install prompts again, instead of showing a toggle that is ON
-# but attached to something no longer there.
-sudo tccutil reset ScreenCapture com.roomler.agent
-sudo tccutil reset Accessibility com.roomler.agent
+curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- --uninstall
 ```
+
+It stops both halves through launchd **before** removing anything: the
+user half and the menu-bar app (for every account that has them), then the
+root half and the update helper. That stop is the daemon's clean stop, so the
+routes and DNS settings it added to the Mac go with it. Then it removes
+`/Library/Roomler`, `/Applications/Roomler.app`, the CLI, the package receipt
+and the config, which holds the credentials. It also resets the Screen Recording
+and Accessibility grants, so a fresh install asks for them again rather than
+showing a toggle that is on for a binary that is gone.
+
+It prints `done.` only if every step worked; otherwise it lists what it could
+not remove and exits non-zero.
+
+| Flag | Effect |
+|---|---|
+| `--keep-config` | Keep the config and the two grants: a reinstall comes back as the same device |
 
 Then remove the device row — or **both** rows, if you installed the root half —
 in the dashboard under **Devices**. That revokes the credentials and releases
@@ -148,6 +170,6 @@ the mesh address.
 ## Troubleshooting
 
 - **Screen is the wallpaper and nothing else** → the Screen Recording grant. See above.
-- **Clicks and keys do nothing** → the Accessibility grant.
-- **The Mac is missing from `roomler peers`** → you installed the user half only. Add the root half with `--daemon-token`.
+- **Clicks and keys do nothing** → the Accessibility grant (Device Control and Data Access on macOS 27).
+- **The Mac is missing from `roomler peers`** → you installed the user half only. Add the root half with `--daemon-token`, or enroll it (`sudo /Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd --config /etc/roomler/config.toml enroll … --overlay`) and run `sudo roomlerd service install --as-service`.
 - **More** → [Troubleshooting](/docs/troubleshooting/).

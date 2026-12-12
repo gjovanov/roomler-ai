@@ -10,6 +10,16 @@
         </p>
       </div>
       <v-spacer />
+      <v-btn
+        v-if="isPlatformAdmin"
+        variant="tonal"
+        size="small"
+        class="mr-2"
+        append-icon="mdi-arrow-right"
+        :to="{ name: 'observability-growth' }"
+      >
+        Growth
+      </v-btn>
       <range-picker v-if="isPlatformAdmin" v-model="range" />
     </div>
 
@@ -139,7 +149,7 @@
                 share of peer links currently <em>on</em> a relay carrier.
                 <strong>Connections, not bytes</strong> — direct traffic is
                 deliberately never measured, so a byte share is not computable.
-                Agent-reported, and it counts freshly-created pairs that
+                Daemon-reported, and it counts freshly-created pairs that
                 start relayed and are still upgrading, so read the trend
                 rather than the absolute. An alarm, not a bill.
               </div>
@@ -228,7 +238,9 @@
         />
       </div>
       <v-card>
-        <v-table density="compact">
+        <!-- FR-120 P5 — a card per org below 600 px (table-stack-xs), so
+             `inspect`, the rightmost column, stays on screen. -->
+        <v-table density="compact" class="table-stack-xs table-stack-xs--compact">
           <thead>
             <tr>
               <th>Org</th>
@@ -245,10 +257,10 @@
                 {{ o.name }}
                 <v-chip v-if="!o.active" size="x-small" variant="tonal" class="ml-2">idle</v-chip>
               </td>
-              <td class="text-right">{{ o.members }}</td>
-              <td class="text-right">{{ o.online }} / {{ o.total }}</td>
-              <td class="text-right">{{ o.calls }}</td>
-              <td class="text-right">{{ Math.round(o.minutes) }}</td>
+              <td class="text-right" data-label="Members">{{ o.members }}</td>
+              <td class="text-right" data-label="Online">{{ o.online }} / {{ o.total }}</td>
+              <td class="text-right" data-label="Calls (30d)">{{ o.calls }}</td>
+              <td class="text-right" data-label="Minutes (30d)">{{ Math.round(o.minutes) }}</td>
               <td class="text-right">
                 <v-btn
                   size="x-small"

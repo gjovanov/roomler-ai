@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog v-model="open" max-width="900" scrollable>
+  <v-dialog v-model="open" max-width="900" scrollable :fullscreen="fullscreen">
     <v-card>
       <v-card-title class="d-flex align-center">
         <v-icon icon="mdi-alert-circle-outline" color="warning" class="mr-2" />
-        <span>Crash reports — {{ agentName }}</span>
+        <!-- The span shrinks with an ellipsis (min-width: 0), so the title's own
+             buttons stay on screen: a title never wraps, and a long device name
+             used to push Close or Refresh past the edge on a phone. -->
+        <span class="text-truncate" style="min-width: 0">Crash reports — {{ agentName }}</span>
         <v-spacer />
         <v-btn
           icon="mdi-refresh"
@@ -25,8 +28,35 @@
       </v-card-title>
 
       <v-card-text style="max-height: 70vh">
+        <!-- #3332 — what the device's crash marker says, in words: the row's
+             marker opens this dialog, and a tap on a touch screen shows no
+             title. The device's own claim, shown whether or not the reports
+             below may be read. -->
         <v-alert
-          v-if="error"
+          v-if="health"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mb-3"
+          data-testid="agent-crashes-health"
+        >
+          {{ health }}
+        </v-alert>
+        <!-- A refusal is an answer, not an error (FR-82): reading a device's
+             crash reports needs MANAGE_AGENTS, and the dialog says so. -->
+        <v-alert
+          v-if="refused"
+          type="info"
+          variant="tonal"
+          density="compact"
+          data-testid="agent-crashes-refused"
+        >
+          Crash reports are shown to people who can manage this organization's
+          devices (the Manage devices permission).
+        </v-alert>
+
+        <v-alert
+          v-else-if="error"
           type="error"
           variant="tonal"
           density="compact"
@@ -40,14 +70,14 @@
         </div>
 
         <div
-          v-else-if="!loading && crashes.length === 0 && !error"
+          v-else-if="!loading && crashes.length === 0 && !error && !refused"
           class="text-center pa-6 text-medium-emphasis"
         >
           <v-icon size="48" color="grey-lighten-1" class="mb-2">mdi-check-circle-outline</v-icon>
           <p>No crashes reported. Nice.</p>
         </div>
 
-        <v-table v-else density="compact" class="crashes-table">
+        <v-table v-else-if="!refused" density="compact" class="crashes-table">
           <thead>
             <tr>
               <th style="width: 32px"></th>
@@ -80,9 +110,14 @@
               </tr>
               <tr v-if="expandedId === c.id" class="crash-detail-row">
                 <td colspan="4" class="pa-3">
+                  <!-- The summary in full, and the time as a date: the row
+                       above clips the one and hides the other in a tooltip,
+                       which a phone never shows. -->
+                  <div class="text-body-2 mb-1 text-break">{{ c.summary }}</div>
+                  <div class="text-caption mb-2">{{ fmtAbsolute(c.crashedAtUnix) }}</div>
                   <div class="text-caption text-medium-emphasis mb-2">
                     <strong>Host:</strong> {{ c.hostname }} ·
-                    <strong>Agent:</strong> v{{ c.agentVersion }} ·
+                    <strong>roomlerd:</strong> {{ c.agentVersion }} ·
                     <strong>OS:</strong> {{ c.os }} ·
                     <strong>PID:</strong> {{ c.pid }} ·
                     <strong>Reported:</strong> {{ fmtRelative(reportedAtUnix(c)) }}
@@ -107,6 +142,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useAgentStore, type AgentCrash } from '@/stores/agents'
 
 const props = defineProps<{
@@ -114,12 +150,16 @@ const props = defineProps<{
   tenantId: string
   agentId: string
   agentName: string
+  /** #3332 — the device's crash word as a sentence (`crashSentence`), or ''
+   *  when it reports nothing. */
+  health?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
 }>()
 
+const { fullscreen } = useResponsiveDialog()
 const open = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v),
@@ -129,6 +169,9 @@ const agentStore = useAgentStore()
 const crashes = ref<AgentCrash[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)
+/** The caller may not read this device's crash reports (`null` from the
+ *  store): explained, never shown as an error or as "no crashes". */
+const refused = ref(false)
 const expandedId = ref<string | null>(null)
 
 async function load() {
@@ -136,8 +179,11 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    crashes.value = await agentStore.fetchCrashes(props.tenantId, props.agentId)
+    const items = await agentStore.fetchCrashes(props.tenantId, props.agentId)
+    refused.value = items === null
+    crashes.value = items ?? []
   } catch (e) {
+    refused.value = false
     error.value = (e as Error).message
     crashes.value = []
   } finally {

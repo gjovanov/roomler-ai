@@ -1,34 +1,42 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog v-model="open" max-width="1100" scrollable>
+  <v-dialog v-model="open" max-width="1100" scrollable :fullscreen="fullscreen">
     <v-card>
       <v-card-title class="d-flex align-center">
         <v-icon icon="mdi-console" color="primary" class="mr-2" />
-        <span>Device console — {{ agentName }}</span>
+        <!-- The span shrinks with an ellipsis (min-width: 0), so the title's own
+             buttons stay on screen: a title never wraps, and a long device name
+             used to push Close or Refresh past the edge on a phone. -->
+        <span class="text-truncate" style="min-width: 0">Device console — {{ agentName }}</span>
         <v-spacer />
         <v-btn icon="mdi-close" size="small" variant="text" @click="close" aria-label="Close" />
       </v-card-title>
 
-      <!-- Say plainly what running a command here means. This is not a
-           terminal on someone's desktop session: the daemon is SYSTEM on
-           Windows and root under systemd, so every command is elevated. An
-           operator should learn that from the UI, not from an incident. -->
-      <v-card-subtitle class="pb-0">
+      <!-- Say plainly what running a command here means. Under systemd the
+           daemon is root. On Windows a command runs as SYSTEM through the
+           device's service once an administrator anchored it (FR-94), else as
+           the console-session worker: the signed-in user on an attended install
+           (elevated if an admin), SYSTEM in SystemContext mode. An operator
+           should learn that from the UI, not from an incident. -->
+      <!-- In the card text, not a v-card-subtitle: a subtitle never wraps and
+           dims its content, which turned this warning into one clipped grey
+           line ("Commands run with the Roomler d…") at every width. -->
+      <v-card-text :style="fullscreen ? undefined : 'max-height: 70vh'">
         <v-alert
           type="warning"
           variant="tonal"
           density="compact"
-          class="my-2"
+          class="mb-3"
           icon="mdi-shield-alert-outline"
         >
-          Commands run with the Roomler daemon's privileges —
-          <strong>SYSTEM</strong> on Windows, <strong>root</strong> on Linux.
+          Commands run with the Roomler daemon's privileges: <strong>root</strong> on Linux.
+          On Windows they run as <strong>SYSTEM</strong> through the device's service once
+          an administrator has anchored it, and otherwise as the <strong>signed-in user</strong>
+          on an attended install, or as <strong>SYSTEM</strong> in SystemContext mode.
           Every attempt is recorded in the org's execution audit log.
         </v-alert>
-      </v-card-subtitle>
 
-      <v-card-text style="max-height: 70vh">
         <!-- Explain a closed gate BEFORE the operator types a command and
              watches it get refused. Each gate names its own owner, because
              "ask your org owner" and "turn it on for this device" are
@@ -43,7 +51,7 @@
           {{ blockedReason }}
         </v-alert>
 
-        <div class="d-flex align-center flex-wrap gap-2 mb-3">
+        <div class="d-flex align-center flex-wrap ga-2 mb-3">
           <v-select
             v-model="shell"
             :items="shellOptions"
@@ -107,7 +115,7 @@
         </v-alert>
 
         <div v-for="(entry, i) in history" :key="entry.request_id || i" class="mb-4">
-          <div class="d-flex align-center flex-wrap gap-2 mb-1">
+          <div class="d-flex align-center flex-wrap ga-2 mb-1">
             <v-chip size="small" :color="statusColor(entry)" variant="flat">
               {{ statusLabel(entry) }}
             </v-chip>
@@ -142,6 +150,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useAgentStore, type Agent, type ExecResult } from '@/stores/agents'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { deviceLabel } from '@/composables/useHideDeviceName'
+import { VERSION_NOT_REPORTED, reportedVersion } from '@/utils/deviceVersion'
 
 const props = defineProps<{
   modelValue: boolean
@@ -159,7 +170,9 @@ const open = computed({
 })
 
 const agentStore = useAgentStore()
-const agentName = computed(() => props.agent?.name ?? '')
+// The name a person knows the device by (FR-116), as the Devices page shows it.
+const agentName = computed(() => deviceLabel(props.agent))
+const { fullscreen } = useResponsiveDialog()
 
 const command = ref('')
 const shell = ref('')
@@ -202,7 +215,7 @@ const blockedReason = computed<string | null>(() => {
     return 'This device is offline — commands will fail until it reconnects.'
   }
   if (!(props.agent?.capabilities?.rpc ?? []).includes('exec')) {
-    return `This device runs agent ${props.agent?.agent_version ?? '?'}, which predates remote execution. Update it first.`
+    return `This device runs roomlerd ${reportedVersion(props.agent?.agent_version) ?? `(version ${VERSION_NOT_REPORTED})`}, which predates remote execution. Update it first.`
   }
   return null
 })
@@ -264,15 +277,22 @@ function close() {
   open.value = false
 }
 
+/** Clear the error on every open, and make sure the store holds this org's
+ *  exec switch: it is read unless the store holds this org's answer or is
+ *  reading it, and read again after a read that ended unknown (#4332). A
+ *  switch that holds another org's value is not unset. Immediate (#3156):
+ *  AgentsSection mounts this dialog with `v-if` and opens it in the same
+ *  tick, so the first open MOUNTS it open and a lazy watch never fired: a
+ *  closed org gate went unexplained until a command was refused. It runs
+ *  during setup, so it must stay below everything it reads. */
 watch(
   () => props.modelValue,
   (v) => {
     if (!v) return
     error.value = null
-    if (agentStore.orgExecEnabled === null) {
-      void agentStore.fetchOrgExecEnabled(props.tenantId)
-    }
+    void agentStore.ensureOrgExecEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 </script>
 

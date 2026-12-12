@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 G ROX EOOD -->
 <template>
-  <v-dialog v-model="open" max-width="760" scrollable>
+  <v-dialog v-model="open" max-width="760" scrollable :fullscreen="fullscreen">
     <v-card>
       <v-card-title class="d-flex align-center">
         <v-icon icon="mdi-cog-transfer-outline" color="primary" class="mr-2" />
-        <span>Device configuration — {{ agent?.name }}</span>
+        <!-- The span shrinks with an ellipsis (min-width: 0), so the title's own
+             buttons stay on screen: a title never wraps, and a long device name
+             used to push Close or Refresh past the edge on a phone. -->
+        <span class="text-truncate" style="min-width: 0">Device configuration — {{ deviceLabel(agent) }}</span>
       </v-card-title>
 
       <v-card-text>
@@ -20,10 +23,11 @@
           class="mb-4"
           icon="mdi-transfer-right"
         >
-          This records what you want the device to run. The device applies it
-          the next time it connects — and it may refuse: these switches belong
-          to whoever holds the machine, and a device only accepts them after
-          someone enables <code>remote_config_enabled</code> on it directly.
+          This records what you want the device to run. A connected device
+          hears within seconds and an offline one the next time it connects —
+          and it may refuse: these switches belong to whoever holds the machine,
+          and a device only accepts them after someone enables
+          <code>remote_config_enabled</code> on it directly.
         </v-alert>
 
         <!-- Where the last request actually got to. This is the whole reason
@@ -59,9 +63,10 @@
           label="Accept remote commands (exec_enabled)"
         />
         <div class="text-caption text-medium-emphasis mb-1 ml-1">
-          Commands run as the daemon — <strong>SYSTEM</strong> on Windows,
-          <strong>root</strong> under systemd. Takes effect immediately on the
-          device; no restart.
+          Commands run as <strong>root</strong> under systemd; on Windows as
+          <strong>SYSTEM</strong> once the device is anchored, otherwise as the
+          <strong>signed-in user</strong> (an attended install) or <strong>SYSTEM</strong>
+          (SystemContext mode). Takes effect immediately on the device; no restart.
         </div>
         <div v-if="!mayGrantExec" class="text-caption text-error mb-4 ml-1">
           You need the <strong>EXEC_DEVICE</strong> permission to change this.
@@ -94,7 +99,9 @@
             />
             <div class="text-caption text-medium-emphasis mb-3 ml-1">
               Leave the box untouched to keep whatever the device already has.
-              An empty list means <strong>nobody</strong>.
+              These keys are the break-glass route, for when the server cannot
+              be reached: an empty list removes the device’s own, and then only
+              server grants (<code>roomler ssh</code>) can sign in.
             </div>
 
             <v-select
@@ -158,11 +165,94 @@
           <code>none</code> = deny nothing. It only ever removes cells, so no
           extra permission bit; takes effect at the next daemon restart.
         </div>
+        <v-text-field
+          v-model="fpsDenyText"
+          label="Frame rates to deny (fps_deny)"
+          placeholder="hevc_qsv:120, *:144"
+          density="compact"
+          variant="outlined"
+          hide-details
+          persistent-placeholder
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Comma-separated <code>name:fps</code> rates above 60 the device must
+          not grant, <code>*</code> for every encoder. Blank = not managed (the
+          device keeps its own, which denies nothing unless set there);
+          <code>none</code> = deny nothing. It only ever removes rates, so no
+          extra permission bit; takes effect at the next daemon restart.
+        </div>
+        <v-text-field
+          v-model="zeroCopyDenyText"
+          label="GPU-input cells to deny (zero_copy_deny)"
+          placeholder="hevc_qsv:gpu, av1_nvenc:gpu"
+          density="compact"
+          variant="outlined"
+          hide-details
+          persistent-placeholder
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Comma-separated <code>name:gpu</code> entries: encoders that must not
+          take captured frames straight from the GPU, and take them through
+          memory as before. The kill switch for a GPU-input cell that misbehaves
+          on a driver. Blank = not managed (the device keeps its own, which
+          denies nothing unless set there); <code>none</code> = deny nothing.
+          It only ever removes, so no extra permission bit; takes effect at the
+          next daemon restart. Turning the GPU path on is the device's own
+          setting, and cannot be pushed.
+        </div>
+        <v-text-field
+          v-model="mediaLegacyText"
+          label="Media paths back on their old code (rc_media_legacy)"
+          placeholder="media_plan"
+          density="compact"
+          variant="outlined"
+          hide-details
+          persistent-placeholder
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Comma-separated media path names, one per stage of the remote-desktop
+          pipeline's rebuild (FR-135): each one sends the device's sessions back
+          to that stage's old code. The kill switch for a new stage that
+          misbehaves. Whole names only; a name the device's build does not know
+          is ignored. Blank = not managed (the device keeps its own);
+          <code>none</code> = no entries, which also clears an entry set on the
+          device itself. It can send sessions back to old code or clear the
+          list, never turn a new stage on early, so no extra permission bit; it
+          applies from the device's next session, with no restart. Turning a new
+          stage on early is the device's own setting, and cannot be pushed. A
+          device whose roomlerd predates this key ignores it and reports the push
+          applied.
+        </div>
+        <!-- FR-130 P1b — four states, because a tribool key has three and a
+             request adds "not managed". Cleared and "default" differ: the
+             first leaves the device's value alone, the second clears it. -->
+        <v-select
+          v-model="colorDescriptionChoice"
+          :items="colorDescriptionOptions"
+          label="Colour description (color_description)"
+          density="compact"
+          variant="outlined"
+          clearable
+          hide-details
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Whether the device's encoders tell the decoder the colour (BT.601,
+          limited range) they converted with. <strong>Off</strong> is the
+          kill switch for a viewer or player that misreads it: the stream goes
+          back to what roomlerd sent before. Cleared = not managed, and the
+          device keeps its own value, so after an Off choose the default
+          before you stop managing it. It grants nothing, so no extra
+          permission bit; takes effect at the next daemon restart.
+        </div>
 
-        <!-- The combination checks. Each of these produces a device that is
-             "on" and reaches nobody — the exact silent-nothing this feature
-             exists to remove, so it must be caught here rather than discovered
-             later by someone whose ssh just hangs up on them. -->
+        <!-- The combination checks. Each is a key-list session that would sign
+             in and then run nothing, caught here rather than discovered later
+             by someone whose ssh does nothing. An empty key list is not one:
+             server grants (`roomler ssh`) still sign in (#4325). -->
         <v-alert
           v-for="w in combinationWarnings"
           :key="w"
@@ -210,7 +300,9 @@
         </v-alert>
       </v-card-text>
 
-      <v-card-actions>
+      <!-- Wraps: three buttons in one row overflowed a phone to the LEFT
+           (the dialog right-aligns its actions), clipping "Stop managing". -->
+      <v-card-actions class="flex-wrap">
         <v-btn
           v-if="hasRequest"
           variant="text"
@@ -232,9 +324,13 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
 import { useTenantStore } from '@/stores/tenant'
 import { canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
+import { triboolChoice, triboolWord } from '@/utils/managedTribool'
+import { VERSION_NOT_REPORTED, reportedVersion } from '@/utils/deviceVersion'
 import ManagedSwitch from './ManagedSwitch.vue'
 
 const props = defineProps<{
@@ -248,6 +344,7 @@ const emit = defineEmits<{
   (e: 'saved'): void
 }>()
 
+const { fullscreen } = useResponsiveDialog()
 const open = computed({
   get: () => props.modelValue,
   set: (v) => emit('update:modelValue', v),
@@ -260,6 +357,11 @@ const clearing = ref(false)
 const error = ref('')
 const sshDetailsTouched = ref(false)
 const agent = computed(() => props.agent)
+/** #3565 — the daemon's own version for the explanations below, or a plain
+ *  "not reported yet" while it has not reported one. */
+const daemonVersion = computed(
+  () => reportedVersion(agent.value?.agent_version) ?? `(version ${VERSION_NOT_REPORTED})`,
+)
 
 /** Only the managed keys. `undefined` is "leave the device alone", which is
  *  why every field is optional rather than defaulted — a struct of plain
@@ -363,41 +465,39 @@ const status = computed<{ type: 'success' | 'info' | 'warning' | 'error'; icon: 
         icon: 'mdi-clock-outline',
         title: 'Waiting for the device',
         detail:
-          'Requested. The device reconciles when it next connects — an offline device picks this up on its own, nothing needs re-sending.',
+          'Requested. A connected device answers within seconds, and an offline device picks this up when it next connects — nothing needs re-sending.',
       }
     case 'reports_unsupported':
       return {
         type: 'info',
         icon: 'mdi-help-circle-outline',
         title: 'This device cannot report back',
-        detail: `Agent ${agent.value?.agent_version ?? '?'} understands a pushed configuration but not how to say what it did with it. It may well have applied this — there is no way to tell from here. Update the device to find out.`,
+        detail: `roomlerd ${daemonVersion.value} understands a pushed configuration but not how to say what it did with it. It may well have applied this — there is no way to tell from here. Update the device to find out.`,
       }
     case 'push_unsupported':
       return {
         type: 'warning',
         icon: 'mdi-update',
         title: 'This device is too old',
-        detail: `Agent ${agent.value?.agent_version ?? '?'} predates remote configuration, so nothing is sent to it at all. Update it, or set these keys on the host directly.`,
+        detail: `roomlerd ${daemonVersion.value} predates remote configuration, so nothing is sent to it at all. Update it, or set these keys on the host directly.`,
       }
     default:
       return null
   }
 })
 
-/** Combinations that produce a device which is "on" and reaches nobody. */
+/** Combinations whose key-list sessions sign in and then run nothing. A
+ *  server grant (`roomler ssh`) is tried before the key list and needs no key
+ *  and no account mode on the device, so an empty key list is not one of them
+ *  (#4325): it leaves the device to server grants, its default. */
 const combinationWarnings = computed<string[]>(() => {
   const out: string[] = []
   const d = draft.value
   if (d.ssh_enabled === true) {
     const keys = d.ssh_authorized_keys
-    if (keys && keys.length === 0) {
-      out.push(
-        'SSH is on with an empty key list, which means nobody can connect. Add a key, or leave the key list unmanaged to keep the device’s own.',
-      )
-    }
     if (keys === undefined && !d.ssh_account_mode) {
       out.push(
-        'Turning SSH on grants nothing by itself: the device also needs authorized keys and an account mode. If it already has them, ignore this.',
+        'If the device lists keys of its own and has no account mode, a key-list session authenticates and then runs nothing. Server grants (roomler ssh) need neither keys nor an account mode.',
       )
     } else if (keys && keys.length > 0 && !d.ssh_account_mode) {
       out.push(
@@ -442,13 +542,58 @@ const encoderDenyText = computed({
     draft.value.encoder_cells_deny = t === '' ? undefined : t
   },
 })
+/** FR-119 P2b — the frame-rate denylist, the same shape: a blank box is "not
+ *  managed", and `none` says "deny nothing". */
+const fpsDenyText = computed({
+  get: () => draft.value.fps_deny ?? '',
+  set: (v: string) => {
+    const t = v.trim()
+    draft.value.fps_deny = t === '' ? undefined : t
+  },
+})
+/** FR-132 P1 — the GPU-input denylist, the same shape again: a blank box is
+ *  "not managed", and `none` says "deny nothing". */
+const zeroCopyDenyText = computed({
+  get: () => draft.value.zero_copy_deny ?? '',
+  set: (v: string) => {
+    const t = v.trim()
+    draft.value.zero_copy_deny = t === '' ? undefined : t
+  },
+})
+/** FR-135 §7.1 — the media paths sent back to their old code, the same shape
+ *  again: a blank box is "not managed", and `none` says "no entries". */
+const mediaLegacyText = computed({
+  get: () => draft.value.rc_media_legacy ?? '',
+  set: (v: string) => {
+    const t = v.trim()
+    draft.value.rc_media_legacy = t === '' ? undefined : t
+  },
+})
+/** FR-130 P1b — the colour-description switch. A cleared select is "not
+ *  managed"; "default" sends `''`, which clears the device's key. */
+const colorDescriptionChoice = computed({
+  get: () => triboolChoice(draft.value.color_description),
+  set: (v: unknown) => {
+    draft.value.color_description = triboolWord(v)
+  },
+})
+const colorDescriptionOptions = [
+  { title: 'Off: no colour description, as earlier roomlerd versions sent', value: 'off' },
+  { title: 'On: describe the colour', value: 'on' },
+  { title: 'The device’s built-in default (on)', value: 'default' },
+]
 const accountOptions = [
   { title: 'The signed-in user at the device', value: 'console_user' },
-  { title: 'The daemon account (SYSTEM / root)', value: 'daemon' },
+  { title: 'The daemon account (root, or on Windows roomlerd\'s own)', value: 'daemon' },
 ]
 
 const dirty = computed(() => JSON.stringify(draft.value) !== original.value)
 
+/** Fill the draft from the device's desired config on every open. Immediate
+ *  (#3156): AgentsSection mounts this dialog with `v-if` and opens it in the
+ *  same tick, so the first open MOUNTS it open and a lazy watch never fired:
+ *  the draft started empty and a Request dropped every key already managed.
+ *  It runs during setup, so it must stay below everything it reads. */
 watch(
   () => props.modelValue,
   (v) => {
@@ -463,11 +608,18 @@ watch(
       ssh_account_mode: d?.ssh_account_mode,
       ssh_port: d?.ssh_port,
       encoder_cells_deny: d?.encoder_cells_deny,
+      fps_deny: d?.fps_deny,
+      color_description: d?.color_description,
+      zero_copy_deny: d?.zero_copy_deny,
+      rc_media_legacy: d?.rc_media_legacy,
     }
     original.value = JSON.stringify(draft.value)
-    if (agentStore.orgExecEnabled === null) void agentStore.fetchOrgExecEnabled(props.tenantId)
-    if (agentStore.orgSshEnabled === null) void agentStore.fetchOrgSshEnabled(props.tenantId)
+    // #4332 — this org's switches, not any: a switch that holds another org's
+    // value is not unset.
+    void agentStore.ensureOrgExecEnabled(props.tenantId)
+    void agentStore.ensureOrgSshEnabled(props.tenantId)
   },
+  { immediate: true },
 )
 
 async function submit(body: Draft) {
