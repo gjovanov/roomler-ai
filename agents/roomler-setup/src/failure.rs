@@ -17,7 +17,7 @@
 //! | `secure_connection_failed` | a `native_tls::Error`: the secure connection could not be set up. An untrusted certificate is the usual cause and a handshake the network cut another, so the words name the first as the usual one |
 //! | `status` | a server's answer: [`HttpStatus`], [`EnrollRejected`], `reqwest::Error::status()` |
 //! | `connection_refused` | an `io::Error` of kind `ConnectionRefused` under a request |
-//! | `timed_out` | `reqwest::Error::is_timeout()`, or an `io::Error` of kind `TimedOut` under a request |
+//! | `timed_out` | `reqwest::Error::is_timeout()`, or an `io::Error` of kind `TimedOut` under a request. On a step that spends an enrollment token, a request that ran out after it was sent (not `reqwest::Error::is_connect()`) adds [`MAY_HAVE_SPENT_THE_TOKEN`] to the words (#4815) |
 //! | `bad_answer` | `reqwest::Error::is_decode()`: something answered, not with what was asked for |
 //! | `unreachable` | any other request error (a reset, an unreachable network, a proxy's refused tunnel) |
 //! | `local_file` | an `io::Error` no request raised |
@@ -191,6 +191,15 @@ pub fn conclude(on_event: &Channel<ProgressEvent>, failure: &Failure) {
     let _ = on_event.send(failure.report());
 }
 
+/// #4815 — what a timed-out enroll adds when its request was sent: the
+/// server may have spent the single-use token and lost its answer, and the
+/// wizard cannot tell. A request that ran out in its connect phase sent
+/// nothing, and says nothing of the token. A Retry sends the same token
+/// (`docs/installation.md`, "The token on that Retry").
+pub(crate) const MAY_HAVE_SPENT_THE_TOKEN: &str = "The server may have used the enrollment token \
+     before its answer was lost: if Retry then says the token was already used, get a new one (or \
+     pair again) and Retry.";
+
 /// What the walk over an error's causes found.
 struct Found {
     kind: Kind,
@@ -199,6 +208,15 @@ struct Found {
     host: Option<String>,
     /// A refusal's own words, or what a server said with its status.
     said: Option<String>,
+    /// #4815 — a request that timed out after it was sent: past its connect
+    /// phase, so the server may have acted on it.
+    sent: bool,
+}
+
+/// #4815 — the steps whose request spends an enrollment token: the enroll,
+/// and a Mac's root half, which is one.
+fn spends_a_token(step: StepId) -> bool {
+    matches!(step, StepId::Enroll | StepId::RootHalf)
 }
 
 /// The first cause in `err` of type `T`.
@@ -238,6 +256,7 @@ impl Found {
             status: None,
             host: host_of(err),
             said: refused.clone(),
+            sent: false,
         };
         found.kind = if cancelled {
             Kind::Cancelled
@@ -260,6 +279,7 @@ impl Found {
             if has_io(err, std::io::ErrorKind::ConnectionRefused) {
                 Kind::ConnectionRefused
             } else if r.is_timeout() || has_io(err, std::io::ErrorKind::TimedOut) {
+                found.sent = !r.is_connect();
                 Kind::TimedOut
             } else if let Some(s) = r.status() {
                 found.status = Some(s.as_u16());
@@ -300,10 +320,17 @@ impl Found {
                 "Roomler Setup could not reach {host}: the connection was refused. Check this \
                  computer's network or proxy, then Retry."
             ),
-            Kind::TimedOut => format!(
-                "Roomler Setup could not reach {host}: it did not answer in time. Check this \
-                 computer's network or proxy, then Retry."
-            ),
+            Kind::TimedOut => {
+                let words = format!(
+                    "Roomler Setup could not reach {host}: it did not answer in time. Check this \
+                     computer's network or proxy, then Retry."
+                );
+                if self.sent && spends_a_token(step) {
+                    format!("{words} {MAY_HAVE_SPENT_THE_TOKEN}")
+                } else {
+                    words
+                }
+            }
             Kind::Unreachable => format!(
                 "Roomler Setup could not reach {host}: {}. Check this computer's network or \
                  proxy, then Retry.",
@@ -387,7 +414,7 @@ fn clause(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -398,10 +425,8 @@ mod tests {
     /// The resolve step's failure against `base`, through the wizard's own
     /// client and the resolve request itself, with the error's root cause.
     async fn resolve_against(base: &str, timeout: Duration) -> (Failure, String) {
-        let client = wizard_shared::http::builder()
-            .timeout(timeout)
-            .build()
-            .unwrap();
+        let bound = wizard_shared::http::Bound::new(timeout, timeout);
+        let client = wizard_shared::http::builder(bound).build().unwrap();
         let err = wizard_shared::asset_resolver::resolve_on(&client, base, "permachine", "latest")
             .await
             .expect_err("nothing there serves an installer");
@@ -535,6 +560,47 @@ mod tests {
         assert!(f.chain.len() >= 2, "{:?}", f.chain);
     }
 
+    /// #4815 — a request that was sent and got no answer says the token may
+    /// be spent on the steps that spend one, and on no other.
+    #[tokio::test]
+    async fn only_a_step_that_spends_a_token_says_it_may_be_spent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        });
+        let quick = Duration::from_millis(300);
+        let client = wizard_shared::http::builder(wizard_shared::http::Bound::new(quick, quick))
+            .build()
+            .unwrap();
+        let err = anyhow::Error::new(
+            client
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .expect_err("nothing answers"),
+        );
+        for step in [
+            StepId::Resolve,
+            StepId::Download,
+            StepId::Companion,
+            StepId::RootHalf,
+            StepId::Enroll,
+        ] {
+            let f = Failure::build(step, ErrorCode::Other, false, &err);
+            assert_eq!(f.kind, Kind::TimedOut, "{step:?}");
+            assert_eq!(
+                f.words.contains(MAY_HAVE_SPENT_THE_TOKEN),
+                matches!(step, StepId::RootHalf | StepId::Enroll),
+                "{step:?}: {}",
+                f.words
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_server_error_says_what_it_answered_and_to_retry_later() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -631,20 +697,6 @@ mod tests {
         assert_eq!(f.chain, vec!["download installer", "download cancelled"]);
     }
 
-    /// The writer the test's log goes to.
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Logged {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn the_terminal_event_names_the_step_and_the_log_says_the_same() {
         let (steps, _) = crate::steps::tests::tracker();
@@ -656,13 +708,9 @@ mod tests {
             .context("creating staging file C:\\stage\\roomler.msi");
         let failure = steps.fail_as(ErrorCode::Download, false, err);
 
-        let logged = Logged::default();
-        let writer = logged.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let event = tracing::subscriber::with_default(subscriber, || failure.report());
+        let logged = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(logged.clone()).finish();
+        let event = roomler_log_capture::with_default(subscriber, || failure.report());
 
         let ProgressEvent::Error {
             step,
@@ -679,7 +727,7 @@ mod tests {
         assert_eq!(words, &failure.words);
         assert_eq!(chain, &failure.chain);
         assert!(replay_log().snapshot().contains(&event));
-        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let logged = logged.text();
         assert!(logged.contains(&failure.words), "{logged}");
         assert!(
             logged.contains("download") && logged.contains("local_file"),

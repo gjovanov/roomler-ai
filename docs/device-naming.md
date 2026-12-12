@@ -23,7 +23,7 @@ someone has named a device, the machine-reported name is usually noise.
 
 | Surface | Where the checkbox is | What it hides |
 |---|---|---|
-| Devices grid (`/tenant/{tid}/device`) | the column picker (`AgentsSection.vue:1145`) | the fleet name in the Name cell's caption line (`:343`) |
+| Devices grid (`/tenant/{tid}/device`) | the column picker (`AgentsSection.vue:1254`) | the fleet name in the Name cell's caption line (`:406`) |
 | Remote control (`/tenant/{tid}/agent/{id}/remote`) | Settings › Display (`RemoteControl.vue:1526`) | the fleet name in the header subtitle, before OS · version (`:47`) |
 
 Both surfaces use the same composable (`ui/src/composables/useHideDeviceName.ts:48`),
@@ -43,9 +43,9 @@ equal.
 `display_name` still never enters the netmap, so `PeerInfo.name` — the NAME
 `roomler peers` prints — is the MagicDNS label, and neither resolver a typed
 selector reaches knows a display name: the server's exec/SSH target resolver
-(`crates/modules/fleet/src/socket.rs:1170` `resolve_exec_target`: hex id → exact
+(`crates/modules/fleet/src/socket.rs:1539` `resolve_exec_target`: hex id → exact
 `agents.name` → case-insensitive `agents.name`) or the daemon's ping resolver
-(`agents/roomlerd/src/localapi_state.rs:735` `resolve_overlay`: literal address
+(`agents/roomlerd/src/localapi_state.rs:914` `resolve_overlay`: literal address
 → mesh label, whole or first label). The CLI closes the gap **on the client**,
 by joining the device list the daemon already fetches for this device
 (`roomler devices`, FR-84 D5b) onto the peer list — the same two join keys the
@@ -58,10 +58,10 @@ rule are pure functions (`names.rs:101` `name_peers`, `:124` `filter_by_names`,
 
 | Command | What a display name does | Device list consulted |
 |---|---|---|
-| `roomler peers --display-name` | NAME shows the display name where one is set, else the mesh name (the column widens to fit and is cut at 34, like `devices`); `--json` gains a `display_name` per peer, `null` when unknown — without the flag the JSON is the wire verbatim | each printed org section's own; `--org` narrows (`localclient.rs:333` `device_lists_for`) |
+| `roomler peers --display-name` | NAME shows the display name where one is set, else the mesh name (the column widens to fit and is cut at 34, like `devices`); `--json` gains a `display_name` per peer, `null` when unknown — without the flag the JSON is the wire verbatim | each printed org section's own; `--org` narrows (`localclient.rs:339` `device_lists_for`) |
 | `roomler peers NAME…` | only the peers whose mesh name **or** display name equals an argument, case-insensitively, in argument order; an argument that matches nothing is one stderr warning, and the exit is non-zero only when none matched | same |
-| `roomler ping <display name>` | sent as the device's overlay IPv4 — with `-6`, the derived IPv6 the local peer view publishes for it; the output line keeps the **typed** target (`localclient.rs:442` `ping_target`) | the primary's: the daemon's `ping` reads only the primary's mesh (`localapi_state.rs:572`) |
-| `roomler exec` / `roomler ssh` / `roomler diag <display name>` | sent as the device's hex agent id (`localclient.rs:423` `agent_selector`) | the primary's: both ride the primary enrollment's control WS — `DaemonState.tunnel_hub` is the ONE hub `agents/roomlerd/src/app.rs:4744` shares with the primary loop, while every secondary loop gets an isolated one (`app.rs:5245`) — so the server resolves within that org |
+| `roomler ping <display name>` | sent as the device's overlay IPv4 — with `-6`, the derived IPv6 the local peer view publishes for it; the output line keeps the **typed** target (`localclient.rs:448` `ping_target`) | the primary's: the daemon's `ping` reads only the primary's mesh (`localapi_state.rs:641`) |
+| `roomler exec` / `roomler ssh` / `roomler diag <display name>` | sent as the device's hex agent id (`localclient.rs:429` `agent_selector`) | the primary's: both ride the primary enrollment's control WS — `DaemonState.tunnel_hub` is the ONE hub `agents/roomlerd/src/app.rs:5104` shares with the primary loop, while every secondary loop gets an isolated one (`app.rs:5683`) — so the server resolves within that org |
 
 ### The selector rule — a display name never shadows what works today
 

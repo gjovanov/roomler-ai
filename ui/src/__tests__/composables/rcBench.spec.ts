@@ -7,6 +7,8 @@ import {
   BENCH_PROBE_TTL_MS,
   BENCH_STORAGE_KEY,
   BENCH_UPLOAD_EVERY,
+  BENCH_UPLOAD_FINAL_MAX_PER_MIN,
+  BENCH_UPLOAD_MAX_PER_MIN,
   PROBE_TARGET,
   benchSessionActive,
   benchSessionMode,
@@ -279,6 +281,32 @@ describe('rcBench — the prober', () => {
     expect(batches).toHaveLength(2)
     expect(batches[1]!.rtts).toEqual([40])
   })
+
+  it("#4664 — tells its flush which batch is the run's last: a full one is not, the one stop() flushes is", () => {
+    const t = manualTimers()
+    let now = 0
+    const flushes: Array<[number, boolean]> = []
+    const p = createBenchProber({
+      send: () => true,
+      arm: () => {},
+      flush: (b, final) => flushes.push([b.rtts.length, final]),
+      now: () => now,
+      random: () => 0,
+      setTimer: t.setTimer,
+      clearTimer: t.clearTimer,
+    })
+    p.start()
+    for (let i = 1; i <= BENCH_UPLOAD_EVERY + 2; i++) {
+      now = i * 1_000
+      t.fire()
+      p.onPainted(i, now + 40, 'video')
+    }
+    p.stop()
+    expect(flushes).toEqual([
+      [BENCH_UPLOAD_EVERY, false],
+      [2, true],
+    ])
+  })
 })
 
 describe('rcBench — the <video> sampler', () => {
@@ -462,5 +490,48 @@ describe('rcBench — the rc.l4 record', () => {
       },
     })
     expect(() => boom.send(b, ctx)).not.toThrow()
+  })
+
+  /** An uploader on the real caps whose posts the test reads back as each record's `n`. */
+  function capped() {
+    const ns: number[] = []
+    const clock = { now: 0 }
+    const up = createL4Uploader({
+      fetch: async (_url, init) => {
+        ns.push(JSON.parse(String(init.body)).lines[0].fields.n)
+        return {}
+      },
+      now: () => clock.now,
+    })
+    return { ns, clock, up }
+  }
+  const batchOf = (n: number): BenchBatch => ({ rtts: Array(n).fill(40), lost: 0, paths: ['video'] })
+
+  it(`#4664 — sends a run's last batch even as the seventh record in a minute, over BENCH_UPLOAD_MAX_PER_MIN (${BENCH_UPLOAD_MAX_PER_MIN})`, () => {
+    const { ns, clock, up } = capped()
+    for (let i = 0; i < BENCH_UPLOAD_MAX_PER_MIN; i++) {
+      clock.now = i * 10_000
+      up.send(batchOf(BENCH_UPLOAD_EVERY), ctx)
+    }
+    clock.now = 55_000
+    up.send(batchOf(BENCH_UPLOAD_EVERY), ctx) // a full batch over the cap is still dropped
+    up.send(batchOf(3), ctx, { final: true })
+    expect(ns).toEqual([...Array(BENCH_UPLOAD_MAX_PER_MIN).fill(BENCH_UPLOAD_EVERY), 3])
+  })
+
+  it(`#4664 — caps a run's last batches on their own (${BENCH_UPLOAD_FINAL_MAX_PER_MIN} a minute), apart from the full ones`, () => {
+    const { ns, clock, up } = capped()
+    // A session that flaps ends a run every second: the route still sees a bounded number.
+    for (let i = 0; i < BENCH_UPLOAD_FINAL_MAX_PER_MIN + 3; i++) {
+      clock.now = i * 1_000
+      up.send(batchOf(1), ctx, { final: true })
+    }
+    expect(ns).toEqual(Array(BENCH_UPLOAD_FINAL_MAX_PER_MIN).fill(1))
+    // They took no full batch's place, and a full batch takes none of theirs.
+    for (let i = 0; i < BENCH_UPLOAD_MAX_PER_MIN; i++) up.send(batchOf(BENCH_UPLOAD_EVERY), ctx)
+    expect(up.sentCount()).toBe(BENCH_UPLOAD_FINAL_MAX_PER_MIN + BENCH_UPLOAD_MAX_PER_MIN)
+    clock.now = 65_000
+    up.send(batchOf(2), ctx, { final: true })
+    expect(ns[ns.length - 1]).toBe(2)
   })
 })

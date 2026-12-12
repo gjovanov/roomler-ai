@@ -39,13 +39,23 @@ pub mod audio;
 /// FR-97 P3c — what "computer audio" may open, and why it opened nothing.
 pub mod audio_source;
 pub mod capture;
+/// FR-148 P4 — the carrier rank inside a session: the candidate lines and
+/// the opening's wait for the move off a ranked-last pair.
+pub mod carrier_rank;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
 pub mod clock;
 pub mod code_signature;
 pub mod companion;
 pub mod consent;
+/// #3864 — a one-row Mac's consent questions reach the menu-bar app: the
+/// worker lists and decides the root half's, and the root counts the app only
+/// while that road is open.
+pub mod consent_relay;
 pub mod crash_uploader;
+/// FR-155 P3-2 — root's daemon carries the re-key of each enrollment a
+/// one-row conversion moved.
+pub mod credential_rotation;
 pub mod delegate;
 #[cfg(unix)]
 pub mod delegate_worker;
@@ -80,11 +90,22 @@ pub mod external_access;
 pub mod external_logins;
 pub mod files;
 pub mod fp16;
+/// #3355 — the bytes free in a folder, from the operating system's own answer
+/// for that folder: the recorder's free-space probe. Compiled on every OS, so
+/// every OS's unit-test lane runs its tests.
+pub mod free_space;
 /// A thread's filesystem identity: a root daemon's work in a person's folder,
 /// done as the person (FR-85's, shared with received files by FR-97 P3d).
 #[cfg(any(target_os = "linux", all(unix, feature = "recording")))]
 pub(crate) mod fs_identity;
 pub mod gpu_clock;
+/// FR-22 Part 5 — the control socket's hand-over: at a MAJOR network change a
+/// replacement is dialled beside the old socket and the two race. In shadow
+/// (P5a) the replacement is closed unused and the race is one log line.
+pub(crate) mod handover;
+/// FR-67 P5 / #3332 — the last install's verdict and the crash ladder's state,
+/// read off the signalling loop for every caps announcement.
+pub mod health_words;
 /// #3439 — a session asked for before the capability probe's first answer waits
 /// for it, in its connection.
 pub mod held_requests;
@@ -104,6 +125,9 @@ pub mod install_detect;
 pub mod instance_lock;
 pub mod jwt_introspect;
 pub mod keep_busy;
+/// FR-155 P3-3 — a key order on an `[[orgs]]` entry of root's daemon on a Mac
+/// waits while the entry's overlay is off and the host holds live work.
+pub mod key_order;
 /// FR-40 — the overlay-key mint behind `rc:agent.key_rotate`. Ungated: it
 /// carries the overlay feature split inside so the handler compiles the same
 /// in every build (see the module doc for the rustc ICE that forced this).
@@ -117,6 +141,9 @@ pub mod lock_on_end;
 pub mod lock_overlay;
 pub mod lock_state;
 pub mod logs_fetch;
+/// #4280 — one daemon per machine: the guard `run` takes before anything
+/// host-global, which only a privileged daemon can hold.
+pub mod machine_guard;
 /// #3164 — a Quit AppleEvent restarts the agent; LaunchServices' own launch of
 /// the bundle never becomes a second daemon. Pure halves on every platform.
 pub mod macos_quit;
@@ -126,12 +153,27 @@ pub mod macos_quit;
 pub mod macos_spawn;
 pub mod macos_supervisor;
 pub mod mdns_resolve;
+/// FR-148 P0 — delivery samples from SCTP's acknowledgement clock, each
+/// backlogged, application-limited or stalled, and their line. In shadow.
+pub mod media_delivery;
+/// FR-148 D46 B1 — the in-flight budget in time: its core, and the data-channel
+/// pumps' shadow of it, which acts on nothing. Off unless switched on.
+pub mod media_inflight;
+/// FR-148 P1 — the FFmpeg data-channel pump's pair memories: today's rate
+/// memory as before, and the path model's own file, its key and its two lines.
+pub mod media_pair_memory;
 /// FR-135 §7.1 — which media path a session runs, old or new, from
 /// `rc_media_legacy` and `rc_media_canary`, decided once at its open.
 pub mod media_paths;
 /// FR-135 R2 — `rc:media-plan`: what a session promised its viewer, and every
 /// step it took down from there.
 pub mod media_plan;
+/// FR-148 P0 step 4b — the open-time train's task beside a session, every way
+/// it ends, and its switch; under `open` the leader pump runs it (4b-8).
+pub mod media_probe;
+/// FR-148 P0 step 4a — the open-time train's reading, as a pure state
+/// machine over SCTP's acknowledgement clock and gauges, which that task steps.
+pub mod media_train;
 /// FR-135 R0 — one data-channel pump's window of media numbers: the
 /// heartbeat's new fields and the session's summary.
 pub mod media_window;
@@ -156,8 +198,15 @@ pub mod unenrolled;
 )]
 pub(crate) mod media_share;
 pub mod notify;
+/// #3796 — one blocking lookup of a kind in flight at a time, its answer shared
+/// by whoever asks while it runs: seat0's, accounts', the tray's start (#3858).
+#[cfg(any(unix, target_os = "windows", test))]
+pub(crate) mod one_in_flight;
 /// FR-43 P3c — `sudo roomlerd one-row`: a two-row Mac becomes one row.
 pub mod one_row;
+/// FR-147 P1 — `roomlerd one-row-home <verb>`: the person's own process that
+/// `one-row` starts for what has to change inside that person's home.
+pub mod one_row_home;
 pub mod org_join;
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod overlay;
@@ -211,6 +260,9 @@ pub mod resource_watch;
 /// FR-98 C6 — `playout-delay` 0/0 on the RTP fallback track, so the
 /// browser's jitter buffer renders as soon as it decodes (default off).
 pub mod rtp_playout;
+/// #4292 — an end of the daemon's own choosing (its removal, a lost duel, a
+/// log-out's quit on macOS) marks its run clean, so it never counts as a crash.
+pub mod run_end;
 /// FR-65 P2 / FR-70 AC1 — a 10 ms timer that records how late it woke, so a
 /// starved runtime shows up in the logs.
 pub mod runtime_canary;
@@ -232,6 +284,9 @@ pub mod session_idle;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the
 /// device's half: the owner's floor, and the masking every grant goes through.
 pub mod session_policy;
+/// #4690 — a remote-control session's setup, kept for the session's life,
+/// whichever control connection carries its offer.
+pub(crate) mod session_setup;
 /// FR-138 P2a — the org loop's remote-control sessions, kept through the loss
 /// of the control socket until the server answers their claim.
 pub(crate) mod session_table;
@@ -244,6 +299,10 @@ pub mod sleep_notice;
 /// [`overlay`]: without an overlay there is no address to serve on.
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod ssh;
+/// #3353 — the SSH host key a start mints, and what a start that cannot make
+/// or keep one does. Only a build with the SSH server mints.
+#[cfg(feature = "ssh-server")]
+pub mod ssh_mint;
 /// The ORIGINATING side of Roomler SSH. Ungated on purpose — [`ssh`] needs an
 /// overlay to serve on, but an answer to a request WE sent arrives on the
 /// plain control WS and must be deliverable in every build.
@@ -496,6 +555,49 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
     purge_exit_routes();
     true
 }
+
+/// #4382 — the daemon is stopping. The first thing each arm of the run loop's
+/// `select!` does (`app.rs`), before `shutdown_tx`, the 200 ms flush and any
+/// teardown, and every one of those arms ends the process. The route monitor's
+/// child takes the stop's own signal (systemd's stop reaches the unit's whole
+/// cgroup, a terminal's Ctrl-C the whole process group), and netstate's
+/// supervisor reads that exit as the stop's instead of a death to WARN about
+/// and respawn (`tunnel_core::overlay::netstate::note_stopping`). At the crate
+/// root, like its siblings, so the run loop calls it with no feature gate.
+pub fn note_stopping() {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    tunnel_core::overlay::netstate::note_stopping();
+}
+
+// Here, not in the list above, so that no line the docs anchor in this file moves.
+/// #3429 — what a restart would cut or wedge, now: the one model the periodic
+/// update check and the replaced-binary restart both read.
+pub mod busy;
+/// FR-148 — each `enum:` config key read by a parser in this crate,
+/// pinned both ways against the values its registry entry declares.
+#[cfg(test)]
+mod config_enum_pins;
+pub mod daemon_error;
+/// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
+#[cfg(test)]
+mod daemon_text_tests;
+/// FR-151 — the Mac's root update helper waits for live work: the pure
+/// decision its macOS arm (`updater::run_update_helper`) runs.
+pub mod helper_gate;
+/// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
+/// the pick per carrier class, the switch at a key frame, the drain rule, D.
+pub mod media_deadline;
+/// FR-133 — every needs-attention notice, rendered and read back whole.
+#[cfg(test)]
+mod notice_text_tests;
+/// #4690 — a session's setup in the real signalling loop, across its control
+/// connections.
+#[cfg(test)]
+mod session_setup_cells;
+/// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
+/// tests bind"). Its switches into production code are the identity outside
+/// the lib's own tests.
+pub(crate) mod test_net;
 
 #[cfg(test)]
 mod tests {

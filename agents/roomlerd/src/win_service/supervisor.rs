@@ -39,8 +39,9 @@ use std::time::{Duration, Instant};
 use super::stop_event::HostStopEvent;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_TOKEN, FALSE, GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE, SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_CTX_WINSTATION_NOT_FOUND, ERROR_NO_TOKEN, FALSE, GENERIC_READ, GetLastError,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, SetHandleInformation, TRUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SecurityImpersonation,
@@ -209,6 +210,27 @@ pub fn query_user_token(session_id: u32) -> Result<Option<OwnedHandle>> {
     Ok(OwnedHandle::new(token))
 }
 
+/// #3844 — [`query_user_token`] for a session named by a tray that ran in
+/// it, not by the console: `Ok(None)` also when the session is gone
+/// (`ERROR_CTX_WINSTATION_NOT_FOUND`), which is how a Remote Desktop session
+/// its person signed out of answers once it is torn down. Either way nobody
+/// is signed in there to start anything for.
+pub fn query_session_user_token(session_id: u32) -> Result<Option<OwnedHandle>> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: as in `query_user_token`: `token` is an out-pointer the API
+    // writes a HANDLE to, owned below.
+    let ok = unsafe { WTSQueryUserToken(session_id, &mut token) };
+    if ok == 0 {
+        // SAFETY: GetLastError is a thread-local read.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_NO_TOKEN || err == ERROR_CTX_WINSTATION_NOT_FOUND {
+            return Ok(None);
+        }
+        bail!("WTSQueryUserToken({session_id}) failed (err {err})");
+    }
+    Ok(OwnedHandle::new(token))
+}
+
 /// `CreateEnvironmentBlock` wrapper. Returns the user-context env
 /// block (USERPROFILE, APPDATA, PATH, …) suitable for passing to
 /// CreateProcessAsUserW. The pointer must be passed to
@@ -305,7 +327,7 @@ pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Resu
     // a usable interactive desktop. Without this CreateProcessAsUserW
     // attaches to a noninteractive desktop and any GUI APIs
     // (including MessageBox) silently no-op.
-    let mut desktop_w = encode_wide(OsStr::new("winsta0\\default"));
+    let mut desktop_w = encode_wide(OsStr::new(WORKER_DESKTOP));
     si.lpDesktop = desktop_w.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -328,7 +350,7 @@ pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Resu
             // desktop attach for GUI (`winsta0\default` in STARTUPINFO above,
             // for the consent tray / MessageBox) is independent of console
             // allocation, so hiding the console keeps those working.
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            WORKER_CREATION_FLAGS,
             env.raw,
             std::ptr::null(), // current directory — let the user's profile decide
             &si,
@@ -420,7 +442,7 @@ fn worker_elevation_requested() -> bool {
 /// # Safety
 /// `token` must be a valid, live Win32 token handle with `TOKEN_QUERY`
 /// access (the WTSQueryUserToken result qualifies).
-unsafe fn token_elevation_type(token: HANDLE) -> Result<TOKEN_ELEVATION_TYPE> {
+pub(crate) unsafe fn token_elevation_type(token: HANDLE) -> Result<TOKEN_ELEVATION_TYPE> {
     let mut ty: TOKEN_ELEVATION_TYPE = 0;
     let mut ret_len: u32 = 0;
     // SAFETY: `&mut ty` is a valid out-buffer of exactly the declared
@@ -665,10 +687,11 @@ const NETD_REAP_WAIT: Duration = TERMINATE_WAIT;
 
 /// #2010 — the longest this supervisor's shutdown takes from the moment Stop or
 /// Preshutdown is posted: up to one [`POLL_INTERVAL`] before the loop sees it,
-/// the graceful budget, then `TerminateProcess` and its reap wait, then netd's
-/// kill and its reap wait (#2087). The host's `STOP_PENDING` wait hint is built
-/// from this, so raising a budget here raises the hint with it.
+/// the crash sweep a start waits for (#3799), the graceful budget, then
+/// `TerminateProcess` and its reap wait, then netd's kill and its reap wait
+/// (#2087). The `STOP_PENDING` wait hint is built from this and grows with it.
 pub(super) const SHUTDOWN_BOUND: Duration = POLL_INTERVAL
+    .saturating_add(crash_sweep::BEFORE_START_WAIT)
     .saturating_add(WORKER_GRACEFUL_STOP_BUDGET)
     .saturating_add(TERMINATE_WAIT)
     .saturating_add(NETD_REAP_WAIT);
@@ -944,9 +967,11 @@ pub(crate) fn want_system_worker(
 }
 
 /// #3387 — SYSTEM can open, for reading, an enrollment a SystemContext worker
-/// runs: the machine config, or the SYSTEM profile's own. The two rungs the
-/// worker's ladder takes, through the same resolvers, read by the same account
-/// (this host is LocalSystem), so the host and the worker cannot disagree.
+/// runs: the machine config, or the SYSTEM profile's own (#4176: or, third,
+/// the copy a worker's start restores a missing machine config from,
+/// [`config_opens_in`]). The two rungs the worker's ladder takes, through the
+/// same resolvers, read by the same account (this host is LocalSystem), so the
+/// host and the worker cannot disagree.
 /// #3702 — the profile rung only for a config in the service account's own
 /// profile as the system names it, the rule the worker's ladder keeps.
 fn sc_config_opens() -> bool {
@@ -957,7 +982,11 @@ fn sc_config_opens() -> bool {
     config_opens_in(&MachineTree::here(), Switches::from_env(), profile)
 }
 
-/// #3609 — the host's question over `tree`: does any rung open.
+/// #3609 — the host's question over `tree`: does any rung open. #4176 — in
+/// the worker's order: the machine config, then the SYSTEM profile's, then
+/// the copy a start restores a missing machine config from
+/// ([`restorable_copy`]), which the worker's ladder reaches last, at the
+/// machine path it names when no rung opens.
 pub(crate) fn config_opens_in(
     tree: &roomler_node_core::machine_tree::MachineTree,
     switches: roomler_node_core::machine_tree::Switches,
@@ -965,6 +994,7 @@ pub(crate) fn config_opens_in(
 ) -> bool {
     rung_opens(tree, switches, &tree.config())
         || profile.is_some_and(|p| rung_opens(tree, switches, &p))
+        || restorable_copy(tree)
 }
 
 /// #3609 — one rung of the SystemContext ladder, the ONE function the host
@@ -986,6 +1016,19 @@ pub(crate) fn rung(
     } else {
         Err(Refusal::Absent)
     }
+}
+
+/// #4176 — the machine config under `tree` is not there (`exists`, as the
+/// start reads it, `app::config_at_start::of`): does its copy pass the checks
+/// the config itself would, and hold an enrollment? That is when the SYSTEM
+/// worker's start restores it at the machine path its ladder names last
+/// (`app::config_at_start`, which asks the same function through
+/// `config::previous_copy`), so the host starts that worker for it. Otherwise
+/// the host keeps waiting, as with no copy, and the copy's reason is logged
+/// once (`config::machine_previous_copy`).
+fn restorable_copy(tree: &roomler_node_core::machine_tree::MachineTree) -> bool {
+    !tree.config().exists()
+        && crate::config::machine_previous_copy(tree) == crate::config::PreviousCopy::Enrolled
 }
 
 /// [`rung`] as a yes or no.
@@ -1124,13 +1167,27 @@ pub fn decide_exit_reaction(code: u32, consecutive_failures: u32) -> (ExitReacti
 ///     cycle forever.
 ///   * `RESTART_REQUESTED_EXIT_CODE` (FR-84 D3) — a person asked for the
 ///     restart; the worker went through its graceful shutdown first.
+///   * `daemon_error::NO_ENROLLMENT_EXIT_CODE` (#4028) — the worker's account
+///     has no enrollment on this device: its state, not a crash. The worker
+///     records none either (#4023), and the backoff is an exit 1's.
 pub fn should_record_supervisor_crash(code: u32) -> bool {
     code != 0
         && code != crate::watchdog::STALL_EXIT_CODE as u32
         && code != crate::watchdog::AGENT_DELETED_EXIT_CODE as u32
         && code != crate::watchdog::ALREADY_RUNNING_EXIT_CODE as u32
         && code != crate::watchdog::RESTART_REQUESTED_EXIT_CODE as u32
+        && code != crate::daemon_error::NO_ENROLLMENT_EXIT_CODE as u32
         && code != SESSION_TEARDOWN_EXIT_CODE
+}
+
+/// Phase 1B (Task 9), #4028 — the crash record of a worker's exit `code`, handed
+/// to `record`: `worker exit code {code}` for a code
+/// [`should_record_supervisor_crash`] records, and nothing for any other. The
+/// reap hands it the crash recorder.
+pub fn record_worker_exit_code(code: u32, record: impl FnOnce(&str)) {
+    if should_record_supervisor_crash(code) {
+        record(&format!("worker exit code {code}"));
+    }
 }
 
 /// Compute the next backoff duration given how many consecutive
@@ -1165,13 +1222,13 @@ pub fn next_backoff(consecutive_failures: u32) -> Duration {
 /// faster concern than version-rollback's longer clean-run threshold.
 pub const HEALTHY_UPTIME_THRESHOLD: Duration = Duration::from_secs(30);
 
-/// rc.51: once `consecutive_failures` reaches this, the supervisor
-/// emits a throttled `error!` so a crash-looping host surfaces in log
-/// aggregation. ~8 failures is roughly where `next_backoff` saturates
-/// at the 60 s cap. The supervisor never *gives up* (infinite respawn
-/// is the M3/M5 resilience design — a give-up would convert a
-/// recoverable loop into a permanently-dark host); this is purely an
-/// observability signal.
+/// rc.51: once the failures it counts reach this, the supervisor emits a
+/// throttled `error!` so a crash-looping host surfaces in log aggregation.
+/// #4324: a worker's exit with nothing to run counts toward none ([`ExitTally`]).
+/// ~8 failures is roughly where `next_backoff` saturates at the 60 s cap. The
+/// supervisor never *gives up* (infinite respawn is the M3/M5 resilience design —
+/// a give-up would convert a recoverable loop into a permanently-dark host); this
+/// is purely an observability signal.
 pub const RESPAWN_ALARM_THRESHOLD: u32 = 8;
 
 /// rc.51: should a worker exit reset the `consecutive_failures`
@@ -1182,6 +1239,113 @@ pub const RESPAWN_ALARM_THRESHOLD: u32 = 8;
 /// `consecutive_failures = 0` on every spawn pinned the counter at 1).
 pub fn reap_resets_counter(worker_uptime: Duration) -> bool {
     worker_uptime >= HEALTHY_UPTIME_THRESHOLD
+}
+
+/// #4324 — the worker had nothing to run: at its start its `run` found no config,
+/// nor a copy of one it may restore (`daemon_error::NO_ENROLLMENT_EXIT_CODE`, #4028,
+/// raised before the single-instance lock). That is the device's state, which an
+/// enrollment or the config put back ends, and not the worker failing: it counts
+/// toward no crash-loop alarm ([`ExitTally`]). The only such code: every other exit
+/// is a failure, or one the host already names.
+pub fn worker_had_nothing_to_run(code: u32) -> bool {
+    code == crate::daemon_error::NO_ENROLLMENT_EXIT_CODE as u32
+}
+
+/// #4324 — the reap's own count beside the backoff ladder, for the crash-loop
+/// alarm and the way-forward line. It follows the ladder (`consecutive_failures`)
+/// and never changes it, so the backoff and the respawns are what they were.
+///
+/// - **The alarm** counts the ladder's failures less the nothing-to-run exits
+///   among them ([`worker_had_nothing_to_run`]), and is due only at an exit it
+///   counts, or at AGENT_DELETED's as before. Such an exit neither adds to that
+///   count nor starts it again: only what starts the ladder again does (a run
+///   past [`HEALTHY_UPTIME_THRESHOLD`], an exit that resets it). A spawn that
+///   fails climbs the ladder, and the alarm counts it, as before.
+/// - **The way-forward line** ([`nothing_to_run_way_forward`]) is due at a
+///   nothing-to-run exit, unless the exit before it was one too and no worker
+///   ran past its start since: another code, or a run past the start
+///   ([`ExitTally::ran_past_start`]), says it again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExitTally {
+    /// The nothing-to-run exits among the ladder's failures since it last
+    /// started again.
+    nothing_to_run: u32,
+    /// The way-forward line was said, and neither another exit nor a run past
+    /// its start came since.
+    said: bool,
+}
+
+/// What [`ExitTally::reap`] decides for one exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitNotice {
+    /// The failures the crash-loop alarm counts, which its line names.
+    pub alarm_failures: u32,
+    /// The crash-loop alarm is due, before its once-a-minute throttle.
+    pub alarm_due: bool,
+    /// The way-forward line is due ([`nothing_to_run_way_forward`]).
+    pub way_forward: bool,
+}
+
+impl ExitTally {
+    /// The host reaped `code`. `prior` is the ladder's count the exit was decided
+    /// on (0 after a run past the healthy threshold), `failures` its count after
+    /// the exit ([`decide_exit_reaction`]).
+    pub fn reap(&mut self, code: u32, prior: u32, failures: u32) -> ExitNotice {
+        let nothing = worker_had_nothing_to_run(code);
+        if prior == 0 {
+            // The ladder starts again at this exit, and the count with it.
+            *self = Self::default();
+        }
+        self.nothing_to_run = if failures == 0 {
+            0
+        } else {
+            self.nothing_to_run.saturating_add(u32::from(nothing))
+        };
+        let alarm_failures = failures.saturating_sub(self.nothing_to_run);
+        let alarm_due = code == crate::watchdog::AGENT_DELETED_EXIT_CODE as u32
+            || (!nothing && alarm_failures >= RESPAWN_ALARM_THRESHOLD);
+        let way_forward = nothing && !self.said;
+        self.said = nothing;
+        ExitNotice {
+            alarm_failures,
+            alarm_due,
+            way_forward,
+        }
+    }
+
+    /// A worker this host started ran past its start ([`reap_resets_counter`]),
+    /// whether it exits later or the host ends it: the next nothing-to-run exit is
+    /// said again.
+    pub fn ran_past_start(&mut self) {
+        self.said = false;
+    }
+}
+
+/// #4324 — the way forward for a worker with nothing to run, from what the host
+/// knows: which worker it started. The SYSTEM worker runs the machine's own
+/// enrollment, every other the signed-in person's (`app.rs`, `pick_config_path`).
+/// #4411 — a person's worker the host started while SystemContext waited for a
+/// machine enrollment (`waiting`, [`system_context_waiting_args`]) names the
+/// machine's way first, and that person's own enrollment as the other. A SYSTEM
+/// worker is never started so, and its line is its own whatever `waiting` says.
+/// It names no path: the host never resolves the worker's config.
+pub fn nothing_to_run_way_forward(system_context: bool, waiting: bool) -> &'static str {
+    if system_context {
+        "SYSTEM can open no machine enrollment on this device, nor a copy of one to \
+         restore. Enroll the device for the machine (the setup wizard, or \
+         `roomlerd enroll --machine-global`), or put the machine config back"
+    } else if waiting {
+        "SystemContext is on, but SYSTEM can open no machine enrollment, so the \
+         worker runs as the account signed in at the console, and that account has \
+         no enrollment on this device either, nor a copy of one to restore. Enroll \
+         the device for the machine (the setup wizard, or \
+         `roomlerd enroll --machine-global`), or else as that account \
+         (`roomlerd enroll`), or put the account's config back"
+    } else {
+        "the account signed in at the console has no enrollment on this device, nor \
+         a copy of one to restore. Enroll the device as that account (the setup \
+         wizard, or `roomlerd enroll`), or put the account's config back"
+    }
 }
 
 /// rc.51: the supervisor's live worker handle plus the metadata that
@@ -1201,6 +1365,13 @@ struct ActiveWorker {
     /// The worker looks identical from outside (same binary, same PID)
     /// — only the spawn site knows which token was used.
     is_system_context: bool,
+    /// #4411 — started on the user-context arm while SystemContext waited for a
+    /// machine enrollment: the state the spawn logged and handed the worker
+    /// ([`system_context_waiting_args`]). Kept from the spawn, so the exit's
+    /// way-forward line reads the state this worker was started under, never the
+    /// host's at the exit, which may have changed since. `false` for the SYSTEM
+    /// worker.
+    system_context_waiting: bool,
     /// When the worker was spawned. Drives [`reap_resets_counter`].
     spawned_at: Instant,
     /// #1683 — the stop event this worker was told to wait on (`--stop-event`).
@@ -1209,6 +1380,17 @@ struct ActiveWorker {
     /// shutdown path then hard-terminates, exactly as before this change. Held
     /// here so its handle is closed (RAII) when the worker is reaped or swapped.
     stop_event: Option<HostStopEvent>,
+}
+
+impl ActiveWorker {
+    /// #4411 — the way forward this worker's exit with nothing to run names
+    /// ([`nothing_to_run_way_forward`]), from what the host started it as and
+    /// nothing else: not the host's state at the exit, and not
+    /// `win_service::system_context_waiting`, the worker's own note, which is
+    /// never set in this host.
+    fn way_forward(&self) -> &'static str {
+        nothing_to_run_way_forward(self.is_system_context, self.system_context_waiting)
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1236,8 +1418,8 @@ fn netd_enabled() -> bool {
     }
     // FR-66: `read_if_present`, NOT `load`. This path is legitimately absent on
     // every user-context install (the worker runs in session 1 and keeps its
-    // config under `%APPDATA%`), and `load` announces a missing config as
-    // `the host must be re-enrolled` at ERROR — so probing an optional flag
+    // config under `%APPDATA%`), and `load` announces a missing config at
+    // ERROR, with advice to enroll (again) — so probing an optional flag
     // through it told every healthy host to re-enroll on every service start.
     // Behaviour here is unchanged: absent still means the flag is off.
     let p = crate::config::machine_global_config_path();
@@ -1415,6 +1597,9 @@ pub fn run(
     // once per minute so a looping host surfaces in log aggregation
     // without flooding it.
     let mut last_alarm_at: Option<Instant> = None;
+    // #4324 — that alarm's own count beside the ladder, and the way-forward
+    // line's memory: a worker with nothing to run raises no alarm.
+    let mut exit_tally = ExitTally::default();
     // Most recent active console session id observed. Used by
     // `decide_spawn`'s SpawnSystemInSession arm when the active
     // session disappears mid-stream (sign-out / fast-user-switch
@@ -1427,6 +1612,10 @@ pub fn run(
     // #3289 — how the last worker ended, when this host saw it and it was not the
     // worker failing. The next spawn hands it over, however long after.
     let mut prior_end: Option<&'static str> = None;
+    // #3799 — the crash sweep: its thread, the SID of the person whose worker
+    // started last, and when that person's ledger was last swept.
+    let crash_sweep = crash_sweep::CrashSweep::start();
+    let (mut last_person, mut last_person_sweep) = (None::<String>, Instant::now());
 
     // #2465 — a crash ends a host, not its worker. A worker an earlier host of
     // this service left running holds this config's single-instance lock, so
@@ -1542,6 +1731,12 @@ pub fn run(
 
         // Reap a finished worker.
         if let Some(w) = current.as_ref() {
+            // #4324 — a worker alive past its start says the way-forward line
+            // again at the next exit with nothing to run, even one this host
+            // ends (a sign-out, a session change), which no reap sees.
+            if reap_resets_counter(w.spawned_at.elapsed()) {
+                exit_tally.ran_past_start();
+            }
             match w.process.try_wait() {
                 Ok(Some(code)) => {
                     // rc.51: gate the counter reset on worker UPTIME,
@@ -1560,6 +1755,7 @@ pub fn run(
                     let (reaction, next_failures) = decide_exit_reaction(code, prior);
                     consecutive_failures = next_failures;
                     prior_end = worker_end_is_no_crash(code);
+                    let notice = exit_tally.reap(code, prior, next_failures);
                     match reaction {
                         ExitReaction::Respawn => {
                             // 0 = a clean exit (an auto-update's, or FR-84
@@ -1613,7 +1809,8 @@ pub fn run(
                                     code,
                                     orphan_check_complete = reap.complete(),
                                     "supervisor: another roomler daemon already holds this \
-                                     config's single-instance lock — this one is redundant. \
+                                     config's single-instance lock or the machine's guard — \
+                                     this one is redundant. \
                                      Stopping instead of respawning. Uninstall the duplicate \
                                      daemon flavour (perMachine service vs perUser task) to clear \
                                      this."
@@ -1655,11 +1852,13 @@ pub fn run(
                             //     backoff) while the operator is staring at the
                             //     wedge wondering why the host won't connect.
                             //
-                            //   * rc.51 generic crash-loop: consecutive_failures
-                            //     ≥ RESPAWN_ALARM_THRESHOLD (~ where backoff
+                            //   * rc.51 generic crash-loop: the failures the alarm
+                            //     counts ≥ RESPAWN_ALARM_THRESHOLD (~ where backoff
                             //     saturates at the 60 s cap). Any non-zero exit
-                            //     code; covers the boot-loop case where there is
-                            //     no Goodbye on the wire.
+                            //     code but a worker's with nothing to run (#4324,
+                            //     `ExitTally`), which neither counts nor raises it;
+                            //     covers the boot-loop case where there is no
+                            //     Goodbye on the wire.
                             //
                             // The supervisor NEVER gives up — infinite respawn is
                             // intentional (a re-enrol or auto-update can still
@@ -1668,9 +1867,7 @@ pub fn run(
                             // sane during a sustained loop.
                             let is_agent_deleted_exit =
                                 code == crate::watchdog::AGENT_DELETED_EXIT_CODE as u32;
-                            let alarm_due = is_agent_deleted_exit
-                                || consecutive_failures >= RESPAWN_ALARM_THRESHOLD;
-                            if alarm_due {
+                            if notice.alarm_due {
                                 let now = Instant::now();
                                 let throttle_passed = last_alarm_at.is_none_or(|t| {
                                     now.duration_since(t) >= Duration::from_secs(60)
@@ -1685,32 +1882,48 @@ pub fn run(
                                         );
                                     } else {
                                         tracing::error!(
-                                            consecutive_failures,
+                                            consecutive_failures = notice.alarm_failures,
                                             last_exit_code = code,
                                             "supervisor: worker has failed {} times in a row — host likely needs operator attention (still respawning)",
-                                            consecutive_failures
+                                            notice.alarm_failures
                                         );
                                     }
                                 }
                             }
 
-                            // Phase 1B (Task 9): record a crash
-                            // sidecar so the next worker uploads it
-                            // to roomler.ai. The predicate explicitly
-                            // excludes STALL_EXIT_CODE — the watchdog
-                            // already recorded that case before
-                            // forcing exit; double-recording would
-                            // inflate fleet crash metrics (B2 from
-                            // the plan critique). Locked by
-                            // `should_record_supervisor_crash_*`
-                            // tests in this module.
-                            if should_record_supervisor_crash(code) {
-                                crate::crash_recorder::record(
-                                    crate::crash_recorder::Reason::SupervisorDetected,
-                                    &format!("worker exit code {code}"),
-                                    crate::crash_recorder::WriterContext::Supervisor,
+                            // #4324 — a worker with nothing to run: one line
+                            // names the way forward, at the first such exit,
+                            // and again only after another code or a run past
+                            // its start (`ExitTally`). #4411 — the one for the
+                            // state the host started it under (`way_forward`).
+                            if notice.way_forward {
+                                tracing::warn!(
+                                    pid = w.process.pid,
+                                    code,
+                                    system_context = w.is_system_context,
+                                    "supervisor: the worker had no config to run (exit {}): {}. It is respawned on the usual backoff, with no crash-loop alarm; this line comes again only after another exit code or a run past its start",
+                                    code,
+                                    w.way_forward()
                                 );
                             }
+
+                            // Phase 1B (Task 9): record a crash
+                            // sidecar so the next worker uploads it
+                            // to roomler.ai. The predicate leaves out
+                            // STALL_EXIT_CODE (the watchdog recorded
+                            // it before forcing exit; B2 from the plan
+                            // critique), #4028's no-enrollment code,
+                            // and the others it names. Locked by the
+                            // `should_record_supervisor_crash_*` and
+                            // `record_worker_exit_code` tests in this
+                            // module.
+                            record_worker_exit_code(code, |summary| {
+                                crate::crash_recorder::record(
+                                    crate::crash_recorder::Reason::SupervisorDetected,
+                                    summary,
+                                    crate::crash_recorder::WriterContext::Supervisor,
+                                )
+                            });
                         }
                     }
                     current = None;
@@ -1722,6 +1935,14 @@ pub fn run(
                 }
             }
         }
+
+        // #3799 — once a minute while a person's worker runs, what that
+        // person's ledger settled leaves `crashes`, on the sweep's thread.
+        let person = current
+            .as_ref()
+            .filter(|w| !w.is_system_context)
+            .and(last_person.as_deref());
+        crash_sweep::every_minute(crash_sweep.as_ref(), person, &mut last_person_sweep);
 
         // Decide whether to spawn. ⚠️ `keep_stream_alive` is NOT
         // controller presence: since 0.3.0-rc.7 it is
@@ -1866,12 +2087,36 @@ pub fn run(
                         spawn_args.extend(pin_args.iter().map(String::as_str));
                         spawn_args.extend(end_args.iter().map(String::as_str));
                         spawn_args.extend(wait_args.iter().map(String::as_str));
+                        // FR-156 P1c — a live-work switch this service reads a
+                        // value for, as `flag` reads it, goes to the worker
+                        // too, which runs in the person's environment. None
+                        // set, every host today: today's spawn.
+                        let env = worker_env(tunnel_core::env::node_env);
+                        for (name, value) in &env {
+                            tracing::info!(
+                                name = %name.to_string_lossy(),
+                                value = %value.to_string_lossy(),
+                                "supervisor: FR-156 P1c — the worker is handed this service's live-work switch"
+                            );
+                        }
                         // SAFETY: `spawn_handle` is a live primary/user
                         // token — either the WTSQueryUserToken result or
                         // its duplicated elevated linked token; both
                         // OwnedHandles outlive this call. CreateProcessAsUserW
-                        // duplicates any handles it needs.
-                        match unsafe { spawn_in_session(spawn_handle, &worker_exe, &spawn_args) } {
+                        // duplicates any handles it needs. The same holds for
+                        // both spawns below.
+                        crash_sweep::before_start(crash_sweep.as_ref()); // #3799
+                        // A start that hands the switches on and fails is
+                        // followed by today's, in this same attempt, after the
+                        // sweep above: the worker must start.
+                        let spawned = tunnel_core::env::start_handing_on(
+                            &env,
+                            || unsafe {
+                                spawn_in_session_env(spawn_handle, &worker_exe, &spawn_args, &env)
+                            },
+                            || unsafe { spawn_in_session(spawn_handle, &worker_exe, &spawn_args) },
+                        );
+                        match spawned {
                             Ok(p) => {
                                 tracing::info!(
                                     pid = p.pid,
@@ -1880,10 +2125,13 @@ pub fn run(
                                     system_context_waiting,
                                     "supervisor: spawned worker"
                                 );
+                                last_person = crate::win_token::user_sid_of(p.process.raw());
                                 current = Some(ActiveWorker {
                                     process: p,
                                     session: sid,
                                     is_system_context: false,
+                                    // #4411 — what this spawn logged and handed it.
+                                    system_context_waiting,
                                     spawned_at: Instant::now(),
                                     stop_event: stop_ev,
                                 });
@@ -2026,6 +2274,7 @@ pub fn run(
                 spawn_args.extend(pin_args.iter().map(String::as_str));
                 spawn_args.extend(end_args.iter().map(String::as_str));
                 let cmdline = winlogon_token::build_cmdline(&worker_exe, &spawn_args);
+                crash_sweep::before_start(crash_sweep.as_ref()); // #3799
                 let res = (|| -> anyhow::Result<Option<OwnedProcess>> {
                     let Some(pid) = winlogon_token::find_winlogon_pid_in_session(sid)
                         .context("find_winlogon_pid_in_session")?
@@ -2052,6 +2301,7 @@ pub fn run(
                             process: p,
                             session: sid,
                             is_system_context: true,
+                            system_context_waiting: false,
                             spawned_at: Instant::now(),
                             stop_event: stop_ev,
                         });
@@ -2833,6 +3083,126 @@ pub unsafe fn spawn_into_job(
     })
 }
 
+/// FR-156 P1c — the variables laid over the person's own block for the worker
+/// this service starts as the person: each live-work switch the service reads a
+/// value for (its `Environment`, or the machine environment it was started
+/// with), under the current spelling, with the value the service's own read
+/// gives it ([`tunnel_core::env::worker_switches`]). `read` answers for a
+/// suffix; the service passes `tunnel_core::env::node_env`, the read `flag`
+/// makes, so what is handed on is what the service acts on.
+///
+/// The person's block ([`EnvBlock::for_token`]) holds none of the service's
+/// environment. Without this, `set-service-env-var` turning a switch off would
+/// reach the service and not its worker. For `ROOMLERD_LIVE_WORK_PROOF` that is
+/// the service's SSH server (port 2223) sending no keepalives while the worker
+/// still counts only a connection heard from within its window: an idle SYSTEM
+/// session through 2223 stops counting, and an update cuts it. A value set only
+/// where the worker reads it and the service does not (the machine environment
+/// after boot, the person's own) still reaches the worker alone, which leaves
+/// the keepalives on and the counting off, the safe way round. For
+/// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (FR-156 D6) it is the update gate
+/// itself, which the worker runs: a service set back to waiting out any
+/// network move would leave its worker waiting out the control path's only.
+/// For `ROOMLERD_UPDATE_SERVER_ROUTE` (FR-156 P2b1b) it is netstate's lookup
+/// toward the server, which the worker's control socket feeds: a service set
+/// to look up no such route would leave its worker waiting out that route's
+/// moves too.
+///
+/// Empty when the service sets none of them, and the worker's spawn is then
+/// today's ([`spawn_in_session`]).
+fn worker_env(read: impl Fn(&str) -> Option<String>) -> Vec<(OsString, OsString)> {
+    tunnel_core::env::worker_switches(read)
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+}
+
+/// The flags the worker is created with, by [`spawn_in_session`] and
+/// [`spawn_in_session_env`] alike, so the two cannot drift
+/// (`spawn_in_session` says why).
+const WORKER_CREATION_FLAGS: u32 = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+
+/// The desktop both attach the worker to (`spawn_in_session` says why).
+const WORKER_DESKTOP: &str = "winsta0\\default";
+
+/// FR-156 P1c — [`spawn_in_session`] with `env` laid over the person's own
+/// block: the worker this service starts as the person, handed the live-work
+/// switches the service reads ([`worker_env`]). It is the same call but for the
+/// block, `CreateEnvironmentBlock`'s with `env` merged in by
+/// [`merge_env_block`], as [`spawn_into_job`] builds it. Keep the two in step.
+/// `spawn_in_session` itself is left as it was, so a service that hands nothing
+/// on starts its worker exactly as before, and so does one whose call here
+/// fails ([`tunnel_core::env::start_handing_on`]).
+///
+/// # Safety
+/// As [`spawn_in_session`]: `token` must be a valid Win32 user token, alive
+/// across the call.
+pub(crate) unsafe fn spawn_in_session_env(
+    token: HANDLE,
+    exe: &Path,
+    args: &[&str],
+    env: &[(OsString, OsString)],
+) -> Result<OwnedProcess> {
+    // The person's block is copied out and freed at the end of this statement
+    // (`EnvBlock`'s Drop); the merged copy lives until the process is created.
+    let block = merge_env_block(
+        EnvBlock::for_token(token)
+            .context("CreateEnvironmentBlock")?
+            .entries(),
+        env,
+    )?;
+
+    // The command line as `spawn_in_session` builds it.
+    let mut cmdline = String::with_capacity(exe.as_os_str().len() + 32);
+    cmdline.push('"');
+    cmdline.push_str(&exe.to_string_lossy());
+    cmdline.push('"');
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    let mut cmdline_w = encode_wide(OsStr::new(&cmdline));
+
+    let exe_w = encode_wide(exe.as_os_str());
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // The interactive desktop (`spawn_in_session` says why).
+    let mut desktop_w = encode_wide(OsStr::new(WORKER_DESKTOP));
+    si.lpDesktop = desktop_w.as_mut_ptr();
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    // SAFETY: all buffers, `block` among them (a well-formed block, from
+    // `merge_env_block`), are alive for the duration of the call; out-params
+    // are valid mutable pointers; the flags are `spawn_in_session`'s.
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            token,
+            exe_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null_mut(), // process security attributes
+            std::ptr::null_mut(), // thread security attributes
+            FALSE,                // inherit handles
+            WORKER_CREATION_FLAGS,
+            block.as_ptr() as *const c_void,
+            std::ptr::null(), // current directory — let the user's profile decide
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: GetLastError is a thread-local read.
+        let err = unsafe { GetLastError() };
+        bail!("CreateProcessAsUserW({}) failed (err {err})", exe.display());
+    }
+    Ok(OwnedProcess::from_raw_parts(
+        pi.hProcess,
+        pi.hThread,
+        pi.dwProcessId,
+    ))
+}
+
 /// A `STARTUPINFOEXW` whose handle list bounds inheritance to the handles
 /// given, and only those.
 pub(crate) struct InheritOnly {
@@ -3002,6 +3372,11 @@ pub(crate) fn merge_env_block(
     block.push(0);
     Ok(block)
 }
+
+/// #3799 — the host removes from the machine's `crashes` what a person's
+/// worker sent but may not delete, before every worker start and once a
+/// minute, on a thread of its own.
+mod crash_sweep;
 
 #[cfg(test)]
 mod tests {
@@ -3873,6 +4248,91 @@ mod tests {
         }
     }
 
+    /// FR-156 P1c-5 — the live-work switch the service hands on replaces the
+    /// person's own of that name however it is cased, as Windows compares names,
+    /// so the worker's block holds one entry of it: the service's.
+    #[test]
+    fn the_services_live_work_switch_replaces_the_persons_own() {
+        let env =
+            worker_env(|suffix| (suffix == tunnel_core::liveness::SWITCH).then(|| "0".to_string()));
+        let base = vec![wide(r"Path=C:\Windows"), wide("roomlerd_live_work_proof=1")];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_LIVE_WORK_PROOF=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_LIVE_WORK_PROOF=0"]);
+    }
+
+    /// FR-156 P2b — the push deadline's switch the service hands on replaces
+    /// the person's own of that name, as D6's does: the worker runs the
+    /// updater's loop and says the verb, and reads the service's value.
+    #[test]
+    fn the_services_push_deadline_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_DEADLINE).then(|| "0".to_string())
+        });
+        let base = vec![wide(r"Path=C:\Windows"), wide("roomlerd_update_deadline=1")];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_DEADLINE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_DEADLINE=0"]);
+    }
+
+    /// FR-156 D6 — the control-path switch the service hands on replaces the
+    /// person's own of that name, as P1c-5's does: the worker runs the update
+    /// gate, and reads the service's value.
+    #[test]
+    fn the_services_control_path_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_CONTROL_PATH_MOVE).then(|| "0".to_string())
+        });
+        let base = vec![
+            wide(r"Path=C:\Windows"),
+            wide("roomlerd_update_control_path_move=1"),
+        ];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_CONTROL_PATH_MOVE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0"]);
+    }
+
+    /// FR-156 P2b1b — the server-route switch the service hands on replaces
+    /// the person's own of that name, as D6's does: the worker dials the
+    /// control socket and runs netstate, and reads the service's value.
+    #[test]
+    fn the_services_server_route_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_SERVER_ROUTE).then(|| "0".to_string())
+        });
+        let base = vec![
+            wide(r"Path=C:\Windows"),
+            wide("roomlerd_update_server_route=1"),
+        ];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_SERVER_ROUTE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_SERVER_ROUTE=0"]);
+    }
+
     /// FR-90 P1i — the process is in its job, and sees the session's variable
     /// over the identity's own environment.
     #[test]
@@ -4038,5 +4498,502 @@ mod tests {
             "the control: a spawn with no handle list must be seen holding the decoy"
         );
         assert!(!bounded, "the command holds a pipe end it was not given");
+    }
+
+    // ─── #4028: a worker with no enrollment ─────────────────────────────────
+
+    const NO_ENROLLMENT: u32 = crate::daemon_error::NO_ENROLLMENT_EXIT_CODE as u32;
+
+    /// What the reap's call site hands the crash recorder for `code`.
+    fn recorded_for(code: u32) -> Vec<String> {
+        let mut written = Vec::new();
+        record_worker_exit_code(code, |summary| written.push(summary.to_owned()));
+        written
+    }
+
+    /// The field record: a second account with no enrollment signed in on a
+    /// per-Machine device, and the service wrote `worker exit code 1` for each of
+    /// its worker's exits. Its worker now exits with its own code, and the host
+    /// records nothing for it, through the predicate and through the call site.
+    #[test]
+    fn a_worker_with_no_enrollment_gets_no_crash_record_from_the_host() {
+        assert!(!should_record_supervisor_crash(NO_ENROLLMENT));
+        assert!(recorded_for(NO_ENROLLMENT).is_empty());
+        // The control: the exit it made before, 1, is recorded as it always was,
+        // with the same words.
+        assert_eq!(recorded_for(1), ["worker exit code 1"]);
+    }
+
+    /// The backoff is an exit 1's: the same arm and the same delays at every
+    /// rung of the ladder, the same uptime rule, and the next worker is told the
+    /// same of this end (nothing). The alarm is not (#4324, the cells below).
+    #[test]
+    fn a_worker_with_no_enrollment_backs_off_exactly_as_an_exit_1() {
+        for prior in (0..=12).chain([RESPAWN_ALARM_THRESHOLD, u32::MAX - 1, u32::MAX]) {
+            assert_eq!(
+                decide_exit_reaction(NO_ENROLLMENT, prior),
+                decide_exit_reaction(1, prior),
+                "with {prior} failures behind it"
+            );
+        }
+        // The ladder a doomed worker climbs, exit after exit in ~400 ms.
+        let climb = |code: u32| {
+            let mut failures = 0;
+            let mut backoffs = Vec::new();
+            for _ in 0..8 {
+                let prior = if reap_resets_counter(Duration::from_millis(400)) {
+                    0
+                } else {
+                    failures
+                };
+                let (reaction, next) = decide_exit_reaction(code, prior);
+                failures = next;
+                if let ExitReaction::Backoff(d) = reaction {
+                    backoffs.push(d.as_secs());
+                }
+            }
+            (backoffs, failures)
+        };
+        assert_eq!(climb(NO_ENROLLMENT), (vec![2, 4, 8, 16, 32, 60, 60, 60], 8));
+        assert_eq!(climb(NO_ENROLLMENT), climb(1));
+        // A run past the healthy threshold starts a fresh ladder, as for 1.
+        let prior = if reap_resets_counter(Duration::from_secs(600)) {
+            0
+        } else {
+            5
+        };
+        assert_eq!(
+            decide_exit_reaction(NO_ENROLLMENT, prior),
+            (ExitReaction::Backoff(Duration::from_secs(2)), 1)
+        );
+        // The next worker is told nothing of this end, as of an exit 1's.
+        assert_eq!(worker_end_is_no_crash(NO_ENROLLMENT), None);
+        assert_eq!(worker_end_is_no_crash(1), None);
+        // Only AGENT_DELETED takes the alarm's fast path. This code takes no part
+        // in the alarm at all (#4324, `which_exits_raise_the_crash_loop_alarm`).
+        assert_ne!(
+            NO_ENROLLMENT,
+            crate::watchdog::AGENT_DELETED_EXIT_CODE as u32
+        );
+    }
+
+    /// Every other non-zero code records as before: each code up to 1024 but
+    /// the ones the host names, and every Windows status a worker can die with.
+    #[test]
+    fn every_other_non_zero_code_still_gets_its_record() {
+        let named = [
+            crate::watchdog::STALL_EXIT_CODE as u32,
+            crate::watchdog::AGENT_DELETED_EXIT_CODE as u32,
+            crate::watchdog::ALREADY_RUNNING_EXIT_CODE as u32,
+            crate::watchdog::RESTART_REQUESTED_EXIT_CODE as u32,
+            NO_ENROLLMENT,
+        ];
+        assert_eq!(named, [2, 7, 8, 9, 78]);
+        for code in 1..=1024 {
+            let records = !named.contains(&code);
+            assert_eq!(should_record_supervisor_crash(code), records, "code {code}");
+            let want = if records {
+                vec![format!("worker exit code {code}")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(recorded_for(code), want, "code {code}");
+        }
+        for status in [
+            0xC000_0005, // access violation
+            0xC000_00FD, // stack overflow
+            0xC000_0409, // fast fail: a Rust abort
+            0xC000_013A, // Ctrl+C
+            0x8000_0003, // breakpoint
+            0xE06D_7363, // a C++ exception
+            u32::MAX,
+        ] {
+            assert!(should_record_supervisor_crash(status), "{status:#x}");
+            assert_eq!(recorded_for(status), [format!("worker exit code {status}")]);
+        }
+        assert!(recorded_for(0).is_empty());
+        assert!(recorded_for(SESSION_TEARDOWN_EXIT_CODE).is_empty());
+    }
+
+    /// The code shadows nothing the host names, so no arm absorbs another.
+    #[test]
+    fn the_no_enrollment_code_is_none_of_the_codes_the_host_names() {
+        for other in [
+            0,
+            1,
+            crate::watchdog::STALL_EXIT_CODE as u32,
+            crate::watchdog::AGENT_DELETED_EXIT_CODE as u32,
+            crate::watchdog::ALREADY_RUNNING_EXIT_CODE as u32,
+            crate::watchdog::RESTART_REQUESTED_EXIT_CODE as u32,
+            SESSION_TEARDOWN_EXIT_CODE,
+        ] {
+            assert_ne!(NO_ENROLLMENT, other);
+        }
+        // Neither the clean arm nor the Stop arm: the generic one.
+        assert!(matches!(
+            decide_exit_reaction(NO_ENROLLMENT, 0),
+            (ExitReaction::Backoff(_), 1)
+        ));
+    }
+
+    // ─── #4324: a worker with nothing to run raises no crash-loop alarm ─────
+
+    /// An exit a crash makes: an access violation.
+    const A_CRASH: u32 = 0xC000_0005;
+    /// A doomed worker's run, under the healthy threshold.
+    const DOOMED: Duration = Duration::from_millis(400);
+    /// A run past the healthy threshold.
+    const A_RUN: Duration = Duration::from_secs(600);
+
+    /// The reap's bookkeeping for one exit, in `run`'s order: the ladder decides
+    /// on the uptime rule, then the tally reads the ladder's two counts.
+    fn reap_as_the_host(
+        code: u32,
+        uptime: Duration,
+        failures: &mut u32,
+        tally: &mut ExitTally,
+    ) -> ExitNotice {
+        let prior = if reap_resets_counter(uptime) {
+            0
+        } else {
+            *failures
+        };
+        let (_, next) = decide_exit_reaction(code, prior);
+        *failures = next;
+        tally.reap(code, prior, next)
+    }
+
+    /// A doomed worker exiting `code` `exits` times in a row: the exits, numbered
+    /// from 1, at which the alarm is due, and the count its line names at each.
+    fn alarms_of(code: u32, exits: u32) -> (Vec<u32>, Vec<u32>) {
+        let (mut failures, mut tally) = (0, ExitTally::default());
+        let (mut due, mut counts) = (Vec::new(), Vec::new());
+        for exit in 1..=exits {
+            let notice = reap_as_the_host(code, DOOMED, &mut failures, &mut tally);
+            assert_eq!(failures, exit, "the ladder climbs for {code:#x} as before");
+            if notice.alarm_due {
+                due.push(exit);
+            }
+            counts.push(notice.alarm_failures);
+        }
+        (due, counts)
+    }
+
+    /// The alarm as `run` raised it before #4324, for every exit alike.
+    fn alarm_before_4324(code: u32, failures: u32) -> bool {
+        code == crate::watchdog::AGENT_DELETED_EXIT_CODE as u32
+            || failures >= RESPAWN_ALARM_THRESHOLD
+    }
+
+    /// The field record (#4324): a per-Machine service installed and not yet
+    /// enrolled raised the alarm at its 8th exit 78, then once a minute. Exit 78
+    /// now raises it at no exit and counts toward it at none, while a crash and an
+    /// ordinary non-zero exit raise it from the 8th exit, naming the ladder's
+    /// count, as before, and AGENT_DELETED keeps its fast path.
+    #[test]
+    fn which_exits_raise_the_crash_loop_alarm() {
+        assert_eq!(
+            NO_ENROLLMENT, 78,
+            "#4028's no-enrollment code is the issue's 78"
+        );
+        assert!(worker_had_nothing_to_run(NO_ENROLLMENT));
+        let exits = 3 * RESPAWN_ALARM_THRESHOLD;
+        let from = |first: u32| (first..=exits).collect::<Vec<_>>();
+
+        let (due, counts) = alarms_of(NO_ENROLLMENT, exits);
+        assert_eq!(due, Vec::<u32>::new(), "no exit 78 raises the alarm");
+        assert_eq!(counts, vec![0; exits as usize], "and none counts toward it");
+
+        for code in [A_CRASH, 1] {
+            let (due, counts) = alarms_of(code, exits);
+            assert_eq!(due, from(RESPAWN_ALARM_THRESHOLD), "code {code:#x}");
+            assert_eq!(counts, from(1), "the ladder's count, code {code:#x}");
+        }
+        let agent_deleted = crate::watchdog::AGENT_DELETED_EXIT_CODE as u32;
+        assert_eq!(alarms_of(agent_deleted, exits).0, from(1), "the fast path");
+    }
+
+    /// Every exit but 78 keeps the alarm exactly as it was: each code up to 1024
+    /// and every Windows status a worker can die with, exit after exit past the
+    /// threshold, is due at the same exits with the same count, and never says
+    /// the way forward.
+    #[test]
+    fn every_exit_but_one_with_nothing_to_run_keeps_the_alarm_as_it_was() {
+        let statuses = [
+            0xC000_0005, // access violation
+            0xC000_00FD, // stack overflow
+            0xC000_0409, // fast fail: a Rust abort
+            0xC000_013A, // Ctrl+C
+            0x8000_0003, // breakpoint
+            0xE06D_7363, // a C++ exception
+            SESSION_TEARDOWN_EXIT_CODE,
+            u32::MAX,
+        ];
+        for code in (0..=1024).chain(statuses) {
+            assert_eq!(
+                worker_had_nothing_to_run(code),
+                code == NO_ENROLLMENT,
+                "code {code:#x}"
+            );
+            if code == NO_ENROLLMENT {
+                continue;
+            }
+            let (mut failures, mut tally) = (0, ExitTally::default());
+            for exit in 1..=2 * RESPAWN_ALARM_THRESHOLD {
+                let notice = reap_as_the_host(code, DOOMED, &mut failures, &mut tally);
+                let at = format!("code {code:#x}, exit {exit}");
+                assert_eq!(notice.alarm_due, alarm_before_4324(code, failures), "{at}");
+                assert_eq!(notice.alarm_failures, failures, "{at}");
+                assert!(!notice.way_forward, "{at}");
+            }
+        }
+    }
+
+    /// An exit 78 counts toward the alarm neither way: it adds nothing, and it
+    /// does not start the count again (only what starts the ladder again does).
+    /// A device that waited an hour for its enrollment, then ran a build that
+    /// crashes, raises the alarm at the 8th crash, as a fresh host does. Seven
+    /// crashes and then the config gone raise it at no exit 78, and the next
+    /// crash is the 8th failure counted. A spawn that fails counts, as before.
+    #[test]
+    fn exits_with_nothing_to_run_count_toward_no_alarm_among_other_exits() {
+        let (mut failures, mut tally) = (0, ExitTally::default());
+        for _ in 0..60 {
+            let notice = reap_as_the_host(NO_ENROLLMENT, DOOMED, &mut failures, &mut tally);
+            assert!(!notice.alarm_due, "{notice:?}");
+        }
+        let crashes: Vec<ExitNotice> = (0..10)
+            .map(|_| reap_as_the_host(A_CRASH, DOOMED, &mut failures, &mut tally))
+            .collect();
+        assert_eq!(failures, 70, "the ladder counts every exit, as before");
+        let due: Vec<bool> = crashes.iter().map(|n| n.alarm_due).collect();
+        let mut want = vec![false; 7];
+        want.extend([true; 3]);
+        assert_eq!(due, want, "from the 8th crash");
+        let counts: Vec<u32> = crashes.iter().map(|n| n.alarm_failures).collect();
+        assert_eq!(counts, (1..=10).collect::<Vec<_>>());
+
+        let (mut failures, mut tally) = (0, ExitTally::default());
+        for _ in 0..7 {
+            let notice = reap_as_the_host(A_CRASH, DOOMED, &mut failures, &mut tally);
+            assert!(!notice.alarm_due, "{notice:?}");
+        }
+        for _ in 0..20 {
+            let notice = reap_as_the_host(NO_ENROLLMENT, DOOMED, &mut failures, &mut tally);
+            assert_eq!((notice.alarm_due, notice.alarm_failures), (false, 7));
+        }
+        let eighth = reap_as_the_host(A_CRASH, DOOMED, &mut failures, &mut tally);
+        assert_eq!(
+            (failures, eighth.alarm_due, eighth.alarm_failures),
+            (28, true, 8)
+        );
+
+        // A run past the healthy threshold starts the ladder again, and the count.
+        let later = reap_as_the_host(A_CRASH, A_RUN, &mut failures, &mut tally);
+        assert_eq!(
+            (failures, later.alarm_due, later.alarm_failures),
+            (1, false, 1)
+        );
+        // A spawn that fails climbs the ladder between two reaps (`run`'s spawn
+        // arms), and the alarm counts it, as before; the exit 78 after it, not.
+        failures += 1;
+        let next = reap_as_the_host(NO_ENROLLMENT, DOOMED, &mut failures, &mut tally);
+        assert_eq!((failures, next.alarm_failures), (3, 2));
+    }
+
+    /// One step of the host's life, for the way-forward cells.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// The worker exited with this code, at its start.
+        Exit(u32),
+        /// The worker exited with this code after a run past its start.
+        ExitAfterARun(u32),
+        /// A spawn failed: the ladder climbs, and nothing is reaped.
+        SpawnFailed,
+        /// The host ended a worker that had run past its start (a session change,
+        /// a sign-out), seen by `run`'s tick ([`ExitTally::ran_past_start`]).
+        EndedAfterARun,
+    }
+
+    /// At each exit of `steps`, whether the way-forward line is said.
+    fn said_at(steps: &[Step]) -> Vec<bool> {
+        let (mut failures, mut tally) = (0, ExitTally::default());
+        let mut said = Vec::new();
+        for step in steps {
+            let notice = match *step {
+                Step::Exit(code) => reap_as_the_host(code, DOOMED, &mut failures, &mut tally),
+                Step::ExitAfterARun(code) => {
+                    reap_as_the_host(code, A_RUN, &mut failures, &mut tally)
+                }
+                Step::SpawnFailed => {
+                    failures += 1;
+                    continue;
+                }
+                Step::EndedAfterARun => {
+                    tally.ran_past_start();
+                    continue;
+                }
+            };
+            said.push(notice.way_forward);
+        }
+        said
+    }
+
+    /// The way-forward line: said at the first exit 78, not at the ones after
+    /// it, and again once the exit changes: another code, or a run past its
+    /// start, whether that run exits or the host ends it. A spawn that fails in
+    /// between changes nothing.
+    #[test]
+    fn the_way_forward_is_said_once_and_again_when_the_exit_changes() {
+        use Step::*;
+        let nothing = Exit(NO_ENROLLMENT);
+        let mut once = vec![true];
+        once.extend([false; 49]);
+        assert_eq!(said_at(&[nothing; 50]), once, "fifty exits 78, one line");
+        assert_eq!(
+            said_at(&[nothing, SpawnFailed, nothing, SpawnFailed, nothing]),
+            [true, false, false]
+        );
+        let agent_deleted = crate::watchdog::AGENT_DELETED_EXIT_CODE as u32;
+        for other in [A_CRASH, 1, 0, SESSION_TEARDOWN_EXIT_CODE, agent_deleted] {
+            assert_eq!(
+                said_at(&[nothing, nothing, Exit(other), nothing, nothing]),
+                [true, false, false, true, false],
+                "another code between, {other:#x}"
+            );
+            assert_eq!(
+                said_at(&[Exit(other), Exit(other), nothing]),
+                [false, false, true],
+                "{other:#x} says nothing, and the first 78 after it does"
+            );
+        }
+        assert_eq!(
+            said_at(&[nothing, nothing, EndedAfterARun, nothing, nothing]),
+            [true, false, true, false],
+            "a run the host ended"
+        );
+        assert_eq!(
+            said_at(&[nothing, ExitAfterARun(A_CRASH), nothing, nothing]),
+            [true, false, true, false],
+            "a run that exited"
+        );
+        assert_eq!(
+            said_at(&[nothing, ExitAfterARun(NO_ENROLLMENT), nothing]),
+            [true, true, false],
+            "the ladder starting again"
+        );
+    }
+
+    /// The line names the way forward for the worker the host started: enroll the
+    /// device, how, or put its config back. The SYSTEM worker's way is the
+    /// machine's own enrollment. #4411 — the three texts, pinned by the state each
+    /// is for: the SYSTEM worker's, and the person's on a host that does not wait,
+    /// as #4324 wrote them; and the person's worker the host started while
+    /// SystemContext waited for a machine enrollment, which names the machine's
+    /// way first and that person's own enrollment as the other.
+    #[test]
+    fn the_way_forward_names_how_to_enroll_and_the_config_to_put_back() {
+        const SYSTEM: &str = "SYSTEM can open no machine enrollment on this device, nor a copy of \
+                              one to restore. Enroll the device for the machine (the setup \
+                              wizard, or `roomlerd enroll --machine-global`), or put the \
+                              machine config back";
+        const PERSON: &str = "the account signed in at the console has no enrollment on this \
+                              device, nor a copy of one to restore. Enroll the device as that \
+                              account (the setup wizard, or `roomlerd enroll`), or put the \
+                              account's config back";
+        const WAITING: &str = "SystemContext is on, but SYSTEM can open no machine enrollment, \
+                               so the worker runs as the account signed in at the console, and \
+                               that account has no enrollment on this device either, nor a copy \
+                               of one to restore. Enroll the device for the machine (the setup \
+                               wizard, or `roomlerd enroll --machine-global`), or else as that \
+                               account (`roomlerd enroll`), or put the account's config back";
+        let machine = "(the setup wizard, or `roomlerd enroll --machine-global`)";
+        for (system_context, waiting, pinned, how) in [
+            (true, false, SYSTEM, machine),
+            (
+                false,
+                false,
+                PERSON,
+                "(the setup wizard, or `roomlerd enroll`)",
+            ),
+            (false, true, WAITING, machine),
+        ] {
+            let text = nothing_to_run_way_forward(system_context, waiting);
+            assert_eq!(
+                text, pinned,
+                "system_context={system_context} waiting={waiting}"
+            );
+            assert!(text.contains("Enroll the "), "{text:?}");
+            assert!(text.contains(how), "{text:?}");
+            assert!(text.contains("config back"), "{text:?}");
+        }
+        // While the host waits, the machine's way comes first, the person's after.
+        let at = |s: &str| {
+            WAITING
+                .find(s)
+                .unwrap_or_else(|| panic!("{s:?} in {WAITING:?}"))
+        };
+        assert!(at("`roomlerd enroll --machine-global`") < at("`roomlerd enroll`)"));
+        // A SYSTEM worker is never started while the host waits; were one, its
+        // line would be its own.
+        assert_eq!(nothing_to_run_way_forward(true, true), SYSTEM);
+    }
+
+    /// A worker's record as a spawn arm keeps it, on this test process's own
+    /// handles, duplicated so that the record's drop closes only its copies. No
+    /// test waits on, or ends, the process it names.
+    fn a_record(is_system_context: bool, system_context_waiting: bool) -> ActiveWorker {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+        let copy = |pseudo: HANDLE| {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            // SAFETY: a pseudo-handle of this process, duplicated into this
+            // process; `handle` is an owned out-param.
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    pseudo,
+                    GetCurrentProcess(),
+                    &mut handle,
+                    0,
+                    FALSE,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            assert_ne!(ok, 0, "DuplicateHandle");
+            handle
+        };
+        // SAFETY: both return a pseudo-handle and take nothing.
+        let (process, thread) = unsafe { (copy(GetCurrentProcess()), copy(GetCurrentThread())) };
+        ActiveWorker {
+            process: OwnedProcess::from_raw_parts(process, thread, std::process::id()),
+            session: 1,
+            is_system_context,
+            system_context_waiting,
+            spawned_at: Instant::now(),
+            stop_event: None,
+        }
+    }
+
+    /// #4411 — the line reads the state the host started its worker under, which
+    /// the worker's record keeps from the spawn. Two records of a person's worker
+    /// in this one host at one moment, one started while SystemContext waited for
+    /// a machine enrollment and one not, name different ways forward: nothing the
+    /// host reads at the exit decides it, nor the worker's own note
+    /// (`win_service::system_context_waiting`), which is never set in a host.
+    #[test]
+    fn the_line_reads_the_state_its_worker_was_started_under() {
+        for (system_context, waiting) in [(true, false), (false, false), (false, true)] {
+            assert_eq!(
+                a_record(system_context, waiting).way_forward(),
+                nothing_to_run_way_forward(system_context, waiting),
+                "system_context={system_context} waiting={waiting}"
+            );
+        }
+        assert_ne!(
+            a_record(false, true).way_forward(),
+            a_record(false, false).way_forward(),
+            "a person's worker started while the host waited names its own way forward"
+        );
     }
 }

@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::arbiter_io;
 use super::engine::{Host, HostError, IdleMarker, SessionState};
 use super::patterns::{self, Rect};
-use crate::lock_state::LockState;
+use crate::lock_state::{self, LockedOrSecure};
 
 /// How long `settle` polls for our own move to land in `GetLastInputInfo`.
 /// `SendInput` updates it asynchronously; in practice within a millisecond
@@ -33,11 +33,30 @@ use crate::lock_state::LockState;
 const SETTLE_CAP: Duration = Duration::from_millis(50);
 const SETTLE_POLL: Duration = Duration::from_millis(2);
 
-pub struct WinHost;
+pub struct WinHost {
+    /// FR-164 — the last lock reading's words, for the state line.
+    lock: (&'static str, &'static str),
+}
 
 impl WinHost {
     pub fn new() -> WinHost {
-        WinHost
+        WinHost { lock: ("-", "-") }
+    }
+}
+
+/// FR-164 — what the engine sees of one lock reading: locked, or input on a
+/// secure desktop, waits; neither is a session to keep busy. When nothing can
+/// answer (D3) it waits too, as `Locked`.
+fn session_of(read: LockedOrSecure) -> SessionState {
+    match read.held() {
+        Some(true) => SessionState::Locked,
+        Some(false) => SessionState::Present,
+        // Unreachable from the session this device shows: keep busy runs in
+        // a worker, in a session that is not 0, so WTS is asked about that
+        // session and no reading says no session is on the console. The arm
+        // stays for the type, which can say so.
+        None if read.lock.no_console_session() => SessionState::Absent,
+        None => SessionState::Locked,
     }
 }
 
@@ -64,10 +83,15 @@ impl Host for WinHost {
         // The worker exists only while a console session does, so the only
         // question is the lock screen / secure desktop. Under SystemContext
         // the injector COULD drive Winlogon — keep-busy never does.
-        match crate::lock_state::probe_lock_state() {
-            LockState::Locked => SessionState::Locked,
-            _ => SessionState::Present,
-        }
+        // FR-164 — the lock from the own state of the session this device
+        // shows, the secure desktop from the input desktop.
+        let read = lock_state::console_lock_or_secure_desktop(lock_state::Caller::KeepBusy);
+        self.lock = (read.state_word(), read.source_word());
+        session_of(read)
+    }
+
+    fn lock_words(&self) -> (&'static str, &'static str) {
+        self.lock
     }
 
     fn idle_marker(&mut self) -> Option<IdleMarker> {
@@ -154,5 +178,36 @@ pub fn warnings() -> Vec<&'static str> {
         vec!["focus_follows_mouse"]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock_state::{LockState, stand_in};
+
+    /// FR-164 (D5) — keep busy waits on a lock the session reports, and on a
+    /// secure desktop while the console reads unlocked; only a session that
+    /// reads unlocked, with input on its desktop, is one to keep busy.
+    #[test]
+    fn keep_busy_waits_on_a_lock_or_a_secure_desktop() {
+        assert_eq!(
+            session_of(stand_in::wts(LockState::Locked)),
+            SessionState::Locked
+        );
+        assert_eq!(session_of(stand_in::secure_desktop()), SessionState::Locked);
+        assert_eq!(
+            session_of(stand_in::wts(LockState::Unlocked)),
+            SessionState::Present
+        );
+    }
+
+    /// FR-164 D3 — when nothing answers keep busy waits, as locked: WTS could
+    /// not read the session it shows, its own, and the input desktop's name
+    /// could not answer. (No reading here says no session is on the console:
+    /// see `session_of`.)
+    #[test]
+    fn keep_busy_waits_when_nothing_answers() {
+        assert_eq!(session_of(stand_in::nothing(false)), SessionState::Locked);
     }
 }

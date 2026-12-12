@@ -11,13 +11,17 @@ criterion is ticked with its evidence (§11). The operator keeps every decision 
 
 This page is the engineering reference. The decisions and their evidence are in the spec,
 [FR-131](fr/FR-131-hub-coordinator.md) (#3127), and for process hygiene, the host budget, the
-mailbox and the idle handoff (§12) in [FR-136](fr/FR-136-hub-process-hygiene.md) (#3457). The FR
+mailbox and the idle handoff (§12) in [FR-136](fr/FR-136-hub-process-hygiene.md) (#3457), for
+the cold rotation (§12.5) in [FR-152](fr/FR-152-cold-hub-continues-from-handoff.md) (#4290), and for
+the session tools (§12.6) in [FR-161](fr/FR-161-no-reread-a-pack-would-replace.md) (#4573). The FR
 rules that every FR worker follows are in
 [`fr/README.md`](fr/README.md) and [`.claude/agents/fr-worker.md`](../.claude/agents/fr-worker.md).
 The tooling is **not in this repo**: on 2026-10-30 the operator decided it stays local for now, in
 the user's Claude skills folder, with a source history of its own. Its files are cited below by
 section name (`SKILL.md §Signals`), never by line.
-*As of Claude Code 2.1.314, the hub skill of 2026-11-05, `hub-view` 0.4.1 and `hub-guard` 0.4.3.*
+*As of Claude Code 2.1.322, the hub skill of 2026-11-23, `hub-view` 0.4.1 and `hub-guard` 0.6.0;
+§12.3 to §12.6 as of Claude Code 2.1.332, the hub skill of 2026-11-28, `hub-guard` 0.7.2 and
+Cache Keeper 0.5.5.*
 
 ## 1. What it is, and why sessions
 
@@ -69,8 +73,8 @@ only when a local branch matches `^fr-?<N>`.
 | **Build slots** `cargo-slot.sh` | same | One host-wide FIFO pool of build slots that every hub shares (§12.2). |
 | **Navigator** `hubs.mjs` | same, run as `hubs` | A terminal program with no dependencies: every hub, then one hub's workers grouped by what they need, then one worker, in one window, with a filter across every hub. It answers, cleans up, opens and attaches in the same window (§8.1). |
 | **Hub view** `hub-view` | `~/.claude/skills/hub-view/` | A function-hooks plugin. `/hub` with no arguments opens a pane with the host strip and one question list across hubs. A question enters its worker, which the operator can answer through its mailbox, activate, deactivate, attach to, or clean up after (§8.2). |
-| **Guard** `hub-guard` | `~/.claude/skills/hub-guard/` | A function-hooks plugin in every session. It ends what a stopped, interrupted or timed-out call started, refuses a bare build in a worker, delivers a worker's mail, and gates the idle handoff (§12). |
-| **Idle handoff** `hub-handoff` | `~/.claude/skills/hub-handoff/` | The skill the auto-handoff plugin runs in a session that sat idle; what it writes depends on whether the session is a worker, a hub or neither (§12.4). |
+| **Guard** `hub-guard` | `~/.claude/skills/hub-guard/` | A function-hooks plugin in every session. It ends what a stopped, interrupted or timed-out call started, refuses a bare build in a worker, delivers a worker's mail, runs and gates the idle handoff (§12.4), and rotates a hub coordinator whose cache went cold: it drops a tick, a worker's message or a task notification, keeping a message or a notification in the hub's cold inbox, then runs `/clear` and `/hub resume <id> cold` (§12.5). |
+| **Idle handoff** `hub-handoff` | `~/.claude/skills/hub-handoff/` | The skill hub-guard runs 45 minutes after a session's last model request, while its prompt cache is still warm; what it writes depends on whether the session is a worker, a hub or neither (§12.4). |
 
 Each tool folder is a git work tree whose repository sits outside it, so git's own writes never
 land in a folder Claude Code watches.
@@ -83,9 +87,10 @@ its folder:
 | `state.json` | `hub.mjs` only, run by the hub or by the view | The registry: the hub's session name and permission mode, the config (tiers, effort, thresholds, slots), the flags, the queue, and each worker with its tier, worktree, branch, PR, state and every generation's session. |
 | `status.json` | `hub.mjs status` | The last measurement: totals, account windows, free disk, every recommendation and every worker's view. |
 | `board.md` · `board.txt` | `hub.mjs status` | The board, as the hub issue's body and as text for the terminal. |
-| `events.log` | `hub.mjs` | One tab-separated line per action: init, add, spawn, stop, respawn, set. |
+| `events.log` | `hub.mjs`, and hub-guard's `cold` part | One tab-separated line per action: init, add, spawn, stop, respawn, set, and each cold rotation or let-through (§12.5). |
 | `issue-body.md` | the hub, each tick | The hub issue's body as last read, the input to `sync`. |
-| `hub-handoff.md` | the hub | Only what the hub was in the middle of, when its own context is rotated. |
+| `hub-handoff.md` | the hub | Only what the hub was in the middle of, when its own context is rotated: dated blocks, of which a cold resume reads the newest alone, and `hub.mjs cold` moves all but the newest three to `hub-handoff.archive.md`. Each turn the operator started adds a person-turn line to the newest block (§12.5). |
+| `cold-inbox/` | hub-guard; a resume or a tick moves each file it read to `read/` | Each worker's message or task notification that hub-guard kept while it rotated a cold coordinator, verbatim, and `tasks.md` (§12.5). |
 | `workers/<W>/brief.md` | the hub | The worker's whole world (§3). |
 | `workers/<W>/status.json` | the worker only | Its plan, heartbeat, state, phase, `next`, what it is blocked on, its open question, its claims, and what the operator owes. |
 | `workers/<W>/handoff-g<N>.md` | the worker, or `spawn --from-status` | Generation N's handoff to N+1. |
@@ -363,6 +368,12 @@ The machine has a budget of its own, shared by every hub: live sessions, free me
 CPU, and the build slots (§12.2). A worker that sits idle long enough is handed off by the idle
 handoff, unless the hub would not hand it off either (§12.4).
 
+The coordinator rotates too: at `HUB_CTX` it writes its handoff and asks the operator for `/clear`
+and `/hub resume <id>`. Once its cache has gone cold, hub-guard does that by itself for a tick, a
+worker's message or a task notification that would re-read the whole context: it drops the prompt,
+keeping a message or a notification in the hub's cold inbox, clears the session and runs
+`/hub resume <id> cold`, which continues from the newest handoff block (§12.5).
+
 ## 8. The hub view
 
 The operator sees the hubs in two places. **`hubs`**, the navigator, runs in a terminal and lists
@@ -560,7 +571,7 @@ until it breaks a run.
 | Rail | Why |
 |---|---|
 | **The hub merges and deploys a READY PR, and closes an FR once it is complete; workers never merge or close.** The operator keeps scope, priority, money and accounts, risk to a host they use, operator-only ACs, and the design choices a spec leaves open. | A ready PR that waits goes stale as master moves (§11, lesson 2). Ready means verified on the surface, because a worker's report is a claim until someone has looked. Complete means every criterion `[x]` with its evidence and the docs merged; a `[~]`, an open AC or an operator-only AC keeps the issue open. The rest are decisions about the product. |
-| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:57-61`](../.claude/agents/fr-worker.md)). |
+| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:51-52`](../.claude/agents/fr-worker.md)). |
 | **The only commit the hub pushes to master is an FR claim**: the spec and its ledger row in one commit, made back to back with the issue, and only while no release-bump PR is open | Only master arbitrates a number ([`fr/README.md`](fr/README.md)). Only the hub claims, one claim at a time, so its workers never race each other for N. |
 | **Public text names no hostnames, local paths, session ids or account names** | The repo is public. A name edited out later stays in the edit history. The hub issue lives in the private docs repo for this reason. |
 | **Every brief has a live-systems line** | "Prove it in the field" left open once became live network manipulation on the dev box. |
@@ -583,7 +594,7 @@ four are in the generic skill, and two are specific to this repo and are kept he
 | 3 | **Anchor churn.** PRs that move a heavily anchored file conflict with each other, and with master, in many docs at once. | 24 docs anchor into `agents/roomlerd/src/app.rs`. After one merge to master, FR-16 L1's PR ([#3155](https://github.com/gjovanov/roomler-ai/pull/3155)) conflicted in 16 docs. FR-55 P4's conflicted in 4 to 11 docs a round. Every hunk differed only in anchor numbers. | One of the two methods in §11.2, each with its cross-check. Merging soon after green (lesson 2) keeps the rounds few. | here (repo-specific) |
 | 4 | **Disk.** Container target volumes grow fast. | One worker held about 72 GB: a 39 GB target volume, a 30 GB native target and a 3 GB image. The hub read C: falling 21 GB in 11 minutes. | Every brief tells the worker to run `df` before each build, build one feature set at a time, send `BLOCKED: disk` under 45 GB free, and tear down its containers, volumes and images at park. Under pressure, the hub may delete a parked or done worker's regenerable target cache, never a running one's. One such cache gave back 16 GB. The budget hold starts nothing under 40 GB free (§7). | `SKILL.md §Rails` |
 | 5 | **Missed cron fires can arrive back to back.** | While the hub was busy, the heartbeat's missed fires came in one after another, which reads like a doubled cron. | It is not a second cron: `CronList` shows one. Never add another. | `SKILL.md §Start` (Heartbeat) |
-| 6 | **Known flakes are not the worker's failure.** | The macOS lane's `thread_dump` test failed on three of the run's PRs ([#3148](https://github.com/gjovanov/roomler-ai/pull/3148), [#3151](https://github.com/gjovanov/roomler-ai/pull/3151), #3155). On the loaded dev box, `exec::tests::concurrency_cap_refuses_rather_than_queues` ([`agents/roomlerd/src/exec.rs:2603`](../agents/roomlerd/src/exec.rs#L2603)) failed a native Windows `cargo test -p roomlerd --lib` for two workers. | Re-run the macOS job (`gh run rerun <run> --failed`) until it is green, and never merge red. The exec test passes alone. It also still fails with the PR's own tests skipped, which rules the PR out, and CI's Windows lane is the gate of record. | here (repo-specific) |
+| 6 | **Known flakes are not the worker's failure.** | The macOS lane's `thread_dump` test failed on three of the run's PRs ([#3148](https://github.com/gjovanov/roomler-ai/pull/3148), [#3151](https://github.com/gjovanov/roomler-ai/pull/3151), #3155). On the loaded dev box, `exec::tests::concurrency_cap_refuses_rather_than_queues` ([`agents/roomlerd/src/exec.rs:3460`](../agents/roomlerd/src/exec.rs#L3460)) failed a native Windows `cargo test -p roomlerd --lib` for two workers. | Re-run the macOS job (`gh run rerun <run> --failed`) until it is green, and never merge red. The exec test passes alone. It also still fails with the PR's own tests skipped, which rules the PR out, and CI's Windows lane is the gate of record. | here (repo-specific) |
 
 ### 11.1 Merge and deploy, once a PR is ready
 
@@ -721,7 +732,8 @@ also kill the browsers, tunnels and servers they started on purpose, and the eng
 session's end 1.5 s, too little for a reaper.
 
 The kill switch is `~/.claude/hub-guard/off`, or `HUB_GUARD=off`, for the whole guard or one part
-(`cleanup`, `cargo`, `mail`, `gate`). A failing hook is skipped, so the guard fails open.
+(`cleanup`, `cargo`, `mail`, `gate`, and the later parts that §12.4 to §12.6 name). A failing hook is
+skipped, so the guard fails open.
 
 ### 12.2 The host sets the pace
 
@@ -761,11 +773,16 @@ sequenceDiagram
     participant W as The worker
     H->>M: hub.mjs post W-n --verb NUDGE writes new/ID.json
     G->>M: a check every 15 s while idle, or at each tool call while busy
-    G->>M: claim, an atomic rename into claimed/
     alt the worker is busy
+        G->>M: claim, an atomic rename into claimed/
         G->>W: the mail as context on the next tool result
-    else the worker is idle
+    else the worker is idle, its cache warm or its context under 150k
+        G->>M: claim, an atomic rename into claimed/
         G->>W: a turn that reads [hub mail · from the hub] NUDGE
+    else the worker is idle, its cache cold, a re-read of 150k or more
+        G->>M: the mail stays in new/, and cold.json marks the hold
+        H->>W: the tick sees MAIL_COLD and rotates the worker
+        Note over M,W: the next generation claims the mail, warm
     end
     G->>M: at the turn that carries it, moved to delivered/
 ```
@@ -777,6 +794,7 @@ sequenceDiagram
 | Nothing is delivered twice | The claim is an atomic rename, so a `--bg --resume` copy can't deliver it again. A `/clear` before delivery returns it to `new/`. |
 | Mail never reads as the operator typing | The turn's origin is the plugin, and `hub.mjs`'s activity scan skips plugin-origin and system prompts. |
 | Nothing is submitted while a turn runs | A submit from a timer can push a running Bash call into the background, so mail that arrives during a turn rides on a tool result. |
+| A cold worker is not woken into a full re-read (hub-guard 0.7.0, FR-161) | Idle mail starts a turn, and on a cold cache that turn re-reads the whole context: 15 of the 17 cold re-reads of workers in FR-161's baseline week. So while the worker's cache is cold, by the clock or by another login, with a re-read of 150k or more, the mail stays in `new/`. `mailbox/cold.json` marks the hold once per cold period, the hub's `events.log` names it, `post` says so, and the next status says `MAIL_COLD`: the tick rotates the worker, and its next generation reads the mail warm. A hold that no rotation ends in 60 minutes is let go. See §12.6. |
 
 `hub.mjs respawn` posts the RESUME itself. A generation spawned before the mailbox (its
 generation in `state.json` has no `mail: true`) still gets cross-session messages. `post` takes its
@@ -785,27 +803,786 @@ every backtick and `$(…)` inside it, the failure that started FR-136.
 
 ### 12.4 The idle handoff
 
-The third-party auto-handoff plugin runs a command once a session has sat idle for its configured
-minutes. It is set to run the `hub-handoff` skill with `idle-triggered` after 45 minutes, while the
-prompt cache, which lives an hour, is still warm. The skill asks `hub.mjs role` what the session is:
+hub-guard runs the `hub-handoff` skill with `idle-triggered` 45 minutes after the session's last
+**model request**, while the prompt cache, which lives an hour, still has 15 minutes left. The skill
+asks `hub.mjs role` what the session is:
 
 | Role | It writes |
 |---|---|
 | hub worker | `handoff-g<N>.md` by `worker.md §Handoff`, `state: handing_off`, then `HANDOFF READY` |
 | hub | `hub-handoff.md`, with no `/clear` |
-| any other session | the plugin's own sections, under `~/.claude/handoffs/<project>/`, never inside a repository |
+| any other session | a handoff under the skill's eight headings (Goal, Status, Decisions, Dead ends, Files, Verification, Next steps, Open questions), in `~/.claude/handoffs/<project>/`, never inside a repository |
 
 hub-guard's gate on `command.run` answers in the skill's place, with no model turn, when the
 handoff would be wasted:
 
-1. the cache is cold, or within 2 minutes of it, by Cache Keeper's live snapshot;
+1. the cache is cold, or within 2 minutes of it, by Cache Keeper's live snapshot, or, since
+   hub-guard 0.7.0, its last request ran under another login (§12.6);
 2. the worker is parked, done, paused or already handing off;
 3. its hub ticked within 15 minutes, and will act itself;
 4. the worker has a next step with nothing blocking it, a context under 150k tokens, or a wait shorter
    than the cache's life: the cases where `CACHE_HANDOFF` would not hand off either.
 
-The plugin marks its idle period done before its command runs, so a skipped run spends that
-period's one try until a person types again. That is why the gate skips instead of waiting.
+**The timer (hub-guard 0.5.0, 2026-11-22).** Every 30 seconds hub-guard reads the last request's
+time from Cache Keeper's live snapshot (`cache.lastAt`), the same file the gate reads:
+
+| It runs | It does not run |
+|---|---|
+| 45 minutes after the last request, with more than 5 minutes of the 1h cache left | during a turn · on the 5m tier · on a cold cache or within 5 minutes of it · when no request has been seen · when the snapshot was not rewritten after the last turn's end (nothing is keeping it) · since 0.7.0, when the last request ran under another login |
+
+```mermaid
+flowchart LR
+  R["last model request<br/>(cache.lastAt)"] -->|45 min| D{"more than 5 min<br/>of cache left,<br/>and the same login?"}
+  D -->|yes| C["runs hub-handoff<br/>idle-triggered"]
+  D -->|no| N["nothing: a handoff now<br/>pays the full re-read"]
+  C --> G{"gate (above)"}
+  G -->|passes| RC{"its turn's first step:<br/>still warm, same login?<br/>(0.7.0)"}
+  G -->|skips| S["answered in place,<br/>no model turn"]
+  RC -->|yes| H["handoff written<br/>on a warm cache"]
+  RC -->|no| S2["answered in place,<br/>no model request"]
+```
+
+It runs once per idle period. The handoff's own turn keeps the period quiet. Any other turn starts a
+new one: a prompt, a cron tick, mail or a background task. A skipped run spends that period's one
+try, which is why the gate skips instead of waiting. The settings are `HUB_GUARD_IDLE_MIN` (`0` turns
+it off), `HUB_GUARD_IDLE_CMD` and `HUB_GUARD_CACHE_LIVE`; the kill-switch part is `idle`, and since 0.7.0
+`recheck` turns off the re-check below.
+
+Until 0.5.0 the third-party auto-handoff plugin ran it, and timed the 45 minutes from a turn's
+**end**. A turn that made no request restarted that clock while the cache kept ageing. In hub `bl1`
+on 2026-11-22 the last request was at 09:11:59Z, a turn at 09:31:43Z made none, and the plugin came
+due at 10:16:43Z, five minutes after the cache had gone cold. The gate skipped it with no model turn,
+as designed, but no handoff was written while it was still cheap. The plugin is now disabled.
+
+**The re-check (hub-guard 0.7.0, FR-161).** A run can start long after its timer decided. On
+2026-11-28 bl1's run waited behind a usage limit from 09:37:18Z to 09:49:52Z and started under a new
+login, and on 2026-11-24 a timer ran 3 s after the host woke, 559 minutes after the last request. So
+at the first step of the run's turn, just before its first model request, hub-guard reads the
+snapshot again. With 2 minutes or less of the cache left, or a last request under another login, the
+step is answered in the model's place, `hub-guard: the idle handoff did not run: <why>.`, with no
+request, and a toast says the same. It checks hub-guard's own run however late its turn starts,
+another plugin's idle-triggered run that passed the gate, and any turn whose prompt names the command
+with `idle-triggered`, never a turn that a person's prompt started. The timer, the gate and the
+re-check take the later of the host's clock and a probe file's mtime, so a clock that has not counted
+a sleep cannot make a cold cache look warm. The journal gets `idle-check` with `part` `recheck`, and
+a run of hub-guard's own gets `idle-end` `answered`.
+
+### 12.5 The cold rotation
+
+A hub coordinator's prompt cache lives an hour from its last model request. A prompt that comes
+later re-reads the whole context at the cache-write price, 40 times what a read from the cache
+costs, and most of a coordinator's prompts are typed by nobody: the cron tick, a worker's message, a
+task notification. bl1's coordinator transcript of 2026-11-04 → 11-19 holds 90 cold re-reads of
+150k tokens or more, 43.5M tokens written to the cache in all (about $348), and nobody typed the
+prompt that started any of them: 79 were ticks and 11 were workers' messages. From 11-08 that hub
+mostly ticked every three hours, slower than the cache's hour, so each tick found the cache cold and
+re-read a median 454k tokens, about eight times a day.
+[FR-152](fr/FR-152-cold-hub-continues-from-handoff.md) (#4290) is the answer.
+
+hub-guard 0.6.0's sixth part, `cold`, does what the operator does by hand after a hub's handoff,
+`/clear` and then `/hub resume <id>`, and keeps the worker's message or task notification that
+arrived. It acts at one moment: a prompt nobody typed is about to start a turn in a hub coordinator
+whose cache is cold and whose re-read would be large. FR-152's D1, the operator's ruling, allows
+hub-guard this one `/clear`, under every condition below, with a toast, an `events.log` line and the
+kill switches.
+
+```mermaid
+flowchart TB
+    P["a prompt is about to start a turn<br/>in hub X's coordinator"] --> K{"nobody typed it,<br/>and no turn is running?<br/>condition 1"}
+    K -- "no" --> T["it goes in as today<br/>a person's cold prompt is Cache Keeper's to hold"]
+    K -- "yes: a cron tick, a worker's message<br/>or a task notification" --> C{"conditions 2 to 8 all hold?<br/>X's coordinator · a current snapshot<br/>a cache cold by the clock or the login<br/>a re-read of 150k or more · the handoff current<br/>the box empty · no rotation for 30 min"}
+    C -- "no" --> L["it goes in as today<br/>events.log names the condition that failed,<br/>unless the table below calls it quiet"]
+    C -- "yes" --> KEEP["a message or a notification is kept<br/>in X's cold-inbox/ · a tick is not"]
+    KEEP --> D["the prompt is dropped<br/>with no model request in the old context"]
+    D --> CL["/clear, awaited<br/>until the new session has started"]
+    CL --> R["/hub resume X cold"]
+    R --> RR["the fresh context reads the newest handoff block,<br/>the events.log lines since it and the cold inbox,<br/>then ticks"]
+```
+
+**When it acts.** All eight conditions must hold. One that fails, or that cannot be read, lets the
+prompt in as it would go without hub-guard: a wrong "no" costs what a re-read costs today, and a
+wrong "yes" clears someone's session. A let-through that is logged reads
+`cold: let through (condition N: …)`, with the reason the last column quotes. A condition that could
+not be read is logged the same way, for instance `condition 6: no hub-handoff.md to continue from`.
+
+| # | Condition | What it guards against | When it fails, `events.log` reads |
+|---|---|---|---|
+| 1 | Nobody typed the prompt: its origin is `scheduled-trigger` (a cron tick), `peer` (a worker's message) or `task-notification`. No turn is running or about to start, and no person's prompt came in the last 60 s. | touching a person's prompt; cutting into a running turn, a resume included; deciding for a person who has just typed | nothing (quiet). Since 0.7.0 a prompt within 60 s of a person's, on a cold cache with a re-read of 150k or more, reads `cold: let through (a person's prompt 20 s ago, under 60 s: the person decides)` |
+| 2 | The session is the hub's coordinator and not a worker: this context ran the hub's tick or resume, or (since 0.7.2) the prompt is one, `state.json` names it (`hub.sessionId`, or `hub.name`), and `HUB_WORKER` is unset | clearing a session that is not this hub's coordinator | nothing (quiet): a session that is not the coordinator never writes into the hub's log, or a stale one with a cron would add a line a minute. Since 0.7.2 a `state.json` that is there but cannot be read, or this session's name that cannot be read, is no answer: on a cache not known to be warm it lets the prompt in with `cold: let through (condition 2: …)` |
+| 3 | Cache Keeper's live snapshot is current: written after the context's last turn ended, or less than a minute before | judging the cache by a reading that nothing keeps | `condition 3: the cache snapshot predates the last turn`, or `condition 3: no cache snapshot for this session` |
+| 4 | The cache is cold: now is at or past `cache.lastAt` plus its TTL, or, since 0.7.0, its last request ran under another login than the one in use (`cache.login`, §12.6). An unknown login counts as the same one. | rotating a context whose next request reads from the cache | nothing (quiet): a prompt on a warm cache is not a cold prompt |
+| 5 | The re-read would write at least 150k tokens (`cache.recacheTokens`, else the context's size) | rotating a small context, where a fresh resume costs about as much (FR-152's D2) | `condition 5: the re-read is 92k, under 150k` |
+| 6 | `hub-handoff.md` was written after the last turn a person started had ended | losing what a person said, which may be on no other disk (FR-152's D3) | `condition 6: the handoff is older than the last person turn` |
+| 7 | The prompt box is empty | a person deciding: a draft, or a prompt Cache Keeper held and put back. FR-152's P0 found that a `/clear` leaves the box as it was. | `condition 7: a draft is in the prompt box` |
+| 8 | No rotation of this hub in the last 30 minutes, by any session, and the part on for this hub | a loop | `condition 8: this hub rotated 10 min ago`; nothing (quiet) when the hub's flag or `HUB_GUARD_COLD_MIN_K=0` turned the part off |
+
+**A person's prompt is never touched.** Claude Code stamps each prompt with its origin: `composer`
+and `bridge` are a person typing, and an origin hub-guard does not know, another plugin's included,
+counts as a person's. Such a prompt is never dropped, held or changed, and costs hub-guard not even a
+file read. A person who meets a cold cache already has Cache Keeper's hold, which offers a handoff, a
+pack and clear, or sending the prompt anyway; a rotation would decide for them what Cache Keeper asks
+them. For the same reason a draft in the box (condition 7), or a person who comes in before the
+`/clear`, stops a rotation.
+
+**What is kept.** A tick is not kept, because the resume ends with a tick. A worker's message or a
+task notification is written, before the drop, to `~/.claude/hub/<id>/cold-inbox/` as
+`<UTC time>-peer.md` or `<UTC time>-notification.md`: the header lines `origin:`, `received:`,
+`session:` (the old session's id) and `hub:`, a `---`, then the prompt's text verbatim. The time has
+no colons (`2026-11-23T15-28-01-980Z`), so the names sort by time and are legal on Windows. These
+files are the only copy, since the transcript keeps no text of a dropped prompt (P0). Each is written
+under a temporary name in the same folder and then linked into place, so a reader never sees half a
+file. `tasks.md` names the background tasks the old context still had running, each with its id,
+command and start time, because their notifications will reach a context that did not start them. The
+resume, and any later tick, reads every file oldest first and moves it to `cold-inbox/read/`, which
+hub-guard never reads.
+
+**The steps and the window.** The steps run from a timer, because `$.command.run` rejects inside a
+hook that a turn waits on, and each awaits the one before: `tasks.md`, the rotation's record,
+`/clear` (which resolves once the new session has started), the new session id (polled, since
+`session.start` does not always fire after a `/clear`), then `/hub resume <id> cold`. The `/clear`
+keeps the session's name, its process and its cron (P0), so workers still reach the hub and the
+heartbeat keeps firing into the fresh context. From the drop until the resume is submitted, every
+further prompt nobody typed is dropped the same way, a message or a notification kept first, so a
+queued worker's message cannot reach the fresh context before the resume does; hub-guard's own mail
+and the idle handoff wait too.
+A person who comes in, a draft or a turn that starts before the `/clear` stops the rotation: the
+kept files are taken back, and the kept prompts go in as they came. A window still open after 3
+minutes, a `/clear` that never resolved, closes, and prompts pass again.
+
+**What the operator sees.** A toast at the drop, `hub-guard: hub <id> is cold (…): /clear, then
+/hub resume <id> cold`, and another once the resume is submitted, `hub-guard: hub <id> continues in
+a fresh context: /hub resume <id> cold`. The hub's `events.log` gets a line for each event, in
+`hub.mjs`'s format, with the writer `hub-guard`:
+
+| Line | When |
+|---|---|
+| `cold: rotated (tick; re-read 212k; inbox 0 files)` | the resume was submitted. `peer` or `notification` in place of `tick` names a kept prompt, and `; 2 tasks in tasks.md` is added when tasks were running. |
+| `cold: another login: the cache's last request ran under another login, so it is void; a 412k re-read: rotating` | since 0.7.0, before a rotation that the login made cold, whose own line then reads `cold: rotated (tick; cold: another login; re-read 412k; inbox 0 files)` |
+| `cold: let through (condition N: …)` | a cold prompt that a condition let in (the table above); since 0.7.0 the text starts `another login; ` when the login made the cache cold |
+| `cold: let through (a person's prompt 20 s ago, under 60 s: the person decides)` | since 0.7.0, a cold prompt with a re-read of 150k or more within 60 s of a person's prompt (condition 1) |
+| `cold: let through (the session id could not be read)` · `cold: let through (an error: …)` | since 0.7.2: the gate could not read the session's id, or it failed, and the prompt went in as it came. A let-through whose input could not be read, or that an error caused, also writes a `cold-gate` line in the session's journal (§12.6), with a code in place of the error's text |
+| `cold: kept peer during the rotation` · `cold: dropped tick during the rotation` | a prompt that arrived in the window |
+| `cold: rotation stopped (a person came in); 1 kept prompt sent in as it came` | the rotation stopped before its `/clear` |
+| `cold: the rotation did not finish in 3 min, so prompts pass again` | the window's ceiling |
+| `cold: the resume could not be submitted (…); the inbox waits for the next tick` | the `/clear` went through and the resume did not; the next tick resumes first |
+
+**The fresh context.** `/hub resume <id> cold` runs the skill's Resume (`SKILL.md §Pause and
+resume`) and adds three reads before its closing Tick. It reads nothing else of the old context:
+
+1. the newest block of `hub-handoff.md`. The file is a log of blocks, each under a `##` heading that
+   starts with its UTC date and time, and a new block stands on its own. `hub.mjs cold` first moves
+   every block older than the newest three to `hub-handoff.archive.md`;
+2. the `events.log` lines written since that block, at most the last 200;
+3. the cold inbox, each file handled as if it had just arrived.
+
+Every Resume and Tick passes `--sid "$CLAUDE_CODE_SESSION_ID"`, which keeps `state.json`'s
+`hub.sessionId` on the coordinator's current session: a `/clear` changes the id, and condition 2
+recognises the coordinator by it. A tick in a context that has not run a resume yet runs one first,
+so a resume refused at a usage limit is made up by the first tick that goes through.
+
+**The person-turn line.** Condition 6 rests on the hub's protocol (`SKILL.md §The handoff file`).
+Every turn the operator started by typing ends with one dated line added to the newest handoff
+block, `hub.mjs turn <dir>` with its text in a quoted heredoc: what was asked, and any hold or
+promise that follows. hub-guard counts a person's turn as ending at its last call of a tool that can
+write, and the line is that call, so the handoff is newer than the turn. A tick, a worker's message,
+a task notification, hub-guard's mail and the cold resume are not a person's turns.
+
+**A slow tick schedule** (FR-152's D4). A tick less often than the cache's hour always finds the
+cache cold. Such a schedule stays allowed, and the part decides what it costs:
+
+| Tick schedule | Without the part | With the part |
+|---|---|---|
+| under an hour, as the skill's 20 minutes | each tick reads the context from a warm cache | the same: a warm cache is never rotated |
+| over an hour, as bl1's three hours | each tick re-reads the whole context cold: a median 454k tokens in bl1, about $3.60 at $8 per million, about eight times a day | each tick that meets a re-read of 150k or more rotates instead. The fresh context's first request is about 74k tokens and grows to about 150k over its first twenty requests, a third of the median re-read, and each later tick reads a context about a third the size. |
+
+The skill's heartbeat step says the same (`SKILL.md §Start`): keep the cadence under an hour, because
+without the part a slower one is the most expensive schedule a hub can choose.
+
+**Kill switches.**
+
+| Switch | Turns off |
+|---|---|
+| the word `cold` in `~/.claude/hub-guard/off`, which is re-read every minute | the part, in every session |
+| `HUB_GUARD=off:cold`, or `HUB_GUARD_COLD_MIN_K=0`, in a session's environment at its start | the part, in that session |
+| `hub.mjs set <dir> hub cold_rotate=off`, which writes `flags.cold_rotate` in the hub's `state.json` | the part, for that hub alone; `cold_rotate=on` turns it back on |
+| the word `login` in the `off` file (0.7.0) | the login in condition 4, and in the rest of hub-guard: the cache is cold by its clock alone, as in 0.6.1 (§12.6) |
+| an empty `off` file, one that reads `all`, or `HUB_GUARD=off` | **the whole guard**: the cleanup, the cargo guard, the mail, the gate, the idle handoff, `cold`, and since 0.7.0 `login`, `recheck`, `coldmail` and `agents` |
+
+> **An empty `off` file turns off the whole guard, not one part.** To turn `cold` off, write the word
+> `cold` into `~/.claude/hub-guard/off`. To turn it back on when `cold` is the file's only word,
+> delete the file: emptying it would turn everything else off as well.
+
+A lab gives one session its own off file and records with `HUB_GUARD_STATE=<folder>`, which is how
+the part ran in the lab while it was off everywhere else. `HUB_GUARD_HUBS`, `HUB_GUARD_CACHE_LIVE`,
+`HUB_GUARD_COLD_CMD` and `HUB_GUARD_COLD_GAP_MIN` point that session at a lab hub, fake cache
+snapshots, a stand-in skill and a shorter gap between rotations.
+
+**The lab, and the flip.** P3 ran the installed hub-guard 0.6.0 and hub skill on a lab hub in
+throwaway Haiku sessions, with the part on for those sessions alone and fake cache snapshots so that
+no cell waited an hour. Every cell of AC1 to AC7 passed, with no defect and no change to either tool.
+In four rotations (a tick; a worker's message, kept word for word and answered from the fresh
+context; a tick with two running background tasks named in `tasks.md`; a task notification) the old
+context made no model request, and each fresh context's first request was about 73k tokens against a
+212k re-read. Each condition and kill switch, failing alone, let its prompt in with no `/clear`. The
+part went live on every hub on 2026-11-23 at 18:17:35Z. The cells are in the spec's
+[field log](fr/FR-152-cold-hub-continues-from-handoff.md#field-log).
+
+**The seven days on the live hubs** (2026-11-23 18:17:35Z to 11-30 18:17:35Z, AC8). An audit read
+the coordinators' own transcripts against `cold.log` and `events.log`. Every prompt nobody typed that
+met a cold cache with a re-read of 150k or more had its line:
+
+- eight rotations, at re-reads of 171k to 338k, each with no model request in the old context after
+  the drop, and each fresh context's first request under 120k;
+- seven let-throughs, each naming its condition: five at condition 5, one at condition 3 and one at
+  condition 6.
+
+Five resumes were refused at a usage limit, and none led to a second rotation. The one exception to
+the rule was a tick that the clock called warm and that re-read in full after a login change. It is
+the sixth known limit below. Before FR-152, bl1's coordinator alone re-read a cold context of 150k
+or more 90 times in 11-04 → 11-19. In these seven days, all three coordinators together did so three
+times:
+
+- once by condition 6's design;
+- once after the login change;
+- once from hub-guard's own idle handoff, which FR-154 follows up.
+
+**Known limits.** The lab found five and the live hubs one more, none of them a defect in hub-guard or
+the skill:
+
+| Limit | What happens |
+|---|---|
+| A restart loses the heartbeat | The rotation's `/clear` keeps the session-only cron while the process lives. But a cron stays with the session that made it, so a process restarted with `--resume` of a context that a `/clear` made comes back without it, and the coordinator has no heartbeat until `/hub resume <id>` runs, whose `CronList` step makes it again. A `/clear` by hand has the same property today. |
+| Every cold resume fetches master | The skill's Orient step fetches the repository's master, even for a hub with no repository. It is a read. |
+| A cut `/exit` leaves a handoff pending | handoff-guard holds the first `/exit` to write a before-exit handoff, and a second `/exit` cuts that off. A later `--resume` finishes the handoff at its next prompt and can append a second dated block to `hub-handoff.md`. Ctrl+C twice exits without that turn. |
+| Condition 6 rests on the person-turn line | If the model skips the line, the turn's last other write, a Bash call for instance, becomes its end, and the handoff is older than it. A restart likewise counts the last person turn as ending at the load. Either way rotations stay off for that hub until the handoff is written again: the safe direction, a re-read as before. |
+| A tick can land in a resume | A resume took 7 to 8.5 minutes in the lab. A tick that arrives while it runs meets a busy context, is let through, and runs after the resume's own closing tick: one extra turn. |
+| A login change empties the cache, and the clock does not know | The prompt cache belongs to the login. After a login change, a tick that comes inside the old login's hour finds the clock warm. It is let in with no line, and it re-reads the whole context. That costs at most one re-read per hub per login change. It happened once in the seven days, to bl1 on 2026-11-28, 6 minutes after a login change, with a 249k re-read. [FR-161](fr/FR-161-no-reread-a-pack-would-replace.md) gives the warmth rule the login. Since hub-guard 0.7.0, installed on 2026-11-30, condition 4 is cold by the clock or by the login, so such a tick rotates, with `cold: another login: …` before the rotation's line, or is let in with its condition's line ([§12.6](#126-the-session-tools-no-re-read-a-pack-would-replace)). |
+
+### 12.6 The session tools: no re-read a pack would replace
+
+§12.5 rotates one kind of session, a hub coordinator, when a prompt nobody typed meets its cold
+cache. Every other kind of session still paid that re-read. A session goes cold in two ways: its
+prompt cache expires, an hour after the main thread's last model request and five minutes after an
+Agent-tool agent's, or the login changes, since the cache belongs to the organization a login bills
+to. The next request then writes the whole context to the cache again, at $8 per million tokens on
+Claude Opus 5.5 where a read from the cache costs $0.20: 40 times the price. A fresh context that
+continues from a pack, which acct-sync builds from the transcript with no model call, starts at
+about 75k to 95k tokens. [FR-161](fr/FR-161-no-reread-a-pack-would-replace.md) (#4573) is the
+answer: one warmth rule, and one gate for each prompt, which acts in that prompt's own session at the
+moment the prompt arrives. Nothing sweeps the sessions.
+
+**Why, in numbers.** The spec's ledger (below) read the week of 2026-11-21 to 11-28, before the
+installs: 132 re-reads of 150k tokens or more, $184.99 of input, and a person's prompt started none
+of them. 88 ($133.90) were cold by the clock, by a login change or by both, and $74.06 of that was
+more than continuing from a pack would have cost. The other 44 were a first load of the browser
+tools (P8 below), a compaction (by design: a compaction rewrites the context) and one the ledger
+could not explain. FR-152's audit of 11-24 to 11-27 had shown where the cold ones came from: hub
+mail woke 11 cold workers at 165k to 247k each, ticks and task notifications made normal sessions
+re-read cold contexts 23 times, and the idle handoff ran on a cold cache three times, 2.7 to 9.3 h
+late. Then on 2026-11-28 a login change voided every cache while every clock still said warm. A hub
+tick re-read 249k six minutes later (§12.5's last known limit), and the Pack & Clear sweep that
+followed lost one clear to a queued tick and cleared a fresh resume that was already warm under the
+new login.
+
+| Tool | Live since | Its part |
+|---|---|---|
+| Cache Keeper 0.5.5 | 2026-11-28; 0.5.2 on 11-30, 0.5.3 on 12-02, 0.5.5 on 12-05 | the login in the warmth rule (P1); the gate for normal sessions, its replay and Pack & Clear's queue, and the guard's held text that is no draft (P2); since 0.5.3 the transcript's clock beside the snapshot's, and since 0.5.5 a clear a person asks for stops while an agent's transcript is on screen, and a pointer waits for the main conversation (0.5.4, of 12-03, is FR-154's: it tells when the status line stops) |
+| acct-sync | 2026-11-28 | the pack, with no model call; a cold restore routed to it (P2); the browser tools named in it (P8) |
+| crestore | 2026-11-28 | `-From auto` as the default: a cold session of 150k or more comes back from its pack (P2) |
+| hub-guard 0.7.2 | 2026-11-30; 0.7.1 and 0.7.2 on 12-01 | condition 4 and the idle handoff by the login, the idle handoff's re-check, a cold worker's mail, and since 0.7.2 a coordinator context's first tick and a line for every let-through it cannot read (P3); a message to a cold agent (P4), read since 0.7.1 by the last request the API served |
+| the hub skill | 2026-11-30 | `MAIL_COLD` and the rotation it asks for (P3); the browser tools in a rotated worker's first prompt (P8); the waits rule in `worker.md` (P10) |
+| the hub-handoff skill | 2026-11-28 | the browser tools named in a handoff (P8) |
+| `waitfor.mjs` 1.1 | 2026-11-28; 1.1 on 11-30 | an agent's bounded wait, and a second copy of the same call that returns at once (P10) |
+| `promptCacheTtl` in the user settings | 2026-11-28 | the main thread's hour in overage too (P7) |
+| the ledger, 1.2.1 | 2026-11-28 | the baseline and the measure; it only reads (P0) |
+
+**The warmth rule.** A context is cold when now is at or past its last request plus the cache's
+TTL, or when the login in use differs from the one its last request ran under. Cache Keeper's live
+snapshot of each session holds the three readings, `cache.lastAt`, `cache.ttl` and, since 0.5.0,
+`cache.login`, and every tool reads them from there.
+
+- **The login** is the first 8 hex digits of a SHA-256 of the organization's id
+  (`oauthAccount.organizationUuid` in Claude Code's global config file), never a name or an
+  address. A token refresh or a reset of the usage limits does not change it. hub-guard's lines never
+  carry it: they say "another login".
+- **An unknown login counts as the same one:** an API key, a config that names no organization, a
+  snapshot from before Cache Keeper 0.5.0, or a request the status line first saw more than 30
+  minutes after it ran. A wrong "warm" costs one re-read, what it cost before FR-161. A wrong "cold"
+  could clear a context someone is using, or throw away a cache just paid for. So every wrong answer
+  lands on the cheap side, and for the same reason hub-guard reads an unknown TTL as an hour.
+- **The clock is named first** when both hold, and a context with no request yet is warm: it has no
+  cache to lose.
+- **The transcript's clock (Cache Keeper 0.5.3).** The status line writes the snapshot, so a status
+  line that stops leaves an old `lastAt` behind. On 2026-12-01 the gate cleared a 320k context whose
+  last request, 8.6 minutes before, had read 99.8 % from the cache. Since 0.5.3 Cache Keeper's clock
+  is the later of the snapshot's `lastAt` and the last request the API served in the session's
+  transcript. A snapshot older than the session's last turn whose transcript gives no clock counts as
+  warm: the strip says `cache warm? (snapshot stale)`, and nothing is held or cleared on it.
+- **The wall clock.** hub-guard takes the later of the host's clock and the mtime of a probe file it
+  writes, which the file system stamps from the wall clock. A host that has just woken can read a
+  clock that has not counted the sleep, and an earlier time can only make a cold cache look warm.
+
+| Tool | Where the rule decides |
+|---|---|
+| Cache Keeper | the strip (`○ cache cold: another login`), the five-minute warning, the cold-send guard's hold, the gate, Pack & Clear's refusal of a warm context |
+| hub-guard | the cold rotation's condition 4, the idle timer, the idle handoff's gate and its re-check, a worker's idle mail, a message to an agent |
+| acct-sync, for crestore | how each closed session comes back |
+
+For an Agent-tool agent, hub-guard reads the agent's own transcript: the last `credential_org`
+record before the agent's last request, compared with the global config's organization inside the
+reader, which answers same, other or unknown, never a value. Since 0.7.1 the reader counts only what
+reached the cache: the last answer the API served, and the request that produced it or any later
+one with no error answer after it. An answer the engine writes itself, after an API error or a
+usage limit, ends a failed attempt, and that attempt's requests are skipped.
+
+**The gate for each kind of session.** A prompt nobody typed is a cron or `/loop` tick
+(`scheduled-trigger`), a background task's notification (`task-notification`), another session's
+message (`peer`), or a plugin's prompt that is not one of its commands. Claude Code stamps each prompt
+with its origin. A person's own origins (typed, Remote Control, Slack, voice, a suggestion taken) are
+never held by the gate, and neither is an origin the tools do not know, so a person's prompt is
+never dropped, cleared, or held without a choice.
+
+```mermaid
+flowchart TB
+    P["a prompt is about to start a turn"] --> T{"did a person type it?"}
+    T -- "yes" --> H{"cold, by the clock or the login,<br/>and a re-read of 150k or more?"}
+    H -- "no" --> S["it goes in"]
+    H -- "yes" --> HK["Cache Keeper holds it and offers the choice:<br/>send it anyway · Handoff & Clear · Pack & Clear"]
+    T -- "no: a tick, a notification,<br/>a message or a plugin's prompt" --> A{"a clear armed or running,<br/>or kept prompts replaying?"}
+    A -- "yes" --> K["kept, and replayed after them<br/>in the order it came"]
+    A -- "no" --> C{"cold, by the clock or the login,<br/>and a re-read of 150k or more?"}
+    C -- "no" --> S
+    C -- "yes" --> W{"which kind of session?"}
+    W -- "normal" --> G{"every condition holds?<br/>the box empty · no person in 60 s<br/>no clear in 30 min · not its first message"}
+    G -- "no" --> SL["it goes in, and the journal's<br/>gate line names the condition"]
+    G -- "yes" --> PC["kept · Pack & Clear from a pack<br/>· replayed in the fresh context"]
+    W -- "hub coordinator" --> R["hub-guard's cold rotation, §12.5"]
+    W -- "hub worker" --> WM{"hub mail for an idle worker?"}
+    WM -- "yes" --> WR["the mail waits in the mailbox<br/>· the hub rotates the worker"]
+    WM -- "no" --> S
+```
+
+| Session or moment | Who acts | What happens | Its record |
+|---|---|---|---|
+| a normal session: a prompt nobody typed | Cache Keeper | The prompt is kept in `~/.claude/cache-keeper/live/<session>.queue.json` and dropped from the turn. Pack & Clear runs as if pressed: acct-sync builds the pack, the session clears, and the pointer to the pack is sent into the fresh context. The kept prompt follows once the pointer's turn has ended, under one line that names the plugin, the clear and when the prompt arrived. | the journal: `gate` `held`, `clear-start` `by` `gate`, `clear-end` `ok` with `kept`, then `replay` `replayed` |
+| an interactive session other than a hub worker: a person's prompt | Cache Keeper's cold-send guard | The message, or an answer to Claude's question, is held: its text goes back in the prompt box with what sending it would cost. Enter on the same text sends it, once. Handoff & Clear, Use Latest Handoff or Pack & Clear carries it to a fresh context. No tool drops it or clears the session: only the person's Enter, press or command moves it. Since 0.5.2, a prompt nobody typed that comes while the held text is back in the box waits for the person's choice. It goes in after the held text's turn, moves with the held text when a clear carries it, and goes in at once when the person changes the text, when the cache is warm again, or an hour on. | `hold` with `cold` `clock` or `login`, then `hold-end`: `sent`, `carried` or `changed`; a prompt behind it: `gate` `kept` `held-in-box` |
+| a hub coordinator | hub-guard (§12.5) | The cold rotation, whose condition 4 is cold by the clock or the login since 0.7.0. Since 0.7.2 it also judges the first tick of a context continued from a pack, and a let-through whose input it cannot read says so. Cache Keeper's gate stands aside. | `events.log`: `cold: rotated (…)` or `cold: let through (…)`; the journal: `gate` `let-through` `hub-coordinator`, and hub-guard's `cold-gate` |
+| a hub worker: idle hub mail | hub-guard in the worker, then the hub | The mail stays in `mailbox/new/`, `mailbox/cold.json` marks the hold, and the hub's next tick sees `MAIL_COLD` and rotates the worker (§12.3). Its next generation claims the mail with a small, warm context. A hold that no rotation ends in 60 minutes is let go, and the mail goes in as before. | `events.log`: `W-3 g1: mail held, its cache cold (…), a 412k re-read: 1 message waits for the hub to rotate it (MAIL_COLD)` |
+| an Agent-tool agent: a message that would wake it | hub-guard, in every session | A SendMessage to an agent that has ended, or idles until a message, is refused when the agent's cache is cold (past its tier, or another login) and its context is 150k or more. The refusal advises a fresh agent from its brief and its NOTES.md, and says that a message starting with `[wake-cold]` goes as it is. A running agent takes its message at its next request anyway, and anything that cannot be read lets the message through. | the journal: `agent-cold`, `decision` `refused` or `override` |
+| the idle handoff | hub-guard | It runs 45 minutes after the last request, never on a cold cache or another login, and its turn is checked again at its first step, just before its first request (§12.4). A person's turn is never checked. | the journal: `idle-check`, `part` `idle`, `gate` or `recheck`, `skipped` with `cold` or `other-login`; `idle-end` `answered` |
+| a resume | crestore and acct-sync | `crestore -From auto`, the default since 2026-11-28, asks acct-sync how each closed session comes back. One of 150k or more whose cache is cold, by the clock or another login, starts fresh from its pack and never by a full resume. A warm one resumes, and a resume in a new process reads the old prefix from the cache: 31 of 32 such resumes of 150k or more read 94 to 99.8 % of it. `-From resume` still brings a session back whole. | acct-sync's `wake-session` line: `route` `handoff` with `why` `cold` or `other-login`, else `route` `resume` |
+
+**The conditions in a normal session.** Cache Keeper holds a prompt only where a hold can work. It
+lets the prompt in, and the journal's `gate` line says why, when the part is off (`off`), the prompt
+box cannot be read (`box-unreadable`) or holds a draft (`draft`: someone is there), a person sent a
+prompt in the last 60 s (`person-pending`), the session cleared in the last 30 minutes (`loop`),
+the prompt is the context's first message (`first-message`: nothing to re-read), or Pack & Clear
+cannot run (`no-acct-sync`, `already-running`, `no-session`). A prompt delivered into a running turn
+is never gated: the cache is in use. Where the queue file cannot be written, nothing is kept and no
+clear starts (`queue-unwritable`): the gate fails open.
+
+Cache Keeper 0.5.2 (2026-11-30) changed two of these conditions:
+
+- **The first message ends sooner.** A context's first message ends once any message has gone in,
+  whatever its origin, or once Claude has answered a turn in it. A context that the gate cleared now
+  gates its later cold prompts like any other.
+- **The guard's held text is not a draft.** When the box holds exactly the text the guard put back,
+  or is empty within 2.5 s of the hold while that text is on its way, a prompt nobody typed is kept
+  for the person's choice (`kept`, `held-in-box`). This check comes before `draft`,
+  `person-pending`, `loop` and `first-message`. A draft the person typed still lets the prompt in.
+
+**Pack & Clear's queue.** A clear and a prompt nobody typed used to race. On 2026-11-28 a clear
+armed 44 ms before a queued tick started its turn waited for the session to go idle, gave up after a
+minute, and the tick paid the re-read the clear was meant to save. Since Cache Keeper 0.5.0 a clear
+keeps the prompts that come while it is armed or running:
+
+- **While a clear is armed or running,** whether Pack & Clear, Handoff & Clear or Use Latest Handoff,
+  pressed, typed or the gate's own, a prompt nobody typed is kept, whatever its kind and whatever the
+  cache, in every session, a hub's included: `gate` `kept`, `why` `clear-armed`. A prompt of unknown
+  origin is kept only while the clear actually runs.
+- **In the fresh context, while the kept prompts are replayed,** one of the gate's kinds or a
+  plugin's command that arrives is kept after them: `kept`, `replay-pending`.
+- **The replay goes in order.** The pointer to the pack goes in first, then each kept prompt once the
+  turn before it has ended, under its line.
+- **Not over an agent's transcript (Cache Keeper 0.5.5).** A pointer that a person's clear fills into
+  the prompt box lands in the box on screen, and while an agent's transcript is on screen that box is the
+  agent's. Four times on 2026-12-04 and 12-05 a person's Enter sent the pointer to an agent, which
+  re-read its context cold (325k and 156k in two of them), and the fresh main conversation got nothing
+  ([#4877](https://github.com/gjovanov/roomler-ai/issues/4877)). Since 0.5.5 a Pack & Clear, Handoff &
+  Clear or Use Latest Handoff that a person asks for, pressed or typed, while an agent's transcript is
+  on screen stops before anything is done (`clear-end` `called-off`, `why` `agent-view`), and a
+  pointer still to be filled waits for the main conversation (`view-wait`). A sent prompt, the gate's
+  own pointer included, always goes to the main conversation, so the gate was never misrouted.
+- **A kept prompt is never lost.** If the clear does not come (acct-sync fails, or the clear is
+  called off or gives up), the kept prompts go back into their own session in order (`replay`
+  `returned`). A replay step that fails is tried again at the next two turn ends, then after 1, 5
+  and 15 minutes, and after its sixth failure it is the person's: in the empty prompt box
+  (`handed`), or left in the queue file while a draft is there (`parked`). While a replay backs off
+  or waits for the person, nothing new is kept (`let-through`, `backoff` or `parked`), so a waiting
+  replay never freezes a session.
+- **A context warm under the current login is never cleared without a person's word.** The gate
+  clears only a cold context. A Pack & Clear, typed, pressed or the gate's own, refuses a context
+  that is warm under the current login and was made, by its start or its last clear, under an hour
+  ago: `clear-start`, then `clear-end` `called-off` with `why` `warm`. The check runs when the clear
+  is asked for, and `/pack-and-clear force` clears such a context anyway. On 2026-11-28 the sweep
+  after the login change cleared one 14 s after hub-guard had made it.
+
+The field so far is in the spec's [field log](fr/FR-161-no-reread-a-pack-would-replace.md#field-log):
+on 2026-11-28 the gate held a message to a normal session whose 156k context had been cold for
+14.6 h, and the message reached the fresh context (AC2). From the installs on 2026-11-28 to
+2026-11-30, every prompt the gate held or kept was replayed, 24 of 24, and each of the 13 clears it
+started was on a context cold by the clock (AC4). hub-guard 0.7.0's parts went live on 2026-11-30 at
+18:40:37Z. In their first 26 hours, every idle handoff that ran started on a warm cache, and every
+check that met a cold one skipped it. Five of those checks fired at the wake from a four-hour sleep
+(AC5). The agent check let two messages to cold agents through on 11-30: after a short DNS outage,
+its reader took the outage's error answer and the failed retries for the agents' last use (AC6).
+hub-guard 0.7.1, live since 2026-12-01 at 20:58Z, reads such an agent by the last request the API
+served, and refuses both messages when they are replayed on copies of the two transcripts. No cold
+hub worker has had mail yet (AC3). At the wake from the sleep, a hub's tick went into its
+coordinator's cold 270k context, and hub-guard wrote no line for it. The network was still down, so
+nothing was re-read. The gate knew a coordinator only by the hub its context had run a tick or resume
+of, and this context, which crestore had started from a pack, met its first tick only at the wake.
+hub-guard 0.7.2, live since 2026-12-01 at 21:59Z, also counts the hub of the prompt itself, and a
+let-through whose input it cannot read, or that an error caused, writes its line.
+
+From 2026-12-02 to 12-08, the transcript's clock held AC4 again: the gate's 96 clears all met
+contexts 60 minutes to 121 hours after their last served request. In hub-guard 0.7.2's first week,
+19 cold coordinator prompts of 150k or more each got their line: 17 rotations, a tick dropped during
+a rotation, and one let-through at condition 6. Seven login changes came, each after the old
+account had hit its weekly limit, so none could show a change made while contexts were warm (AC1).
+Three kinds of prompt of 150k or more got past the tools: condition 6's tick, Cache Keeper's pointer
+sent into an agent's transcript (fixed in 0.5.5), and a kept command replayed 19 hours late. The
+first and the last are known limits below. The agents' own waits cost $22.79 a week at D+7, under AC12's
+bar. P8's line reached all 19 fresh contexts whose source had used the browser tools, though AC11's
+95k reading is not met as written.
+
+**The main thread's hour, in overage too (P7).** Claude Code 2.1.332 gives a subscriber's main
+conversation a 1-hour cache within the usage limits and a 5-minute one in overage, and a change of
+TTL breaks the cache at both ends. The user setting `promptCacheTtl: "1h"` keeps the main thread at
+an hour in overage too; within the limits it changes nothing. The ledger's what-if over the baseline
+week priced the main threads at 5 minutes at $1,378.85 more (+25.9 %), and every subagent at an hour
+at $473.56 more, so subagents stay at 5 minutes. The kit wrote that one key and kept every other byte
+of the settings file; its rollback removes the key.
+
+**The browser tools in a fresh context's first call (P8).** The first ToolSearch load of the
+claude-in-chrome tools in a context writes the whole context to the cache again: 44 of 44 first
+loads in the baseline week. A later load in the same context never did, nor did any other family's
+load, and the cause is inside Claude Code. So a context that continues a session is told which of
+those tools the session had loaded, with the one ToolSearch query that loads them all, to run in its
+first call while the context is small, and only if its next steps need them. acct-sync's pack
+carries it, and through the pack Pack & Clear and crestore's restores; so do the hub's first prompt
+to a rotated worker's next generation (`hub.mjs msg <dir> W-n --next` prints it) and the hub-handoff
+skill's document. A brief for browser work says the same.
+
+**The agents' long waits (P10).** An Agent-tool agent's cache lives 5 minutes. In the baseline week
+56 of the agents' cold re-reads of 150k or more came from the gap between two of an agent's own
+requests. 16 were a response that thought past the cache, which no rule reaches: the ledger logs
+them, by design. The other 40 were waits: a foreground call longer than 5 minutes, or an agent that
+had ended its turn and was woken by its own background task, whose notification goes to the agent
+that started it, never to its parent. So every brief for a background agent, and the hub's
+`worker.md`, carries the waits rule:
+
+1. Run a wait that can take more than 3 minutes in the background, with a marker at the end of its
+   log: `<command> > <log> 2>&1; echo "__END__ rc=$?" >> <log>`.
+2. Wait for it in foreground calls of at most 3 minutes: `~/.claude/tools/waitfor/waitfor.mjs --log
+   <log>` returns at the marker or after 140 s, under the Bash tool's 180 s. Send one such call per
+   response.
+3. Never end the turn while waiting.
+4. Stop your own background tasks before the final end of the turn.
+5. Hand a wait longer than 90 minutes to the parent, with a `WAIT:` line.
+
+**A wait sent twice (`waitfor` 1.1, 2026-11-30).** In the rule's first two days, all 6 of the agents'
+own cold waits were one `waitfor` call put twice in one response. The Bash tool runs the two in
+turn, so at 1.0's 170 s the agent's next request came 342 s after the first call, past its 5-minute
+cache. 1.1 makes two changes:
+
+- **A shorter wait:** 140 s by default, so two calls back to back still end within 280 s.
+- **A duplicate that does not wait:** it answers `RUNNING 0s` at once (exit 3, one line on stderr).
+
+A duplicate is the same call (the same target and the same `--max`) that starts less than 1.5 s
+after that call ended `RUNNING`, from another Bash tool call. At most 3 such answers come in a row.
+
+| Its part | How it is decided |
+|---|---|
+| Another Bash tool call | Read from stdout. The Bash tool writes each call's output to a file of its own. A script that calls `waitfor` in a loop shares one file, a pipe or `/dev/null`, so its waits are never skipped |
+| The 1.5 s window | Measured: duplicates started 333 to 737 ms after the earlier call ended (8 of 8), and real next calls came at least 1,556 ms after the result (848 of 848) |
+| A miss | It waits its 140 s, so the pair still ends within 280 s. A false skip costs one warm round trip |
+| The state | One small JSON file per target in the system's temp folder, written atomically. An error at any step means the call waits, as in 1.0, and an `ENDED` answer removes the file |
+
+**The ledger (P0).** One read-only script, `ledger.mjs`, kept with the tools and not in this
+repository, measures all of it. It streams every transcript in place, the sessions' and the
+Agent-tool agents' (`<config>/projects/<project>/<session>/subagents/agent-<id>.jsonl`), reads
+hub-guard's, `hub.mjs`'s, crestore's and acct-sync's records, and writes only the two files it is
+given. A window from hub-guard 0.7.0's install, for instance:
+
+```bash
+node ledger.mjs --from 2026-11-30T18:40:37Z --to 2026-12-07T18:40:37Z \
+  --out ledger-week.md --json ledger-week.json --whatif
+```
+
+`--to` defaults to now, and `--min-k` (150), `--band-k` (100) and `--pack-k` (85) move the
+thresholds.
+
+- **A re-read** is an answered request of 100k tokens or more that read under 20 % of it from the
+  cache. The report lists those of 150k or more, with the 100k to 150k band beside them, and prices
+  each against a pack: 85k written once.
+- **What the 20 % rule misses.** The shared system prompt and tools, about 31k to 33k in a main
+  thread and 20k in an agent, stay in the cache across sessions. A cold context whose only read from
+  the cache is that prefix reads over 20 % of itself up to about five times the prefix, so the rule
+  does not count it. A scan of 2026-11-28 to 12-04 found 358 such requests: all but one in the 100k
+  to 150k band, and that one, of 157k, a tools break inside a turn. So every reading of 150k or more
+  stands, and the band is undercounted. Counting a request whose read is no more than the prefix
+  would fix it, and is not built.
+- **One start rule (1.2.1).** A request starts at its `api-request` record's time. Where there is
+  none, it starts at the latest input since the previous answer's last block, and a time after the
+  request's own answer ended is no start. The cold rule, the split below, the what-if and FR-152's
+  AC8 audit all read that one rule, so they agree on every gap.
+- **Each re-read is classified** by the session's kind (coordinator, worker, agent or normal), by
+  its origin (a person's prompt, a tick, a notification, a message, a resume, a compaction, an
+  agent's own next step), and by its cause: the clock (the gap from the previous request's start
+  outlived its TTL), a login change (the transcript's `credential_org` records, else acct-sync's
+  `login` lines), both, a model change, a tool load that changed the cached prefix, a compaction, or
+  unknown. **The cold set** is the clock, a login change, or both: the re-reads this section's gate
+  exists for.
+- **The split (1.2.0).** Each gap is cut where the earlier response ended, so that a response that
+  thought past the cache (`thinking`) is told from a wait after it (`wait`, `both`).
+- It prints no account value: a login is a label, A or B.
+
+| What the report shows | Serves |
+|---|---|
+| the cold set by kind, origin and cause, and whether a person chose to send it | AC8: in seven days, every cold re-read of 150k or more is a person's choice or carries its logged reason |
+| `--whatif`: main-thread requests written at 5 minutes in the window, and the TTL flips | AC10 |
+| the agents' `wait` and `both` rows, origin `self` or `notification`, a week | AC12 |
+
+**Kill switches and rollbacks.** Each part has its own word, so one can be turned off without the
+others.
+
+| Switch | Turns off |
+|---|---|
+| `login` in `~/.claude/cache-keeper/off` (words separated by spaces, commas or lines, read within 30 s), or in `CACHE_KEEPER_OFF` for one session | Cache Keeper's login: its warmth reads the clock alone, and the status line records no login |
+| `gate`, in the same places | the gate for normal sessions: a prompt nobody typed goes in as before 0.5.0 |
+| `queue` | keeping prompts while a clear is armed or runs, and while kept prompts are replayed |
+| `warm` | Pack & Clear's refusal of a warm, young context |
+| `held` (`queue` turns it off too) | the keep behind the guard's held text: a prompt nobody typed that meets it goes in as a `draft`, as in 0.5.1 |
+| `clock` | the transcript's clock: the snapshot's clock alone, and a stale snapshot counts as its own clock says, as in 0.5.2 |
+| `stale` | FR-154's notice that the status line stopped, and the transcript's figure on a line where it stopped (0.5.4) |
+| `view` | the stop over an agent's transcript: a clear runs there, and its pointer goes in the box at once, as in 0.5.4 |
+| `/cache-keeper hold off` | the cold-send guard: a person's message on a cold cache is sent as typed |
+| `login` in `~/.claude/hub-guard/off` (re-read every minute), or `HUB_GUARD=off:login` for one session | hub-guard's login: condition 4, the idle handoff, the re-check, the cold mail and the agent check read the clock alone |
+| `recheck` | the re-check at the idle handoff's first step, and the probe file's clock |
+| `coldmail` | the hold of a cold worker's idle mail: the mail starts its turn, as in 0.6.1 |
+| `agents` | the agent check: every SendMessage goes, as in 0.6.1 |
+| `HUB_GUARD_COLD_MIN_K=0` in a session's environment at its start | the cold rotation, the hold of cold mail and the agent check, in that session |
+| `crestore -From resume`, or `CRESTORE_FROM=resume` | the cold restore: each session comes back whole, as before FR-161 |
+| the P7 kit's rollback | the main thread's hour: `promptCacheTtl` is removed from the user settings |
+| a file `dup-guard.off` beside `waitfor.mjs`, or `WAITFOR_DUP_GUARD=off` | `waitfor`'s duplicate guard: every call waits, as in 1.0 |
+
+> **The two off files differ when they are empty.** An empty `~/.claude/hub-guard/off` turns off
+> the whole guard; an empty `~/.claude/cache-keeper/off` turns off nothing. In either, write the
+> word of the part to turn off.
+
+Each install kept what it replaced. Cache Keeper, hub-guard and the hub and hub-handoff skills are
+git checkouts, so a rollback is the previous commit; acct-sync and crestore keep a dated backup
+folder beside the live copy. A running session loads a reinstalled plugin on `/reload-plugins` or in
+a fresh process, never on `/clear` (§12.1).
+
+**Known limits.** From the code, and from the journals of 2026-11-29 to 12-08.
+
+Cache Keeper 0.5.2 closed two limits that this table listed before:
+
+- **A cleared context's first message.** The mark lasted until a person wrote, so the gate let the
+  cold prompts of a context that only the plugin, other sessions and ticks wrote to go in as
+  `first-message`: 5 times in 0.5.1, at 169k to 211k.
+- **The held answer read as a draft.** On 2026-11-29, prompts nobody typed went in 0.2 to 0.35 s
+  after 3 holds, at 213k to 362k: 4 notifications after 2 holds in normal sessions, and a tick in a
+  hub coordinator.
+
+| Limit | What happens |
+|---|---|
+| A held answer in a hub coordinator | Cache Keeper stands aside in a coordinator. hub-guard's condition 6 reads the answer the guard put back in the prompt box as a person's draft, so a tick queued behind the answer goes in. Seen once, on 2026-11-29, at 258k. |
+| What goes in while the held text waits | Only the gate's kinds of prompt wait behind the held text. A plugin's command run, such as hub-guard's idle handoff, or a prompt of unknown origin goes in as before 0.5.2. |
+| A hub coordinator is hub-guard's | Cache Keeper stands aside in a coordinator (`hub-coordinator`): a session that a hub's `state.json` names, or one that hub-guard's record shows has run a hub's tick or resume. hub-guard's conditions then decide. Of three such ticks on cold contexts of 258k to 301k, hub-guard rotated two and let the third in at its condition 6, the case in the first row. |
+| A coordinator's context before its first tick | hub-guard knows a context is the coordinator once it has run the hub's tick or resume, or, since 0.7.2, when the prompt is one. A worker's message or a task notification that reaches a context continued from a pack before that context's first tick still goes in with no line, cold or not. The case of 2026-12-01 was a tick. |
+| A turn across a login change | A login change voids every cache at once. A turn that is already running re-reads its whole context at its next request, and no tool can hold a request inside a turn. Seen once, on 2026-12-01, 1 s after the change, at 170k. |
+| A worker's other prompts | In a hub worker only hub mail waits. A tick, a task notification or another session's message that meets a cold worker goes in: Cache Keeper leaves workers to their hub (`hub-worker`), and hub-guard holds only its own mail. The mail was 15 of the 17 cold re-reads of workers in the baseline week. |
+| A mail hold has a ceiling | Held mail waits 60 minutes for the hub's rotation. A hub that does not tick in that time lets it go in cold: `held mail delivered cold after 60 min: no rotation came`. The mail is never lost. |
+| An agent can wake itself | The agent check reads only a SendMessage. An agent's own background task or tool call that ends past its 5-minute cache wakes it with no message, and nothing refuses that: the waits rule above is the answer. A response that thinks past the cache is out of every rule's reach, and the ledger logs it. |
+| An agent near the line | The agent check counts the context of the last answer the API served. A message's re-read also carries the message and what the run added after that answer, about 12k more in each of the two 2026-11-30 cases, so an agent just under 150k can re-read more than 150k. A run cut off in its retries before the engine wrote its error answer counts its last retry as the cache's last use, so a message in the 5 minutes after that retry goes. |
+| A login that cannot be told | It counts as the same login, so a change it hides costs one re-read, as before FR-161: an API key, a config that names no organization, or a request the status line first saw more than 30 minutes late. |
+| Origins | Only the origins that Claude Code 2.1.332 sets on prompts no person types are held. One the gate does not name, a newer Claude Code's included, goes in as before, and so does `unclassified`, which a typed prompt can carry too. |
+| A replay does not check warmth | A kept prompt waits for its turn in the replay, and the replay goes on at a turn end whatever the cache. On 2026-12-07 a plugin's command, handoff-guard's handoff for a usage limit, was kept behind a replay at 00:30Z. The account hit its weekly limit, and the plugin gave the handoff up at 00:57Z, but the command stayed queued. At 19:45Z the replay ran it into the cold 329k context: a 333k re-read. Five messages that came in the minute before were kept behind it with no gate check, and went in warm after it. Handing such a queue to a gate clear, and dropping a command its plugin gave up on, would fix it, and is not built. |
+| Condition 6 has no pack path | A coordinator's cold tick whose `hub-handoff.md` is older than the last person turn is let in at condition 6 (§12.5) and re-reads the whole context, though a pack built from the transcript would hold that turn. Seen once in 0.7.2's first week, on 2026-12-03, at 197k ([#4830](https://github.com/gjovanov/roomler-ai/issues/4830)). |
+| A press during hub-guard's rotation | hub-guard drops a cold tick, runs `/clear`, then sends `/hub resume <hub> cold`. A Pack & Clear pressed on the same terminal in those seconds runs a second clear, and its pointer reaches the newest context first, which resumes the hub from the pack. hub-guard's resume waits behind that turn and goes in as a second, warm resume, and its `cold: rotated` line comes when it returns. Seen once, on 2026-12-07: nothing was re-read, the second resume cost one warm turn, and the line came 221 s after the tick. |
+| A stop leaves the view on the agent | Over an agent's transcript, Cache Keeper 0.5.5 stops a clear and leaves the view where the person put it. A person who works in an agent's view meets a stop at every press, and the built-in `/clear` still clears the main conversation with no pack: twice on 2026-12-06 and 12-07, at 121k and 157k. Returning the view to the main conversation on a stopped press is not built. |
+
+### 12.7 The session tools' journal
+
+The session tools of §12.4 to §12.6 act many times a day without being asked: Cache Keeper's clears, gate and
+holds, handoff-guard's handoff before `/exit`, `/clear` and `/resume`, hub-guard's idle handoff and cold rotation,
+crestore's restores ([FR-8](fr/FR-8-claude-session-restore.md)), and acct-sync's packs and wakes. Until 2026-11-25
+most of what they decided left no record. Only the cold rotation logged every decision, in the hub's `events.log`
+([FR-152](fr/FR-152-cold-hub-continues-from-handoff.md)). An audit of 2026-11-24 found that 45 of the 75 sessions
+active in six hours kept no transcript: a `claude` started inside another session inherits
+`CLAUDE_CODE_CHILD_SESSION`, and Claude Code then saves none. So nobody could say how often a tool fired, what it
+saved, where it failed, or what it cost. [FR-154](fr/FR-154-session-tools-journal.md) (#4443) is the answer:
+
+- every session keeps its transcript: `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1` in the user settings' `env`
+  overrides the child rule (P0);
+- every action or decision of the five tools leaves one line in one journal, on the model of `events.log` (P2 to
+  P4);
+- a report reads the journal beside the transcripts, and each defect its fix list finds becomes its own issue (P5,
+  P6).
+
+```mermaid
+flowchart LR
+    subgraph W["the writers"]
+        direction TB
+        SL["Cache Keeper's status line"]
+        CK["Cache Keeper's module"]
+        HO["handoff-guard"]
+        HG["hub-guard"]
+        CR["crestore"]
+        AS["acct-sync"]
+    end
+    W -- "one JSON line for each<br/>action or decision,<br/>never a prompt's text" --> J[("journal/DAY/<br/>a file per writer<br/>and session,<br/>kept 30 days")]
+    T[("the transcripts:<br/>entry types, times<br/>and usage only")] --> R
+    J --> R["journal-report<br/>over a range of days"]
+    R --> REP["the report and its JSON,<br/>beside the journal,<br/>never published"]
+    REP --> FL["section 9, the fix list:<br/>defect · check · info"]
+    FL -- "each line ruled,<br/>beside the rows<br/>found by hand" --> I["an issue for each defect,<br/>with no session id,<br/>fingerprint or account"]
+    I -- "a fix ships, and<br/>the next read checks it" --> W
+```
+
+Like FR-152 and FR-161, FR-154 changes the operator's tooling and no product code. The names below are the tools'
+own files, relative to each tool's folder. `journal/` is a folder of the Claude config folder: the home folder's
+`.claude`, or `$CLAUDE_CONFIG_DIR` when that is set, which is how a test points the journal at a scratch folder.
+
+**Where the lines go.** One folder per UTC day, such as `journal/2026-12-10/`, and a line goes in the folder of its
+own time, so a session that runs past midnight UTC has a file in both days. A writer that runs in a session, a status
+line or a plugin's module, writes its own file, named for the writer and then the first eight characters of the
+session's id: `status-…`, `cache-keeper-…`, `handoff-guard-…` or `hub-guard-…`. A script appends to one file a day,
+named for the tool: `crestore` or `acct-sync`. With one writer per file, no line is lost to another writer. The
+contract is `journal/README.md`. Every writer follows it, and a tool adds its events there when it starts writing
+them. Beside the contract, the journal's folder holds only the off switch, the day folders and the reports.
+
+| Part of a line | Rule |
+|---|---|
+| Its form | One JSON object, UTF-8, at most 4 KB, ending in a newline. A reader skips a line that does not parse: a module's file can be read mid-write, and two status lines that run at the same moment can, rarely, write the same line twice. |
+| Every line | `at` (when, in UTC with milliseconds), `tool`, `ver` (the tool's version), `ev` (the event) and `sid` (the full id of the session the event is about; `null` only for an event about no session, such as a script's own start or end). |
+| Where they apply | `next` (the session a clear, handoff, restore or switch started), `hub`, `outcome` (one word per event, such as `ok`, `skipped`, `held` or `failed`), `why` (a short code the tool wrote, never a prompt's text) and `tokens` (the context the event saw) mean the same in every tool. Any other field belongs to its event, and a field that does not apply is left out rather than written as null. |
+| Never written | An account's address or id, a token, an API key, a cookie or any other credential. The text of a prompt, reply, question, answer, handoff or pack, a file's contents, or a search pattern. A login appears only as acct-sync's 8-hex fingerprint. Paths, session ids, hub names, model ids, versions, token counts, costs and times may appear, because the journal stays on the machine. |
+
+**The writer's rules.** A writer never throws: every journal call is wrapped, and a failed write loses the line,
+never the tool's work. It never waits on the journal (no lock, no retry, no poll), never changes what its tool does
+or shows, and writes only its own file. A plugin's module cannot append, because the engine's `$.fs` has no append and
+refuses a write over 4 MiB. So Cache Keeper's, handoff-guard's and hub-guard's modules keep the day's lines in memory
+and write their file whole, and a module loaded again (any save in the plugin's folder) reads the day's file back
+before its first line. handoff-guard and hub-guard never write over a file they cannot read.
+
+| Writer | File | Its lines | Live since |
+|---|---|---|---|
+| Cache Keeper's status line (`bin/statusline.mjs`) | `status-…` | `status`: a change of the session's figures. Those are the context and its window, the last request's usage, the cost so far, the cache's expiry, TTL and cold re-read, the model, and the 5-hour and 7-day readings. Two or three lines a request, and an idle session writes none | 2026-11-25 12:27Z (0.4.5) |
+| Cache Keeper's module (`hooks/register.ts`, `hooks/core.mjs`) | `cache-keeper-…` | `clear-start` and `clear-end` for Handoff & Clear, Use Latest Handoff and Pack & Clear; `gate`, `replay` and `view-wait` (§12.6); `hold` and `hold-end` for the cold-send guard; `warn`, `cold-notice` and `usage`; and since 0.5.4 `status-missing`, when the status line stopped keeping the session's snapshot | 2026-11-25 14:35Z (0.4.6) |
+| handoff-guard | `handoff-guard-…` | `session-start` and `session-end`; `hold`, `hold-end` and `pass` for a typed `/exit`, `/clear` or `/resume`; `handoff-start` and `handoff-end` for each handoff it asked for, for a command, a usage window or a restart; `limit`, a usage window at its mark; `request`, each answer to crestore's `-Prepare`; `idle`, its answer to hub-guard's idle run | 2026-11-25 17:31Z (0.2.4) |
+| hub-guard | `hub-guard-…` | `idle-check` and `idle-end` for the idle handoff, its gate and its re-check (§12.4); since 0.7.0 `agent-cold`, and since 0.7.2 `cold-gate` (§12.6). The cold rotation keeps its own record in the hub's `events.log` (§12.5) | 2026-11-30 18:40Z (0.7.0) |
+| crestore (`Restore-ClaudeSessions.ps1`, `Start-HandoffSession.ps1`, `hook.ps1`, `bring-back.mjs`, and since 2026.12.02 `vscode-ext/extension.js`) | `crestore` | `run`, then a `session` line for each session the run offered, started, queued or left out, and why; `prepare`; `handoff-start`, a start from a handoff; `session-start` and `session-end`, with the session a start carries on; `bring-back` and `bring-back-session`; `vscode-session`, what came of a request queued for a VS Code window | 2026-11-25 |
+| acct-sync (`acct-sync.mjs`) | `acct-sync` | a line for each command as it ends, whichever way, after its own output: a pack's kind and what it was made from, `plan`'s counts, a look-up of an old conversation by its view, never its pattern; `wake-session` and `sync-session`, one for each session a `wake` or `sync` decided on; `login`, a change of the login in use | 2026-11-25 |
+
+**Transcripts and fragments (P0, P1).** The flag reached running sessions within about 30 s, because Claude Code
+applies the user settings' environment again when the file changes. Claude Code never backfills, so a session that had
+saved nothing began its transcript at that moment: a fragment, whose first entry names a parent the file does not
+hold. No tool takes a fragment for the whole conversation. acct-sync's clear refuses one, so Pack & Clear packs the
+engine's export of the conversation. acct-sync's restart packs say where the saved part begins, and its `wake` routes a
+fragment to a handoff, never to a resume. crestore and `bring-back.mjs` never resume one. A fragment heals at its next
+compaction, when Claude Code writes the unsaved part back into the file. No transcript has begun mid-session since
+2026-11-26.
+
+**The report (P5).** `journal-report`, kept with the tools and not in this repository, reads a range of days and
+writes one report, with its JSON twin, in `journal/reports/`. It writes nothing else, and its reports are not
+published. The day-14 read:
+
+```bash
+node report.mjs --from 2026-11-25 --to 2026-12-08 --label day14 --full-scan-until 2026-12-01
+```
+
+`--full-scan-until` reads the whole transcript of each session with lines up to that day, where the idle runs from
+before hub-guard's own lines are found. `--exclusions` names the coordinator's list of lab lines and sessions, which
+the report leaves out with only their rule's count. `--no-transcripts` reads the journal and the records alone.
+Besides the journal it reads the transcripts (entry types, times, command tags and usage, never a message's text),
+crestore's registry, hub-guard's `cold.log` and the hubs' `events.log` (codes and ids), Claude Code's notices of a
+plugin's hooks unloaded or reloaded, the VS Code extension's log, and the times and kinds of the host's boots and
+shutdowns. It prints no prompt, reply, handoff or pack text, no path, title or file content, and no account value or
+fingerprint. A session appears only as its first eight characters, for the coordinator.
+
+| # | Section | What it holds |
+|---|---|---|
+| 1 | Coverage | per day and writer the files, lines, unparsable and excluded lines and size; day folders past 30 days (AC6); the writers' versions; the sessions that made a request, with a transcript, a fragment or status lines (AC1, AC3) |
+| 2 | Outages | what explains missing lines without being a tool's defect. A plugin's install outage comes from the notices Claude Code writes into each transcript, and a host outage from the boot times and the journal's gaps, with each session it cut and how that session came back |
+| 3 | Events | per tool and event, the count and the outcomes, and every failure, refusal and error with its why |
+| 4 | Latency | clears, holds, handoff turns, crestore's runs and acct-sync's commands |
+| 5 | Tokens | avoided against spent: a re-read a hold or a fresh start avoided, the context a pack replaced, what a resume sent |
+| 6 | Session chains | each session to the one that carried it on, from every source of a link, and how each session ended |
+| 7 | The idle handoff | hub-guard's runs, handoff-guard's answers to them, and FR-152's cold part |
+| 8 | Day-7 checks | the falls of the 7-day figure, lines without a context size, cold re-reads with no hold by what started the turn, `continues` links over a day old, and fragments begun since 2026-11-26 |
+| 9 | Fix list draft | one line each, `[defect]`, `[check]` or `[info]`, with its evidence |
+| 10 | AC5 scan | every line read, the excluded ones too, checked for an e-mail or credential shape, an id outside the fields that hold one, free text, a field or event outside the contract, and an oversize line. A finding names the tool, event, field and count, never the value |
+
+**The reads (P6).** A read is the report over the days since P0. The coordinator then rules each line of its fix
+list, beside the rows found by hand in the day-to-day reads: a new defect, one an open issue already holds, one
+another FR covers, one that is fixed, or no defect. Each new defect becomes its own issue, written without session
+ids, fingerprints, accounts or paths, and its fix ships as the tool's next version for the next read to check.
+
+| Read | The report | Its fix list | Issues |
+|---|---|---|---|
+| Day 7, 2026-12-02 | 0.2.0 over 2026-11-25 to 12-01: 201,100 lines and 4,054 MB of transcripts in 19.1 s, 452 sessions with a request | 43 lines, and 13 rows by hand | one for each of 10 defects: handoff-guard #4790 to #4793, Cache Keeper #4794 and #4797, crestore #4795 and #4796, acct-sync #4799, and the report's own miscounts #4798 |
+| Day 14, 2026-12-10 | 0.2.3 over 2026-11-25 to 12-08: 339,365 lines and 7,689 MB in 29.9 s, 754 sessions | 51 lines, and 16 rows by hand | 6 new: handoff-guard #4931, Cache Keeper #4932, hub-guard #4933 and #4934, acct-sync #4935, and the report's #4936. #4791, #4792 and #4796 were closed as fixed, and #4793 was re-scoped |
+
+Day 7's fixes were all live before day 14: handoff-guard 0.2.5 (#4790 to #4793), Cache Keeper 0.5.4 (#4794 and
+#4797), crestore 2026.12.02 (#4795 and #4796), acct-sync 2026.12.02.1 (#4799), and the report's 0.2.1 to 0.2.3
+(#4798, and the tools' new lines). #4797 to #4799 closed with their fixes. The other seven waited for the day-14 read
+to show their fixes in the field, and three closed on it. #4790 and #4795 wait for a case their fix covers. #4794
+waits for a fix that also tells a status line that stops inside a turn. #4793, re-scoped, holds two cases of the limit
+handoff that day 14 found. Day 14's six are open:
+
+| Issue | Tool | What it found |
+|---|---|---|
+| #4931 | handoff-guard | a limit handoff that finds the handoff current is recorded failed when its turn runs a read-only shell check outside the quiet list |
+| #4932 | Cache Keeper | a clear recorded as given up still clears when its queued `/clear` runs later, and the fresh session gets no pointer |
+| #4933 | hub-guard | an idle run that wrote its handoff is recorded failed, with no file, when the API's synthetic error answer ends its turn |
+| #4934 | hub-guard | an idle handoff turn that auto-compacts after writing its handoff carries on with the session's earlier work, unprompted, for up to 95 minutes |
+| #4935 | acct-sync | a restart pack lists a schedule its session deleted, and misses the live ones an earlier session of the same process created |
+| #4936 | journal-report | three lines of the day-14 fix list count or classify wrongly |
+
+**The off switch and the kill switches.**
+
+| Switch | Turns off |
+|---|---|
+| the file `journal/off`, with any content or none, or `CLAUDE_JOURNAL=off` in a writer's environment | every writer at once, and the prune: nothing is written and nothing is deleted. Each writer checks both before each write. Deleting the file turns the journal back on |
+| a writer's previous version | what that writer's last change brought, its lines included. Cache Keeper, handoff-guard and hub-guard are git checkouts, so a rollback is the previous commit. acct-sync and crestore keep a dated backup folder beside the live copy |
+| removing P0's flag from the user settings' `env` | the transcripts of sessions with the child marker. Plan it, and never use it as a quick off switch: the removal reaches running sessions at once, such a session stops saving mid-conversation, and acct-sync and crestore would then take a stale transcript for the current one |
+| the word `stale` in Cache Keeper's `off` file (§12.6) | the `status-missing` line, and the transcript's figure on a line where the status line stopped (0.5.4) |
+
+> **The journal's `off` file has no words.** An empty `cache-keeper/off` turns off nothing, and an empty
+> `hub-guard/off` turns off the whole guard (§12.5). A `journal/off` with any content, or none, stops every writer
+> of the journal and nothing else: the tools work on as before.
+
+**Kept 30 days** (D3: both reads, with room for a late one). On UTC day D, Cache Keeper's status line deletes every
+day folder named before D minus 30 days, at most once an hour, and stamps `cache-keeper/journal-pruned` when it
+looks. It deletes only real folders named as a date, never a file, a link or any other name. So a line stays 30 to 31
+days, and the first folder, 2026-11-25's, goes on 2026-12-26 (AC6). The 16 folders to 2026-12-10 hold 123 MiB, 3.0 to
+17.5 MiB a day, and 98 % of it is the status line's, so 30 days come to about 230 MiB. D4 kept every status line, with
+no trimming before the reads.
+
+**Known limits.**
+
+| Limit | What happens |
+|---|---|
+| A read's schedule lives with its session | The day-14 read ran from a one-shot schedule in a session, and a session's schedule ends with its process. The host restart of 2026-12-08 ended it, and acct-sync's restart pack, which names the schedules a restored session may need again, missed it (#4935). The restored session waited for its first prompt by design, so the read ran on 2026-12-10, 36.5 h late. |
+| The report's counts are rules | Its counts come from rules over the journal and the transcripts' structure, and a case no rule knows is counted wrong. On day 14 those were a session that never got a message, a fork's copied history, and a fall of the 7-day figure on the account's side (#4936). So each line of a fix list is ruled before anything is filed. |
+| Some kinds have not fired | Cache Keeper's `view-wait`; acct-sync's `label`, `sync`, `share`, `unshare`, `shared` and `sync-session`; crestore's `bring-back` and `bring-back-session`. None was written in the first two weeks, so no read has shown their lines (AC4). |
+| A tool's tests are outside the report | AC7 asks that a journal write never fail or slow a tool. Its evidence is each tool's tests and the writes the tools dropped, and the report reads neither. |
+
+The spec's [field log](fr/FR-154-session-tools-journal.md#field-log) holds every install and both reads.
 
 ## 13. Field log
 
@@ -864,6 +1641,24 @@ period's one try until a person types again. That is why the gate skips instead 
   The third hub, whose process predated the install, came onto the guard at a `/reload-plugins` on
   2026-11-05 01:14, and onto a fresh process at 01:23. A day after the resume, at 11:30,
   `hub.mjs procs` found nothing left in any of the three hubs, and FR-136 closed.
+- **2026-11-23 — FR-152, the cold rotation: the lab, then live.** P3 ran the installed hub-guard
+  0.6.0 and hub skill in throwaway Haiku sessions in the pty harness. A lab coordinator ran a lab hub
+  with no repository, a second throwaway was its worker, the part was on for those sessions alone,
+  and fake cache snapshots stood in for an hour's wait. From 15:45Z the lab ran with 12 minutes
+  between rotations instead of 30 (`HUB_GUARD_COLD_GAP_MIN`), so that a cell could keep condition 8
+  without a half-hour wait. Every cell of AC1 to AC7 passed, with no defect and no change to either
+  tool. Four rotations, on a tick, a worker's message, a tick with two running background tasks named
+  in `tasks.md` and a task notification, left no model request in the old context. Each fresh
+  context's first request was 73,176 to 73,180 tokens against a 212k re-read, and each resume took
+  7 to 8.5 minutes on the lab's machine. The worker's message reached the fresh context word for
+  word and was answered through the hub's mail. Each of the twelve conditions and kill switches,
+  failing alone, let its prompt in with no `/clear`, and each of the 13 let-throughs that were logged
+  named its condition. A typed prompt went straight in on a cold cache and on a warm one, and a
+  resume cut short by Esc led to one resume at the next tick, not a second rotation. The lab took 37
+  throwaway turns, and its five findings are the known limits in §12.5. At 18:17:35Z the off file
+  under `~/.claude/hub-guard/`, which held only the word `cold`, was deleted, and the part went live
+  on every hub. AC8's seven days run from there
+  ([spec, field log](fr/FR-152-cold-hub-continues-from-handoff.md#field-log)).
 
 P1 (the skill, the protocol and the helper) and P1b (the move to 2.1.314) are logged in the
 [spec](fr/FR-131-hub-coordinator.md#field-log).

@@ -91,7 +91,7 @@
 # Conventions: POSIX sh (no bashisms), curl -fsSL, /tmp staging, sudo only
 # where the target dir demands it. The enrollment token is single-use and is
 # never echoed.
-
+main() { exec </dev/null # #3931: the whole script is this one function, and its end says why
 set -eu
 
 # ⚠️ FR-50 — this line is REWRITTEN at serve time by the server that hands you
@@ -181,6 +181,8 @@ usage() {
     echo "                  (Linux --system; on macOS it also requests the root half). A config"
     echo "                  already there keeps its operator settings (the daemon folds the new"
     echo "                  enrollment in); --config-take KEYS copies those keys from FILE anyway."
+    echo "                  On macOS --privileged-steps --one-row --config-from FILE places a"
+    echo "                  one-row Mac's root config before the package, and has no user half."
     echo
     echo "  --uninstall     Remove every Roomler part on this machine — the daemon, the"
     echo "                  companion, the tunnel CLI — however it was installed (this"
@@ -293,8 +295,21 @@ if [ "$ONE_ROW" = 1 ]; then
         echo "error: --one-row enrolls ONE row from one token, and --daemon-token is the second token of a two-row install: pass one of them" >&2
         exit 1
     fi
-    if [ "$PRIV_STEPS" = 1 ] || [ "$USER_STEPS" = 1 ]; then
-        echo "error: --one-row is this script's terminal install: the halves a GUI runs (--privileged-steps, --user-steps) have no one-row form yet" >&2
+    # FR-141 P2 — the setup wizard's one-row form is the privileged half alone
+    # (install_macos_one_row_half): it places the root config the wizard
+    # enrolled, and there is no user half to run after it.
+    if [ "$USER_STEPS" = 1 ]; then
+        echo "error: a one-row Mac has no user half: its root service starts the screen worker, so run only --privileged-steps --one-row --config-from FILE" >&2
+        exit 1
+    fi
+    if [ "$PRIV_STEPS" = 1 ] && [ -z "$CONFIG_FROM" ]; then
+        echo "error: --privileged-steps --one-row places the root config its caller enrolled: pass --config-from FILE" >&2
+        exit 1
+    fi
+    # Only the half places a config: on the terminal route --config-take meets
+    # the refusals every install gets (--config-from belongs to the half).
+    if [ "$PRIV_STEPS" = 1 ] && [ -n "$CONFIG_TAKE" ]; then
+        echo "error: --one-row places the root config whole and folds nothing into it: run it without --config-take" >&2
         exit 1
     fi
     if [ "$NO_ENROLL" = 1 ]; then
@@ -553,16 +568,16 @@ repair_tarball_owners() {
 
 # FR-96 — the update half of a per-user install. A per-user daemon runs as the
 # user and cannot write /usr, so its updates come from a ROOT one-shot helper
-# the package ships disabled: roomler-update.service, woken by
-# roomler-update.timer (boot + every 6 h) and roomler-update.path (the file a
-# pushed update touches). Enabled ONLY when this release's daemon steps aside
-# for it (`update-helper --capabilities` lists `step-aside`): beside a daemon
-# that still installs its own updates, two updaters would race. The words are
-# pinned by `the_capabilities_are_the_words_install_sh_matches`.
+# in the package, roomler-update.service, woken by roomler-update.timer
+# (boot + every 6 h) and roomler-update.path (the file a pushed update
+# touches); since FR-96 P5 the package's postinst enables both at its first
+# configure, this script ONLY when this release's daemon lists `step-aside`
+# in its `update-helper --capabilities`: else two updaters would race. The
+# words are pinned by `the_capabilities_are_the_words_install_sh_matches`.
 # ⚠️ Every branch here ends in a construct that returns 0: under `set -e` a
 # function whose last command fails would abort the whole install.
 enable_update_helper() {
-    if ! /usr/bin/roomlerd update-helper --capabilities 2>/dev/null | grep -qx 'step-aside'; then
+    if ! /usr/bin/roomlerd update-helper --capabilities </dev/null 2>/dev/null | grep -qx 'step-aside'; then
         say "NOTE: this release's daemon cannot hand its updates to the root helper yet, and a per-user daemon cannot install them itself (writing /usr needs root). Re-run this script after the next release, or use --system."
         return 0
     fi
@@ -616,23 +631,23 @@ helper_on() {
 restart_old_user_daemon() {
     pid="$1"; helper_changed="$2"
     case "$pid" in ''|0) return 0 ;; esac
-    installed="$(/usr/bin/roomlerd --version 2>/dev/null || true)"
+    installed="$(/usr/bin/roomlerd --version </dev/null 2>/dev/null || true)"
     if [ -z "$installed" ]; then
         warn "/usr/bin/roomlerd --version did not answer; leaving the running daemon (pid $pid) as it is"
         return 0
     fi
-    running="$("/proc/$pid/exe" --version 2>/dev/null || true)"
+    running="$("/proc/$pid/exe" --version </dev/null 2>/dev/null || true)"
     if [ "$running" = "$installed" ]; then
         if [ "$helper_changed" = 0 ]; then
-            say "the running daemon (pid $pid) already runs ${installed#roomlerd }: nothing to restart"
+            say "the running daemon (pid $pid) already runs $(printable_version "${installed#roomlerd }"): nothing to restart"
             return 0
         fi
         why="the root update helper was just turned on, and the daemon decides at its start who installs its updates"
-    elif "/proc/$pid/exe" update-helper --capabilities 2>/dev/null | grep -qx 'restart-on-replace'; then
-        say "the running daemon (pid $pid) restarts onto ${installed#roomlerd } by itself, once nothing it serves would be cut"
+    elif "/proc/$pid/exe" update-helper --capabilities </dev/null 2>/dev/null | grep -qx 'restart-on-replace'; then
+        say "the running daemon (pid $pid) restarts onto $(printable_version "${installed#roomlerd }") by itself, once nothing it serves would be cut"
         return 0
     else
-        rv="${running#roomlerd }"
+        rv="${running:+$(printable_version "${running#roomlerd }")}"
         why="it runs ${rv:-an unknown version}, which cannot restart onto a new binary by itself"
     fi
     say "restarting the running daemon (pid $pid): $why (a remote or SSH session to this device drops for a few seconds)"
@@ -674,6 +689,7 @@ install_daemon_linux() {
         digest="$(asset_field_for "$releases" "$pattern" digest)"
     fi
     [ -n "$url" ] || { echo "error: no linux/${arch} .${fmt} asset in the latest roomlerd release" >&2; exit 1; }
+    name_release "$releases" "$pattern"
     deb="$STAGE/roomlerd.${fmt}"
     download "$url" "$deb"
     verify_sha256 "$deb" "$digest"
@@ -813,14 +829,14 @@ user_steps_linux() {
 place_system_config() {
     target="$1"; daemon_bin="$2"
     grp=root; [ "$OS" = Darwin ] && grp=wheel
-    if [ -f "$target" ] && "$daemon_bin" adopt-enrollment --help >/dev/null 2>&1; then
+    if [ -f "$target" ] && "$daemon_bin" adopt-enrollment --help </dev/null >/dev/null 2>&1; then
         say "a config already exists at $target — folding the new enrollment into it (operator settings kept)"
         take_args=""
         if [ -n "$CONFIG_TAKE" ]; then
             for k in $(printf '%s' "$CONFIG_TAKE" | tr ',' ' '); do take_args="$take_args --take $k"; done
         fi
         # shellcheck disable=SC2086
-        if "$daemon_bin" --config "$target" adopt-enrollment --from "$CONFIG_FROM" $take_args; then
+        if "$daemon_bin" --config "$target" adopt-enrollment --from "$CONFIG_FROM" $take_args </dev/null; then
             return 0
         fi
         warn "the daemon could not fold the enrollment in — placing the new config instead, the old one kept as $target.prev"
@@ -843,6 +859,7 @@ install_daemon_macos() {
     url="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' browser_download_url)"
     digest="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' digest)"
     [ -n "$url" ] || { echo "error: no macOS .pkg asset in the latest roomlerd release" >&2; exit 1; }
+    name_release "$releases" 'aarch64-apple-darwin[^"]*\.pkg'
     pkg="$STAGE/roomlerd.pkg"
     download "$url" "$pkg"
     verify_sha256 "$pkg" "$digest"
@@ -870,8 +887,25 @@ install_daemon_macos() {
 
     # FR-43 P3d — one token, one row: a sequence of its own.
     if [ "$ONE_ROW" = 1 ]; then
-        install_macos_one_row "$pkg" "$daemon_bin"
+        if [ "$PRIV_STEPS" = 1 ]; then
+            install_macos_one_row_half "$pkg" "$daemon_bin"
+        else
+            install_macos_one_row "$pkg" "$daemon_bin"
+        fi
         return 0
+    fi
+
+    # FR-141 P2's follow-up — the wizard's two-row half (FR-129 B2) on a Mac
+    # whose root config is one row already (both switches on): a one-row
+    # attempt left half-placed, a one-row Mac removed with --keep-config, or one
+    # whose daemon did not answer the wizard's guard in time. Its marker and
+    # package run would start root as the Mac's one row and remove the per-user
+    # LaunchAgent the second row needs, and the fold below keeps both switches.
+    # So it stops here, as root and before either, and names the roads.
+    if [ "$PRIV_STEPS" = 1 ] && [ -n "$CONFIG_FROM" ] && as_root test -f "$MACOS_DAEMON_CONFIG" \
+        && root_config_says macos_supervise_gui_worker && root_config_says macos_one_row; then
+        echo "error: this Mac is one row already ($MACOS_DAEMON_CONFIG): its root service holds its one row and starts the screen worker, so it takes no second row. Nothing was changed. To finish it as one row, run: curl -fsSL $SERVER/api/setup/install.sh | sh -s -- --role daemon --one-row (with no token it installs the package only). To remove it instead, run: curl -fsSL $SERVER/api/setup/install.sh | sh -s -- --uninstall" >&2
+        exit 1
     fi
 
     # The marker has to exist BEFORE the pkg runs: the postinstall reads it to
@@ -974,7 +1008,7 @@ install_macos_privileged_half() {
         # root LaunchDaemon is the `system` scope.
         # shellcheck disable=SC2046
         as_root $(install_trace system) "$daemon_bin" --config "$MACOS_DAEMON_CONFIG" \
-            enroll --server "$SERVER" --token "$DAEMON_TOKEN" --name "$NAME-daemon" --overlay
+            enroll --server "$SERVER" --token "$DAEMON_TOKEN" --name "$NAME-daemon" --overlay </dev/null
     fi
 
     say "starting the privileged half"
@@ -1042,7 +1076,7 @@ install_macos_one_row() {
 
     # A release from before P3d refuses the flag. Asked before the marker and
     # before the token is spent, so the Mac keeps only the package.
-    if ! "$daemon_bin" enroll --help 2>/dev/null | grep -q -- '--one-row'; then
+    if ! "$daemon_bin" enroll --help </dev/null 2>/dev/null | grep -q -- '--one-row'; then
         echo "error: this release's roomlerd has no 'enroll --one-row' yet. Nothing was enrolled, the token is not spent, and the package is installed. Run this again without --one-row for two rows (add --daemon-token <second-token> for the root half), or with it once a release carries it." >&2
         exit 1
     fi
@@ -1082,6 +1116,69 @@ install_macos_one_row() {
         say "NOTE: '$CONSOLE_USER' also has an enrollment of their own here, from an earlier"
         say "      install. A one-row Mac ignores it and nothing runs it any more, so its row"
         say "      stays offline: delete that row in the dashboard (Devices)."
+    fi
+    macos_permissions_notice
+}
+
+# The agent_id a config names, or nothing: its first such line, which is the
+# top-level key (an org's tables come after it).
+config_agent_id() {
+    as_root sed -n 's/^[[:space:]]*agent_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1
+}
+
+# FR-141 P2 — the one-row form of the privileged half, `--privileged-steps
+# --one-row --config-from FILE`, which the setup wizard runs for a Mac that is
+# not enrolled yet. The wizard enrolled the root config in its own process (the
+# one token, both switches, as `enroll --one-row` writes them), so this places
+# it BEFORE the one package run, and the package's guard reads the switch,
+# removes the per-user LaunchAgent and starts the root half. Nothing here
+# enrolls, folds, kickstarts or touches a home (FR-147), and no user half
+# follows. The marker goes first: the guard honours the switch only beside it
+# (postinstall's daemon_supervises_gui_worker), and without it the package
+# removes the root half and starts the LaunchAgent, which holds no enrollment.
+install_macos_one_row_half() {
+    pkg="$1"; daemon_bin="$2"
+    # A root config here already is this wizard's own from an earlier attempt
+    # (a Retry: the same agent_id), or another row's, which is never written
+    # over. The wizard reads the Mac's layout before it pairs; this is the belt.
+    keep_placed=0
+    if as_root test -f "$MACOS_DAEMON_CONFIG"; then
+        own="$(config_agent_id "$CONFIG_FROM")"
+        if [ -n "$own" ] && [ "$own" = "$(config_agent_id "$MACOS_DAEMON_CONFIG")" ]; then
+            keep_placed=1
+        elif root_config_says macos_supervise_gui_worker && root_config_says macos_one_row; then
+            echo "error: this Mac is one row already ($MACOS_DAEMON_CONFIG), under another enrollment, so this install changes nothing: run Roomler Setup again and it installs nothing over it. Nothing was changed." >&2
+            exit 1
+        else
+            echo "error: this Mac's root half is enrolled already ($MACOS_DAEMON_CONFIG), as a row of its own, so it keeps its layout. To make it one row, run: sudo roomlerd one-row (it says its plan and asks first, and --revert puts the Mac back). Nothing was changed." >&2
+            exit 1
+        fi
+    fi
+
+    say "requesting the root half (root LaunchDaemon: it holds this Mac's one row and runs the overlay)"
+    as_root mkdir -p "$(dirname "$MACOS_DAEMON_MARKER")"
+    as_root touch "$MACOS_DAEMON_MARKER"
+    if [ "$keep_placed" = 1 ]; then
+        say "the root config an earlier attempt placed is this one ($MACOS_DAEMON_CONFIG): it stays"
+    else
+        say "placing the root config the wizard enrolled at $MACOS_DAEMON_CONFIG (root-owned, 0600): this Mac's one row"
+        # gid 0 is wheel on a Mac.
+        as_root install -m 600 -o root -g 0 "$CONFIG_FROM" "$MACOS_DAEMON_CONFIG"
+    fi
+
+    say "installing roomlerd (.pkg — its guard reads the switch, removes the per-user LaunchAgent and starts the root half)"
+    # Stdin from /dev/null: in a piped run, stdin is the rest of this script,
+    # and bash, macOS's /bin/sh, reads it a line at a time.
+    as_root installer -pkg "$pkg" -target / </dev/null
+    [ -x "$daemon_bin" ] || {
+        echo "error: the package did not install $daemon_bin" >&2
+        exit 1
+    }
+    # The wizard compared the release with the first one-row release before it
+    # spent the token. This is the belt, as on the terminal route.
+    if ! "$daemon_bin" enroll --help </dev/null 2>/dev/null | grep -q -- '--one-row'; then
+        echo "error: this release's roomlerd has no one-row form, so it does not read the root config as one row. Remove $MACOS_DAEMON_CONFIG and $MACOS_DAEMON_MARKER, then run Roomler Setup again once a newer release is out." >&2
+        exit 1
     fi
     macos_permissions_notice
 }
@@ -1182,7 +1279,7 @@ enroll_daemon() {
     # env + two VAR=value words, binary + --config + path), none of which
     # contain whitespace.
     # shellcheck disable=SC2086
-    $enroll_sudo $enroll_trace $enroll_bin enroll --server "$SERVER" --token "$TOKEN" --name "$NAME"
+    $enroll_sudo $enroll_trace $enroll_bin enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
 }
 
 # ─── tunnel role ────────────────────────────────────────────────────────────
@@ -1212,7 +1309,7 @@ install_tunnel_linux() {
             say "download-only: would run: sudo dpkg -i $deb (the tarball instead, if its dependencies cannot be met here)"
             return 0
         fi
-        sudo dpkg -i "$deb" || sudo apt-get -f install -y
+        sudo dpkg --force-confold -i "$deb" </dev/null || sudo apt-get -f install -y -o Dpkg::Options::=--force-confold </dev/null
         # #2472 — a .deb whose dependencies this distro cannot meet is REMOVED
         # again by `apt-get -f`, and nothing is installed: tunnel-v0.3.0-rc.266
         # wants libssl3t64, which Debian 12 and Ubuntu 22.04 call libssl3. The
@@ -1254,7 +1351,7 @@ install_tunnel_macos() {
 # for another architecture, or one missing a library, is on PATH too.
 tunnel_cli_runs() {
     cli="$(command -v roomler || true)"
-    [ -n "$cli" ] && "$cli" --version >/dev/null 2>&1
+    [ -n "$cli" ] && "$cli" --version </dev/null >/dev/null 2>&1
 }
 
 # #2472 — never say "done" with nothing installed.
@@ -1263,7 +1360,7 @@ require_tunnel_cli() {
         echo "error: the roomler CLI did not install: no working \`roomler\` on PATH" >&2
         exit 1
     fi
-    say "installed: $(roomler --version 2>/dev/null | head -n 1)"
+    say "installed: $(printable_version "$(roomler --version </dev/null 2>/dev/null | head -n 1)" 'roomler ')"
 }
 
 install_tunnel_tarball() {
@@ -1298,7 +1395,7 @@ enroll_tunnel() {
         return 0
     fi
     say "enrolling this tunnel client as '$NAME' against $SERVER (token is single-use, never echoed)"
-    "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME"
+    "$cli" enroll --server "$SERVER" --token "$TOKEN" --name "$NAME" </dev/null
 }
 
 # FR-93 P6d — the tool that installs a local .rpm and resolves its
@@ -1482,12 +1579,12 @@ as_root() {
 # package keeps it in the solution, so apt refuses instead and what dpkg unpacked
 # stays. --fix-broken has to stay too: without it apt will not touch a package
 # dpkg left half-configured, and stops before it looks for a dependency.
-# $2, optional, is one more apt-get option.
+# $2, optional, is one more apt-get option. An edited conffile is kept (#3926).
 deb_install() {
-    as_root dpkg -i "$1" && return 0
+    as_root dpkg --force-confold -i "$1" </dev/null && return 0
     as_root apt-get update -qq ||
         warn "apt-get update failed: resolving the dependencies from the package lists this host already has"
-    as_root apt-get install -y --fix-broken -o DPkg::Lock::Timeout=60 ${2:-} "$1"
+    as_root apt-get install -y --fix-broken -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold ${2:-} "$1" </dev/null
 }
 
 # Relay a privileged helper's report: every line said, every FAILED line
@@ -1897,16 +1994,28 @@ uninstall_linux() {
 
 # ── macOS ──
 
+# Whether com.roomler.update is installing now: the process launchd runs for it
+# has an `installer` child. launchctl's whole answer is read before it is
+# matched, as the .pkg postinstall reads it (#3783).
+update_helper_installs() {
+    out="$(as_root launchctl print system/com.roomler.update 2>/dev/null)" || return 1
+    pid="$(printf '%s\n' "$out" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')"
+    [ -n "$pid" ] && pgrep -P "$pid" -x installer >/dev/null 2>&1
+}
+
 uninstall_stop_macos() {
     # The update helper first, and never in the middle of an install: booting
     # it out kills its whole process group, `installer` included (the .pkg
-    # postinstall's own warning).
+    # postinstall's own warning). Only a helper running `installer` is waited
+    # for. One without it is checking, downloading, or waiting for live work
+    # to end (FR-151), which can take hours: it is stopped at once, and it
+    # exits on that SIGTERM without installing.
     if as_root launchctl print system/com.roomler.update >/dev/null 2>&1; then
         n=0
-        while as_root launchctl print system/com.roomler.update 2>/dev/null | grep -q 'state = running'; do
+        while update_helper_installs; do
             [ "$n" = 0 ] && say "waiting for com.roomler.update to finish: it is installing an update"
             n=$((n + 1))
-            [ "$n" -ge 300 ] && { warn "com.roomler.update still runs after 300 s; stopping it"; break; }
+            [ "$n" -ge 300 ] && { warn "com.roomler.update still installs after 300 s; stopping it"; break; }
             sleep 1
         done
         say "stopping com.roomler.update"
@@ -2013,6 +2122,99 @@ uninstall_finish() {
     exit 0
 }
 
+# #3881 — the release the download came from, as the server's feed names it,
+# and the installed daemon's own --version: information for the person and for
+# the labs that read this output. The feed's tag and the binary's answer are
+# printed only when they fit a small alphabet and 64 characters, and in fixed
+# words otherwise, so neither can write terminal control. Nothing here changes
+# a command the script runs or its exit code.
+fits_alphabet() {
+    case "$1" in
+        '' | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ]
+}
+
+say_unreadable() {
+    say "$1: unreadable (empty, over 64 characters, or outside A-Z a-z 0-9 . _ + -)"
+}
+
+# The release that holds the asset the download takes: asset_field_for takes
+# the first asset over the WHOLE feed whose name matches $2, so when the newest
+# release lacks this host's file, an older release's is downloaded and named.
+# The asset is found in the caller's locale, as asset_field_for finds it; the
+# climb to its release's line runs in the C locale (where no byte hides a line)
+# and passes over asset lines (a name, then a URL) only. A line that does not
+# start with "tag_name" and close its quote is unreadable, never another's tag.
+name_release() {
+    RELEASE_TAG=""
+    nr_tag=""
+    nr_line="$(tr '{' '\n' < "$1" \
+        | grep -n '"name":"[^"]*'"$2"'"' \
+        | grep '"browser_download_url":"[^"]*"' \
+        | head -n 1 | cut -d: -f1)" || nr_line=""
+    if [ -n "$nr_line" ] && [ "$nr_line" -gt 1 ]; then
+        nr_tag="$(LC_ALL=C; export LC_ALL; tr '{' '\n' < "$1" \
+            | head -n "$((nr_line - 1))" \
+            | grep -v '^"name":"[^"]*","browser_download_url":"' \
+            | tail -n 1 \
+            | sed -n 's/^"tag_name":"\([^"]*\)".*/\1/p')" || nr_tag=""
+    fi
+    if fits_alphabet "$nr_tag"; then
+        RELEASE_TAG="$nr_tag"
+        say "release named by the server's feed: $nr_tag"
+    else
+        say_unreadable "release named by the server's feed"
+    fi
+}
+
+# After an install, the installed daemon's own --version, with stdin from
+# /dev/null (in the one-liner, stdin is the rest of this script). Download-only
+# installs nothing; the tunnel role's CLI names itself (require_tunnel_cli).
+report_installed_version() {
+    if [ "$ROLE" != daemon ]; then
+        return 0
+    fi
+    if [ "$DOWNLOAD_ONLY" = 1 ]; then
+        say "installed daemon's own --version: none (download-only installs nothing)"
+        return 0
+    fi
+    riv_bin=/usr/bin/roomlerd
+    if [ "$OS" = Darwin ]; then
+        riv_bin="$MACOS_DAEMON_BIN"
+    fi
+    riv_rc=0
+    riv_out="$("$riv_bin" --version </dev/null 2>/dev/null)" || riv_rc=$?
+    if [ "$riv_rc" != 0 ]; then
+        say "installed daemon's own --version: no answer ($riv_bin --version exited $riv_rc)"
+    elif [ -z "$riv_out" ]; then
+        say "installed daemon's own --version: no answer ($riv_bin --version printed nothing)"
+    else
+        riv_ver="$(printf '%s\n' "$riv_out" | head -n 1)" || riv_ver=""
+        riv_ver="${riv_ver#roomlerd }"
+        if fits_alphabet "$riv_ver"; then
+            say "installed daemon's own --version: $riv_ver"
+            if [ -n "${RELEASE_TAG:-}" ] && [ "${RELEASE_TAG#agent-v}" != "$riv_ver" ]; then
+                say "NOTE: the installed daemon's $riv_ver differs from the release this script resolved, $RELEASE_TAG"
+            fi
+        else
+            say_unreadable "installed daemon's own --version"
+        fi
+    fi
+}
+
+# #3919 — a version a binary printed, for the lines that name one elsewhere (a
+# running per-user daemon's, the tunnel CLI's): as it came when it fits the
+# alphabet (once a leading $2, if given, is set aside), fixed words otherwise.
+# Only what is printed passes here: comparisons use the answers as they came.
+printable_version() {
+    if fits_alphabet "${1#"${2:-}"}"; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "a version that is unreadable (empty, over 64 characters, or outside A-Z a-z 0-9 . _ + -)"
+    fi
+}
+
 # ─── main ───────────────────────────────────────────────────────────────────
 
 if [ "$UNINSTALL" = 1 ]; then
@@ -2054,9 +2256,37 @@ esac
 if [ "$PRIV_STEPS" = 1 ]; then
     if [ "$SYSTEM" = 1 ]; then
         say "privileged steps done — a --system install has no user half"
+    elif [ "$ONE_ROW" = 1 ]; then
+        say "privileged steps done — a one-row Mac has no user half: its root service starts the screen worker"
     else
         say "privileged steps done. Next, as the person: enroll in your own process, then install.sh --user-steps --role daemon"
     fi
 fi
 
+report_installed_version
 say "done."
+# ⚠️ #3931 — the WHOLE script is this one function, main, from `main() {`
+# below the header's comments to the brace below, and the last line is its
+# only call. So the shell has read every byte of the script before the first
+# command runs, however the script reaches it:
+#   - piped from curl, the script is the shell's stdin, which bash reads one
+#     byte at a time and dash 8 KiB at a time. A command that read its stdin
+#     ate the lines the shell had not read yet, and the shell went on without
+#     them, often to exit 0 (#3917, #3924, #3930, #3926 guarded their calls).
+#   - a download cut short either does not parse (the brace never closes) or
+#     never reaches the call, so it runs nothing at all.
+# main's first statement gives the shell /dev/null as its stdin, so whatever
+# it starts reads an end of file in every mode: piped, from a file (where
+# stdin is the person's terminal) and from the wizard. Never script text, and
+# never keystrokes. What the script asks a person goes to the terminal device
+# (/dev/tty), as sudo's password prompt and the pairing's "Join …?" do. The
+# </dev/null on single calls stays: each still says so where it is.
+# Keep it so:
+#   - nothing after the last line. Dash runs bytes that arrive in the same
+#     read as the call, and so does any shell that runs the script from a
+#     file. The exit below keeps them from running, whatever path main takes.
+#   - call main as a plain command, never `main || …`, `if main` or `! main`:
+#     each turns set -e off for the whole script.
+exit
+}
+main "$@"

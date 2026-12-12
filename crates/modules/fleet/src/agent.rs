@@ -8,13 +8,13 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
 };
 use bson::{DateTime, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
 use roomler_ai_remote_control::models::{
-    AccessPolicy, Agent, AgentStatus, ExecPolicy, ExternalAccessPolicy, InstallInfo, OsKind,
-    PeerRelayPolicy, SshPolicy,
+    AccessPolicy, Agent, AgentStatus, ConsentMode, EnrollingProgram, ExecPolicy,
+    ExternalAccessPolicy, InputMode, InstallInfo, LockOnEnd, OsKind, PeerRelayPolicy, SshPolicy,
 };
 use roomler_ai_services::auth::{AgentEnrollment, EnrollmentCredential, SpendPurpose};
 use roomler_ai_services::dao::base::{DaoError, PaginationParams};
@@ -22,7 +22,11 @@ use roomler_ai_services::dao::tenant::TenantDao;
 use roomler_ai_services::quota;
 use serde::{Deserialize, Serialize};
 
-use roomler_core::{ApiError, extractors::auth::AuthUser};
+use roomler_core::{
+    ApiError,
+    client_ip::{PeerAddr, client_ip_or_peer},
+    extractors::auth::AuthUser,
+};
 
 use crate::FleetState;
 
@@ -292,12 +296,37 @@ pub struct EnrollRequest {
     pub machine_id: String,
     pub machine_name: String,
     pub os: OsKind,
+    /// The version the ENROLLING program was built as, which need not be the
+    /// daemon's. #3565: it is never written as the row's version (only the
+    /// daemon's hello writes that). It is read only as the enrolling
+    /// program's version, and only when `enrolling_program` is absent (an
+    /// enroller from before that field). Still required here, as on every
+    /// older server, so every enroller keeps sending it.
     pub agent_version: String,
     /// FR-102 P3 — how the device was installed (`{method, scope, run}`).
     /// Additive: absent on every agent from before P3, which records as
     /// `unknown`. Clamped, never refused ([`InstallInfo::clamped`]).
     #[serde(default)]
     pub install: Option<InstallInfo>,
+    /// #3565 — the program that enrolled (`{name, version}`), stored on the
+    /// row as `enrolling_program`. Additive: absent from every enroller
+    /// before the field ([`Self::enrolling_program`]). Clamped, never
+    /// refused ([`EnrollingProgram::clamped`]).
+    #[serde(default)]
+    pub enrolling_program: Option<EnrollingProgram>,
+}
+
+impl EnrollRequest {
+    /// #3565 — the program that enrolled, as the row stores it: the request's
+    /// own field, clamped, or for an enroller from before that field,
+    /// `unknown` with the request's `agent_version`, which is that program's
+    /// own version.
+    pub fn enrolling_program(&self) -> EnrollingProgram {
+        match &self.enrolling_program {
+            Some(program) => program.clamped(),
+            None => EnrollingProgram::older_enroller(&self.agent_version),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -305,9 +334,10 @@ pub struct EnrollResponse {
     pub agent_id: String,
     pub tenant_id: String,
     pub agent_token: String,
-    /// FR-51 — true when this enrollment arrived on an ephemeral key: the
-    /// row will be reaped after its inactivity TTL, and re-enrolling later
-    /// creates a NEW device rather than reviving this one.
+    /// FR-51 — the ROW's nature, which the daemon records (#4331): true for a
+    /// row an ephemeral key made. Nothing after enrollment flips a row, and a
+    /// standard token never refreshes a live ephemeral one (409, #4352), so a
+    /// standard token's answer is false. Reaped on its TTL.
     pub ephemeral: bool,
 }
 
@@ -368,11 +398,16 @@ pub async fn enroll_agent(
     // unique index on the pair covers soft-deleted rows too, so the lookup
     // takes tombstones and the row comes back in place rather than a second
     // one being made. A LIVE row is refreshed and keeps everything; a REMOVED
-    // one comes back as a new device (`enroll_row`).
+    // one comes back as a new device (`enroll_row`). A LIVE EPHEMERAL row is
+    // refused (#4352), before the cap and the spend, as the cap is: the token
+    // stays usable for the retry once the device is removed.
     let existing = state
         .agents
         .find_by_tenant_and_machine(tid, &body.machine_id)
         .await?;
+    if let Some(row) = &existing {
+        refuse_live_ephemeral(row, false)?;
+    }
     // S5 — plan device cap. Only a NEW row consumes a slot; a known machine
     // rehydrates below regardless of the cap (re-enrolling your existing
     // fleet must never brick). Checked BEFORE the single-use claim on
@@ -420,7 +455,7 @@ pub async fn enroll_agent(
 
     let agent_id = agent
         .id
-        .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+        .ok_or_else(|| ApiError::Internal("device missing _id".to_string()))?;
     // FR-104 — which token enrolled this device, so an `anchor: true` token
     // can anchor exactly this one afterwards. Best-effort: a failure here
     // costs only that second use (the anchor then needs a fresh token).
@@ -459,7 +494,7 @@ pub async fn enroll_agent(
         agent_id: agent_id.to_hex(),
         tenant_id: tid.to_hex(),
         agent_token,
-        ephemeral: false,
+        ephemeral: agent.ephemeral,
     }))
 }
 
@@ -476,7 +511,10 @@ const ENROLL_ROUNDS: usize = 3;
 ///   read, the one the plan cap was checked against.
 /// * A live row: a device nobody removed enrolls again (a lost token, a
 ///   reinstall). It is refreshed and keeps everything it was allowed
-///   ([`AgentDao::rehydrate`], live-only).
+///   ([`AgentDao::rehydrate`], live-only). A live EPHEMERAL row is refused
+///   instead ([`refuse_live_ephemeral`], #4352), in every round: the route
+///   refused the row it read before the spend, and a later round's read
+///   answers the same 409.
 /// * A removed row: the machine id of a device its org removed. It comes back
 ///   as a NEW device ([`AgentDao::revive`], #3627): what the removed device was
 ///   allowed stays with the removal. First the holders drop what they hold
@@ -501,6 +539,9 @@ async fn enroll_row(
     body: &EnrollRequest,
     install: Option<InstallInfo>,
 ) -> Result<Agent, ApiError> {
+    // #3565: every branch stores the program that enrolled, and none writes
+    // the row's version, which is its daemon's own.
+    let program = body.enrolling_program();
     let mut row = existing;
     for round in 0..ENROLL_ROUNDS {
         match row.take() {
@@ -513,7 +554,7 @@ async fn enroll_row(
                         body.machine_name.clone(),
                         body.machine_id.clone(),
                         body.os,
-                        body.agent_version.clone(),
+                        program,
                         String::new(), // agent_token_hash unused in JWT-only scheme
                         install,
                     )
@@ -524,18 +565,13 @@ async fn enroll_row(
             // enrolls again from the start instead.
             None => break,
             Some(live) if live.deleted_at.is_none() => {
+                refuse_live_ephemeral(&live, true)?;
                 let id = live
                     .id
-                    .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+                    .ok_or_else(|| ApiError::Internal("device missing _id".to_string()))?;
                 match state
                     .agents
-                    .rehydrate(
-                        id,
-                        &body.machine_name,
-                        body.os,
-                        &body.agent_version,
-                        install.as_ref(),
-                    )
+                    .rehydrate(id, &body.machine_name, body.os, &program, install.as_ref())
                     .await
                 {
                     Ok(agent) => return Ok(agent),
@@ -547,7 +583,7 @@ async fn enroll_row(
             Some(removed) => {
                 let id = removed
                     .id
-                    .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+                    .ok_or_else(|| ApiError::Internal("device missing _id".to_string()))?;
                 if let Err(e) = state
                     .hooks
                     .agent_revived(tid, id, &removed.machine_id)
@@ -568,7 +604,7 @@ async fn enroll_row(
                         enroller,
                         body.machine_name.clone(),
                         body.os,
-                        body.agent_version.clone(),
+                        program.clone(),
                         install.clone(),
                     )
                     .await?
@@ -593,6 +629,30 @@ async fn enroll_row(
          at the same moment). Enroll it again with a new enrollment token."
             .to_string(),
     ))
+}
+
+/// #4352 — a standard token over a LIVE EPHEMERAL row: 409. A refresh would
+/// keep the row ephemeral ([`AgentDao::rehydrate`] never changes its kind), and
+/// the device, which records the row's kind (#4331), would remove it at its
+/// next stop: a person who meant to make it permanent would lose it at the
+/// next reboot. `spent` says whether the single-use token is spent already (a
+/// later round of [`enroll_row`]), which decides how the retry is worded.
+///
+/// [`AgentDao::rehydrate`]: roomler_ai_services::dao::agent::AgentDao::rehydrate
+fn refuse_live_ephemeral(row: &Agent, spent: bool) -> Result<(), ApiError> {
+    if row.deleted_at.is_some() || !row.ephemeral {
+        return Ok(());
+    }
+    let retry = if spent {
+        " with a new enrollment token."
+    } else {
+        ". This enrollment token was not used: it works until it expires."
+    };
+    Err(ApiError::Conflict(format!(
+        "This machine is enrolled in this organization as an ephemeral device, which removes \
+         itself when it stops, and a standard enrollment token cannot make it permanent. \
+         Remove the device on the Devices page first, then enroll it again{retry}"
+    )))
 }
 
 /// The grants a removed device still held, by name, for the line a revive
@@ -697,6 +757,8 @@ async fn enroll_agent_ephemeral(
 
     // FR-102 P3 — the same install claim as the standard path records.
     let install = body.install.as_ref().map(InstallInfo::clamped);
+    // #3565 — the same enrolling program too, and no version for the row.
+    let program = body.enrolling_program();
     let agent = match state
         .agents
         .create_ephemeral(
@@ -705,7 +767,7 @@ async fn enroll_agent_ephemeral(
             body.machine_name,
             body.machine_id,
             body.os,
-            body.agent_version,
+            program,
             key_id,
             key.ephemeral_ttl_secs,
             install,
@@ -724,7 +786,7 @@ async fn enroll_agent_ephemeral(
     };
     let agent_id = agent
         .id
-        .ok_or_else(|| ApiError::Internal("agent missing _id".to_string()))?;
+        .ok_or_else(|| ApiError::Internal("device missing _id".to_string()))?;
 
     // Control 4 — the per-use audit row: the record that outlives the device
     // row (which will hard-delete). Best-effort — the atomic claim above is
@@ -822,6 +884,420 @@ pub async fn self_renew(
     }))
 }
 
+/// FR-155 — what `POST /api/agent/self/rotate` takes.
+#[derive(Debug, Deserialize)]
+pub struct RotateRequest {
+    /// Base64 of 32 random bytes. The server keeps only its sha256, which
+    /// lets the device ask again for an answer that was lost.
+    pub rotation_key: String,
+}
+
+/// The rotation key's sha256 as lowercase hex, or `None` unless it is the
+/// standard base64 of exactly 32 bytes.
+fn rotation_key_sha256(rotation_key: &str) -> Option<String> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(rotation_key)
+        .ok()?;
+    (key.len() == 32).then(|| hex::encode(sha2::Sha256::digest(&key)))
+}
+
+/// A first commit waits this long after the device's last rotation.
+const ROTATION_INTERVAL_MS: i64 = 60 * 60 * 1000;
+
+/// What `POST /api/agent/self/rotate` answers when it mints nothing: an
+/// [`ApiError`], or 429 for a first call within the hour of the device's last
+/// rotation.
+#[derive(Debug)]
+pub enum RotateError {
+    Api(ApiError),
+    RateLimited,
+}
+
+impl From<ApiError> for RotateError {
+    fn from(e: ApiError) -> Self {
+        Self::Api(e)
+    }
+}
+
+impl axum::response::IntoResponse for RotateError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Api(e) => e.into_response(),
+            Self::RateLimited => (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "rate_limited",
+                    "message": "this device rotated its token less than an hour ago; try again later",
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// One rotation decision's audit row: who asked, from where, with which
+/// generation. Every outcome of the route goes through [`Self::record`], also
+/// the work of a commit (`crate::rotation_work::run`).
+pub(crate) struct RotationAudit<'a> {
+    pub(crate) state: &'a FleetState,
+    pub(crate) caller: crate::auth_agent::RotationCaller,
+    pub(crate) client_ip: Option<String>,
+}
+
+impl RotationAudit<'_> {
+    /// Best-effort: a failed write is logged and never changes the answer.
+    pub(crate) async fn record(&self, decision: &str, reason: Option<&str>, gen_to: Option<u32>) {
+        let event = roomler_ai_remote_control::models::TokenRotationAuditEvent {
+            id: None,
+            tenant_id: self.caller.tenant_id,
+            agent_id: self.caller.agent_id,
+            at: DateTime::now(),
+            decision: decision.to_string(),
+            reason: reason.map(str::to_string),
+            client_ip: self.client_ip.clone(),
+            gen_from: self.caller.generation,
+            gen_to,
+        };
+        if let Err(e) = self.state.token_rotation_audit.record(&event).await {
+            tracing::warn!(
+                agent_id = %self.caller.agent_id, decision, %e,
+                "fr-155: could not record the rotation decision"
+            );
+        }
+    }
+}
+
+/// POST /api/agent/self/rotate — FR-155: a device trades its agent token for
+/// one of the next generation, and a token of any generation below it is
+/// refused from then on (`generation_refusal`). Body
+/// `{"rotation_key": "<base64 of 32 random bytes>"}`; the answer is the
+/// renewal's shape, minted at G+1.
+///
+/// Admission is its own path (`auth_agent::authenticate_for_rotation`, then
+/// the row and `auth_agent::rotation_admission`). A token of the row's
+/// generation is a first call, committed by one conditional update
+/// (`AgentDao::rotate_token`): one rotation per generation, and at most one
+/// first rotation an hour per device (429 above it). A token one generation
+/// below, with the rotation key of the rotation that made the row's
+/// generation, asks again for an answer that was lost: it is minted at the
+/// row's generation, nothing else changes, and the hour does not apply. The
+/// work a commit starts runs in a task of its own to its end, and both
+/// answers come after it (FR-155 P1e, `crate::rotation_work`).
+///
+/// 404 to a first call while `rc.agent_token_rotation` is off (a call asking
+/// again is answered either way, so switching it off never leaves a device
+/// without the answer to a rotation already made), and to every call while
+/// `rc.token_generation_check` is off. Each decision is audited
+/// (`token_rotation_audit`) with the caller's address and the generations.
+pub async fn self_rotate(
+    State(state): State<FleetState>,
+    headers: axum::http::HeaderMap,
+    PeerAddr(peer): PeerAddr,
+    body: Result<Json<RotateRequest>, JsonRejection>,
+) -> Result<Json<RenewedAgentToken>, RotateError> {
+    let client_ip = client_ip_or_peer(&headers, peer, state.settings.app.rate_limit_trusted_hops)
+        .map(|ip| ip.to_string());
+    let caller = crate::auth_agent::authenticate_for_rotation(&state, &headers);
+
+    // Before anything else, as renewal's switch is: a rotation that refuses
+    // nothing must never be recorded as done on a device.
+    if !state.settings.rc.token_generation_check {
+        if let Ok(caller) = caller {
+            let audit = RotationAudit {
+                state: &state,
+                caller,
+                client_ip,
+            };
+            audit
+                .record("unsupported", Some("token_generation_check"), None)
+                .await;
+        }
+        return Err(ApiError::NotFound(
+            "token rotation is switched off on this server".to_string(),
+        )
+        .into());
+    }
+    // A token that does not verify names no device: refused, with no row.
+    let caller = caller?;
+    let audit = RotationAudit {
+        state: &state,
+        caller,
+        client_ip,
+    };
+
+    // The row on the primary, tombstone included, so a removed device is told so.
+    let agent = match state
+        .agents
+        .find_any_in_tenant_on_the_primary(caller.tenant_id, caller.agent_id)
+        .await
+    {
+        Ok(agent) => agent,
+        Err(DaoError::NotFound) => {
+            audit.record("refused", Some("row_gone"), None).await;
+            return Err(ApiError::Unauthorized("no such device".to_string()).into());
+        }
+        Err(e) => return Err(ApiError::Internal(format!("device lookup: {e}")).into()),
+    };
+    if let Some(reason) = crate::auth_agent::refusal_reason(&agent) {
+        let code = if agent.deleted_at.is_some() {
+            "removed"
+        } else {
+            "quarantined"
+        };
+        audit
+            .record("refused", Some(code), Some(agent.token_gen))
+            .await;
+        return Err(ApiError::Unauthorized(reason.to_string()).into());
+    }
+
+    // The body, once the caller is known (#4187's order).
+    let key_sha256 = match body {
+        Err(rejection) => {
+            audit
+                .record("refused", Some("invalid_request"), Some(agent.token_gen))
+                .await;
+            return Err(ApiError::from(rejection).into());
+        }
+        Ok(Json(request)) => match rotation_key_sha256(&request.rotation_key) {
+            Some(hash) => hash,
+            None => {
+                audit
+                    .record("refused", Some("invalid_request"), Some(agent.token_gen))
+                    .await;
+                return Err(ApiError::BadRequest(
+                    "rotation_key must be the base64 of 32 bytes".to_string(),
+                )
+                .into());
+            }
+        },
+    };
+
+    let now = chrono::Utc::now();
+    match crate::auth_agent::rotation_admission(
+        caller.generation,
+        caller.exp,
+        now.timestamp(),
+        agent.token_gen,
+        agent.token_rotation.as_ref(),
+        &key_sha256,
+    ) {
+        crate::auth_agent::RotationAdmission::Replay => {
+            return answer_again(&state, &audit, &agent).await;
+        }
+        crate::auth_agent::RotationAdmission::Refused(refusal) => {
+            return refuse_rotation(&audit, refusal, agent.token_gen).await;
+        }
+        crate::auth_agent::RotationAdmission::First => {}
+    }
+    if !state.settings.rc.agent_token_rotation {
+        audit
+            .record(
+                "unsupported",
+                Some("agent_token_rotation"),
+                Some(agent.token_gen),
+            )
+            .await;
+        return Err(ApiError::NotFound(
+            "token rotation is switched off on this server".to_string(),
+        )
+        .into());
+    }
+    let Some(next_gen) = caller.generation.checked_add(1) else {
+        return refuse_rotation(
+            &audit,
+            crate::auth_agent::RotationRefusal::Generation,
+            agent.token_gen,
+        )
+        .await;
+    };
+
+    let ttl = state.settings.rc.agent_token_ttl_secs;
+    let expires = now + chrono::Duration::seconds(ttl as i64);
+    let rotation = roomler_ai_remote_control::models::TokenRotation {
+        generation: next_gen,
+        key_sha256,
+        at: DateTime::from_millis(now.timestamp_millis()),
+        settled_at: None,
+    };
+    let last_rotation_before = DateTime::from_millis(now.timestamp_millis() - ROTATION_INTERVAL_MS);
+    let committed = state
+        .agents
+        .rotate_token(
+            caller.tenant_id,
+            caller.agent_id,
+            caller.generation,
+            &rotation,
+            last_rotation_before,
+            expires.timestamp(),
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("token rotation: {e}")))?;
+    if committed {
+        // FR-155 P1e — the work the commit starts (the sweep, the control
+        // event, the `first` row, the hook, the row's mark) runs in a task of
+        // its own, to its end, and the answer is minted once it has ended
+        // (`rotation_work`). This pod's answers asked again wait for it from
+        // here on.
+        let running = state
+            .rotations_in_flight
+            .start(caller.tenant_id, caller.agent_id, next_gen);
+        let work = tokio::spawn(crate::rotation_work::run(
+            state.clone(),
+            caller,
+            audit.client_ip.clone(),
+            rotation.key_sha256.clone(),
+            running,
+        ));
+        if let Err(e) = work.await {
+            tracing::error!(
+                tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
+                generation = next_gen, error = %e,
+                "fr-155: the work of a rotation's commit ended in an error; the new token is answered"
+            );
+        }
+        let agent_token = state
+            .auth
+            .renew_agent_token(caller.agent_id, caller.tenant_id, next_gen, Some(ttl))
+            .map_err(ApiError::from)?;
+        let expires_at = expires.to_rfc3339();
+        tracing::info!(
+            tenant_id = %caller.tenant_id, agent_id = %caller.agent_id,
+            from = caller.generation, to = next_gen, %expires_at,
+            "fr-155: agent token rotated"
+        );
+        return Ok(Json(RenewedAgentToken {
+            agent_token,
+            expires_at,
+        }));
+    }
+
+    // The update matched nothing: read the row again, on the primary, and
+    // say why. The answer to a rotation made with this same key is given; a
+    // row that meets every condition of the update but the hour waits (429);
+    // anything else is refused.
+    let row = match state
+        .agents
+        .find_any_in_tenant_on_the_primary(caller.tenant_id, caller.agent_id)
+        .await
+    {
+        Ok(row) => row,
+        Err(DaoError::NotFound) => {
+            audit.record("refused", Some("row_gone"), None).await;
+            return Err(ApiError::Unauthorized("no such device".to_string()).into());
+        }
+        Err(e) => return Err(ApiError::Internal(format!("device lookup: {e}")).into()),
+    };
+    if let Some(reason) = crate::auth_agent::refusal_reason(&row) {
+        let code = if row.deleted_at.is_some() {
+            "removed"
+        } else {
+            "quarantined"
+        };
+        audit
+            .record("refused", Some(code), Some(row.token_gen))
+            .await;
+        return Err(ApiError::Unauthorized(reason.to_string()).into());
+    }
+    match crate::auth_agent::rotation_admission(
+        caller.generation,
+        caller.exp,
+        now.timestamp(),
+        row.token_gen,
+        row.token_rotation.as_ref(),
+        &rotation.key_sha256,
+    ) {
+        crate::auth_agent::RotationAdmission::Replay => answer_again(&state, &audit, &row).await,
+        crate::auth_agent::RotationAdmission::Refused(refusal) => {
+            refuse_rotation(&audit, refusal, row.token_gen).await
+        }
+        crate::auth_agent::RotationAdmission::First => {
+            let within_the_hour = row
+                .token_rotation
+                .as_ref()
+                .is_some_and(|last| last.at >= last_rotation_before);
+            if within_the_hour {
+                audit
+                    .record("rate_limited", None, Some(row.token_gen))
+                    .await;
+                tracing::info!(
+                    agent_id = %caller.agent_id, row_gen = row.token_gen,
+                    "fr-155: a first rotation within the hour of the last one waits"
+                );
+                return Err(RotateError::RateLimited);
+            }
+            // Every condition holds as read, yet the update matched nothing.
+            audit
+                .record("refused", Some("not_committed"), Some(row.token_gen))
+                .await;
+            tracing::warn!(
+                agent_id = %caller.agent_id, row_gen = row.token_gen,
+                "fr-155: the rotation's update matched nothing on a row that meets its conditions"
+            );
+            Err(ApiError::Unauthorized("the rotation was not committed".to_string()).into())
+        }
+    }
+}
+
+/// The answer to the row's last rotation, asked again: minted at the row's
+/// generation, and the row is not written. While the rotation is on, it is
+/// given once the work of that rotation's commit has ended, waited for at
+/// most `rotation_work::REPLAY_WAIT_SECS` (FR-155 P1e, `rotation_work`).
+async fn answer_again(
+    state: &FleetState,
+    audit: &RotationAudit<'_>,
+    row: &Agent,
+) -> Result<Json<RenewedAgentToken>, RotateError> {
+    if state.rc_hub.token_rotation() {
+        crate::rotation_work::wait_for_the_work(
+            state,
+            audit.caller.tenant_id,
+            audit.caller.agent_id,
+            row,
+        )
+        .await;
+    }
+    let ttl = state.settings.rc.agent_token_ttl_secs;
+    let agent_token = state
+        .auth
+        .renew_agent_token(
+            audit.caller.agent_id,
+            audit.caller.tenant_id,
+            row.token_gen,
+            Some(ttl),
+        )
+        .map_err(ApiError::from)?;
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339();
+    audit.record("replay", None, Some(row.token_gen)).await;
+    tracing::info!(
+        tenant_id = %audit.caller.tenant_id, agent_id = %audit.caller.agent_id,
+        token_gen = row.token_gen, %expires_at,
+        "fr-155: the answer to the device's last rotation, asked again"
+    );
+    Ok(Json(RenewedAgentToken {
+        agent_token,
+        expires_at,
+    }))
+}
+
+/// A 401 for a token the rotation's admission does not admit, audited.
+async fn refuse_rotation(
+    audit: &RotationAudit<'_>,
+    refusal: crate::auth_agent::RotationRefusal,
+    row_gen: u32,
+) -> Result<Json<RenewedAgentToken>, RotateError> {
+    audit
+        .record("refused", Some(refusal.code()), Some(row_gen))
+        .await;
+    tracing::info!(
+        agent_id = %audit.caller.agent_id, reason = refusal.code(),
+        token_gen = audit.caller.generation, row_gen,
+        "fr-155: refusing a token rotation"
+    );
+    Err(ApiError::Unauthorized(refusal.message().to_string()).into())
+}
+
 /// POST /api/agent/self/unenroll — an EPHEMERAL device removes itself
 /// (FR-51 P3): the daemon calls this on SIGTERM/SIGINT so a clean stop
 /// reaps in seconds instead of on the inactivity deadline.
@@ -869,13 +1345,16 @@ pub async fn self_unenroll(
 // Agent CRUD
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Phase A-1 three-state presence (see `to_agent_response`).
+/// Phase A-1 three-state presence (see `to_agent_response`); a tunnel
+/// client's reads the same three words (#4553, `tunnel_client_presence`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPresence {
-    /// An rc socket is registered on some pod — Connect will work.
+    /// An rc socket is registered on some pod — Connect will work. For a
+    /// tunnel client: its tunnel socket is.
     Online,
-    /// Heartbeat trail fresh but no pod claims the socket — amber.
+    /// Heartbeat trail fresh but no pod claims the socket — amber. For a
+    /// tunnel client only while the directory cannot answer.
     Stale,
     Offline,
 }
@@ -895,7 +1374,15 @@ pub struct AgentResponse {
     pub tags: Vec<String>,
     pub machine_id: String,
     pub os: OsKind,
+    /// The version the device's daemon reported in its hello, and `""` while
+    /// it has not reported one yet (#3565: an enrollment writes none). Kept a
+    /// string on the wire, so a client that reads it as one keeps working.
     pub agent_version: String,
+    /// #3565 — the program that enrolled the device, and its version
+    /// (`{name, version}`). Omitted for a row whose latest enrollment came
+    /// before the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrolling_program: Option<EnrollingProgram>,
     /// FR-27 — the `roomler-desktop` version installed on the host, as the
     /// device last reported it. Omitted when there is none / it could not be
     /// read / the agent predates the field: the grid must not turn three
@@ -933,7 +1420,8 @@ pub struct AgentResponse {
     /// which is what showed green on dead sockets).
     pub is_online: bool,
     pub last_seen_at: String,
-    pub access_policy: AccessPolicy,
+    /// The device's [`AccessPolicy`], its ids as 24-hex strings (#4189).
+    pub access_policy: AccessPolicyView,
     /// Subnet-router CIDRs this agent advertises for the mesh (Phase 2). The
     /// `roomler socks5` mesh longest-prefix-matches a LAN target IP
     /// against these to pick the covering agent, which then dials the real
@@ -1036,6 +1524,56 @@ pub struct AgentResponse {
     pub peer_auth_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_auth_fingerprint: Option<String>,
+}
+
+/// A device's [`AccessPolicy`] as its detail and the device list answer it
+/// (#4189): `allowed_role_ids` and `allowed_user_ids` as 24-hex strings, where
+/// the model serialises bson's `{"$oid": …}`. Every other field is the
+/// model's, under the same key. A save sends this shape straight back: the
+/// request reads an [`AccessPolicy`], whose ids take the hex as well as
+/// `{"$oid": …}`, so the same ObjectIds are stored.
+#[derive(Debug, Serialize)]
+pub struct AccessPolicyView {
+    pub consent_mode: Option<ConsentMode>,
+    pub prompt_owner: Option<bool>,
+    pub allowed_role_ids: Vec<String>,
+    pub allowed_user_ids: Vec<String>,
+    pub auto_terminate_idle_minutes: Option<u32>,
+    pub input_mode: Option<InputMode>,
+    pub rc_overlay: Option<bool>,
+    pub rc_overlay_auto: Option<bool>,
+    pub lock_on_end: Option<LockOnEnd>,
+}
+
+impl From<AccessPolicy> for AccessPolicyView {
+    fn from(policy: AccessPolicy) -> Self {
+        // Every field by name: one added to the model stops this compiling,
+        // so it cannot reach the answer in its bson form unseen.
+        let AccessPolicy {
+            consent_mode,
+            prompt_owner,
+            allowed_role_ids,
+            allowed_user_ids,
+            auto_terminate_idle_minutes,
+            input_mode,
+            rc_overlay,
+            rc_overlay_auto,
+            lock_on_end,
+        } = policy;
+        let hex =
+            |ids: Vec<ObjectId>| -> Vec<String> { ids.into_iter().map(|id| id.to_hex()).collect() };
+        Self {
+            consent_mode,
+            prompt_owner,
+            allowed_role_ids: hex(allowed_role_ids),
+            allowed_user_ids: hex(allowed_user_ids),
+            auto_terminate_idle_minutes,
+            input_mode,
+            rc_overlay,
+            rc_overlay_auto,
+            lock_on_end,
+        }
+    }
 }
 
 /// FR-40 — one device's overlay-key rotation as the dashboard reads it:
@@ -1395,11 +1933,29 @@ fn configured_only<T: Default + PartialEq, B: From<T>>(policy: T) -> Option<B> {
     (policy != T::default()).then(|| policy.into())
 }
 
+/// FR-157 P2 — the device list's filter on a Mac's screen worker.
+#[derive(Debug, Default, Deserialize)]
+pub struct DeviceListFilter {
+    /// `?gui_worker=<state>`: the org's online Macs whose word is that state
+    /// (`unsupervised`, `attached`, `not-attached`, a newer agent's word as
+    /// it is), or `unknown` for the ones that sent none. Read only while
+    /// `rc.gui_worker_read` is on.
+    #[serde(default)]
+    pub gui_worker: Option<String>,
+}
+
+/// FR-157 P2 — why the device list refuses `?gui_worker=` while the read is
+/// off: answered, never ignored, so an unfiltered list is never read as a
+/// filtered one.
+const GUI_WORKER_READ_OFF: &str =
+    "the gui_worker filter is off on this server (ROOMLER__RC__GUI_WORKER_READ)";
+
 pub async fn list_agents(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
     Query(params): Query<PaginationParams>,
+    Query(filter): Query<DeviceListFilter>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
@@ -1408,7 +1964,24 @@ pub async fn list_agents(
         return Err(ApiError::NotAMember);
     }
 
-    let page = state.agents.list_for_tenant(tid, &params).await?;
+    // FR-157 P2 — the filter is read after the tenant guard, like the list.
+    let page = match filter.gui_worker.as_deref() {
+        None => state.agents.list_for_tenant(tid, &params).await?,
+        Some(_) if !state.settings.rc.gui_worker_read => {
+            return Err(ApiError::BadRequest(GUI_WORKER_READ_OFF.to_string()));
+        }
+        Some("") => {
+            return Err(ApiError::BadRequest(
+                "gui_worker names no state".to_string(),
+            ));
+        }
+        Some(word) => {
+            state
+                .agents
+                .list_online_macs_by_gui_worker(tid, word, &params)
+                .await?
+        }
+    };
     let redis_fresh = agent_presence_batch(&state, &page.items).await;
     let items: Vec<AgentResponse> = page
         .items
@@ -1495,16 +2068,20 @@ pub fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, ApiError> {
     Ok(out)
 }
 
+/// `PUT /api/tenant/{tenant_id}/agent/{agent_id}`. `MANAGE_AGENTS` is decided
+/// before the body is read and before the device's id is (#4254): a caller
+/// without it gets the gate's answer whatever the body and the id are. A
+/// holder is answered a body that does not parse as the `Json` extractor
+/// answered it, whatever the id, since the extractor answered before any id
+/// was read. Only the org's id, which the gate needs, is parsed first.
 pub async fn update_agent(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, agent_id)): Path<(String, String)>,
-    Json(body): Json<UpdateAgentRequest>,
+    body: Result<Json<UpdateAgentRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let aid = ObjectId::parse_str(&agent_id)
-        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
     require_permission(
         &state,
@@ -1514,6 +2091,9 @@ pub async fn update_agent(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
+    let aid = ObjectId::parse_str(&agent_id)
+        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
     // LIVE, before anything below writes (#1821): this handler used to go
     // straight to the setters, so a stale page holding a removed device's id
@@ -1521,12 +2101,34 @@ pub async fn update_agent(
     // device is a 404 here, like a bogus id. The setters filter on the live
     // row as well, so a removal between this read and those writes cannot
     // land one on the tombstone either.
-    state.agents.find_live_in_tenant(tid, aid).await?;
+    let current = state.agents.find_live_in_tenant(tid, aid).await?;
 
+    // The access policy's role allow-list names roles of this org only. Checked
+    // before anything below writes, so a refused body changes nothing; an id
+    // the stored policy already names is accepted back (`require_org_roles`).
+    if let Some(policy) = &body.access_policy {
+        roomler_core::guards::require_org_roles(
+            &state,
+            tid,
+            &policy.allowed_role_ids,
+            &current.access_policy.allowed_role_ids,
+        )
+        .await?;
+    }
+
+    // FR-163 — an owner or allow-list write changes who the device admits, so
+    // `org_roles_changed` fires right after the write is tried, whatever the
+    // request answers after it: a later field's error, or the write's own,
+    // since a write that answers an error may still have landed. A pass that
+    // finds nothing changed ends nothing.
     if let Some(owner) = body.owner_user_id {
         let owner_id = ObjectId::parse_str(&owner)
             .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?;
-        state.agents.update_owner(tid, aid, owner_id).await?;
+        let written = state.agents.update_owner(tid, aid, owner_id).await;
+        if owner_id != current.owner_user_id {
+            state.hooks.org_roles_changed(tid).await;
+        }
+        written?;
     }
     // Rename outcome for the response: was there a live overlay node, and
     // what label does it carry now? Additive next to `updated` — nothing
@@ -1569,7 +2171,14 @@ pub async fn update_agent(
         state.agents.set_tags(tid, aid, &normalized).await?;
     }
     if let Some(policy) = body.access_policy {
-        state.agents.update_access_policy(tid, aid, &policy).await?;
+        let written = state.agents.update_access_policy(tid, aid, &policy).await;
+        let was = &current.access_policy;
+        if policy.allowed_user_ids != was.allowed_user_ids
+            || policy.allowed_role_ids != was.allowed_role_ids
+        {
+            state.hooks.org_roles_changed(tid).await;
+        }
+        written?;
     }
     if let Some(routes) = body.routes {
         let normalized = normalize_routes(routes)?;
@@ -1629,8 +2238,8 @@ pub async fn delete_agent(
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
     // FR-51 — ONE removal sequence, shared with the ephemeral reaper
-    // (overlay release before the row delete before the kick; the ordering
-    // rationale lives on `remove_agent_device`). An EPHEMERAL row is
+    // (overlay release before the row delete, once more after it, then the
+    // kick; the ordering rationale lives on `remove_agent_device`). An EPHEMERAL row is
     // hard-deleted here too — its tombstone would reserve a random,
     // never-reused machine_id forever — while a permanent row tombstones
     // exactly as before.
@@ -1657,9 +2266,16 @@ pub struct TriggerUpdateRequest {
     /// rollback, repro of an old build). FR-2: on 2026-08-27 a stale
     /// operator script pinned rc.484 at a fleet already on 0.4.1 and five
     /// hosts downgraded; the server is the one place that always knows both
-    /// versions at push time.
+    /// versions at push time. #3565: a pin to a row with no reported version
+    /// is refused unless this is set.
     #[serde(default)]
     pub force: bool,
+    /// FR-156 P2a — how long the device may wait for its live work to end
+    /// before it installs, in seconds; `0` is at once. Omitted = 900. The
+    /// route resolves it ([`push_deadline`]): at most 7 × 3600, and 0 while
+    /// `rc.update_wait` is off.
+    #[serde(default)]
+    pub deadline_secs: Option<u32>,
 }
 
 /// Order a release tag / bare semver as `(major, minor, patch, pre_rank)` —
@@ -1697,10 +2313,31 @@ pub(crate) fn release_ord(v: &str) -> Option<(u64, u64, u64, u64)> {
 fn pin_downgrade(pin: &str, agent_version: &str) -> Option<String> {
     match (release_ord(pin), release_ord(agent_version)) {
         (Some(p), Some(c)) if p < c => Some(format!(
-            "pin {pin} is older than the agent's current {agent_version} — a stale pin \
-             would DOWNGRADE this device; pass force=true to do it deliberately"
+            "pin {pin} is older than this device's daemon version {agent_version} — a stale \
+             pin would DOWNGRADE this device; pass force=true to do it deliberately"
         )),
         _ => None,
+    }
+}
+
+/// The update push's check of a pin against the row, before anything is
+/// sent: `Some((refused_code, reason))` refuses the pin unless the caller
+/// forced it. `reported` is [`Agent::reported_version`].
+///
+/// #3565: a pin to a row with no reported version is refused unless it is
+/// forced (`version_unreported`). A row's version is its daemon's own, so a
+/// row has one from its daemon's first hello on. With a reported version,
+/// FR-2's guard decides (`pin_downgrade`).
+fn pin_refusal(pin: &str, reported: Option<&str>) -> Option<(&'static str, String)> {
+    match reported {
+        None => Some((
+            "version_unreported",
+            format!(
+                "this device has not reported its version yet, so a pin ({pin}) to it is \
+                 refused unless it is forced (force=true)"
+            ),
+        )),
+        Some(current) => pin_downgrade(pin, current).map(|reason| ("pin_downgrade", reason)),
     }
 }
 
@@ -1711,6 +2348,24 @@ pub struct TriggerUpdateResult {
     /// full outbound queue); offline agents pick the release up on their own
     /// periodic check anyway.
     pub delivered: bool,
+    /// FR-156 P2a — the device waits for its live work, up to the push's
+    /// deadline, before it installs: the push was `delivered` and the device
+    /// advertises `update-wait` (FR-156 P2b). `false` is a device that
+    /// installs a push at once, as every device before P2b does, or a push
+    /// that reached no socket. ⚠️ Not that it IS waiting: only the device's
+    /// own word says that (`AgentCaps::update_wait`), and the dashboard reads
+    /// "sent, no answer yet" until a word names this push.
+    pub waits: bool,
+    /// FR-156 P2a — the push's id, which the device's word will name
+    /// (`UpdateWaitWord::push_id`). Set only when `delivered`: a push that
+    /// reached no socket has nothing to answer. One per request, so every
+    /// target of one bulk push carries the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_id: Option<String>,
+    /// FR-156 P2a — the deadline the frame carried, in seconds, as
+    /// [`push_deadline`] resolved it. Set only when `delivered`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u32>,
     /// FR-2: set (with the reason) when the push was NOT sent because the
     /// pin would downgrade this agent and `force` wasn't given. FR-67 P7:
     /// also when the device said it would not act on it (a secondary
@@ -1719,9 +2374,26 @@ pub struct TriggerUpdateResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// FR-67 P7 — the refusal as a stable code a client branches on:
-    /// `pin_downgrade`, `primary_org` or `auto_update_off`.
+    /// `pin_downgrade`, `version_unreported` (#3565: a pin to a device that
+    /// has not reported its version yet), `primary_org` or `auto_update_off`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_code: Option<&'static str>,
+}
+
+impl TriggerUpdateResult {
+    /// A target the push was not sent to, with the refusal's code and reason:
+    /// nothing delivered, so nothing waits and there is no push to answer.
+    fn refused(aid: ObjectId, code: &'static str, reason: String) -> Self {
+        Self {
+            agent_id: aid.to_hex(),
+            delivered: false,
+            waits: false,
+            push_id: None,
+            deadline_secs: None,
+            refused: Some(reason),
+            refused_code: Some(code),
+        }
+    }
 }
 
 /// FR-67 P7 — the push this route must not send: the device's hello said it
@@ -1735,22 +2407,98 @@ fn device_refusal(
         .map(|r| (r.code(), r.reason().to_string()))
 }
 
+/// FR-156 P2a — the deadline a push names when its body names none, 15 min
+/// (FR-156's Decision 12). A release's push names none, so it too waits up to
+/// this on a busy device.
+pub const PUSH_DEADLINE_DEFAULT_SECS: u32 = 900;
+/// FR-156 P2a — the longest deadline a push may carry, 7 h: the periodic
+/// updater's own budget, seven defers (`MAX_CONSECUTIVE_DEFERS`) of an hour
+/// each (`TRANSFER_DEFER_RECHECK`). Whichever budget ends first installs, so
+/// a longer deadline would buy nothing (Decision 12).
+pub const PUSH_DEADLINE_MAX_SECS: u32 = 7 * 3600;
+
+/// FR-156 P2a — the deadline a push goes out with, from what its body asked
+/// (`asked`) and the server's switch (`rc.update_wait`). Always a number:
+/// 900 when the body names none, the number asked up to 7 × 3600, and 0
+/// while the switch is off, which is every push at once, as before P2a.
+pub(crate) fn push_deadline(asked: Option<u32>, update_wait: bool) -> u32 {
+    if !update_wait {
+        return 0;
+    }
+    asked
+        .unwrap_or(PUSH_DEADLINE_DEFAULT_SECS)
+        .min(PUSH_DEADLINE_MAX_SECS)
+}
+
+/// FR-156 P2a — one push request, as it goes to every target it reaches: the
+/// pin, the deadline and the push's id, the same for each.
+struct Push {
+    pin: Option<String>,
+    deadline_secs: u32,
+    /// Minted once per request (an ObjectId's hex: unique without a lookup),
+    /// so the word a device sends back names this push and no other.
+    push_id: String,
+}
+
+impl Push {
+    fn new(pin: Option<String>, asked: Option<u32>, update_wait: bool) -> Self {
+        Self {
+            pin,
+            deadline_secs: push_deadline(asked, update_wait),
+            push_id: ObjectId::new().to_hex(),
+        }
+    }
+
+    fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
+        roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
+            pin: self.pin.clone(),
+            deadline_secs: Some(self.deadline_secs),
+            push_id: Some(self.push_id.clone()),
+        }
+    }
+
+    /// The push to one target: `send` takes the frame and says whether it
+    /// reached a live socket of the device's; the target's result comes back.
+    /// It waits only if it was delivered and the device advertises
+    /// `update-wait`, matched by equality (`AgentCaps::has_rpc`).
+    fn to(
+        &self,
+        aid: ObjectId,
+        caps: &roomler_ai_remote_control::models::AgentCaps,
+        send: impl FnOnce(roomler_ai_remote_control::signaling::ServerMsg) -> bool,
+    ) -> TriggerUpdateResult {
+        let delivered = send(self.frame());
+        TriggerUpdateResult {
+            agent_id: aid.to_hex(),
+            delivered,
+            waits: delivered && caps.has_rpc(roomler_ai_remote_control::models::RpcCap::UpdateWait),
+            push_id: delivered.then(|| self.push_id.clone()),
+            deadline_secs: delivered.then_some(self.deadline_secs),
+            refused: None,
+            refused_code: None,
+        }
+    }
+}
+
 /// POST /api/tenant/{tid}/agent/{agent_id}/update — push `rc:agent.update`
 /// to one agent. MANAGE_AGENTS. Pre-S1a agents ignore the unknown message
 /// (decode-and-drop, same contract as `rc:goodbye`).
+///
+/// The bit is decided before the body is read and before the device's id is
+/// (#4254): a caller without it gets the gate's answer whatever the body and
+/// the id are. A holder is answered a body that does not parse as the `Json`
+/// extractor answered it, whatever the id.
 pub async fn trigger_agent_update(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path((tenant_id, agent_id)): Path<(String, String)>,
-    // Body is required (send `{}` for defaults) — plain `Json` keeps us off
-    // axum 0.8's `OptionalFromRequest` surface, which the codebase doesn't
-    // use anywhere else.
-    Json(body): Json<TriggerUpdateRequest>,
+    // Body is required (send `{}` for defaults): a `Json`, not an
+    // `Option<Json<_>>`, so a request without one is refused as the
+    // extractor refuses it.
+    body: Result<Json<TriggerUpdateRequest>, JsonRejection>,
 ) -> Result<Json<TriggerUpdateResult>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let aid = ObjectId::parse_str(&agent_id)
-        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
     require_permission(
         &state,
@@ -1760,15 +2508,19 @@ pub async fn trigger_agent_update(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
+    let aid = ObjectId::parse_str(&agent_id)
+        .map_err(|_| ApiError::BadRequest("Invalid agent_id".to_string()))?;
 
     // Tenant-scope the target (404 for a foreign agent id) — LIVE, because an
     // update order for a removed device has nowhere to go (#1821).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
     // FR-2: refuse a stale pin that would downgrade, unless forced.
+    // #3565: a pin to a row with no reported version is refused unless forced.
     if let Some(pin) = body.pin.as_deref()
         && !body.force
-        && let Some(reason) = pin_downgrade(pin, &agent.agent_version)
+        && let Some((_, reason)) = pin_refusal(pin, agent.reported_version())
     {
         return Err(ApiError::Conflict(reason));
     }
@@ -1779,24 +2531,16 @@ pub async fn trigger_agent_update(
         return Err(ApiError::Conflict(reason));
     }
 
-    let pin = body.pin;
-    let delivered = state
-        .rc_hub
-        .send_to_agent(
-            aid,
-            roomler_ai_remote_control::signaling::ServerMsg::UpdateNow { pin: pin.clone() },
-        )
-        .is_ok();
+    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
+    let result = push.to(aid, &agent.capabilities, |frame| {
+        state.rc_hub.send_to_agent(aid, frame).is_ok()
+    });
     tracing::info!(
-        admin = %auth.user_id, agent = %aid, ?pin, delivered,
+        admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
+        deadline_secs = push.deadline_secs, push_id = %push.push_id, waits = result.waits,
         "operator-triggered agent self-update"
     );
-    Ok(Json(TriggerUpdateResult {
-        agent_id: aid.to_hex(),
-        delivered,
-        refused: None,
-        refused_code: None,
-    }))
+    Ok(Json(result))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1813,6 +2557,10 @@ pub struct BulkTriggerUpdateRequest {
     /// one already-updated device.
     #[serde(default)]
     pub force: bool,
+    /// FR-156 P2a — the push's deadline, the same for every target (see
+    /// `TriggerUpdateRequest::deadline_secs`).
+    #[serde(default)]
+    pub deadline_secs: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1821,19 +2569,24 @@ pub struct BulkTriggerUpdateResponse {
     pub requested: usize,
     pub delivered: usize,
     /// How many targets were skipped, each with its `refused` reason and
-    /// `refused_code`: FR-2's downgrade guard (0 when force or no pin), and
-    /// FR-67 P7's devices that said they would not act on the push.
+    /// `refused_code`: FR-2's downgrade guard and #3565's devices with no
+    /// reported version (both 0 when force or no pin), and FR-67 P7's
+    /// devices that said they would not act on the push.
     pub refused: usize,
 }
 
 /// POST /api/tenant/{tid}/agent/update — push `rc:agent.update` to selected
 /// (or all) agents in the tenant. MANAGE_AGENTS. Fleet-side stampede control
 /// is the agents' own 5-min install-storm cooldown + the release proxy cache.
+///
+/// The bit is decided before the body is read (#4254): a caller without it
+/// gets the gate's answer whatever the body is, and a holder is answered one
+/// that does not parse as the `Json` extractor answered it.
 pub async fn trigger_agents_update(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<BulkTriggerUpdateRequest>,
+    body: Result<Json<BulkTriggerUpdateRequest>, JsonRejection>,
 ) -> Result<Json<BulkTriggerUpdateResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
@@ -1846,10 +2599,16 @@ pub async fn trigger_agents_update(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
 
-    // (id, running version, the device's own refusal) — the FR-2 guard needs
-    // the version per target, FR-67 P7 what the device's hello said.
-    type Target = (ObjectId, String, Option<(&'static str, String)>);
+    // (id, reported version, caps) — the FR-2 guard needs the version per
+    // target (#3565: `None` while the daemon has not reported one), FR-67 P7
+    // and FR-156 P2a what the device's caps say.
+    type Target = (
+        ObjectId,
+        Option<String>,
+        roomler_ai_remote_control::models::AgentCaps,
+    );
     let targets: Vec<Target> = match body.agent_ids {
         Some(ids) if !ids.is_empty() => {
             let mut out = Vec::with_capacity(ids.len());
@@ -1859,8 +2618,8 @@ pub async fn trigger_agents_update(
                 // Tenant-scope every explicit target — LIVE, like the
                 // "all devices" arm below, which lists live rows only.
                 let a = state.agents.find_live_in_tenant(tid, aid).await?;
-                let refusal = device_refusal(&a.capabilities);
-                out.push((aid, a.agent_version, refusal));
+                let version = a.reported_version().map(str::to_string);
+                out.push((aid, version, a.capabilities));
             }
             out
         }
@@ -1879,66 +2638,53 @@ pub async fn trigger_agents_update(
             page.items
                 .into_iter()
                 .filter_map(|a| {
-                    let refusal = device_refusal(&a.capabilities);
-                    a.id.map(|i| (i, a.agent_version, refusal))
+                    let version = a.reported_version().map(str::to_string);
+                    a.id.map(|i| (i, version, a.capabilities))
                 })
                 .collect()
         }
     };
 
+    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
     let mut results = Vec::with_capacity(targets.len());
     let mut delivered = 0usize;
     let mut refused = 0usize;
-    for (aid, version, device) in &targets {
+    // FR-156 P2a — how many of the delivered targets wait for their live work.
+    let mut waits = 0usize;
+    for (aid, version, caps) in &targets {
         // FR-2: skip (never fail the batch) targets a stale pin would
-        // downgrade.
-        if let Some(pin) = body.pin.as_deref()
+        // downgrade. #3565: skip, unless forced, targets with no reported
+        // version.
+        if let Some(pin) = push.pin.as_deref()
             && !body.force
-            && let Some(reason) = pin_downgrade(pin, version)
+            && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
             refused += 1;
-            results.push(TriggerUpdateResult {
-                agent_id: aid.to_hex(),
-                delivered: false,
-                refused: Some(reason),
-                refused_code: Some("pin_downgrade"),
-            });
+            results.push(TriggerUpdateResult::refused(*aid, code, reason));
             continue;
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
-        if let Some((code, reason)) = device {
+        if let Some((code, reason)) = device_refusal(caps) {
             refused += 1;
-            results.push(TriggerUpdateResult {
-                agent_id: aid.to_hex(),
-                delivered: false,
-                refused: Some(reason.clone()),
-                refused_code: Some(code),
-            });
+            results.push(TriggerUpdateResult::refused(*aid, code, reason));
             continue;
         }
-        let ok = state
-            .rc_hub
-            .send_to_agent(
-                *aid,
-                roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
-                    pin: body.pin.clone(),
-                },
-            )
-            .is_ok();
-        if ok {
+        let result = push.to(*aid, caps, |frame| {
+            state.rc_hub.send_to_agent(*aid, frame).is_ok()
+        });
+        if result.delivered {
             delivered += 1;
         }
-        results.push(TriggerUpdateResult {
-            agent_id: aid.to_hex(),
-            delivered: ok,
-            refused: None,
-            refused_code: None,
-        });
+        if result.waits {
+            waits += 1;
+        }
+        results.push(result);
     }
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
-        requested = targets.len(), delivered, refused, pin = ?body.pin,
+        requested = targets.len(), delivered, refused, pin = ?push.pin,
+        waits, deadline_secs = push.deadline_secs, push_id = %push.push_id,
         "operator-triggered bulk agent self-update"
     );
     Ok(Json(BulkTriggerUpdateResponse {
@@ -2027,6 +2773,230 @@ pub fn derive_agent_presence(
     (presence, is_online)
 }
 
+/// #4553 — this pod's live tunnel-client sockets, read by
+/// [`derive_tunnel_client_presence`] as the hub is read for an agent, and the
+/// token of each client's presence record on this pod.
+///
+/// A client may hold several sockets at once (two `roomler` processes on one
+/// machine, or a reconnect whose old socket has not closed yet), so each
+/// socket takes a SEAT, and the client is live here while any seat is taken.
+/// The token is ONE per client on this pod, as `agent_presence_tokens` holds
+/// one per agent: every socket of the client here refreshes it, and only the
+/// last one to close releases it. With a token per socket, the first of two
+/// sockets to close would delete the record the other still stands behind,
+/// and every other pod would read the client offline until the next refresh.
+/// Written only by the tunnel-client socket (`network::tunnel`).
+#[derive(Default)]
+pub struct TunnelClientSockets {
+    clients: dashmap::DashMap<ObjectId, ClientSeats>,
+    next_seat: std::sync::atomic::AtomicU64,
+}
+
+/// One client's sockets on this pod, and its record's token: `None` on a pod
+/// with no directory, and once the shutdown release took it.
+#[derive(Default)]
+struct ClientSeats {
+    seats: std::collections::HashSet<u64>,
+    token: Option<String>,
+}
+
+impl TunnelClientSockets {
+    /// Take a seat for one socket of `client`. A client new to this pod gets
+    /// its record's token from `mint` (`None` on a pod with no directory); a
+    /// client with a socket here already keeps the token it has. Returns the
+    /// seat, and the token the socket claims the record with.
+    pub fn sit(
+        self: &std::sync::Arc<Self>,
+        client: ObjectId,
+        mint: impl FnOnce() -> Option<String>,
+    ) -> (TunnelClientSeat, Option<String>) {
+        let seat = self
+            .next_seat
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = {
+            let mut entry = self.clients.entry(client).or_default();
+            if entry.seats.is_empty() {
+                entry.token = mint();
+            }
+            entry.seats.insert(seat);
+            entry.token.clone()
+        };
+        let seat = TunnelClientSeat {
+            sockets: std::sync::Arc::clone(self),
+            client,
+            seat,
+            left: false,
+        };
+        (seat, token)
+    }
+
+    /// Whether a socket of `client` is live on this pod.
+    pub fn is_live(&self, client: ObjectId) -> bool {
+        self.clients
+            .get(&client)
+            .is_some_and(|c| !c.seats.is_empty())
+    }
+
+    /// The token of `client`'s record on this pod, read live for a refresh,
+    /// as the agent heartbeat reads its token right before its
+    /// `refresh_if_mine`: that call re-sets a missing key, so a refresh with a
+    /// token already released would bring its record back.
+    pub fn token(&self, client: ObjectId) -> Option<String> {
+        self.clients.get(&client).and_then(|c| c.token.clone())
+    }
+
+    /// Take every token this pod holds, for the shutdown release, as the
+    /// agent sweep takes `agent_presence_tokens`: a token taken is refreshed
+    /// no more ([`Self::token`]), so the release is not written back. The keys
+    /// are read first and each entry on its own, so no shard guard outlives
+    /// this call (the caller awaits Redis per token: the root `clippy.toml`).
+    pub fn take_tokens(&self) -> Vec<(ObjectId, String)> {
+        let clients: Vec<ObjectId> = self.clients.iter().map(|e| *e.key()).collect();
+        clients
+            .into_iter()
+            .filter_map(|client| {
+                let token = self.clients.get_mut(&client)?.token.take()?;
+                Some((client, token))
+            })
+            .collect()
+    }
+
+    /// The seat leaves. If it was the client's last socket on this pod, the
+    /// client leaves too, and its token comes back for the release. Asked
+    /// again under the shard's lock: a socket seated since keeps the client
+    /// here, and the record with it.
+    fn leave(&self, client: ObjectId, seat: u64) -> Option<String> {
+        let last = match self.clients.get_mut(&client) {
+            Some(mut c) => {
+                c.seats.remove(&seat);
+                c.seats.is_empty()
+            }
+            None => false,
+        };
+        if !last {
+            return None;
+        }
+        self.clients
+            .remove_if(&client, |_, c| c.seats.is_empty())
+            .and_then(|(_, c)| c.token)
+    }
+}
+
+/// One socket's seat in [`TunnelClientSockets`]. A socket that ends leaves
+/// with [`Self::leave`], which hands back the token for the release. A seat
+/// dropped any other way (a panic) leaves too, and its record ends with its
+/// TTL.
+pub struct TunnelClientSeat {
+    sockets: std::sync::Arc<TunnelClientSockets>,
+    client: ObjectId,
+    seat: u64,
+    left: bool,
+}
+
+impl TunnelClientSeat {
+    /// Leave this pod's registry. `Some(token)`: this was the client's last
+    /// socket here, so its record is the caller's to release.
+    pub fn leave(mut self) -> Option<String> {
+        self.left = true;
+        self.sockets.leave(self.client, self.seat)
+    }
+}
+
+impl Drop for TunnelClientSeat {
+    fn drop(&mut self) {
+        if !self.left {
+            let _ = self.sockets.leave(self.client, self.seat);
+        }
+    }
+}
+
+/// #4553 — the tunnel-client twin of [`agent_presence_batch`]: one MGET of
+/// the clients' presence records under the same 200 ms budget. `Some` = the
+/// directory answered, holding the clients some pod has a socket of; `None`
+/// = it could not (no Redis on this pod, an error, or past the budget), and
+/// [`derive_tunnel_client_presence`] reads the heartbeat trail instead.
+pub async fn tunnel_client_presence_batch(
+    state: &FleetState,
+    clients: &[roomler_ai_remote_control::models::TunnelClient],
+) -> Option<std::collections::HashSet<ObjectId>> {
+    let dir = state.cluster_directory.as_ref()?;
+    let ids: Vec<ObjectId> = clients.iter().filter_map(|c| c.id).collect();
+    let keys: Vec<String> = ids
+        .iter()
+        .map(|i| roomler_core::cluster::directory::tunnel_client_key(&i.to_hex()))
+        .collect();
+    match tokio::time::timeout(std::time::Duration::from_millis(200), dir.get_many(&keys)).await {
+        Ok(Ok(vals)) => Some(
+            ids.into_iter()
+                .zip(vals)
+                .filter_map(|(id, v)| v.map(|_| id))
+                .collect(),
+        ),
+        Ok(Err(e)) => {
+            tracing::debug!(%e, "tunnel-client presence MGET failed; reading the heartbeat trail");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("tunnel-client presence MGET timed out; reading the heartbeat trail");
+            None
+        }
+    }
+}
+
+/// #4553 — a tunnel client's three-state presence, the twin of
+/// [`derive_agent_presence`], shared by every list that shows a tunnel client
+/// (the unified device list and a device's own listing in `crates/api`, and
+/// network's `GET …/tunnel-client`) so they cannot drift. `directory` is
+/// [`tunnel_client_presence_batch`]'s answer. Presence is a fact the server
+/// observes; no authorization reads it.
+pub fn derive_tunnel_client_presence(
+    state: &FleetState,
+    c: &roomler_ai_remote_control::models::TunnelClient,
+    directory: Option<&std::collections::HashSet<ObjectId>>,
+) -> (AgentPresence, bool) {
+    let local = c.id.is_some_and(|i| state.tunnel_client_sockets.is_live(i));
+    let claimed = directory.map(|d| c.id.is_some_and(|i| d.contains(&i)));
+    tunnel_client_presence(local, claimed, c.last_seen_at, DateTime::now())
+}
+
+/// How long a tunnel client's `last_seen_at` counts as fresh: the record's
+/// TTL, 3 × the socket's check (`TUNNEL_CLIENT_TTL_SECS`).
+const TUNNEL_CLIENT_TRAIL_MS: i64 =
+    (roomler_core::cluster::directory::TUNNEL_CLIENT_TTL_SECS * 1000) as i64;
+
+/// The table behind [`derive_tunnel_client_presence`], pure so a test reads
+/// every input to one answer. "online" = a socket of the client is live on
+/// this pod, or the directory holds a fresh record of one on any pod
+/// (`claimed: Some(true)`). "stale" = the directory could not answer
+/// (`claimed: None`) and the trail is fresh: the client may be live on a pod
+/// this one cannot see, so amber, never a green lie. "offline" = neither.
+///
+/// ⚠️ Unlike an agent's, the trail is read ONLY when the directory is
+/// silent. An agent's `stale` is gated on the `Online` status its socket
+/// writes and its clean teardown clears. A tunnel client's `status` is the
+/// admin's and no socket writes it (with two pods, a disconnect write could
+/// land after a reconnect on the other pod), and its trail stays fresh for
+/// minutes after a clean close. Read alone, the trail would show every client
+/// that just closed, or just enrolled, as stale. A directory that answered is
+/// the truth about sockets; the trail stands in only for one that did not.
+pub fn tunnel_client_presence(
+    local_socket: bool,
+    claimed: Option<bool>,
+    last_seen_at: DateTime,
+    now: DateTime,
+) -> (AgentPresence, bool) {
+    let trail_fresh =
+        now.timestamp_millis() - last_seen_at.timestamp_millis() < TUNNEL_CLIENT_TRAIL_MS;
+    let presence = if local_socket || claimed == Some(true) {
+        AgentPresence::Online
+    } else if claimed.is_none() && trail_fresh {
+        AgentPresence::Stale
+    } else {
+        AgentPresence::Offline
+    };
+    (presence, matches!(presence, AgentPresence::Online))
+}
+
 fn to_agent_response(
     state: &FleetState,
     a: roomler_ai_remote_control::models::Agent,
@@ -2034,6 +3004,8 @@ fn to_agent_response(
 ) -> AgentResponse {
     let id = a.id.map(|i| i.to_hex()).unwrap_or_default();
     let (presence, is_online) = derive_agent_presence(state, &a, redis_fresh);
+    // #3565: "" while the daemon has not reported a version.
+    let agent_version = a.reported_version().unwrap_or_default().to_string();
     // Resolved before the struct literal moves `capabilities`: the
     // remote-config state depends on which verbs this device advertises.
     let remote_config = remote_config_view(a.desired_config, a.config_report, &a.capabilities);
@@ -2064,7 +3036,8 @@ fn to_agent_response(
         tags: a.tags,
         machine_id: a.machine_id,
         os: a.os,
-        agent_version: a.agent_version,
+        agent_version,
+        enrolling_program: a.enrolling_program,
         companion_version: a.companion_version,
         keep_busy: a.keep_busy,
         power: a.power,
@@ -2074,10 +3047,10 @@ fn to_agent_response(
         ephemeral_ttl_secs: a.ephemeral_ttl_secs,
         is_online,
         last_seen_at: fmt_dt(a.last_seen_at),
-        access_policy: a.access_policy,
+        access_policy: a.access_policy.into(),
         routes: a.routes,
         advertised_routes: a.advertised_routes,
-        capabilities: a.capabilities,
+        capabilities: caps_as_served(a.capabilities, state.settings.rc.gui_worker_read),
         relay_home: a.relay_home,
         exec_policy: configured_only(a.exec_policy),
         exec_anchor: a.exec_anchor.map(|x| ExecAnchorView {
@@ -2095,6 +3068,23 @@ fn to_agent_response(
         peer_auth_key,
         peer_auth_fingerprint,
     }
+}
+
+/// FR-157 P2 — the caps a device response carries. While
+/// `rc.gui_worker_read` is off the screen worker's word leaves every one of
+/// them (the list's rows, a device's own read, an update's answer), so
+/// nothing a response says changes and the devices list has nothing to show;
+/// the stored row keeps the word either way. With the read on the word goes
+/// out as the device sent it, beside the row's `presence`, which says whether
+/// it is current.
+fn caps_as_served(
+    mut caps: roomler_ai_remote_control::models::AgentCaps,
+    gui_worker_read: bool,
+) -> roomler_ai_remote_control::models::AgentCaps {
+    if !gui_worker_read {
+        caps.gui_worker = None;
+    }
+    caps
 }
 
 /// FR-94 — [`roomler_ai_remote_control::models::ExecAnchor`] as the API shows
@@ -2445,6 +3435,39 @@ mod remote_config_state_tests {
 }
 
 #[cfg(test)]
+mod gui_worker_read_tests {
+    use super::caps_as_served;
+    use roomler_ai_remote_control::models::{AgentCaps, GuiWorkerBrief};
+
+    /// FR-157 P2 — with `rc.gui_worker_read` off, a device response carries
+    /// no screen-worker word and the rest of its caps as stored; on, the word
+    /// as the device sent it.
+    #[test]
+    fn the_word_leaves_a_device_response_while_the_read_is_off() {
+        let stored = AgentCaps {
+            codecs: vec!["h264".into()],
+            permissions: Some(vec!["no-gui-session".into()]),
+            gui_worker: Some(GuiWorkerBrief {
+                state: "not-attached".into(),
+                reason: Some("gave-up".into()),
+                one_row: true,
+            }),
+            ..Default::default()
+        };
+
+        let off = caps_as_served(stored.clone(), false);
+        assert_eq!(off.gui_worker, None);
+        assert_eq!(off.permissions, stored.permissions, "the rest stays");
+        assert_eq!(off.codecs, stored.codecs);
+        let wire = serde_json::to_string(&off).unwrap();
+        assert!(!wire.contains("gui_worker"), "{wire}");
+
+        let on = caps_as_served(stored.clone(), true);
+        assert_eq!(on.gui_worker, stored.gui_worker);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::normalize_routes;
 
@@ -2492,7 +3515,7 @@ mod tests {
 
 #[cfg(test)]
 mod fr2_downgrade_guard_tests {
-    use super::{pin_downgrade, release_ord};
+    use super::{pin_downgrade, pin_refusal, release_ord};
 
     #[test]
     fn ordering_matches_the_agent_updater() {
@@ -2518,6 +3541,23 @@ mod fr2_downgrade_guard_tests {
         // "downgrade" about what it cannot compare.
         assert!(pin_downgrade("agent-vNEXT", "0.4.1").is_none());
         assert!(pin_downgrade("agent-v0.4.0", "custom-build").is_none());
+    }
+
+    /// #3565: a pin to a row with no reported version is refused unless it
+    /// is forced. With a reported version, FR-2's guard decides, under its
+    /// own code.
+    #[test]
+    fn a_pin_to_a_row_with_no_reported_version_is_refused() {
+        let (code, reason) = pin_refusal("agent-v0.4.215", None).expect("refused");
+        assert_eq!(code, "version_unreported");
+        assert!(reason.contains("not reported"), "{reason}");
+        assert!(reason.contains("force=true"), "{reason}");
+
+        assert_eq!(pin_refusal("agent-v0.4.1", Some("0.4.1")), None);
+        assert_eq!(
+            pin_refusal("agent-v0.4.0", Some("0.4.1")).map(|(code, _)| code),
+            Some("pin_downgrade")
+        );
     }
 }
 
@@ -2582,5 +3622,337 @@ mod enrollment_token_request_tests {
         );
         assert_eq!(read(Some("application/json"), "{}"), Some(false));
         assert_eq!(read(Some("application/json"), "{not json"), None, "a 400");
+    }
+}
+
+/// #4189 — the device answer's `access_policy` is the model field for field,
+/// but for its two id lists, which are 24-hex strings. A save sends that
+/// answer back, and the request reads it as the same policy.
+#[cfg(test)]
+mod access_policy_view_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn hex(ids: &[ObjectId]) -> Value {
+        ids.iter().map(|id| Value::String(id.to_hex())).collect()
+    }
+
+    /// What is wrong with the view of `policy`, if anything.
+    fn problems(what: &str, policy: AccessPolicy) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut want = serde_json::to_value(&policy).expect("the model serialises");
+        want["allowed_role_ids"] = hex(&policy.allowed_role_ids);
+        want["allowed_user_ids"] = hex(&policy.allowed_user_ids);
+        let got = serde_json::to_value(AccessPolicyView::from(policy.clone()))
+            .expect("the view serialises");
+        if got != want {
+            wrong.push(format!(
+                "{what}: the view {got} is not the model with hex ids {want}"
+            ));
+        }
+        // The save: the answer, sent back as the request's `access_policy`.
+        match serde_json::from_value::<AccessPolicy>(got) {
+            Err(e) => wrong.push(format!("{what}: the answer does not read back: {e}")),
+            Ok(back) => {
+                let (back, before) = (
+                    serde_json::to_value(&back).expect("the model serialises"),
+                    serde_json::to_value(&policy).expect("the model serialises"),
+                );
+                if back != before {
+                    wrong.push(format!("{what}: it reads back as {back}, not {before}"));
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn the_view_changes_nothing_but_the_ids_and_reads_back_as_the_same_policy() {
+        let every_field = AccessPolicy {
+            consent_mode: Some(ConsentMode::Push),
+            prompt_owner: Some(true),
+            allowed_role_ids: vec![ObjectId::new(), ObjectId::new()],
+            allowed_user_ids: vec![ObjectId::new()],
+            auto_terminate_idle_minutes: Some(30),
+            input_mode: Some(InputMode::Exclusive),
+            rc_overlay: Some(false),
+            rc_overlay_auto: Some(true),
+            lock_on_end: Some(LockOnEnd::Always),
+        };
+        let mut wrong = problems("every field set", every_field);
+        wrong.extend(problems("the default", AccessPolicy::default()));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+/// FR-133 P2e: one device's 409 shows this reason to the person who pinned
+/// (the bulk push shows its own words for the `pin_downgrade` code), so it
+/// names the device's daemon version, never "the agent's". A tag pin carries
+/// `agent-v`, the release tags' own spelling and an identity, so the test pins
+/// bare versions.
+#[cfg(test)]
+mod pin_downgrade_words_tests {
+    use super::pin_downgrade;
+
+    #[test]
+    fn the_downgrade_refusal_names_the_daemon_version() {
+        let reason = pin_downgrade("0.4.200", "0.4.237").expect("a downgrade");
+        assert_eq!(
+            reason,
+            "pin 0.4.200 is older than this device's daemon version 0.4.237 — a stale pin \
+             would DOWNGRADE this device; pass force=true to do it deliberately"
+        );
+        assert!(!reason.to_ascii_lowercase().contains("agent"), "{reason}");
+    }
+}
+
+/// #4553 — a tunnel client's presence table (`tunnel_client_presence`, the
+/// twin of `derive_agent_presence`).
+#[cfg(test)]
+mod tunnel_client_presence_tests {
+    use super::{AgentPresence, tunnel_client_presence};
+    use bson::DateTime;
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+    /// 3 × the tunnel socket's 60 s check, the record's TTL.
+    const TRAIL_MS: i64 = 180_000;
+
+    fn now() -> DateTime {
+        DateTime::from_millis(NOW_MS)
+    }
+
+    fn seen(ms_ago: i64) -> DateTime {
+        DateTime::from_millis(NOW_MS - ms_ago)
+    }
+
+    /// Every input to one presence. A socket on this pod, or a record another
+    /// pod holds, is online whatever the trail says. The trail speaks only
+    /// when the directory could not answer: a client the directory says
+    /// nobody holds is offline, even seconds after it closed.
+    #[test]
+    fn every_input_reads_one_presence() {
+        use AgentPresence::{Offline, Online, Stale};
+        let (fresh, old) = (seen(30_000), seen(10 * 60_000));
+        let table = [
+            // (socket on this pod, directory, trail, presence)
+            (true, Some(true), fresh, Online),
+            (true, Some(false), old, Online),
+            (true, None, old, Online),
+            (false, Some(true), fresh, Online),
+            (false, Some(true), old, Online),
+            (false, Some(false), fresh, Offline),
+            (false, Some(false), old, Offline),
+            (false, None, fresh, Stale),
+            (false, None, old, Offline),
+        ];
+        for (local, claimed, last_seen, want) in table {
+            let (presence, is_online) = tunnel_client_presence(local, claimed, last_seen, now());
+            assert_eq!(
+                presence, want,
+                "local={local} claimed={claimed:?} last_seen={last_seen}"
+            );
+            assert_eq!(
+                is_online,
+                want == Online,
+                "is_online is the online state only: local={local} claimed={claimed:?}"
+            );
+        }
+    }
+
+    /// The trail is fresh for the record's TTL and no longer; a trail ahead
+    /// of this pod's clock (another pod's skew) is fresh.
+    #[test]
+    fn the_trail_is_fresh_for_three_checks() {
+        let p = |ms_ago| tunnel_client_presence(false, None, seen(ms_ago), now()).0;
+        assert_eq!(p(TRAIL_MS - 1), AgentPresence::Stale);
+        assert_eq!(p(TRAIL_MS), AgentPresence::Offline);
+        assert_eq!(p(-5_000), AgentPresence::Stale);
+    }
+
+    /// A client is live on this pod while any socket of it sits, and its
+    /// sockets share ONE record token: a second socket keeps the token the
+    /// first one minted, a socket closing while another sits releases
+    /// nothing, and only the last one out hands the token back. A client new
+    /// to the pod mints its own. The shutdown release takes each token once,
+    /// and a token it took is refreshed no more.
+    #[test]
+    fn a_client_is_live_here_while_any_socket_of_it_sits() {
+        use super::TunnelClientSockets;
+        use bson::oid::ObjectId;
+        use std::sync::Arc;
+
+        let sockets = Arc::new(TunnelClientSockets::default());
+        let (a, b) = (ObjectId::new(), ObjectId::new());
+        assert!(!sockets.is_live(a));
+
+        let (first, t1) = sockets.sit(a, || Some("t1".into()));
+        let (second, t2) = sockets.sit(a, || unreachable!("a client here keeps its token"));
+        assert_eq!(t1.as_deref(), Some("t1"));
+        assert_eq!(
+            t2.as_deref(),
+            Some("t1"),
+            "the second socket claims with it"
+        );
+        let (other, none) = sockets.sit(b, || None);
+        assert_eq!(none, None, "a pod with no directory holds no token");
+        assert!(sockets.is_live(a) && sockets.is_live(b));
+        assert_eq!(sockets.token(a).as_deref(), Some("t1"));
+
+        // The newer socket closes first: the record stays with the older one.
+        assert_eq!(second.leave(), None, "another socket of the client sits");
+        assert!(sockets.is_live(a));
+        assert_eq!(sockets.token(a).as_deref(), Some("t1"));
+        assert_eq!(
+            first.leave().as_deref(),
+            Some("t1"),
+            "the last one releases"
+        );
+        assert!(!sockets.is_live(a));
+        assert_eq!(sockets.token(a), None);
+
+        // Back on this pod, with a new token; the shutdown release takes it.
+        let (again, t3) = sockets.sit(a, || Some("t3".into()));
+        assert_eq!(t3.as_deref(), Some("t3"));
+        assert_eq!(sockets.take_tokens(), vec![(a, "t3".to_string())]);
+        assert_eq!(sockets.token(a), None, "a taken token is refreshed no more");
+        assert!(sockets.take_tokens().is_empty(), "each token is taken once");
+        assert!(sockets.is_live(a), "taking the token leaves the socket");
+        assert_eq!(again.leave(), None, "its token was released already");
+
+        drop(other);
+        assert!(
+            !sockets.is_live(b),
+            "a seat dropped without leave() leaves too"
+        );
+        assert!(
+            sockets.clients.is_empty(),
+            "the last socket out removes its client's entry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod push_deadline_tests {
+    //! FR-156 P2a — a push's deadline, its id, and which of its targets wait
+    //! for their live work. Everything is read as JSON, the shape the device
+    //! and the dashboard see.
+    use super::{Push, push_deadline};
+    use bson::oid::ObjectId;
+    use roomler_ai_remote_control::models::AgentCaps;
+    use roomler_ai_remote_control::signaling::ServerMsg;
+    use serde_json::Value;
+
+    fn caps(rpc: &[&str]) -> AgentCaps {
+        AgentCaps {
+            rpc: rpc.iter().map(|word| word.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// One push to one target: the frame handed to its socket, which takes
+    /// it when `live`, and the target's result.
+    fn push_one(push: &Push, caps: &AgentCaps, live: bool) -> (Value, Value) {
+        let mut sent = Value::Null;
+        let result = push.to(ObjectId::new(), caps, |frame: ServerMsg| {
+            sent = serde_json::to_value(&frame).unwrap();
+            live
+        });
+        (sent, serde_json::to_value(&result).unwrap())
+    }
+
+    /// W11 — the default 900, `0`, the clamp; `waits` true only for
+    /// `update-wait`; each push's own `push_id`, on the frame and on its
+    /// target's result.
+    #[test]
+    fn a_push_carries_its_deadline_and_says_who_waits() {
+        // The number: 900 when the body names none, `0` at once, the number
+        // asked up to 7 h, and never more.
+        assert_eq!(push_deadline(None, true), 900);
+        assert_eq!(push_deadline(Some(0), true), 0);
+        assert_eq!(push_deadline(Some(1_800), true), 1_800);
+        assert_eq!(push_deadline(Some(25_200), true), 25_200);
+        assert_eq!(push_deadline(Some(25_201), true), 25_200);
+        assert_eq!(push_deadline(Some(u32::MAX), true), 25_200);
+
+        let waits = caps(&["exec", "update-wait"]);
+        let push = Push::new(None, None, true);
+        let (frame, result) = push_one(&push, &waits, true);
+        assert_eq!(frame["t"], "rc:agent.update");
+        assert_eq!(
+            frame["deadline_secs"], 900,
+            "the frame names the number: {frame}"
+        );
+        assert!(
+            frame["push_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "the frame names its push: {frame}"
+        );
+        assert_eq!(result["delivered"], true);
+        assert_eq!(result["waits"], true, "update-wait: it waits: {result}");
+        assert_eq!(
+            result["push_id"], frame["push_id"],
+            "the push the frame named"
+        );
+        assert_eq!(result["deadline_secs"], 900);
+
+        // The number asked goes out as asked, clamped, on the frame and on
+        // the result.
+        for (asked, sent) in [(0, 0), (1_800, 1_800), (u32::MAX, 25_200)] {
+            let (frame, result) = push_one(&Push::new(None, Some(asked), true), &waits, true);
+            assert_eq!(frame["deadline_secs"], sent, "{asked}");
+            assert_eq!(result["deadline_secs"], sent, "{asked}");
+        }
+
+        // `waits` is true only for `update-wait` itself, and only for a push
+        // that reached a socket. A device that installs at once still has the
+        // push's id: the row says it installs at once.
+        for rpc in [
+            &[][..],
+            &["exec"][..],
+            &["update"][..],
+            &["update-waits"][..],
+            &["update-notice"][..],
+            &["tunnel-resume"][..],
+        ] {
+            let (_, result) = push_one(&push, &caps(rpc), true);
+            assert_eq!(result["delivered"], true, "{rpc:?}");
+            assert_eq!(result["waits"], false, "{rpc:?} installs at once: {result}");
+            assert_eq!(result["push_id"], frame["push_id"], "{rpc:?}");
+        }
+        let (_, offline) = push_one(&push, &waits, false);
+        assert_eq!(offline["delivered"], false);
+        assert_eq!(offline["waits"], false, "no socket took it: {offline}");
+        assert!(
+            offline.get("push_id").is_none(),
+            "no push to answer: {offline}"
+        );
+        assert!(offline.get("deadline_secs").is_none(), "{offline}");
+
+        // Each push has its own id, and every target of one push the same.
+        let (a, _) = push_one(&Push::new(None, None, true), &waits, true);
+        let (b, _) = push_one(&Push::new(None, None, true), &waits, true);
+        assert_ne!(a["push_id"], b["push_id"], "two pushes, two ids");
+        let (other, _) = push_one(&push, &caps(&[]), true);
+        assert_eq!(other["push_id"], frame["push_id"], "one push, one id");
+
+        // A pin rides beside them, as before.
+        let pinned = Push::new(Some("agent-v0.4.243".into()), None, true);
+        let (frame, _) = push_one(&pinned, &waits, true);
+        assert_eq!(frame["pin"], "agent-v0.4.243");
+    }
+
+    /// K2a — with `rc.update_wait` off every push goes out at once:
+    /// `deadline_secs: 0`, whatever the body asked. Green on the seam by
+    /// design, which sends every push at once.
+    #[test]
+    fn with_the_switch_off_every_push_goes_out_at_once() {
+        for asked in [None, Some(0), Some(900), Some(25_200), Some(u32::MAX)] {
+            assert_eq!(push_deadline(asked, false), 0, "{asked:?}");
+            let (frame, _) = push_one(
+                &Push::new(None, asked, false),
+                &caps(&["update-wait"]),
+                true,
+            );
+            assert_eq!(frame["deadline_secs"], 0, "{asked:?}: {frame}");
+        }
     }
 }

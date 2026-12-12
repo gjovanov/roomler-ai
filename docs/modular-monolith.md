@@ -106,8 +106,13 @@ What the host drives, and in which order — each of these is a rule paid for in
   its own cleanup and before it logs the disconnect; a module holding per-connection state
   (conference: transports + the call session) releases it there — never by watching the registry.
 - **`Module::jobs`** are declared; the host runs the `AtStartup` ones under the SAME Mongo lease
-  that gates its own maintenance, logs a failure instead of refusing to boot, and warns on an
-  `Every` cadence because nothing schedules those yet.
+  that gates its own maintenance, and logs a failure instead of refusing to boot. Since #4448 it
+  runs the `Every` ones that are not leader-gated on `PeriodicJobs` (`crates/core/src/job.rs:108`,
+  started at `crates/api/src/main.rs:266`): on every pod, a first run between half a period and
+  one and a half after boot, each next run one period after the last one ended (never
+  overlapping), a failed run logged, all stopped first thing at shutdown (`:375`). A
+  leader-gated `Every` job is logged and not run: the startup lease lapses 120 s after boot,
+  and the host holds no lease a periodic job could renew.
 - **`Module::shutdown`** runs in reverse composition order at the top of `shutdown_cleanup`.
 - **A module that is not mounted answers 503, never a boot refusal**: the agent socket and the
   tunnel-client socket go through `Modules::agent_upgrade` / `tunnel_client_upgrade`; the gauges
@@ -305,9 +310,9 @@ the row (`conn_id`), and a teardown writes `Offline` only while the row still na
 late write a no-op, in whichever order the two land, on this pod or another.
 The losing order is pinned through the socket handler itself by
 `a_held_teardowns_late_offline_leaves_the_reconnect_online`
-(`crates/tests/src/agent_presence_tests.rs:592`). A test lifecycle holds the old connection's
+(`crates/tests/src/agent_presence_tests.rs:610`). A test lifecycle holds the old connection's
 teardown in `closed`, after its Hub removal and before its write
-(`crates/modules/fleet/src/socket.rs:1038`), while the reconnect's hello lands and registers.
+(`crates/modules/fleet/src/socket.rs:1330`), while the reconnect's hello lands and registers.
 Then it lets the write go. With the pre-#2621 `mark_status(Offline)` the row reads `offline`
 under the live connection; with the compare-and-set it stays `online`.
 ⚠️ The pod's shutdown sweep (`mark_status_many`) still writes `Offline` for every agent it held,
@@ -346,7 +351,9 @@ forces a catch-all in every consumer everywhere — too invasive for the existin
 
 Core never calls a module, so the cascades that cross modules are **hooks** core invokes in
 `hooks::HOOK_ORDER`: session holders → lease holders → the record owner. A failing holder stops
-the cascade.
+the cascade, with two exceptions: a deleted room (`room_removed`) and a removed agent's row
+(`agent_row_removed`, #4674) are gone whatever a holder answers, so every holder runs and the
+caller reports each failure.
 
 ```mermaid
 sequenceDiagram
@@ -358,8 +365,11 @@ sequenceDiagram
     O->>C: agent_removed(agent)
     C->>R: FleetLifecycle — end RC sessions
     C->>N: FleetLifecycle — release the overlay lease (tombstone, pool the host, netmap_delta removes)
-    C->>F: FleetLifecycle — delete the row, kick the socket
-    Note over C,F: the overlay lease releases BEFORE the row delete and BEFORE the kick — written once, in removal.rs
+    O->>F: delete the row
+    O->>C: agent_row_removed(agent), #35;4674
+    C->>N: FleetLifecycle — release the machine's node once more, normally none (a failure is logged)
+    O->>F: kick the socket
+    Note over C,F: the overlay lease releases BEFORE the row delete and once more after it, both BEFORE the kick — written once, in removal.rs
 ```
 
 Three more shapes the registry carries:
@@ -382,6 +392,13 @@ Three more shapes the registry carries:
   (`crates/modules/conference/src/revoke.rs`, the flow in `docs/real-time.md`). Then chat, the
   record owner and so later in `HOOK_ORDER`, drops the person's room memberships of an org they
   left (`crates/modules/chat/src/membership.rs`).
+- **A deleted room** ends every membership of it at once: chat's room delete calls
+  `core.hooks.room_removed`, AFTER the room and its memberships are gone. Conference, the only
+  holder that keeps anything by the room, ends the call running in it for everyone in it, on
+  whichever pod serves it; the room's member list is gone by then, so the people to tell come
+  from the call's media. The other modules keep the default no-op. It is the one cascade a
+  failing holder does not stop: each holder runs, and the delete, which has happened, answers
+  200 and logs what failed.
 
 ---
 

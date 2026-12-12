@@ -10,7 +10,7 @@ use crate::rtp_transceiver::rtp_codec::RTPCodecType;
 // Cargo bump can't silently un-do the patch. The default of 0 must
 // preserve the upstream 1 MiB fallback; a non-zero value must round-
 // trip exactly. Consumed by RTCSctpTransport::start at
-// src/sctp_transport/mod.rs:159.
+// src/sctp_transport/mod.rs:174.
 #[test]
 fn test_sctp_max_receive_buffer_size_roundtrip() -> Result<()> {
     let mut s = SettingEngine::default();
@@ -31,6 +31,22 @@ fn test_sctp_max_receive_buffer_size_roundtrip() -> Result<()> {
     );
 
     Ok(())
+}
+
+// Roomler patch (#4549) — an engine left at its defaults, as a deployed
+// agent's is, has the ICE agent bind its server-reflexive and relay sockets
+// where upstream does (`ServerSocketBind::Unspecified`: 0.0.0.0 or [::]),
+// and the setter a test's confinement calls round-trips.
+#[test]
+fn test_ice_server_socket_bind_defaults_to_upstreams() {
+    let mut s = SettingEngine::default();
+    assert_eq!(
+        s.candidates.server_socket_bind,
+        ServerSocketBind::Unspecified
+    );
+
+    s.set_ice_server_socket_bind(ServerSocketBind::Loopback);
+    assert_eq!(s.candidates.server_socket_bind, ServerSocketBind::Loopback);
 }
 
 #[test]

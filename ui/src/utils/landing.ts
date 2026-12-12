@@ -55,7 +55,7 @@ export const HERO = {
  *  `FEATURED_VIDEO_ID` in `videos.ts`. */
 export const VIDEO_TOUR = {
   title: 'See it in action',
-  lead: 'Install the agent on Windows, macOS and Linux, connect from a browser tab, and see what Roomler does that TeamViewer and AnyDesk do, and what they still do better.',
+  lead: 'Install roomlerd on Windows, macOS and Linux, connect from a browser tab, and see what Roomler does that TeamViewer and AnyDesk do, and what they still do better.',
 }
 
 export const CAPABILITIES = [
@@ -131,7 +131,7 @@ export const PILLARS: LandingPillar[] = [
       {
         icon: 'mdi-video-outline',
         title: 'HD video conferencing',
-        description: 'Built-in SFU for crystal-clear meetings with screen sharing and recordings.',
+        description: 'Built-in SFU for crystal-clear meetings with screen sharing.',
         color: '#ef5350',
       },
       {
@@ -226,7 +226,7 @@ export const FALLBACK_PLANS: Plan[] = [
       'Everything in Pro',
       '5,000 devices',
       'Unlimited remote sessions',
-      'Meetings with 100 people, and recordings',
+      'Meetings with 100 people',
       '100 GB of relay traffic per user each month',
       '50 GB storage per user',
       'Priority support',

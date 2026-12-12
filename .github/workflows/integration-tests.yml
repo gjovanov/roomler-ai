@@ -33,7 +33,7 @@ on:
   # the lane found two real defects on day one and both would have been caught
   # a step earlier here.
   #
-  # Scoped by measurement rather than instinct, because this job is ~20 min.
+  # Scoped by measurement rather than instinct, because a run is ~13 min.
   # Over the last 90 days on master: these paths carry 170 of 1075 commits
   # (16%), against 447 (42%) for all of `crates/**`. So it fires on roughly one
   # commit in six — the ones touching what the suite actually exercises: the
@@ -45,9 +45,17 @@ on:
     paths:
       - 'crates/tests/**'
       - 'crates/db/**'
-      - 'crates/services/src/dao/**'
-      - 'crates/api/src/routes/**'
-      - 'crates/api/src/ws/**'
+      # Added 2026-11-30 (#4723, second PR): the suite builds the server
+      # from all of `crates/api`, `crates/services` and `crates/config`,
+      # not only from the routes, WS handlers and DAOs that the list named
+      # until then, so the three are named whole. Of master's 2,711 commits
+      # since 2026-09-01 (no merges), the list carries 582 (21.5%) without
+      # this change and 589 (21.7%) with it. The 7 in between, about one
+      # every two weeks, changed one of the three outside the old entries
+      # and nothing else on the list.
+      - 'crates/services/**'
+      - 'crates/api/**'
+      - 'crates/config/**'
       # Added 2026-08-28: these two carry the overlay/wire code the suite's
       # agent + DERP + relay-region tests actually drive, and their absence
       # was not theoretical — FR-19 P1a (#816) touched `crates/tunnel-core/**`
@@ -56,6 +64,21 @@ on:
       # this filter exists to prevent.
       - 'crates/tunnel-core/**'
       - 'crates/remote_control/**'
+      # Added 2026-11-30 (#4723): FR-69 moved most of the routes and WS
+      # handlers this suite drives out of `crates/api/src/` into
+      # `crates/modules/<name>/` and `crates/core/`, and this list did not
+      # follow them. #4720 changed only a doc and
+      # `crates/modules/network/src/tunnel_resume.rs`, and its PR got no run
+      # of this lane until one was dispatched by hand. Both crates as a
+      # whole, not a list of modules: the suite composes every module through
+      # `crates/api/src/compose.rs`, so no module is outside what it drives.
+      # Over master's 2,708 commits since 2026-09-01 (no merges; the module
+      # crates appeared on 09-04), the other paths in this list carry 561
+      # (20.7%), and these two add the 19 (0.7%) that touch none of them:
+      # 580 (21.4%), against 797 (29.4%) for all of `crates/**`. That is one
+      # or two more PRs a week.
+      - 'crates/modules/**'
+      - 'crates/core/**'
       - '.github/workflows/integration-tests.yml'
   workflow_dispatch:
     inputs:
@@ -80,7 +103,7 @@ on:
 permissions:
   contents: read
 
-# FR-6 wave 25 (#773): ci.yml's rule, since one run here is four jobs. A
+# FR-6 wave 25 (#773): ci.yml's rule, since one run here is eight jobs. A
 # newer push to a PR cancels its running suite. On master a running suite
 # always finishes (it publishes the cargo cache), and a newer push cancels
 # only the run still waiting behind it. A dispatch gets a group of its own,
@@ -91,22 +114,29 @@ concurrency:
 
 jobs:
   integration:
-    name: Integration suite (MongoDB + Redis) ${{ matrix.shard }}/4
+    name: Integration suite (MongoDB + Redis) ${{ matrix.shard }}/${{ strategy.job-total }}
     runs-on: ubuntu-latest
     # FR-6 wave 24 (#773): the suite runs as shards, each on its own runner
-    # with its own mongod, and each takes every Nth test of the sorted
-    # listing (see "Run the suite"). Not more threads against one mongod:
+    # with its own mongod; "Run the suite" says which tests each one takes.
+    # Not more threads against one mongod:
     # every test creates and drops a database of ~246 WiredTiger files, and
     # at 4 threads the dropped ones piled up to 63,769 open files of the
     # 64,000 ceiling until mongod aborted (dispatch run 39312454242). Each
     # shard at 2 threads keeps its mongod at the load this lane has always
     # run. Wave 27: four shards, not three. On 10-24 master's three shards
-    # averaged 12.4-12.6 min a job, and the suite keeps growing. The shard
-    # count is the matrix's length (`strategy.job-total`), nothing else.
+    # averaged 12.4-12.6 min a job, and the suite keeps growing.
+    # 2026-12-10: eight, not four. Four were sized against the 20 concurrent
+    # jobs of the account the repository lived in until 2026-12-08; the
+    # organisation's Enterprise pool starts every job of a run at once (a
+    # 34-job CI run waited at most 5 s for a runner). Four took 20-22 min a
+    # run, shard 1 the longest by 0.7-5.4 min, as it ran caps_probe_retry's
+    # 374 s test after its share of the rest. Eight: 12.6 min (48632885685).
+    # The shard count is the matrix's length (`strategy.job-total`), nothing
+    # else; the job's name reads it too.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
     # release asset (ci-seed-save), which needs `contents: write`.
@@ -330,16 +360,28 @@ jobs:
           # was ever limited. Fired concurrently it depends on the limiter
           # rather than the runner, so the skip is gone.)
           #
-          # ⚠️ Adding a third skip should feel expensive. If this list grows,
+          # ⚠️ Adding a second skip should feel expensive. If this list grows,
           # the lane is drifting back toward the unfalsifiable state it
           # replaced.
           skip=conference_tests::call_leave_cleans_up_participant_media
           # FR-6 wave 24 (#773): the shard runs the test binaries itself, with
           # the exact names it owns, from the directory cargo runs them in.
-          # Every shard lists the same binaries, sorts the same (test, binary)
-          # pairs and takes every Nth from its own offset, so between them the
-          # shards run each test exactly once, and a module's tests spread
-          # over all of them. (The crate has no doc tests to lose.)
+          # Every shard lists the same binaries and sorts the same (test,
+          # binary) pairs, so every shard computes the same plan, and between
+          # them the shards run each test exactly once. (The crate has no doc
+          # tests to lose.)
+          #
+          # 2026-12-10: who takes what. The biggest binary, the crate's own
+          # tests, goes round-robin over shards 2..N, so a module's tests
+          # spread over all of them. Shard 1 runs every OTHER binary and none
+          # of the biggest one's. Those are the targets under
+          # `crates/tests/tests/`, each a process of its own because what it
+          # drives is process-wide in the daemon, and caps_probe_retry's one
+          # test waits out the daemon's real probe windows: 374 s, as long as
+          # a shard's share of the rest. Dealt like the others, it landed on
+          # top of a full share. If shard 1 ever becomes the longest, deal
+          # those binaries over more shards. With one binary, or one shard,
+          # every shard takes every Nth test as before.
           mapfile -t bins < <(cargo test -p roomler-ai-tests --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
           echo "test binaries: ${#bins[@]}"
@@ -349,7 +391,17 @@ jobs:
             "$b" --list --format terse ${FILTER:+"$FILTER"} | sed -n 's/: test$//p' \
               | awk -v b="$b" '{ print b "\t" $0 }'
           done | awk -F'\t' -v s="$skip" '$2 != s' | LC_ALL=C sort -t$'\t' -k2,2 -k1,1 > /tmp/suite-listing.tsv
-          awk -v n="$SHARD_TOTAL" -v i="$SHARD_INDEX" '(NR - 1) % n == i' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          # The biggest binary by listed tests; a tie goes to the first path.
+          main=$(cut -f1 /tmp/suite-listing.tsv | LC_ALL=C sort | uniq -c \
+            | LC_ALL=C sort -k1,1nr -k2,2 | awk 'NR == 1 { print $2 }')
+          if [ "$SHARD_TOTAL" -gt 1 ] \
+             && awk -F'\t' -v m="$main" '$1 != m { found = 1; exit } END { exit !found }' /tmp/suite-listing.tsv; then
+            awk -F'\t' -v m="$main" -v n="$((SHARD_TOTAL - 1))" -v i="$SHARD_INDEX" '
+              $1 != m { if (i == 0) print; next }
+              { if (i == 1 + (c++ % n)) print }' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          else
+            awk -v n="$SHARD_TOTAL" -v i="$SHARD_INDEX" '(NR - 1) % n == i' /tmp/suite-listing.tsv > /tmp/shard-plan.tsv
+          fi
           echo "suite: $(wc -l < /tmp/suite-listing.tsv) tests; shard $((SHARD_INDEX + 1))/$SHARD_TOTAL runs $(wc -l < /tmp/shard-plan.tsv)"
           for b in "${bins[@]}"; do
             mapfile -t names < <(awk -F'\t' -v b="$b" '$1 == b { print $2 }' /tmp/shard-plan.tsv)

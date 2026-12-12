@@ -75,6 +75,67 @@ pub mod sas;
 #[cfg(feature = "enigo-input")]
 pub mod enigo_backend;
 
+// #3787 — the level an X11 open with no display to open is said at.
+pub mod no_display;
+
+// #3918 — the X11 injector follows this daemon's virtual desktop to its next X
+// server, and input for the desktop is dropped while it is down.
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+pub(crate) mod x_follow;
+
+/// #3918 — `session` was told that it has no picture, and why (FR-80's
+/// notice, `peer::spawn_capture_unavailable_notice`, through which every
+/// `rc:media-unavailable` leaves). When the reason is this daemon's own
+/// virtual desktop, down or on an X server that is gone, the session has no
+/// input of the desktop either while its input would reach the desktop's X
+/// server ([`mark_no_picture`]).
+/// Any other reason marks nothing, as before #3918.
+pub(crate) fn told_no_picture(
+    session: bson::oid::ObjectId,
+    reason: &crate::capture::CaptureUnavailable,
+) {
+    if reason.is_the_virtual_desktop_down() {
+        mark_no_picture(session);
+    }
+}
+
+/// #3918 — `session` has no picture of this daemon's virtual desktop: it was
+/// told so, or it was open at an X server exit, which the supervisor marks
+/// whether it tells it or not (the device's plan, the tell's kill switch).
+/// Until it closes it has no input of the desktop while its input would reach
+/// the desktop's X server, and a shared pipeline it owns takes no joiner while
+/// its capture may read that server (`x_follow::no_picture`). Called from any
+/// thread; it takes one short lock and nothing else.
+///
+/// Nothing is marked where the desktop's X11 injector is not built (off
+/// Linux, and a Linux build without `enigo-input`): such a build has no input
+/// of the desktop to protect, and its shared pipelines are left to the
+/// supervisor's two retires. `full` and `full-hw` carry the feature.
+pub(crate) fn mark_no_picture(session: bson::oid::ObjectId) {
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    x_follow::no_picture::mark(session);
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    let _ = session;
+}
+
+/// #3918 — whether [`mark_no_picture`] marked `session`, as a shared
+/// pipeline's join reads it (`media_share::try_join`). `false` with
+/// `ROOMLERD_INPUT_X11_FOLLOW=0` (`x_follow::enabled`), the switch that also
+/// keeps the arbiter from leaving anybody behind, so a join is as before
+/// #3918, and always where the desktop's X11 injector is not built
+/// ([`mark_no_picture`]).
+pub(crate) fn has_no_picture(session: bson::oid::ObjectId) -> bool {
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    {
+        x_follow::no_picture::read(session, x_follow::enabled())
+    }
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    {
+        let _ = session;
+        false
+    }
+}
+
 // rc.122 — Windows real-virtual-key text injection so typed letters land in the
 // legacy console (Windows PowerShell 5.1 / cmd), which drops enigo.text()'s
 // KEYEVENTF_UNICODE. Used by the shared `dispatch` KeyText arm.
@@ -214,35 +275,90 @@ fn injector_carries_rel() -> bool {
 /// device cannot be opened: `open_default` then falls through to enigo.
 /// - opted in (`ROOMLERD_UINPUT=1`);
 /// - an automatic system capture (FR-95) already alive;
-/// - the brief planning the DRM arm with `uinput` unset: a system install's
-///   automatic capture pairs that arm with uinput (`planned_input_route` leaves
-///   it to the OS injector, and `open_default` picks uinput for it).
+/// - the automatic uinput planned ([`automatic_uinput_planned`]), the one
+///   prediction the input arbiter's warm-up waits on too (#4069).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn uinput_would_inject(brief: Option<&roomler_ai_remote_control::models::DesktopBrief>) -> bool {
-    #[cfg(feature = "uinput-input")]
+    #[cfg(all(feature = "uinput-input", feature = "drm-capture"))]
     {
-        if !uinput_backend::available() {
-            return false;
+        if uinput_backend::env_enabled() || crate::capture::seat_guard::live() {
+            return uinput_backend::available();
         }
-        if uinput_backend::env_enabled() {
-            return true;
-        }
-        #[cfg(feature = "drm-capture")]
-        {
-            if crate::capture::seat_guard::live() {
-                return true;
-            }
-            if uinput_unset() && brief.is_some_and(|b| b.capture_arm == "drm") {
-                return true;
-            }
-        }
-        #[cfg(not(feature = "drm-capture"))]
+        automatic_uinput_planned(brief)
+    }
+    #[cfg(all(feature = "uinput-input", not(feature = "drm-capture")))]
+    {
         let _ = brief;
-        false
+        uinput_backend::env_enabled() && uinput_backend::available()
     }
     #[cfg(not(feature = "uinput-input"))]
     {
         let _ = brief;
+        false
+    }
+}
+
+/// FR-109 P2b, #4069 — the automatic uinput is planned, whether or not its
+/// capture is live yet: the desktop brief plans the DRM arm with `uinput`
+/// unset, which a system install's automatic capture pairs with uinput
+/// (`planned_input_route` leaves it to the OS injector, and `open_default`
+/// picks uinput while that capture is live), and `/dev/uinput` opens. The one
+/// prediction behind the caps' word ([`uinput_would_inject`]) and the input
+/// arbiter's wait ([`awaits_automatic_capture`]), so the two cannot drift
+/// apart. It runs on the arbiter's thread, so it reads only what is cheap: the
+/// cached brief, the environment and one open of `/dev/uinput`; no D-Bus, no
+/// subprocess.
+#[cfg(all(target_os = "linux", feature = "uinput-input", feature = "drm-capture"))]
+fn automatic_uinput_planned(
+    brief: Option<&roomler_ai_remote_control::models::DesktopBrief>,
+) -> bool {
+    #[cfg(test)]
+    if let Some(here) = PLANNED_HERE.with(std::cell::Cell::get) {
+        return here;
+    }
+    automatic_uinput_planned_with(uinput_unset(), brief, uinput_backend::available)
+}
+
+/// [`automatic_uinput_planned`], with `uinput` being unset and the device
+/// given. The device is asked last, only when the rest says yes.
+#[cfg(all(target_os = "linux", feature = "uinput-input", feature = "drm-capture"))]
+fn automatic_uinput_planned_with(
+    uinput_unset: bool,
+    brief: Option<&roomler_ai_remote_control::models::DesktopBrief>,
+    available: impl FnOnce() -> bool,
+) -> bool {
+    uinput_unset && brief.is_some_and(|b| b.capture_arm == "drm") && available()
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "uinput-input",
+    feature = "drm-capture"
+))]
+thread_local! {
+    /// #4069 — `Some(planned)` answers [`automatic_uinput_planned`] on this
+    /// thread, as `seat_guard::LIVE_HERE` answers `live`: the input arbiter's
+    /// tests read no brief, key or device of the process.
+    pub(crate) static PLANNED_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// #4069 — whether the input arbiter's warm-up waits: the automatic uinput is
+/// planned ([`automatic_uinput_planned`]) and no automatic system capture is
+/// live yet, so [`open_default`] would fall through to enigo now, which a root
+/// daemon has no display for (#3787 says so at ERROR when a person is at the
+/// screen). The capture's live edge runs the warm-up again. A wrong prediction
+/// costs the warm-up and never input: an event before the edge opens whatever
+/// `open_default` picks then. `false` where the automatic uinput is not built.
+pub(crate) fn awaits_automatic_capture() -> bool {
+    #[cfg(all(target_os = "linux", feature = "uinput-input", feature = "drm-capture"))]
+    {
+        !crate::capture::seat_guard::live()
+            && automatic_uinput_planned(crate::desktop_brief::current().as_ref())
+    }
+    #[cfg(not(all(target_os = "linux", feature = "uinput-input", feature = "drm-capture")))]
+    {
         false
     }
 }
@@ -464,6 +580,21 @@ pub trait InputInjector: Send {
     fn automatic(&self) -> bool {
         false
     }
+
+    /// #3918 — the generation of this daemon's virtual desktop
+    /// ([`crate::virtual_desktop::generation`]) whose X server this injector
+    /// is a client of, read before it connected. `None` for every injector
+    /// that is not an X client of the virtual desktop: then nothing follows
+    /// the desktop (`x_follow`). Default: `None`.
+    fn x_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// #3918 — this injector's X server is gone. It is dropped right after
+    /// this, and asks nothing of that server on the way: what it held went
+    /// with the server, and every request to a dead connection fails and logs.
+    /// Default: nothing.
+    fn server_gone(&mut self) {}
 }
 
 /// FR-95 P2 — `uinput` set to anything takes the automatic choice back:
@@ -575,6 +706,27 @@ impl InputInjector for NoopInjector {
     }
 }
 
+/// #3918 — whether [`open_default`] would open the X11 injector (enigo) here
+/// now, opening nothing: no uinput is configured (`ROOMLERD_UINPUT=1`) and no
+/// automatic system capture's uinput is due (FR-95 P2). ⚠️ It mirrors
+/// `open_default`'s order, so change the two together: the test
+/// `x11_would_open_names_every_route_open_default_tries_ahead_of_enigo`
+/// fails when one changes alone. A configured uinput
+/// whose open fails falls through to enigo there and counts as uinput here:
+/// an event for a desktop that is down then opens as before #3918.
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+pub(crate) fn x11_would_open() -> bool {
+    #[cfg(feature = "uinput-input")]
+    if uinput_backend::env_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "uinput-input", feature = "drm-capture"))]
+    if uinput_unset() && crate::capture::seat_guard::live() {
+        return false;
+    }
+    true
+}
+
 /// Open the best-available input backend for the current host. Falls
 /// back to [`NoopInjector`] when enigo-input is off or init fails.
 ///
@@ -675,10 +827,17 @@ pub fn open_default() -> Box<dyn InputInjector + Send> {
     #[cfg(feature = "enigo-input")]
     {
         match enigo_backend::EnigoInjector::new() {
-            Ok(e) => return Box::new(e),
-            Err(e) => {
-                tracing::warn!(%e, "enigo init failed — input injection disabled");
+            Ok(e) => {
+                no_display::forget();
+                return Box::new(e);
             }
+            // #3787 — no display to open: one line a session, at the level of
+            // what is at the screen, where enigo printed an ERROR pair on every
+            // try. It never waits here: a look at the seat says it later.
+            Err(e) => match no_display::kind_of(&e) {
+                Some(missing) => no_display::say(missing),
+                None => tracing::warn!(%e, "enigo init failed — input injection disabled"),
+            },
         }
     }
     #[cfg(not(feature = "enigo-input"))]
@@ -694,6 +853,44 @@ pub fn open_default() -> Box<dyn InputInjector + Send> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3918 — `x11_would_open` says which injector `open_default` would open
+    /// on Linux by naming the routes it tries ahead of enigo: two lists of one
+    /// fact, so this fails when one changes alone. A route added ahead of
+    /// enigo would open another backend there and still count as X11 here,
+    /// and input would then follow a desktop it is not a client of.
+    #[test]
+    fn x11_would_open_names_every_route_open_default_tries_ahead_of_enigo() {
+        // A Windows checkout has CRLF line ends.
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let body = |head: &str| -> String {
+            let rest = &src[src.find(head).expect(head)..];
+            rest[..rest.find("\n}\n").expect("the fn's end")].to_string()
+        };
+        let open = body("pub fn open_default()");
+        let ahead = &open[..open
+            .find("enigo_backend::EnigoInjector::new()")
+            .expect("the enigo route")];
+        let would = body("pub(crate) fn x11_would_open()");
+        let guards = |s: &str| -> Vec<String> {
+            s.lines()
+                .filter_map(|l| l.trim().strip_prefix("if "))
+                .map(|g| g.trim_end_matches('{').trim().to_string())
+                .collect()
+        };
+        let routes = guards(ahead);
+        assert!(!routes.is_empty(), "{ahead}");
+        assert_eq!(
+            routes,
+            guards(&would),
+            "open_default's routes ahead of enigo"
+        );
+        assert_eq!(
+            ahead.matches("return Box::new(").count(),
+            routes.len() + 1,
+            "one return a guarded route, and Windows' system-context one: {ahead}"
+        );
+    }
 
     /// rc.54 — verify the env-var parse rules. Covers truthy variants
     /// (case + whitespace), explicit false values, missing var, and
@@ -936,5 +1133,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #4069, FR-109 P2b — the automatic uinput is planned for the DRM arm
+    /// with `uinput` unset and a device that opens, and for nothing else:
+    /// another arm, no brief, `uinput` set (`true` or `false`), no device.
+    /// The device is asked last, only when the rest says yes.
+    #[cfg(all(target_os = "linux", feature = "uinput-input", feature = "drm-capture"))]
+    #[test]
+    fn the_automatic_uinput_is_planned_only_for_the_drm_arm_with_uinput_unset() {
+        use roomler_ai_remote_control::models::DesktopBrief;
+        let arm = |name: &str| DesktopBrief {
+            session: "user".into(),
+            kind: "wayland".into(),
+            desktop: None,
+            capture_arm: name.into(),
+            input_reach: "full".into(),
+        };
+        let asked = std::cell::Cell::new(0);
+        let device = |opens: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                opens
+            }
+        };
+        let drm = arm("drm");
+        assert!(automatic_uinput_planned_with(
+            true,
+            Some(&drm),
+            device(true)
+        ));
+        assert!(
+            !automatic_uinput_planned_with(true, Some(&drm), device(false)),
+            "no device"
+        );
+        assert_eq!(asked.get(), 2);
+        for other in ["x11", "portal", "mutter", "none", ""] {
+            assert!(
+                !automatic_uinput_planned_with(true, Some(&arm(other)), device(true)),
+                "the {other:?} arm"
+            );
+        }
+        assert!(
+            !automatic_uinput_planned_with(true, None, device(true)),
+            "no brief"
+        );
+        assert!(
+            !automatic_uinput_planned_with(false, Some(&drm), device(true)),
+            "uinput set"
+        );
+        assert_eq!(
+            asked.get(),
+            2,
+            "the device was asked before the rest said yes"
+        );
+    }
+
+    /// #4069 — the caps' `mouse-rel` word ([`uinput_would_inject`]) and the
+    /// input arbiter's wait ([`awaits_automatic_capture`]) read one
+    /// prediction, [`automatic_uinput_planned`]: with no capture live, both
+    /// follow it; once one is live, the warm-up waits no more. On this
+    /// thread's seams, with `ROOMLERD_UINPUT` unset, as in a test process.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "enigo-input",
+        feature = "uinput-input",
+        feature = "drm-capture"
+    ))]
+    #[test]
+    fn the_caps_word_and_the_warm_ups_wait_read_one_prediction() {
+        use crate::capture::seat_guard::LIVE_HERE;
+        LIVE_HERE.with(|l| l.set(Some(false)));
+        let mut seen = Vec::new();
+        for planned in [false, true] {
+            PLANNED_HERE.with(|p| p.set(Some(planned)));
+            seen.push((
+                planned,
+                uinput_would_inject(None),
+                awaits_automatic_capture(),
+            ));
+        }
+        LIVE_HERE.with(|l| l.set(Some(true)));
+        let waits_while_live = awaits_automatic_capture();
+        PLANNED_HERE.with(|p| p.set(None));
+        LIVE_HERE.with(|l| l.set(None));
+        assert_eq!(seen, vec![(false, false, false), (true, true, true)]);
+        assert!(
+            !waits_while_live,
+            "the warm-up waits for a capture already live"
+        );
     }
 }

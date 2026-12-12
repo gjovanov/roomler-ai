@@ -50,7 +50,7 @@ const FLAT_REDIALS_PER_OUTAGE: u32 = 30;
 /// FR-28 — the wait before one flat redial, drawn per dial. At most 1 s, so a
 /// socket is back within a second of its pod listening; drawn, because a roll
 /// ends a whole fleet's sockets in the same millisecond.
-const FLAT_REDIAL_WAIT_MS: std::ops::RangeInclusive<u64> = 500..=1000;
+pub(crate) const FLAT_REDIAL_WAIT_MS: std::ops::RangeInclusive<u64> = 500..=1000;
 
 /// FR-28 — redial at a flat pace while the front load balancer answers 502.
 ///
@@ -249,6 +249,20 @@ pub async fn dial(
     again
 }
 
+/// FR-22 P5a — one dial, with the credential where this endpoint's dials
+/// carry it now, and nothing after it: no redial in the query form and no
+/// note. For a dial nothing depends on (a hand-over probe): a header dropped
+/// on the way is then a refusal for its record, and only a dial the daemon
+/// needs ever moves a credential into a URL.
+pub async fn dial_as_noted(
+    dial: &Dial,
+    per_dial: Duration,
+) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
+    let endpoint = upgrade_auth::endpoint_of(&dial.url);
+    let carrier = upgrade_auth::query_form_notes().carrier_for(endpoint);
+    dial_with(dial, carrier, per_dial).await
+}
+
 async fn dial_with(
     dial: &Dial,
     carrier: Carrier,
@@ -277,7 +291,7 @@ fn asks_for_query_form(
 
 /// `connect_async`, with the host's address from `ctl_dns`. An address literal,
 /// or a name nothing knows, takes `connect_async`'s own path unchanged.
-pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
+async fn connect_by_address(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
     let Some((host, port)) = host_port(request.uri()) else {
         return connect_async(request).await;
     };
@@ -319,6 +333,22 @@ pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Er
     })))
 }
 
+/// [`connect_by_address`], the one way every WebSocket of this daemon dials.
+///
+/// FR-22 P6 — an upgrade it completes, on any of its paths (the remembered
+/// address, an address literal, or a name nothing knows), tells the loops that
+/// listen on its server's `host:port` that the path there works
+/// ([`upgrades_to`]). Only an opened socket counts: a refusal, an I/O failure
+/// and a timeout tell nobody.
+pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
+    let front = front_of(request.uri());
+    let done = connect_by_address(request).await;
+    if let (Ok(_), Some(front)) = (&done, &front) {
+        upgraded(front);
+    }
+    done
+}
+
 /// Host and port of a `ws(s)://` URL, the scheme's default port when it has none.
 fn host_port(uri: &Uri) -> Option<(String, u16)> {
     let host = uri.host()?.to_string();
@@ -327,6 +357,73 @@ fn host_port(uri: &Uri) -> Option<(String, u16)> {
         _ => 80,
     });
     Some((host, port))
+}
+
+/// FR-22 P6 — the switch for the control loops' path wake: `ws_path_wake` in
+/// the config, or `ROOMLERD_WS_PATH_WAKE`, read as every default-on gate is:
+/// only `0`, `false`, `no` or `off` turns it off. Read once per loop, where
+/// its context is built.
+pub fn path_wake_from_config() -> bool {
+    tunnel_core::env::flag("WS_PATH_WAKE", true)
+}
+
+/// FR-22 P6 — one counter per server, keyed `host:port` as `ctl_dns` keys the
+/// host's addresses, so the control socket's `/ws` and the relay's `/derp`
+/// share one. A counter exists once a loop listens ([`upgrades_to`]), and it
+/// lives as long as the process: there is one per server a loop dials.
+type UpgradeCounters =
+    std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<u64>>>;
+
+fn upgrade_counters() -> &'static UpgradeCounters {
+    static COUNTERS: std::sync::OnceLock<UpgradeCounters> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(Default::default)
+}
+
+/// The `host:port` a URL's server is counted under.
+fn front_of(uri: &Uri) -> Option<String> {
+    host_port(uri).map(|(host, port)| tunnel_core::ctl_dns::hostport(&host, port))
+}
+
+/// FR-22 P6 — a loop's ear for the upgrades this process completes to `url`'s
+/// host and port, whatever their path. `changed` answers at the next one; one
+/// before this call is seen already. `None` for a URL with no host.
+pub fn upgrades_to(url: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+    let front = front_of(&url.parse::<Uri>().ok()?)?;
+    let mut counters = upgrade_counters().lock().unwrap_or_else(|e| e.into_inner());
+    let counter = counters
+        .entry(front)
+        .or_insert_with(|| tokio::sync::watch::channel(0).0);
+    Some(counter.subscribe())
+}
+
+/// One upgrade to `front` completed: every loop that listens hears it.
+fn upgraded(front: &str) {
+    let counters = upgrade_counters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(counter) = counters.get(front) {
+        counter.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// FR-156 P2b1b — the address a connected socket reached: its TCP peer, read
+/// off the stream itself, so the same on each of [`connect`]'s paths (the
+/// remembered address, an address literal, a name nothing knows). `None` when
+/// the OS no longer knows it (the connection has already ended).
+pub fn tcp_peer(ws: &Ws) -> Option<std::net::SocketAddr> {
+    ws.get_ref().get_ref().peer_addr().ok()
+}
+
+/// FR-156 P2b1b — a control socket to `url` is connected: netstate keeps the
+/// address it reached under its server's `host:port`, as P6 counts its
+/// upgrades, and looks up the route toward it at each sample
+/// (`netstate::note_control_peer`). The server and the address, or `None` for
+/// a URL with no host or a socket whose peer is unknown. A build with no
+/// overlay has no netstate, and the address goes nowhere.
+pub(crate) fn note_control_peer(url: &str, ws: &Ws) -> Option<(String, std::net::SocketAddr)> {
+    let server = front_of(&url.parse::<Uri>().ok()?)?;
+    let peer = tcp_peer(ws)?;
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    tunnel_core::overlay::netstate::note_control_peer(&server, peer);
+    Some((server, peer))
 }
 
 /// #3656 — a loopback front for the dial tests. It records what each upgrade
@@ -728,6 +825,49 @@ mod tests {
         }
     }
 
+    /// FR-22 P5a — a dial nothing depends on carries the credential where
+    /// this endpoint's dials carry it now, and nowhere else. On a path that
+    /// drops the header it is refused once: no redial in the query form and
+    /// no note. After the daemon's own dial has noted the endpoint, it takes
+    /// the query form as every dial of that endpoint does.
+    #[tokio::test]
+    async fn a_dial_as_noted_redials_nothing_and_notes_nothing() {
+        use test_front::Verdict;
+        let (base, log) = test_front::start(|seen| {
+            if seen.uri.contains("token=") {
+                Verdict::Accept
+            } else {
+                Verdict::Refuse(401, None)
+            }
+        })
+        .await;
+        let control = control_dial(&base);
+        assert_eq!(refused_with(dial_as_noted(&control, PER_DIAL).await), 401);
+        let seen = test_front::seen(&log);
+        assert_eq!(seen.len(), 1, "one dial, and no redial: {seen:?}");
+        assert_eq!(seen[0].uri, "/ws?role=agent&tid=t1");
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer tok/en"));
+        assert_eq!(
+            upgrade_auth::query_form_notes().carrier_for(&format!("{base}/ws")),
+            Carrier::Header,
+            "and nothing noted"
+        );
+
+        // The daemon's own dial needs the query form here, and notes it.
+        dial(&control, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("the query form upgrades");
+        dial_as_noted(&control, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("as noted, in the query form");
+        let seen = test_front::seen(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3].authorization, None);
+        assert!(seen[3].uri.ends_with("&token=tok%2Fen"), "{seen:?}");
+    }
+
     /// #3656 — a redial refused too notes nothing, and its answer is the one
     /// the dial hands back: a credential that the old server refuses keeps
     /// being offered in the header first.
@@ -741,5 +881,130 @@ mod tests {
         let seen = test_front::seen(&log);
         let carried: Vec<bool> = seen.iter().map(|s| s.authorization.is_some()).collect();
         assert_eq!(carried, [true, false, true, false], "{seen:?}");
+    }
+
+    /// FR-22 P6 — an upgrade tells the loops of its server whatever its path:
+    /// the relay's `/derp` wakes the ear on `/ws` of the same host and port,
+    /// and not one on another port. A name served from the address cache
+    /// tells its loops as an address literal does.
+    #[tokio::test]
+    async fn an_upgrade_tells_the_loops_of_its_host_and_port() {
+        use test_front::Verdict;
+        let (base, _log) = test_front::start(|_| Verdict::Accept).await;
+        let (elsewhere, _elsewhere_log) = test_front::start(|_| Verdict::Accept).await;
+        let control = upgrades_to(&format!("{base}/ws?role=agent&tid=t1")).expect("a host");
+        let other = upgrades_to(&format!("{elsewhere}/ws?role=agent&tid=t1")).expect("a host");
+        assert!(!control.has_changed().unwrap(), "nothing upgraded yet");
+
+        let relay = Dial {
+            url: format!("{base}/derp?role=agent&tid=t1"),
+            credential: Credential::token("tok/en"),
+        };
+        let _relay = dial(&relay, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("the relay upgrades");
+        assert!(
+            control.has_changed().unwrap(),
+            "the /derp upgrade tells the /ws loop of the same host and port"
+        );
+        assert!(!other.has_changed().unwrap(), "another port hears nothing");
+
+        // The address cache's path: a name nothing but the cache answers.
+        let local: std::net::SocketAddr = base.trim_start_matches("ws://").parse().unwrap();
+        let hostport = format!("ctl-dns-p6.invalid:{}", local.port());
+        tunnel_core::ctl_dns::remember(&hostport, &[local]);
+        let named = upgrades_to(&format!("ws://{hostport}/ws")).unwrap();
+        let _named_relay = connect(
+            format!("ws://{hostport}/derp")
+                .into_client_request()
+                .unwrap(),
+        )
+        .await
+        .expect("connects to the remembered address");
+        assert!(
+            named.has_changed().unwrap(),
+            "the cache's path tells it too"
+        );
+    }
+
+    /// FR-156 P2b1b — a control socket's address is its TCP peer, read off
+    /// the connected stream, on both of `connect`'s paths: an address literal
+    /// (`connect_async`'s own) and a name only the address cache answers. It
+    /// is kept under the server's `host:port`, the key P6 counts upgrades by.
+    #[tokio::test]
+    async fn a_control_sockets_address_is_its_tcp_peer_on_both_paths() {
+        use test_front::Verdict;
+        let (base, _log) = test_front::start(|_| Verdict::Accept).await;
+        let local: std::net::SocketAddr = base.trim_start_matches("ws://").parse().unwrap();
+
+        let literal = format!("{base}/ws?role=agent&tid=t1");
+        let (ws, _) = connect(literal.clone().into_client_request().unwrap())
+            .await
+            .expect("the address literal's path upgrades");
+        assert_eq!(
+            note_control_peer(&literal, &ws),
+            Some((format!("127.0.0.1:{}", local.port()), local)),
+            "the address literal's path"
+        );
+
+        let hostport = format!("ctl-dns-p2b1b.invalid:{}", local.port());
+        tunnel_core::ctl_dns::remember(&hostport, &[local]);
+        let named = format!("ws://{hostport}/ws?role=agent&tid=t1");
+        let (ws, _) = connect(named.clone().into_client_request().unwrap())
+            .await
+            .expect("the address cache's path upgrades");
+        assert_eq!(
+            note_control_peer(&named, &ws),
+            Some((hostport, local)),
+            "the address cache's path"
+        );
+    }
+
+    /// FR-22 P6 — only an opened socket shows the path works. A refusal (a
+    /// 401, the load balancer's 502, a 503), a front that closes before it
+    /// answers and a port nothing listens on tell no loop.
+    #[tokio::test]
+    async fn a_refusal_or_a_failed_dial_tells_no_loop() {
+        use test_front::Verdict;
+        for status in [401, 502, 503] {
+            let (base, _log) = test_front::start(move |_| Verdict::Refuse(status, None)).await;
+            let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+            assert_eq!(
+                refused_with(dial(&control_dial(&base), PER_DIAL).await),
+                status
+            );
+            assert!(!ear.has_changed().unwrap(), "{status}");
+        }
+
+        // A front that closes each connection before it answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+        let unanswered = dial(&control_dial(&base), PER_DIAL).await;
+        assert!(matches!(unanswered, Ok(Err(_))), "no answer, no upgrade");
+        assert!(
+            !ear.has_changed().unwrap(),
+            "a stream that ended unanswered"
+        );
+
+        // A port nothing listens on: the listener is gone with the statement.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let base = format!("ws://{closed}");
+        let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+        let refused = dial(&control_dial(&base), PER_DIAL).await;
+        assert!(
+            matches!(refused, Ok(Err(tungstenite::Error::Io(_)))),
+            "a refused connect"
+        );
+        assert!(!ear.has_changed().unwrap(), "a refused connect");
     }
 }

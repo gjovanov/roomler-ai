@@ -30,6 +30,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bson::oid::ObjectId;
 use hmac::{Hmac, Mac};
 use mediasoup::prelude::*;
+use roomler_core::ws::budget::Marked;
 use roomler_core::{WsCtx, WsHandler};
 use sha1::Sha1;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -81,6 +82,8 @@ impl WsHandler for Media {
 /// call" until a manual re-join + hangup); the Mongo lookup is the fallback
 /// for a session whose `media:join` never happened (HTTP call/join only).
 pub async fn on_closed(state: &ConferenceState, user_id: &ObjectId, connection_id: &str) {
+    // FR-162 P2 — the call's mark goes with the socket.
+    drop(state.call_marks.remove(connection_id));
     // Capture the call room BEFORE the media maps are consumed below
     // (`forward_close_leave` removes the remote_media_conns entry) — the
     // DB half of the leave still needs it.
@@ -170,12 +173,25 @@ async fn route_and_dispatch_media(
                 return;
             }
         };
-        match resolve_media_route(state, &rid, true).await {
+        // FR-162 P2 — the call marks this connection's seat before it is
+        // placed (`call_marks`). On a connection the socket budget ended first
+        // the join is not performed and nothing is answered: its socket is
+        // closing.
+        let mark = match state.core.socket_budget.mark(*user_id, connection_id) {
+            Marked::Carries(mark) => Some(mark),
+            Marked::Unknown => None,
+            Marked::Ended => {
+                debug!(%user_id, %connection_id, room = %rid, "media:join not taken: the socket budget ended its connection");
+                return;
+            }
+        };
+        let took = match resolve_media_route(state, &rid, true).await {
             MediaRoute::Local { create } => {
                 // A conn whose room came home (fold/rehome) no longer needs
                 // close-time forwarding to a remote owner.
                 state.remote_media_conns.remove(connection_id);
                 handle_media_join(state, &pass, frame, create).await;
+                state.room_manager.get_connection_room(connection_id) == Some(rid)
             }
             MediaRoute::Remote(owner) => {
                 // The owner admits the join again before it seats the
@@ -191,7 +207,17 @@ async fn route_and_dispatch_media(
                         .remote_media_conns
                         .insert(connection_id.to_string(), rid);
                 }
+                ok
             }
+        };
+        // A join that took keeps the mark, in place of the one an earlier join
+        // of this connection kept; one that did not take drops it, and leaves
+        // an earlier one as it is. The mark replaced drops with no guard held.
+        if took && let Some(mark) = mark {
+            let replaced = state
+                .call_marks
+                .insert(connection_id.to_string(), (rid, mark));
+            drop(replaced);
         }
         return;
     }
@@ -209,6 +235,14 @@ async fn route_and_dispatch_media(
                 state.remote_media_conns.remove(connection_id);
             }
         }
+    }
+    // FR-162 P2 — leaving the call takes its mark; a leave of another room
+    // leaves it.
+    if msg_type == "media:leave" {
+        let gone = state
+            .call_marks
+            .remove_if(connection_id, |_, (room, _)| *room == rid);
+        drop(gone);
     }
 }
 
@@ -463,6 +497,21 @@ pub(crate) async fn handle_media_join(
         state
             .room_manager
             .close_participant_of_user(&rid, connection_id, &user_id);
+        // The room itself was deleted while this join was on its way. Its
+        // teardown (`revoke`) ended the call for every seat it found, and a
+        // router this join built after that would outlive the room: no one can
+        // be admitted to a room that is gone, so an empty one goes, with its
+        // claim.
+        if matches!(refusal, media_gate::Refusal::NoRoom)
+            && state.room_manager.connection_ids(&rid).is_empty()
+        {
+            crate::media_cluster::close_room_here(
+                state,
+                &rid,
+                crate::media_cluster::CloseReason::RoomDeleted,
+            )
+            .await;
+        }
         refuse_join(state, &user_id, connection_id, rid, &refusal).await;
         return;
     }

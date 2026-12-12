@@ -117,6 +117,11 @@ pub struct Core {
     /// P6b — live per-region load written by the `/stats` poller; consulted
     /// by the Hub (session freeze) and the overlay pair-region pick.
     pub relay_load: RelayLoadMap,
+    /// FR-155 P1e — the generation floors a token rotation's commit pushes to
+    /// the regional relays, and the poller pushes again on every poll.
+    /// `Some` only while the token rotation is on and a ticket key is
+    /// configured (`crate::relay_floors`).
+    pub relay_floors: Option<Arc<crate::relay_floors::RelayFloors>>,
     /// FR-69 D6 — the inverse edges: every module's registered lifecycle
     /// hooks, invoked in `HOOK_ORDER` by whoever runs a cascade. Shared, so a
     /// registration made after this `Core` was cloned is visible to the clone.
@@ -125,6 +130,11 @@ pub struct Core {
     /// per-connection lifecycles the modules register for `/ws?role=agent`,
     /// dispatched by `fleet` (the socket's owner) per `ClientMsg::namespace()`.
     pub agent_socket: crate::agent_socket::AgentSocketRegistry,
+    /// FR-162 — how many sockets each identity holds on this pod: one table
+    /// for every socket role, and a permit an upgrade takes from it once the
+    /// credential is checked. Shared: every clone of this `Core` counts the
+    /// same pod.
+    pub socket_budget: crate::ws::budget::SocketBudget,
     /// FR-115 — this server sells plans: the hosted `saas` module is compiled
     /// in and mounted. Every plan limit binds only then. A self-hosted server
     /// (built without `saas`, as the published image and the compose build

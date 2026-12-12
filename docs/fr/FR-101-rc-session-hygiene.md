@@ -61,10 +61,10 @@ and the policy switch is useful either way.
 | Piece | Where |
 |---|---|
 | The setting: `TenantSettings.rc_session { clipboard, files, audio }`, each `on` (the default, and every row older than the field), `ask` or `off`. A stored value this build does not know, or one that is not a string at all, reads as `off` and never fails the tenant document | `crates/db/src/models/tenant.rs:116` (`RcSessionPolicy`) |
-| `GET /api/tenant/{tenant_id}/rc-session-policy` for any member; `PUT` with `MANAGE_TENANT`. The `PUT` is partial: a feature the body does not name keeps its value, and each named one is its own dotted `$set` (`crates/services/src/dao/tenant.rs:212`), so two admins cannot lose each other's change. Values are read strictly (`maybe` is a 400, not a silent `off`), and an unknown key is refused | `crates/modules/remote/src/session_policy.rs:85`, `:104` |
+| `GET /api/tenant/{tenant_id}/rc-session-policy` for any member; `PUT` with `MANAGE_TENANT`. The `PUT` is partial: a feature the body does not name keeps its value, and each named one is its own dotted `$set` (`crates/services/src/dao/tenant.rs:244`), so two admins cannot lose each other's change. Values are read strictly (`maybe` is a 400, not a silent `off`), and an unknown key is refused | `crates/modules/remote/src/session_policy.rs:85`, `:104` |
 | The authz gate reads the policy from the tenant row it already loads. A row it could not read is `OrgPolicy::Unavailable` (`crates/modules/fleet/src/hub.rs:561`), never "unrestricted" | `crates/modules/remote/src/controller.rs:803` |
 | The hub strips what the policy refuses before `rc:request` is built, after the legacy-grant `FILES` grandfathering. It names each refusal in `rc:session.created` (`features_refused`, feature → reason) and in the session's `session_requested` audit row (`features_stripped`). It forwards the policy to the agent in `rc:request.session_policy`, absent when it restricts nothing, so an org that sets nothing sends the same frame as before | `crates/modules/fleet/src/hub.rs:604` (`feature_grant`), called at `:1807` |
-| The cross-pod relay carries it to the owner pod's hub | `crates/modules/remote/src/relay.rs:536`, `:553` |
+| The cross-pod relay carries it to the owner pod's hub | `crates/modules/remote/src/relay.rs:561`, `:578` |
 
 **What `ask` means.** A feature set to `ask` survives only a session that the person at the device
 approves, on a prompt that names the feature. That is the `prompt` consent mode, on an agent that
@@ -81,7 +81,7 @@ advertises `session-policy` (P2b). Every other session goes without it:
   `AUDIO` permission bit is read by nothing; the hub clears it along with the flag.
 - The strip takes effect on every deployed agent, because the agent already enforces the grant it is
   sent: it refuses the `files` channel without `FILES` (`agents/roomlerd/src/peer.rs:1126`) and
-  clipboard traffic without `CLIPBOARD` (`agents/roomlerd/src/peer.rs:9412`), and adds no audio track
+  clipboard traffic without `CLIPBOARD` (`agents/roomlerd/src/peer.rs:9411`), and adds no audio track
   without `audio_enabled`. Until P2c the viewer does not explain the refusal.
 - ⚠️ **Mid-roll.** An absent `session_policy` in the relay body comes from an origin pod older than
   the feature and reads as unrestricted: that pod applied no policy and would have granted the
@@ -97,10 +97,10 @@ advertises `session-policy` (P2b). Every other session goes without it:
 
 | Piece | Where |
 |---|---|
-| The owner's floor: `rc_clipboard`, `rc_files`, `rc_audio`, each `on` (default), `ask` or `off`. Live, read strictly when set (`maybe` is refused, where the file's reader would read it as `off`), and absent from `DesiredConfig`, so no server can switch back on what the owner switched off. Over the LocalAPI only the person at the console may set them (root counts on Unix): they govern that person's clipboard, files and audio | `crates/agent-core/src/config.rs:1586`, `config_surface.rs`; `crates/localapi/src/lib.rs:3241` (the `CONSOLE_PERSON_KEYS` entries since #2871) |
-| The masking: the org's policy (from `rc:request`) and the floor, the stricter winning (`FeaturePolicy::stricter`, `crates/remote_control/src/models.rs:1461`, shared with the hub). `off` takes the feature out; `ask` survives only when the person here will approve the session on a prompt this agent raises (`person_asked`: never under `email`, `push` or `prompt_then_email`). Applied the moment the consent mode resolves and before anything reads the grant: the stash the channels enforce, the worker's params, the prompt | `agents/roomlerd/src/session_policy.rs:128` (`mask`), `:102`; applied at `agents/roomlerd/src/signaling.rs:4036` |
+| The owner's floor: `rc_clipboard`, `rc_files`, `rc_audio`, each `on` (default), `ask` or `off`. Live, read strictly when set (`maybe` is refused, where the file's reader would read it as `off`), and absent from `DesiredConfig`, so no server can switch back on what the owner switched off. Over the LocalAPI only the person at the console may set them (root counts on Unix): they govern that person's clipboard, files and audio | `crates/agent-core/src/config.rs:1594`, `config_surface.rs`; `crates/localapi/src/lib.rs:3621` (the `CONSOLE_PERSON_KEYS` entries since #2871) |
+| The masking: the org's policy (from `rc:request`) and the floor, the stricter winning (`FeaturePolicy::stricter`, `crates/remote_control/src/models.rs:1655`, shared with the hub). `off` takes the feature out; `ask` survives only when the person here will approve the session on a prompt this agent raises (`person_asked`: never under `email`, `push` or `prompt_then_email`). Applied the moment the consent mode resolves and before anything reads the grant: the stash the channels enforce, the worker's params, the prompt | `agents/roomlerd/src/session_policy.rs:147` (`mask`), `:121`; applied at `agents/roomlerd/src/signaling.rs:4144` |
 | The prompt names each `ask` feature in words ("Approving also allows clipboard, file transfer and audio."), on its own line under privacy mode's, inside the native panel's two-line detail | `session_policy.rs:202` |
-| `session-policy` in the caps, and the floor itself (`AgentCaps.session_policy`, `models.rs:518`, only when it restricts anything), re-announced on the heartbeat when the owner changes it | `signaling.rs:7214`, `:2342` |
+| `session-policy` in the caps, and the floor itself (`AgentCaps.session_policy`, `models.rs:543`, only when it restricts anything), re-announced on the heartbeat when the owner changes it | `signaling.rs:7271`, `:2686` |
 | The hub reads the floor from the caps and strips what the device will refuse, naming it `device_policy_off`; when both say `off`, the org's is the one named | `crates/modules/fleet/src/hub.rs:604` (`feature_grant`), `socket.rs:234` |
 
 - **The bypassed hub (AC4's device half).** The device holds its floor whatever the server sends. A
@@ -149,7 +149,7 @@ note per completed file, with the name hashed the moment it is noted. It sends t
 still reports. Detail, with the diagram: [`remote-control.md`](../remote-control.md) §11.3a.
 
 ⚠️ **Follow-up, found by FR-102 P9d's review (2026-10-17): the device-ended last sample on a
-supervised Mac.** The signalling loop's device-end arm (`agents/roomlerd/src/signaling.rs:2405`) sends
+supervised Mac.** The signalling loop's device-end arm (`agents/roomlerd/src/signaling.rs:2253`) sends
 that sample, then the terminate, on the connection's delegation channel whenever one is attached — for
 every session the loop holds, the worker's own included. A worker's own session (FR-43: the GUI worker
 is its own enrollment and serves its own sessions) therefore reports under the daemon's identity, and
@@ -176,7 +176,7 @@ that is P4b-2.
 | Piece | Where |
 |---|---|
 | The setting: `TenantSettings.rc_limits.max_secs`, `None` (the default, and every row older than the field) for no limit. Operator decision 2: off for existing tenants | `crates/db/src/models/tenant.rs:129` |
-| `GET /api/tenant/{tenant_id}/rc-session-limits` for any member; `PUT` with `MANAGE_TENANT`, one minute to one day, or `null` to clear. A body names the limits it changes (`idle_secs` too, since P4b-2) and leaves the other alone; a body naming neither, or an unknown key, is refused. The DAO `$set`s or `$unset`s each limit it names | `crates/modules/remote/src/session_policy.rs:229`, `:245`; `crates/services/src/dao/tenant.rs:178` |
+| `GET /api/tenant/{tenant_id}/rc-session-limits` for any member; `PUT` with `MANAGE_TENANT`, one minute to one day, or `null` to clear. A body names the limits it changes (`idle_secs` too, since P4b-2) and leaves the other alone; a body naming neither, or an unknown key, is refused. The DAO `$set`s or `$unset`s each limit it names | `crates/modules/remote/src/session_policy.rs:229`, `:245`; `crates/services/src/dao/tenant.rs:210` |
 | The authz gate reads it from the tenant row it already loads, and binds every controller with it, break-glass included. A row it could not read means no limit (the behaviour from before), never sessions ended on a guess. The relay carries it as `max_secs` to the owner pod; absent from an older origin pod reads as no limit | `crates/modules/remote/src/controller.rs:638`; `crates/modules/remote/src/relay.rs:151` |
 | The hub arms a timer when the session goes **live** (the agent's answer), not when it was requested, because consent can take minutes. The session record's limit is *taken* then, so a renegotiation never arms a second timer. At the limit the hub ends the session as `EndReason::IdleTimeout` and names the limit `max_duration` on `rc:terminate` (`limit`) to both ends and in the `session_ended` audit row (`limit`). These are fields, not a new reason or audit kind: an older agent, viewer or pod reads them as the reason it already knows | `crates/modules/fleet/src/hub.rs:2379`, `:2434` (`terminate_with_limit`) |
 | The viewer says "The session reached your organization's maximum length" (`friendlyEndReason`). `idle_timeout` is not a reason it retries, so it never reconnects around the limit; connecting again is a new session under a new timer. The org settings page gains "Remote session limits" | `ui/src/composables/useRemoteControl.ts:784`; `ui/src/components/admin/SettingsSection.vue:346` |
@@ -235,8 +235,8 @@ limit and ends the session itself. The hub's part is to tell it the limit and to
 
   | Entry point | Where | Before P1b |
   |---|---|---|
-  | The agent's enrollment: `roomlerd enroll` / `re-enroll`, the wizard's agent role, the desktop companion | [`enrollment.rs:648`](../../crates/agent-core/src/enrollment.rs#L648) | promoted, but only a lower-case `http://` |
-  | Every load of the agent config: `server_url`, `ws_url`, each `[[orgs]]` entry's | [`config.rs:3518`](../../crates/agent-core/src/config.rs#L3518) → [`secure_server_urls`, `:2500`](../../crates/agent-core/src/config.rs#L2500) | dialled as written |
+  | The agent's enrollment: `roomlerd enroll` / `re-enroll`, the wizard's agent role, the desktop companion | [`enrollment.rs:649`](../../crates/agent-core/src/enrollment.rs#L649) | promoted, but only a lower-case `http://` |
+  | Every load of the agent config: `server_url`, `ws_url`, each `[[orgs]]` entry's | [`config.rs:4065`](../../crates/agent-core/src/config.rs#L4065) → [`secure_server_urls`, `:2592`](../../crates/agent-core/src/config.rs#L2592) | dialled as written |
   | `roomler enroll` and the wizard's tunnel role | [`roomler-cli/src/config.rs:67`](../../agents/roomler-cli/src/config.rs#L67), called at [`cli.rs:1251`](../../agents/roomler-cli/src/cli.rs#L1251) and [`orchestrator_tunnel.rs:239`](../../agents/roomler-setup/src/orchestrator_tunnel.rs#L239) | the tunnel token was posted as written |
   | The tunnel CLI's config, from the file or `ROOMLER_TUNNEL_SERVER` | [`roomler-cli/src/config.rs:46`](../../agents/roomler-cli/src/config.rs#L46) | dialled as written |
   | `roomlerd anchor create` (FR-104) | `exec_service::origin_ok` | refuses plaintext already; unchanged |

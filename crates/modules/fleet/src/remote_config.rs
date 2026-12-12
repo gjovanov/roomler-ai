@@ -52,8 +52,9 @@ pub struct DesiredConfigBody {
     #[serde(default)]
     pub rc_media_legacy: Option<String>,
     /// Every other key in the body, kept only to be refused if it is a device
-    /// owner's ([`names_a_device_owned_key`]). Dropped silently, an `external_*`
-    /// key would answer 200 as if the push had taken. Never stored or logged.
+    /// owner's ([`names_a_device_owned_key`], [`DeviceSwitch::named_in`]).
+    /// Dropped silently, such a key would answer 200 as if the push had taken.
+    /// Never stored or logged.
     #[serde(flatten)]
     pub rest: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -87,9 +88,50 @@ pub enum ConfigDenyReason {
     CannotGrantSsh,
     /// FR-52 — the body names an `external_*` key, which no server may push.
     DeviceOwnedKey,
-    /// FR-135 §7.1 — the body names `rc_media_canary`, the switch that turns a
-    /// media path's new code on early, which is the device's.
-    DeviceOwnedSwitch,
+    /// FR-135 §7.1, FR-138 — the body names one of the device's own switches,
+    /// which no server may push. All share one code; the words name the key.
+    DeviceOwnedSwitch(DeviceSwitch),
+}
+
+/// A switch that is the device's own: each turns new code on, which is the
+/// device's decision or a release's, so no server may push it. A body naming
+/// one is refused by the switch's WHOLE name ([`DeviceSwitch::named_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSwitch {
+    /// FR-135 §7.1 — `rc_media_canary`, a media path's new code on early. It
+    /// shares no prefix with the pushable `rc_media_legacy`.
+    MediaCanary,
+    /// FR-138 — `rc_sessions_survive_reattach`, a live session kept through
+    /// the loss of the control socket. The server stages the fleet through
+    /// its resume scope instead.
+    SessionsSurviveReattach,
+    /// FR-158 P3a — `tunnel_sessions_survive_reattach`, a live tunnel session
+    /// kept through the loss of the control socket. The server stages the
+    /// fleet through the same resume scope.
+    TunnelSessionsSurviveReattach,
+}
+
+impl DeviceSwitch {
+    const ALL: [Self; 3] = [
+        Self::MediaCanary,
+        Self::SessionsSurviveReattach,
+        Self::TunnelSessionsSurviveReattach,
+    ];
+
+    /// The switch's key in the device's config.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MediaCanary => "rc_media_canary",
+            Self::SessionsSurviveReattach => "rc_sessions_survive_reattach",
+            Self::TunnelSessionsSurviveReattach => "tunnel_sessions_survive_reattach",
+        }
+    }
+
+    /// The switch a body names, by equality: a key that only starts like one,
+    /// or that one only starts like, is not it.
+    fn named_in(rest: &std::collections::BTreeMap<String, serde_json::Value>) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| rest.contains_key(s.key()))
+    }
 }
 
 impl ConfigDenyReason {
@@ -99,7 +141,7 @@ impl ConfigDenyReason {
             Self::CannotGrantExec => "cannot_grant_exec",
             Self::CannotGrantSsh => "cannot_grant_ssh",
             Self::DeviceOwnedKey => "device_owned_key",
-            Self::DeviceOwnedSwitch => "device_owned_switch",
+            Self::DeviceOwnedSwitch(_) => "device_owned_switch",
         }
     }
 
@@ -118,9 +160,19 @@ impl ConfigDenyReason {
                 "External access is the device owner's to set, on the device: no server can \
                  push an external_* key"
             }
-            Self::DeviceOwnedSwitch => {
+            Self::DeviceOwnedSwitch(DeviceSwitch::MediaCanary) => {
                 "rc_media_canary turns a media path's new code on early, which is the \
                  device's decision or a release's: no server can push it"
+            }
+            Self::DeviceOwnedSwitch(DeviceSwitch::SessionsSurviveReattach) => {
+                "rc_sessions_survive_reattach keeps a live remote session through the loss \
+                 of the device's control socket, which is the device's decision or a \
+                 release's: no server can push it"
+            }
+            Self::DeviceOwnedSwitch(DeviceSwitch::TunnelSessionsSurviveReattach) => {
+                "tunnel_sessions_survive_reattach keeps a device's live tunnel sessions \
+                 through the loss of its control socket, which is the device's decision or \
+                 a release's: no server can push it"
             }
         }
     }
@@ -314,11 +366,11 @@ pub async fn set_desired_config(
     let verdict = decide(perms, &agent.desired_config, &requested).and_then(|()| {
         if names_a_device_owned_key(&body.rest) {
             Err(ConfigDenyReason::DeviceOwnedKey)
-        } else if body.rest.contains_key("rc_media_canary") {
-            // FR-135 §7.1 — by WHOLE name: it shares no prefix with the
-            // pushable `rc_media_legacy`, and a 200 would say a push took that
-            // never will.
-            Err(ConfigDenyReason::DeviceOwnedSwitch)
+        } else if let Some(switch) = DeviceSwitch::named_in(&body.rest) {
+            // FR-135 §7.1, FR-138 — by WHOLE name: `rc_media_canary` shares no
+            // prefix with the pushable `rc_media_legacy`, and a 200 would say a
+            // push took that never will.
+            Err(ConfigDenyReason::DeviceOwnedSwitch(switch))
         } else {
             Ok(())
         }
@@ -346,10 +398,11 @@ pub async fn set_desired_config(
                 "desired-config: an external_* key was pushed — refused, it is the device's"
             );
         }
-        if reason == ConfigDenyReason::DeviceOwnedSwitch {
+        if let ConfigDenyReason::DeviceOwnedSwitch(switch) = reason {
             tracing::warn!(
                 tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
-                "desired-config: rc_media_canary was pushed — refused, it is the device's"
+                "desired-config: {} was pushed — refused, it is the device's",
+                switch.key()
             );
         }
         return Err(ApiError::Forbidden(reason.message().to_string()));
@@ -738,6 +791,41 @@ mod tests {
         }
     }
 
+    /// FR-135 §7.1, FR-138, FR-158 — a body naming one of the device's own
+    /// switches is refused by the switch's WHOLE name, under the one code
+    /// `device_owned_switch`, in words that name that switch and no other. A
+    /// key that only starts like a switch, or that one only starts like, is
+    /// not it: `ssh` is a prefix of `ssh-consent`, and the two differ. Nor is
+    /// R3's `tunnel_peers_survive_reattach`, a different switch.
+    #[test]
+    fn a_device_switch_is_refused_by_its_whole_name() {
+        let body = |key: &str| {
+            std::collections::BTreeMap::from([(key.to_owned(), serde_json::json!(true))])
+        };
+        for switch in DeviceSwitch::ALL {
+            assert_eq!(DeviceSwitch::named_in(&body(switch.key())), Some(switch));
+            let reason = ConfigDenyReason::DeviceOwnedSwitch(switch);
+            assert_eq!(reason.wire(), "device_owned_switch");
+            let words = reason.message();
+            assert!(words.starts_with(switch.key()), "{words}");
+            for other in DeviceSwitch::ALL.into_iter().filter(|o| *o != switch) {
+                assert!(!words.contains(other.key()), "{words}");
+            }
+        }
+        for near in [
+            "rc_sessions_survive_reattach_v2",
+            "rc_sessions_survive",
+            "x_rc_sessions_survive_reattach",
+            "rc_media_canary_x",
+            "rc_media",
+            "tunnel_sessions_survive_reattach_v2",
+            "tunnel_sessions_survive",
+            "tunnel_peers_survive_reattach",
+        ] {
+            assert_eq!(DeviceSwitch::named_in(&body(near)), None, "{near}");
+        }
+    }
+
     /// FR-130 P1b — the colour-description switch is no gate either: `off`
     /// only removes metadata from the stream, and `on` or a clear writes what
     /// the built-in default writes. So `MANAGE_AGENTS` alone may push any of
@@ -794,5 +882,50 @@ mod tests {
                 Ok(s) => panic!("{unread:?} must be refused, got {s:?}"),
             }
         }
+    }
+}
+
+/// FR-148 P0 step 4b-7 — `path_probe`, the open-time train's switch, is the
+/// device's own, as `path_model`, `inflight_budget` and `video_deadline` are.
+#[cfg(test)]
+mod path_probe_tests {
+    use super::*;
+
+    /// The body has no field for it, so a push naming it lands in `rest`,
+    /// which the route reads only for a device-owned refusal: it is no
+    /// `external_*` key and no `DeviceSwitch`, so it is dropped unread with
+    /// the body's other unknown keys, as its siblings are. And
+    /// `DesiredConfig`, what the route stores and a device reconciles, cannot
+    /// hold it: read with it and written back, it carries none.
+    #[test]
+    fn desired_config_carries_no_path_probe() {
+        let body: DesiredConfigBody = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+        }))
+        .expect("a body");
+        assert_eq!(body.exec_enabled, Some(true));
+        assert_eq!(
+            body.rest.get("path_probe"),
+            Some(&serde_json::json!("open")),
+            "no field of the body takes it"
+        );
+        assert!(!names_a_device_owned_key(&body.rest));
+        assert_eq!(DeviceSwitch::named_in(&body.rest), None);
+        let stored: DesiredConfig = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+            "revision": 1,
+        }))
+        .expect("a desired config");
+        let json = serde_json::to_value(&stored).expect("serialises");
+        let keys: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(keys.contains(&"exec_enabled"), "{keys:?}");
+        assert!(!keys.contains(&"path_probe"), "{keys:?}");
     }
 }

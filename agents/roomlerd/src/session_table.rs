@@ -13,7 +13,8 @@
 //! with `rc:session.resumed` or `rc:terminate`.
 //!
 //! Which way a connection ends decides ([`ConnExit::kind`], spec §2.2): the
-//! twelve exits that lost only the path keep what can be kept, and the five that
+//! thirteen exits that lost only the path, and the re-key's (FR-155 P3-2), keep
+//! what can be kept, and the five that
 //! ended the process, the machine or the device's standing close every peer,
 //! kept ones included. A refused token closes them too (`run`'s `AuthRejected`
 //! arm).
@@ -37,6 +38,14 @@
 //!
 //! Off is today: with the switch off, or no window ever announced, every exit
 //! closes every peer as `close_all_peers` did, the same order, label and line.
+//!
+//! FR-138 P4-0 — and the switch alone changes nothing else either. The server's
+//! end said peer to peer (C1), a delegated session offered `keepable` and its
+//! record (P2b), and the daemon serving a message about a session it holds (A1)
+//! each wait for a window this connection's server announced and has not
+//! withdrawn ([`SessionTable::window_open`]). So a device the resume scope does
+//! not cover, or no longer covers, behaves exactly as with the switch off, and
+//! the scope alone stages the fleet, the switch's default being on (P4-1).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -84,10 +93,13 @@ const PENDING_CAP: usize = 64;
 const SAY_BUDGET: Duration = Duration::from_secs(2);
 
 /// The device's switch: `rc_sessions_survive_reattach` in the config, or
-/// `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`. Default off. Device-side and not
-/// pushable: `DesiredConfig` has no such field. Read once per connection.
+/// `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`. Default ON (P4-1): only `0`, `false`,
+/// `no` or `off` turns it off, and an empty or unknown value is on. Device-side,
+/// never pushable (`DesiredConfig` has no such field), read once per connection.
+/// On, it says `rc-resume` and changes nothing else until a window is announced
+/// (P4-0). A supervised Mac's GUI worker reads the root's (`WORKER_ENV_FORWARD`).
 pub(crate) fn survive_enabled() -> bool {
-    tunnel_core::env::flag("RC_SESSIONS_SURVIVE_REATTACH", false)
+    tunnel_core::env::flag("RC_SESSIONS_SURVIVE_REATTACH", true)
 }
 
 /// Whether this connection builds sessions it may keep: the switch.
@@ -99,12 +111,14 @@ pub(crate) fn survive_enabled() -> bool {
 /// daemon serves itself no longer crosses to the worker
 /// ([`crate::delegate::served_by_daemon`]). A delegated session it cannot keep
 /// (an older worker's, or one with no worker attached) it does not claim, and
-/// the server ends that at the hello (D1).
+/// the server ends that at the hello (D1). P4-0: nothing of it happens until
+/// this connection's server announces a window ([`SessionTable::window_open`]).
 pub(crate) fn connection_keeps(switch_on: bool, delegation_host: bool) -> bool {
     if switch_on && delegation_host {
         info!(
-            "rc: this loop holds the delegation host (a supervised Mac); its delegated sessions \
-             are kept by the GUI worker on this loop's orders; the switch is on (FR-138 P2b)"
+            "rc: this loop holds the delegation host (a supervised Mac) and its switch is on; \
+             while its server announces a window, its delegated sessions are kept by the GUI \
+             worker on this loop's orders (FR-138 P2b)"
         );
     }
     switch_on
@@ -122,8 +136,9 @@ pub(crate) fn apply_resume_word(rpc: &mut Vec<String>, on: bool) {
     }
 }
 
-/// The seventeen ways a connection ends, one per arm of `connect_once` and
-/// `handle_server_msg` that used to call `close_all_peers` (spec §2.2).
+/// The nineteen ways a connection ends, one per arm of `connect_once` and
+/// `handle_server_msg`: the seventeen that used to call `close_all_peers`
+/// (spec §2.2), FR-22 P5b's hand-over, and FR-155 P3-2's re-key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConnExit {
     /// A stop, an update, a restart.
@@ -162,6 +177,13 @@ pub(crate) enum ConnExit {
     Goodbye,
     /// FR-40's key rotation.
     KeyRotated,
+    /// FR-22 P5b's hand-over: the socket was silent after a network change,
+    /// and a replacement that was already open took its place.
+    Handover,
+    /// FR-155 P3-2 — the re-key's step 2: the look before the next
+    /// connection asks for new credentials. Q1 waited for no live work, and
+    /// what the connection held is kept as at a lost path.
+    Rekey,
 }
 
 /// What an exit means for the sessions the connection held.
@@ -178,7 +200,7 @@ pub(crate) enum ExitKind {
 }
 
 impl ConnExit {
-    pub(crate) const ALL: [ConnExit; 17] = [
+    pub(crate) const ALL: [ConnExit; 19] = [
         ConnExit::Shutdown,
         ConnExit::Sleep,
         ConnExit::ResumeFromSuspend,
@@ -196,6 +218,8 @@ impl ConnExit {
         ConnExit::PongRttDegraded,
         ConnExit::Goodbye,
         ConnExit::KeyRotated,
+        ConnExit::Handover,
+        ConnExit::Rekey,
     ];
 
     /// Spec §2.2 and §4.1. A resume from suspend stays terminal: after a nap
@@ -209,7 +233,8 @@ impl ConnExit {
             | ConnExit::KeyRotated => ExitKind::Terminal,
             ConnExit::NetChangeProbe
             | ConnExit::NetChangeReprobe
-            | ConnExit::NetChangePingFailed => ExitKind::NetChange,
+            | ConnExit::NetChangePingFailed
+            | ConnExit::Handover => ExitKind::NetChange,
             ConnExit::RxDeadline
             | ConnExit::KeepaliveUnanswered
             | ConnExit::KeepaliveSendFailed
@@ -218,7 +243,8 @@ impl ConnExit {
             | ConnExit::PongReplyFailed
             | ConnExit::ServerClosed
             | ConnExit::ReadError
-            | ConnExit::PongRttDegraded => ExitKind::Transient,
+            | ConnExit::PongRttDegraded
+            | ConnExit::Rekey => ExitKind::Transient,
         }
     }
 
@@ -242,6 +268,8 @@ impl ConnExit {
             ConnExit::PongRttDegraded => "pong_rtt_degraded",
             ConnExit::Goodbye => "goodbye",
             ConnExit::KeyRotated => "key_rotated",
+            ConnExit::Handover => "handover",
+            ConnExit::Rekey => "rekey",
         }
     }
 
@@ -638,6 +666,10 @@ pub(crate) struct SessionTable<P: TablePeer = AgentPeer> {
     window: Option<Duration>,
     /// This connection's outbound queue, while one is up.
     current: Option<mpsc::Sender<ClientMsg>>,
+    /// FR-22 P5a — how this connection ended and when: the first exit that
+    /// named itself ([`Self::end_connection`]). `run` takes it once the
+    /// connection has returned ([`Self::take_end`]).
+    ended: Option<(ConnExit, Instant)>,
     /// `rc_max_sessions`: kept sessions count against it.
     capacity: usize,
     on_end: EndHook,
@@ -668,6 +700,7 @@ impl<P: TablePeer> SessionTable<P> {
             survive: false,
             window: None,
             current: None,
+            ended: None,
             capacity: capacity.max(1),
             on_end,
             ended_tx,
@@ -704,15 +737,24 @@ impl<P: TablePeer> SessionTable<P> {
     /// FR-138 P2b (A3) — the gate crossed `session_id`'s offer to the worker:
     /// a session whose params crossed `keepable` gets a record, attached to
     /// this connection, and the worker's replies about it are bound to the
-    /// record's link. Anything else (the switch off, an older worker, no
-    /// connection) gets none and is served as today. `generation` is the
-    /// attach generation the gate read ([`Self::live_generation`]).
+    /// record's link. Anything else (the switch off, no window open on this
+    /// connection, an older worker, no connection) gets none and is served as
+    /// today. `generation` is the attach generation the gate read
+    /// ([`Self::live_generation`]).
+    ///
+    /// P4-0 — the params said `keepable` only under a window
+    /// ([`Self::window_open`], the `Request` arm), and the offer needs one too:
+    /// with none the record would only ever be closed, and its `Close` and
+    /// `Ended` would reach the worker where the switch off sends nothing. A
+    /// window withdrawn between the two leaves the worker a session the daemon
+    /// orders nothing about, which still closes: on its own end (B6), its
+    /// `Terminate`, or the channel's end.
     pub(crate) fn cross_offer(&mut self, session_id: ObjectId, generation: Option<u64>) {
         let Some(host) = self.host.clone() else {
             return;
         };
         let hex = session_id.to_hex();
-        if !self.survive || !host.is_keepable(&hex) {
+        if !self.window_open() || !host.is_keepable(&hex) {
             return;
         }
         let (Some(current), Some(generation)) = (self.current.clone(), generation) else {
@@ -743,7 +785,8 @@ impl<P: TablePeer> SessionTable<P> {
     }
 
     /// FR-138 P2b — whether the table keeps a record of this delegated session.
-    #[cfg(test)]
+    /// #4690 — its GUI worker holds the peer, so the daemon keeps the
+    /// session's setup while it does (`signaling::session_held`).
     pub(crate) fn holds_record(&self, session_id: &ObjectId) -> bool {
         self.records.contains_key(session_id)
     }
@@ -1301,6 +1344,7 @@ impl<P: TablePeer> SessionTable<P> {
         self.survive = survive;
         self.window = None;
         self.current = None;
+        self.ended = None;
         // FR-138 P2b (A9) — what a gone worker held is never claimed.
         self.prune_records();
         self.close_due().await;
@@ -1333,6 +1377,29 @@ impl<P: TablePeer> SessionTable<P> {
     /// Whether this connection builds sessions it may keep: its switch.
     pub(crate) fn keeps_sessions(&self) -> bool {
         self.survive
+    }
+
+    /// FR-138 P4-0 — this connection's server announced a window and has not
+    /// withdrawn it. What everything new waits for, where the switch alone
+    /// once decided: the server's end said peer to peer (C1,
+    /// [`Self::close_terminated`]), a delegated session offered `keepable` and
+    /// its record ([`Self::cross_offer`]), and the daemon serving a session it
+    /// holds ([`Self::keeping`]). Read at the moment of each decision, so a
+    /// window announced after a session went live counts from then, and one
+    /// withdrawn counts no more. It implies the switch: [`Self::set_window`]
+    /// ignores a window while the switch is off.
+    pub(crate) fn window_open(&self) -> bool {
+        self.survive && self.window.is_some()
+    }
+
+    /// FR-138 P4-0 — A1's gate (`crate::delegate::served_by_daemon`): this loop
+    /// keeps sessions now. A window is open, or a session is still kept from an
+    /// earlier connection, which only a window could have kept and whose peer
+    /// is this loop's to close: a `Terminate` for it that crossed to a worker
+    /// would leave it open until its deadline. With neither, the gate is
+    /// today's, as with the switch off.
+    pub(crate) fn keeping(&self) -> bool {
+        self.window_open() || self.has_kept()
     }
 
     /// `rc:agent.resume_window`: the window, capped at [`WINDOW_CAP`], or `None`
@@ -1414,7 +1481,13 @@ impl<P: TablePeer> SessionTable<P> {
     /// of its own, so the loop waits for neither.
     ///
     /// Off is today: with the switch off it closes here, within the budget,
-    /// and says nothing.
+    /// and says nothing. P4-0 — and so it does with no window open on this
+    /// connection ([`Self::window_open`]): none announced, as to a device the
+    /// resume scope does not cover, or one withdrawn. A session kept under an
+    /// earlier connection's window is no exception: with no window its claim
+    /// is refused `agent_disconnect` at the hello, an end its viewer redials
+    /// after anyway. A GUI worker's delegated table says it always: it holds
+    /// only what the daemon offered `keepable`, which takes the daemon's window.
     pub(crate) async fn close_terminated(
         &self,
         peer: P,
@@ -1423,7 +1496,7 @@ impl<P: TablePeer> SessionTable<P> {
         limit: Option<&str>,
         grace: Duration,
     ) {
-        if !self.survive {
+        if !(self.worker || self.window_open()) {
             close_within_budget(peer.close(), session_id, "terminate").await;
             return;
         }
@@ -1563,6 +1636,13 @@ impl<P: TablePeer> SessionTable<P> {
         true
     }
 
+    /// FR-22 P5a — the exit that ended the last connection and when it did,
+    /// once. `None` for a connection that returned without naming one (a
+    /// `?`), and for one that never came up.
+    pub(crate) fn take_end(&mut self) -> Option<(ConnExit, Instant)> {
+        self.ended.take()
+    }
+
     /// The connection ended by `exit`. A terminal exit or the switch off
     /// closes every peer, kept ones included. With no window announced on
     /// this connection, what it built closes as before, and what the last one
@@ -1570,6 +1650,10 @@ impl<P: TablePeer> SessionTable<P> {
     /// can be kept is kept until its deadline, and the rest close.
     pub(crate) async fn end_connection(&mut self, exit: ConnExit) {
         self.current = None;
+        // FR-22 P5a — stamped here, before any close below takes its time.
+        if self.ended.is_none() {
+            self.ended = Some((exit, Instant::now()));
+        }
         let kind = exit.kind();
         if kind == ExitKind::Terminal || !self.survive {
             return self.close_all(exit.label()).await;
@@ -2279,11 +2363,11 @@ mod tests {
             .expect("connect_once and the end of its setup")
     }
 
-    // ─── The seventeen arms (spec §2.2) ─────────────────────────────────────
+    // ─── The nineteen arms (spec §2.2, FR-22 P5b's hand-over, FR-155 P3-2's re-key) ─
     //
     // Each runs the arm with the switch on and a 60 s window announced, two
     // live sessions in the table. Written first: at the pin every arm closes
-    // every peer, so the twelve transient arms fail there.
+    // every peer, so the arms that keep fail there.
 
     async fn the_arm_keeps_every_session(exit: ConnExit) {
         let mut r = rig(true, Some(60), 2).await;
@@ -2344,10 +2428,12 @@ mod tests {
         arm_pong_rtt_degraded_keeps_its_sessions: PongRttDegraded => the_arm_keeps_every_session,
         arm_goodbye_closes_every_peer: Goodbye => the_arm_closes_every_peer,
         arm_key_rotated_closes_every_peer: KeyRotated => the_arm_closes_every_peer,
+        arm_handover_keeps_its_sessions: Handover => the_arm_keeps_every_session,
+        arm_rekey_keeps_its_sessions: Rekey => the_arm_keeps_every_session,
     }
 
     #[test]
-    fn twelve_arms_keep_and_five_close() {
+    fn fourteen_arms_keep_and_five_close() {
         let terminal: Vec<ConnExit> = ConnExit::ALL
             .into_iter()
             .filter(|e| e.kind() == ExitKind::Terminal)
@@ -2371,12 +2457,13 @@ mod tests {
             [
                 ConnExit::NetChangeProbe,
                 ConnExit::NetChangeReprobe,
-                ConnExit::NetChangePingFailed
+                ConnExit::NetChangePingFailed,
+                ConnExit::Handover
             ]
         );
         let labels: std::collections::HashSet<&str> =
             ConnExit::ALL.iter().map(|e| e.label()).collect();
-        assert_eq!(labels.len(), 17, "every exit has its own label");
+        assert_eq!(labels.len(), 19, "every exit has its own label");
     }
 
     /// Every arm of the connection ends through the table, under its own name,
@@ -2411,6 +2498,25 @@ mod tests {
             code.matches("close_all(\"token_refused\")").count(),
             1,
             "a refused token closes every peer, kept ones included"
+        );
+    }
+
+    /// FR-155 P3-2 — step 1 of the re-key runs only on an attempt that dials:
+    /// its condition names `handed`, so an attempt that starts on a hand-over's
+    /// socket (FR-22 P5b) takes no look, and starts at once on the token its
+    /// upgrade carried.
+    #[test]
+    fn an_attempt_on_a_handed_over_socket_takes_no_look() {
+        let code = signaling_code();
+        let call = code
+            .find("ctx.rekey.before_connect(")
+            .expect("step 1's call site");
+        let condition = &code[code[..call]
+            .rfind("ifctx.rekey.active()")
+            .expect("step 1's condition")..call];
+        assert!(
+            condition.starts_with("ifctx.rekey.active()&&handed.is_none(){"),
+            "step 1's condition names `handed`: {condition}"
         );
     }
 
@@ -2454,6 +2560,28 @@ mod tests {
         assert_eq!(r.table.set_window(0), None);
         r.table.end_connection(ConnExit::ReadError).await;
         assert_eq!(r.closes(), 1);
+    }
+
+    /// FR-22 P5a — a connection's end is stamped by the first exit that names
+    /// itself, when it does, and taken once. The next connection starts with
+    /// none.
+    #[tokio::test]
+    async fn a_connections_end_is_stamped_once_and_taken_once() {
+        let mut r = rig(true, Some(60), 1).await;
+        assert_eq!(r.table.take_end(), None, "a connection that is up");
+        let before = Instant::now();
+        r.table.end_connection(ConnExit::NetChangeProbe).await;
+        let after = Instant::now();
+        r.table.end_connection(ConnExit::ReadError).await;
+        let (exit, at) = r.table.take_end().expect("the end was stamped");
+        assert_eq!(exit, ConnExit::NetChangeProbe, "the first exit names it");
+        assert!(before <= at && at <= after, "stamped as the exit was named");
+        assert_eq!(r.table.take_end(), None, "taken once");
+        // One that nobody took does not outlive its connection.
+        r.table.end_connection(ConnExit::ServerClosed).await;
+        r.table.begin_connection(true).await;
+        assert_eq!(r.table.take_end(), None);
+        r.table.close_all("test_end").await;
     }
 
     /// A supervised Mac's delegated session (P2b's) and an external one (D3)
@@ -3289,6 +3417,32 @@ mod tests {
         );
     }
 
+    /// FR-138 D3 — an external (FR-52) session is built with no link, so the
+    /// table closes it at every exit, as before
+    /// (`a_delegated_or_external_session_closes_at_a_transient_exit`). It is
+    /// external when FR-52 sealed its answer, and the offer's one way into the
+    /// table drops the link for it. A source check: the offer's arm needs a
+    /// live socket, a binding and a peer. A delegated one is never `keepable`
+    /// (`delegate::session_keepable`).
+    #[test]
+    fn an_external_session_is_built_without_a_link() {
+        let code = signaling_code();
+        assert_eq!(
+            code.matches("letexternal=extauth_mac.is_some();").count(),
+            1,
+            "D3: a session is external when FR-52 sealed its answer"
+        );
+        assert_eq!(
+            code.matches(".insert(session_id,peer,").count(),
+            1,
+            "the offer's one way into the table"
+        );
+        assert!(
+            code.contains("peers.insert(session_id,peer,link.filter(|_|!external))"),
+            "D3: an external session goes into the table with no link"
+        );
+    }
+
     // ─── FR-138 P2b: a supervised Mac's delegated sessions ─────────────────
     //
     // The daemon claims a delegated session and keeps a RECORD of it, with no
@@ -3487,8 +3641,8 @@ mod tests {
         let code = signaling_code();
         for (needle, what) in [
             (
-                "served_by_daemon(peers.keeps_sessions()",
-                "A1: the gate asks the table first, with the switch",
+                "served_by_daemon(peers.keeping()",
+                "A1: the gate asks the table first, while it keeps (P4-0)",
             ),
             ("session_keepable(", "A2: the params say keepable"),
             ("peers.cross_offer(", "A3: a crossed offer gets its record"),
@@ -3545,7 +3699,7 @@ mod tests {
     }
 
     /// FR-138 P2b (R3, A4, A5) — a delegated session the daemon will claim is
-    /// kept at each of the twelve transient exits with a window, claimed by the
+    /// kept at each of the fourteen exits that keep, with a window, claimed by the
     /// next hello, and the worker is told once, with the window.
     #[tokio::test]
     async fn p2b_a_record_is_kept_at_every_transient_exit_and_the_worker_told_once() {
@@ -3600,16 +3754,18 @@ mod tests {
         assert!(r.table.kept_ids().is_empty());
     }
 
-    /// FR-138 P2b (R5, M3) — a connection that ends before its server announced
-    /// a window closes the records it built, in the worker too.
+    /// FR-138 P2b (R5, M3), P4-0 — a connection whose server announced no
+    /// window makes no record of a delegated session, so its end tells the
+    /// worker nothing. A record made under a window that was withdrawn since
+    /// closes in the worker at the exit
+    /// (`p4_0_a_record_made_under_a_window_withdrawn_since_closes_at_the_exit`).
     #[tokio::test]
-    async fn p2b_with_no_window_a_record_is_closed_not_kept() {
+    async fn p2b_with_no_window_no_record_is_made() {
         let mut r = record_rig(8, None, 1).await;
-        assert!(r.table.holds_record(&r.ids[0]), "the offer made its record");
+        assert!(!r.table.holds_record(&r.ids[0]), "no window, no record");
         r.table.end_connection(ConnExit::ReadError).await;
         assert!(r.table.kept_ids().is_empty());
-        assert_eq!(closes_of(&sent(&mut r.frames)), hexes(&r.ids));
-        assert!(!r.table.holds_record(&r.ids[0]));
+        assert!(sent(&mut r.frames).is_empty(), "the worker is told nothing");
     }
 
     /// FR-138 P2b (R6, A6) — `resumed` re-attaches a kept record, points its
@@ -4354,5 +4510,490 @@ mod tests {
             vec![(a, EndReason::AgentDisconnect)],
             "the server hears the end"
         );
+    }
+
+    // ─── FR-138 P4-0: the switch on with no window is the switch off ───────
+    //
+    // P4 flips the switch's default on, and from then the resume scope must be
+    // the only thing that changes what a device does: a device the scope does
+    // not cover is announced no window. So everything the switch alone used to
+    // gate waits for a window this connection's server announced and has not
+    // withdrawn. Each test below compares the switch on with no window (none
+    // announced, one announced as 0, one withdrawn) against the switch off, on
+    // what can be seen of a session: its peer's closes, whether it stopped
+    // serving and what it said on its control channel, the end hook, the log
+    // lines with their ids masked, what stays held or kept, what the server
+    // hears after the next hello, and what the GUI worker is told. Written
+    // first: at the seam C1 and the delegation host's records read the switch
+    // alone.
+
+    use crate::peer::files_log_tests::Logged;
+
+    /// How the window stands when the device decides.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum NoWindow {
+        /// The server announced none: a device the scope does not cover.
+        Unannounced,
+        /// It announced 0.
+        Zero,
+        /// It announced one and the scope's reconcile withdrew it (0) before
+        /// the decision. A session the test builds is built under it.
+        Withdrawn,
+    }
+
+    const NO_WINDOW: [NoWindow; 3] = [NoWindow::Unannounced, NoWindow::Zero, NoWindow::Withdrawn];
+
+    /// `n` live sessions on a connection whose switch is `on`, the window
+    /// standing as `w` once they are built.
+    async fn no_window_rig(on: bool, w: NoWindow, n: usize) -> Rig {
+        let built_under = (w == NoWindow::Withdrawn).then_some(60);
+        let mut r = rig(on, built_under, n).await;
+        if w != NoWindow::Unannounced {
+            r.table.set_window(0);
+        }
+        r
+    }
+
+    /// The lines `log` holds, each 24-hex id masked: two runs build different
+    /// sessions.
+    fn masked_lines(log: &Logged) -> Vec<String> {
+        log.text()
+            .lines()
+            .map(|line| {
+                let mut out = String::with_capacity(line.len());
+                let mut run = String::new();
+                for c in line.chars().chain(std::iter::once('\n')) {
+                    if c.is_ascii_hexdigit() {
+                        run.push(c);
+                        continue;
+                    }
+                    out.push_str(if run.len() == 24 { "<id>" } else { &run });
+                    run.clear();
+                    if c != '\n' {
+                        out.push(c);
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// What the next connection sees of the last one: its hello's claim, and
+    /// what the server hears right after the hello.
+    async fn next_hello<P: TablePeer>(table: &mut SessionTable<P>) -> (usize, usize) {
+        let on = table.keeps_sessions();
+        let (tx, mut heard) = mpsc::channel(64);
+        let claim = table.begin_connection(on).await.len();
+        table.connected(&tx);
+        (claim, drain(&mut heard).len())
+    }
+
+    /// What can be seen of a connection's end on the device.
+    #[derive(Debug, PartialEq)]
+    struct EndSurface {
+        /// Per peer: its closes, whether it stopped serving, what it said.
+        peers: Vec<(usize, bool, Vec<serde_json::Value>)>,
+        /// The end hook: the banner, the lock, the recording.
+        ends: Vec<RealEnd>,
+        /// What the end logged, ids masked.
+        lines: Vec<String>,
+        /// What still counts against the capacity, and what is kept.
+        held: usize,
+        kept: usize,
+        /// Sent on the connection that ended.
+        on_the_old: usize,
+        /// The next hello's claim, and what the server hears after it.
+        claim: usize,
+        heard: usize,
+    }
+
+    async fn end_surface(mut r: Rig, exit: ConnExit) -> EndSurface {
+        let log = Logged::start(tracing::Level::INFO);
+        r.table.end_connection(exit).await;
+        let lines = masked_lines(&log);
+        drop(log);
+        let peers = r
+            .sessions
+            .iter()
+            .map(|s| (s.peer.closes(), s.peer.stopped(), s.peer.said()))
+            .collect();
+        let ends = r.ends.all().into_iter().map(|(_, e)| e).collect();
+        let (held, kept) = (r.table.len(), r.table.kept_ids().len());
+        let on_the_old = drain(&mut r.conn).len();
+        let (claim, heard) = next_hello(&mut r.table).await;
+        EndSurface {
+            peers,
+            ends,
+            lines,
+            held,
+            kept,
+            on_the_old,
+            claim,
+            heard,
+        }
+    }
+
+    /// The daemon's own table at each of the nineteen arms: the switch on
+    /// with no window ends a connection exactly as the switch off does, the
+    /// same closes, hook calls, lines (`torn down peers`, and no detach line),
+    /// nothing kept and nothing queued for the server.
+    #[tokio::test]
+    async fn p4_0_with_no_window_every_arm_ends_as_with_the_switch_off() {
+        for exit in ConnExit::ALL {
+            let off = end_surface(rig(false, None, 2).await, exit).await;
+            assert_eq!(
+                off.peers,
+                vec![(1, false, vec![]), (1, false, vec![])],
+                "{exit:?}: off closes every peer"
+            );
+            assert_eq!(
+                off.lines
+                    .iter()
+                    .filter(|l| l.contains("torn down peers"))
+                    .count(),
+                1,
+                "{exit:?}: {:?}",
+                off.lines
+            );
+            for w in NO_WINDOW {
+                let on = end_surface(no_window_rig(true, w, 2).await, exit).await;
+                assert_eq!(
+                    on, off,
+                    "{exit:?}, {w:?}: the switch on with no window is the switch off"
+                );
+            }
+        }
+    }
+
+    /// What can be seen of the server's end of a session (C1) on the device.
+    #[derive(Debug, PartialEq)]
+    struct TerminateSurface {
+        /// Closed before the call returned.
+        closed_at_once: usize,
+        stopped: bool,
+        /// Once the grace and more passed.
+        closes: usize,
+        said: Vec<serde_json::Value>,
+        lines: Vec<String>,
+    }
+
+    /// The `Terminate` arm on the rig's first session: taken out, then C1.
+    async fn terminate_surface(mut r: Rig) -> TerminateSurface {
+        let id = r.sessions[0].id;
+        let peer = r.sessions[0].peer.clone();
+        let log = Logged::start(tracing::Level::INFO);
+        let taken = r.table.take(&id, "terminate").expect("the table holds it");
+        r.table
+            .close_terminated(
+                taken,
+                id,
+                &EndReason::AdminTerminated,
+                Some("max_duration"),
+                Duration::from_secs(1),
+            )
+            .await;
+        let closed_at_once = peer.closes();
+        let stopped = peer.stopped();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        TerminateSurface {
+            closed_at_once,
+            stopped,
+            closes: peer.closes(),
+            said: peer.said(),
+            lines: masked_lines(&log),
+        }
+    }
+
+    /// C1 — the server's end of an attached session (a kick, the maximum
+    /// length) on a connection with no window closes the peer at once and
+    /// says nothing on its channel, as with the switch off. With a window,
+    /// one announced after the session went live too, it is said peer to peer
+    /// first and the peer closes after the grace.
+    #[tokio::test(start_paused = true)]
+    async fn p4_0_with_no_window_the_servers_end_closes_at_once_as_off() {
+        let off = terminate_surface(rig(false, None, 1).await).await;
+        assert_eq!(
+            (off.closed_at_once, off.stopped, off.closes),
+            (1, false, 1),
+            "{off:?}"
+        );
+        assert!(off.said.is_empty(), "{off:?}");
+        for w in NO_WINDOW {
+            let on = terminate_surface(no_window_rig(true, w, 1).await).await;
+            assert_eq!(
+                on, off,
+                "{w:?}: the switch on with no window is the switch off"
+            );
+        }
+        let mut r = rig(true, None, 1).await;
+        r.table.set_window(60);
+        let late = terminate_surface(r).await;
+        assert_eq!(
+            (late.closed_at_once, late.stopped, late.closes),
+            (0, true, 1),
+            "a window announced after the session went live: {late:?}"
+        );
+        assert_eq!(
+            late.said,
+            vec![serde_json::json!(
+                {"t": "rc:ended", "reason": "admin_terminated", "limit": "max_duration"}
+            )]
+        );
+    }
+
+    /// C1 for a session kept under a window whose next connection is
+    /// announced none (the scope withdrew the device during the gap): the
+    /// server refuses the claim and the peer closes at once, as off closes.
+    /// Announced before the answer, as the server announces it to a device it
+    /// covers, the end is said first.
+    #[tokio::test(start_paused = true)]
+    async fn p4_0_a_kept_sessions_end_on_a_connection_with_no_window_closes_at_once() {
+        for announced in [false, true] {
+            let mut r = rig(true, Some(60), 1).await;
+            r.table.end_connection(ConnExit::ReadError).await;
+            let (claim, _tx, _rx) = reconnect(&mut r.table).await;
+            assert_eq!(claim.len(), 1, "announced={announced}: claimed");
+            if announced {
+                r.table.set_window(60);
+            }
+            let s = terminate_surface(r).await;
+            assert_eq!(s.closes, 1, "announced={announced}: {s:?}");
+            if announced {
+                assert_eq!((s.closed_at_once, s.stopped), (0, true), "{s:?}");
+                assert_eq!(s.said.len(), 1, "{s:?}");
+            } else {
+                assert_eq!((s.closed_at_once, s.stopped), (1, false), "{s:?}");
+                assert!(s.said.is_empty(), "{s:?}");
+            }
+        }
+    }
+
+    /// A daemon loop that holds the delegation host with a worker attached,
+    /// and `n` delegated sessions whose params crossed `keepable` (the most a
+    /// P2b worker is ever offered) and whose offers crossed, on a connection
+    /// whose switch is `on`, the window standing as `w` at the offer.
+    async fn host_rig(on: bool, w: NoWindow, n: usize) -> RecordRig {
+        let host = DelegateHost::new();
+        let mut frames = host.attach_for_test();
+        let mut table: SessionTable<Fake> = SessionTable::new(8, Ends::default().hook());
+        table.set_host(host.clone());
+        let (tx, conn) = mpsc::channel(64);
+        assert!(table.begin_connection(on).await.is_empty());
+        table.connected(&tx);
+        host.set_outbound(None, tx.clone());
+        if w == NoWindow::Withdrawn {
+            table.set_window(60);
+        }
+        if w != NoWindow::Unannounced {
+            table.set_window(0);
+        }
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            let id = ObjectId::new();
+            assert!(host.send_params(
+                None,
+                DelegateFrame::SessionParams(Box::new(keepable_params(id)))
+            ));
+            table.cross_offer(id, table.live_generation());
+            ids.push(id);
+        }
+        ids.sort();
+        while frames.try_recv().is_ok() {}
+        RecordRig {
+            table,
+            host,
+            frames,
+            conn,
+            ids,
+        }
+    }
+
+    /// The kind of each frame the worker was told, in order.
+    fn told(frames: &[DelegateFrame]) -> Vec<&'static str> {
+        frames
+            .iter()
+            .map(|f| match f {
+                DelegateFrame::Detached { .. } => "detached",
+                DelegateFrame::Resumed { .. } => "resumed",
+                DelegateFrame::Close { .. } => "close",
+                DelegateFrame::Ended { .. } => "ended",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// What can be seen of the delegation host on the daemon.
+    #[derive(Debug, PartialEq)]
+    struct HostSurface {
+        records: usize,
+        /// What counts against the device's capacity.
+        len: usize,
+        /// What the worker is told of a server's end of one session and of
+        /// the connection's end.
+        told: Vec<&'static str>,
+        lines: Vec<String>,
+        kept: usize,
+        claim: usize,
+        heard: usize,
+    }
+
+    async fn host_surface(mut r: RecordRig, exit: ConnExit) -> HostSurface {
+        let records = r.ids.iter().filter(|s| r.table.holds_record(s)).count();
+        let len = r.table.len();
+        let log = Logged::start(tracing::Level::INFO);
+        // As the `Terminate` arm calls it for every server end.
+        r.table
+            .drop_record(&r.ids[0], &EndReason::AdminTerminated, None);
+        r.table.end_connection(exit).await;
+        let lines = masked_lines(&log);
+        drop(log);
+        let told = told(&sent(&mut r.frames));
+        let kept = r.table.kept_ids().len();
+        let (claim, heard) = next_hello(&mut r.table).await;
+        HostSurface {
+            records,
+            len,
+            told,
+            lines,
+            kept,
+            claim,
+            heard: heard + drain(&mut r.conn).len(),
+        }
+    }
+
+    /// The delegation host (a supervised Mac), at each of the nineteen arms:
+    /// with no window at the offer the daemon makes no record, so a server's
+    /// end orders the worker nothing and the connection's end sends it no
+    /// `Close`, as with the switch off.
+    #[tokio::test]
+    async fn p4_0_with_no_window_the_delegation_host_is_the_switch_off() {
+        for exit in ConnExit::ALL {
+            let off = host_surface(host_rig(false, NoWindow::Unannounced, 2).await, exit).await;
+            assert_eq!((off.records, off.len), (0, 0), "{exit:?}: {off:?}");
+            assert!(off.told.is_empty(), "{exit:?}: {off:?}");
+            for w in NO_WINDOW {
+                let on = host_surface(host_rig(true, w, 2).await, exit).await;
+                assert_eq!(
+                    on, off,
+                    "{exit:?}, {w:?}: the switch on with no window is the switch off"
+                );
+            }
+        }
+    }
+
+    /// A record made under a window that the scope's reconcile withdrew before
+    /// the connection ended: nothing is kept, and the worker is told to close
+    /// it, the way the daemon's own table closes what it built (M3).
+    #[tokio::test]
+    async fn p4_0_a_record_made_under_a_window_withdrawn_since_closes_at_the_exit() {
+        for exit in ConnExit::ALL {
+            let mut r = record_rig(8, Some(60), 1).await;
+            assert!(r.table.holds_record(&r.ids[0]), "{exit:?}: made");
+            assert_eq!(r.table.set_window(0), None);
+            r.table.end_connection(exit).await;
+            assert!(r.table.kept_ids().is_empty(), "{exit:?}");
+            let frames = sent(&mut r.frames);
+            assert_eq!(told(&frames), vec!["close"], "{exit:?}");
+            assert_eq!(closes_of(&frames), hexes(&r.ids), "{exit:?}");
+            assert!(!r.table.holds_record(&r.ids[0]), "{exit:?}");
+        }
+    }
+
+    /// FR-138 P4-0 — the signalling loop asks the window, not the switch: a
+    /// delegated session is offered `keepable` only under a window (A2), and
+    /// A1's routing serves a held session itself only while the table keeps.
+    #[test]
+    fn p4_0_the_signalling_loop_gates_on_the_window() {
+        let code = signaling_code();
+        for (needle, what) in [
+            (
+                "keepable:crate::delegate::session_keepable(peers.window_open(),",
+                "A2: offered keepable only under a window",
+            ),
+            (
+                "!crate::delegate::served_by_daemon(peers.keeping(),",
+                "A1: the daemon serves what it holds while it keeps",
+            ),
+        ] {
+            assert!(code.contains(needle), "{what}: `{needle}`");
+        }
+        for stale in [
+            "session_keepable(peers.keeps_sessions()",
+            "served_by_daemon(peers.keeps_sessions()",
+        ] {
+            assert!(
+                !code.contains(stale),
+                "the switch alone gates nothing new: `{stale}`"
+            );
+        }
+    }
+
+    /// FR-138 P4-0 — what the gates read. `window_open`: the switch and a
+    /// window this connection was announced and has not had withdrawn, read at
+    /// the decision, so one announced late counts from then. `keeping` (A1):
+    /// that, or a session still kept from an earlier connection, whose peer is
+    /// this loop's to close whatever the next connection is announced.
+    #[tokio::test]
+    async fn p4_0_the_gates_read_the_window_at_the_decision() {
+        let off = rig(false, Some(60), 0).await;
+        assert!(
+            !off.table.window_open() && !off.table.keeping(),
+            "a window told to a device whose switch is off opens nothing"
+        );
+        for w in NO_WINDOW {
+            let r = no_window_rig(true, w, 0).await;
+            assert!(!r.table.window_open() && !r.table.keeping(), "{w:?}");
+        }
+        let mut r = rig(true, None, 1).await;
+        r.table.set_window(60);
+        assert!(r.table.window_open() && r.table.keeping(), "announced late");
+        r.table.end_connection(ConnExit::ReadError).await;
+        let (claim, _tx, _rx) = reconnect(&mut r.table).await;
+        assert_eq!(claim.len(), 1);
+        assert!(!r.table.window_open(), "each connection starts with none");
+        assert!(r.table.keeping(), "a kept session is still this loop's");
+        r.table.close_all("test_end").await;
+        assert!(!r.table.keeping(), "nothing kept, no window: today's gate");
+        assert_eq!(r.closes(), 1);
+    }
+
+    /// FR-138 P4-1 — the switch defaults on. Only `0`, `false`, `no` or
+    /// `off` turns it off; an empty or an unknown value keeps it on, as every
+    /// default-on gate reads (`tunnel_core::env::flag`). The resume scope
+    /// still stages the fleet: with no window the switch on is the switch off
+    /// (P4-0, the tests above).
+    #[test]
+    fn p4_1_the_switch_defaults_on() {
+        let code: String = include_str!("session_table.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert!(
+            code.contains(
+                "fnsurvive_enabled()->bool{tunnel_core::env::flag(\"RC_SESSIONS_SURVIVE_REATTACH\",true)}"
+            ),
+            "the switch reads default-on"
+        );
+        // That reading, on a suffix nothing else reads.
+        const SUFFIX: &str = "FR138_P4_1_TEST_SWITCH";
+        let var = format!("ROOMLERD_{SUFFIX}");
+        assert!(tunnel_core::env::flag(SUFFIX, true), "unset is on");
+        for (value, on) in [
+            ("", true),
+            ("garbage", true),
+            ("1", true),
+            ("on", true),
+            ("0", false),
+            ("false", false),
+            ("No", false),
+            ("OFF", false),
+        ] {
+            // SAFETY: a suffix no other test reads, set and removed here alone.
+            unsafe { std::env::set_var(&var, value) };
+            assert_eq!(tunnel_core::env::flag(SUFFIX, true), on, "{value:?}");
+        }
+        unsafe { std::env::remove_var(&var) };
     }
 }

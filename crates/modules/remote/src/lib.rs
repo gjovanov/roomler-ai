@@ -64,6 +64,9 @@ pub mod routes;
 /// FR-138 P1b-2 — an end someone asked for, of a session no hub on this pod
 /// holds, written to its row.
 pub mod row_end;
+/// FR-162 P2 — the mark a remote-control session sets on its viewer's seat
+/// in the pod's socket table.
+pub mod seat;
 pub mod session_policy;
 pub mod slots;
 /// FR-138 P1b-2 — the sweep: the rows nobody will ever claim, ended at their
@@ -107,6 +110,10 @@ pub struct RemoteState {
     /// proxied rc sessions (a WS close forwards `rc.conn_closed` there;
     /// mirrors conference's `remote_media_conns`).
     pub remote_rc_conns: Arc<relay::RemoteRcConns>,
+    /// FR-162 P2 — controller-side: conn id → the mark its seat carries for
+    /// the sessions it has on other pods, until its socket ends. See
+    /// [`seat`].
+    pub rc_relay_marks: Arc<seat::RelayMarks>,
     /// FR-52 P3c — the external-access login relay: attempts in flight and
     /// the waiters for the device's answers. Pod-local, like the Hub it
     /// relays through. See [`extauth`].
@@ -128,6 +135,11 @@ pub struct RemoteState {
     /// rejoin runs the gate at most once per 5 s per session and viewer, and
     /// always before a bind or a relay.
     pub rejoin_gates: Arc<rejoin::GateRuns>,
+    /// FR-163 — the access passes this pod has finished, by kind
+    /// ([`access::AccessPasses`]). The integration tests' counting seam;
+    /// nothing reads it in production.
+    #[doc(hidden)]
+    pub access_passes: Arc<access::AccessPasses>,
 }
 
 impl std::ops::Deref for RemoteState {
@@ -163,11 +175,13 @@ impl Module for RemoteState {
             session_request_limiter: Arc::new(RateLimiter::new()),
             rc_proxy_controllers: Arc::new(relay::ProxyControllers::new()),
             remote_rc_conns: Arc::new(relay::RemoteRcConns::new()),
+            rc_relay_marks: Arc::new(seat::RelayMarks::new()),
             extauth: Arc::new(extauth::ExtauthRelay::new()),
             registration_ends: Arc::new(resume::RegistrationEnds::new()),
             sweep_cursor: Arc::new(sweep::Cursor::default()),
             resume_gate_runs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rejoin_gates: Arc::new(rejoin::GateRuns::new()),
+            access_passes: Arc::new(access::AccessPasses::default()),
             fleet,
             core,
         };
@@ -179,6 +193,10 @@ impl Module for RemoteState {
         // socket: does your hub hold this session?
         sweep::spawn(state.clone());
         dead_rows::wire_session_held(&state);
+        // FR-163 — what another pod asks at a membership or rights change,
+        // and this pod's re-check of its own sessions.
+        access::wire_recheck(&state);
+        access::spawn_recheck(&state);
         // The agent socket is fleet's; this module's arm (the session-stats
         // merge) is dispatched to it by `ClientMsg::namespace()` (P5c).
         // FR-138 — and its lifecycle answers a hello's claims on the sessions
@@ -393,4 +411,20 @@ impl Module for RemoteState {
             },
         ]
     }
+
+    /// FR-163 — the membership hooks: a removal from an org, or a change of
+    /// roles or rights in it, ends the sessions it does not admit
+    /// ([`access::AccessHooks`]).
+    fn hooks(&self) -> roomler_core::Hooks {
+        access::hooks(self)
+    }
 }
+
+/// FR-163 — a person's remote-control access ends with their membership of
+/// the device's org or their right to control it: the admission rule's
+/// owner half, the membership hooks, each pod's re-check and their lines. At
+/// the end of the file so no anchor above moves.
+pub mod access;
+/// FR-163 — the passes a change asks for, at most one per key at a time on a
+/// pod ([`pass_queue::PassQueue`]).
+mod pass_queue;

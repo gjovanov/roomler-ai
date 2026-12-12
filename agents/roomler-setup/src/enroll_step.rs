@@ -49,11 +49,32 @@
 //!    ([`read_existing`]'s `Err`, #3116).
 
 use std::path::Path;
+use std::time::Duration;
 
 use roomlerd::config::{AgentConfig, MergeBase};
-use roomlerd::enrollment::{EnrollInputs, EnrollOutcome, InstallInfo, PreviousRow};
+use roomlerd::enrollment::{
+    EnrollInputs, EnrollOutcome, EnrollingProgram, EnrollingProgramName, InstallInfo, PreviousRow,
+};
+use wizard_shared::http::Bound;
 
 use crate::orchestrator_agent::AdvancedOptions;
+
+/// #4815 — the bound of every enroll the wizard sends, to either door: the
+/// daemon's here, the tunnel client's (`orchestrator_tunnel`). 60 seconds
+/// for the whole request, and 30 for its connect phase, so a request that
+/// could not even be sent ends sooner, and its words say nothing of the token
+/// (`failure.rs`). Before it the enroll had no bound at all: a network that
+/// accepted the connection and never answered left the step waiting, with no
+/// words and no Retry.
+///
+/// Chosen from a measurement, with room for a slow corporate proxy.
+/// When it was, the slowest successful enroll step the wizard's
+/// opt-in diagnostics had recorded took 5.7 s (on Windows, where
+/// the step also holds the wait for a reinstalled daemon), a
+/// refused one was answered in about 1.5 s, and none had ended
+/// without an answer. A small sample, and Windows only: the bound
+/// is ten times its slowest.
+pub const ENROLL: Bound = Bound::new(Duration::from_secs(60), Duration::from_secs(30));
 
 /// A folded enrollment: the config to save, and what the fold did.
 pub struct Enrolled {
@@ -63,6 +84,28 @@ pub struct Enrolled {
     /// (its WireGuard key was retired from `cfg`); the caller tells the
     /// person ([`roomlerd::enrollment::describe_previous_row`]).
     pub previous_row: Option<PreviousRow>,
+}
+
+/// Why [`read_existing`] gives the fold nothing to go on with: the caller
+/// stops before the enroll spends the token. Each holds the text for the
+/// person, which says what was found.
+#[derive(Debug)]
+pub enum NotRead {
+    /// #3116 — this process may not read the path at all: the file is closed
+    /// to it, not damaged. The caller adds what to do, which is per platform.
+    Denied(String),
+    /// A file in the machine folder that was not the machine's as found could
+    /// not be kept aside (`MergeBase::Stopped`). The text names the file and
+    /// what to do.
+    Stopped(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::Denied(said) | NotRead::Stopped(said) => f.write_str(said),
+        }
+    }
 }
 
 /// What a fold found at the config path.
@@ -85,10 +128,14 @@ pub struct Existing {
 /// which is per platform.
 ///
 /// #3609 — at the machine-global location a config that is not private to the
-/// computer's administrators, once the machine tree is repaired, is set aside:
-/// `cfg` is `None`, so a fresh config is written in its place, and the warning
-/// says so.
-pub fn read_existing(path: &Path) -> Result<Existing, String> {
+/// computer's administrators, once the machine tree is repaired, is not
+/// carried over: `cfg` is `None`, so a fresh config is written in its place,
+/// and the warning says so.
+///
+/// At the machine-global location on Windows, a file in the machine folder
+/// that was not the machine's as found and could not be kept aside is
+/// [`NotRead::Stopped`]: the caller stops before the enroll spends the token.
+pub fn read_existing(path: &Path) -> Result<Existing, NotRead> {
     match roomlerd::config::read_merge_base(&path.to_path_buf()) {
         MergeBase::Absent => Ok(Existing {
             cfg: None,
@@ -110,10 +157,16 @@ pub fn read_existing(path: &Path) -> Result<Existing, String> {
         }
         MergeBase::Denied { reason } => {
             tracing::warn!(path = %path.display(), %reason, "the existing config may not be read by this process");
-            Err(roomlerd::config::describe_denied(path, &reason))
+            Err(NotRead::Denied(roomlerd::config::describe_denied(
+                path, &reason,
+            )))
+        }
+        MergeBase::Stopped { reason } => {
+            tracing::warn!(path = %path.display(), %reason, "the machine folder holds a file that was not the machine's as found, and it is not moved; the install stops");
+            Err(NotRead::Stopped(format!("{reason}.")))
         }
         MergeBase::NotPrivate { reason } => {
-            tracing::warn!(path = %path.display(), %reason, "the existing config is not private to this computer's administrators; it is set aside");
+            tracing::warn!(path = %path.display(), %reason, "the existing config is not private to this computer's administrators; it is not carried over");
             Ok(Existing {
                 cfg: None,
                 warning: Some(roomlerd::config::describe_not_private(path, &reason)),
@@ -125,7 +178,8 @@ pub fn read_existing(path: &Path) -> Result<Existing, String> {
 /// Enroll `device_name` against `server` with `token`, for the config at
 /// `config_path`, and fold the answer into `existing` (the config read from
 /// that path, if any). The machine id is the existing config's, else derived
-/// from the path, as `roomlerd enroll` does.
+/// from the path, as `roomlerd enroll` does. `bound` is [`ENROLL`] outside
+/// tests.
 pub async fn enroll_folded(
     config_path: &Path,
     existing: Option<AgentConfig>,
@@ -133,6 +187,7 @@ pub async fn enroll_folded(
     token: &str,
     device_name: &str,
     install: InstallInfo,
+    bound: Bound,
 ) -> anyhow::Result<Enrolled> {
     let machine_id = match &existing {
         Some(cfg) => {
@@ -142,26 +197,44 @@ pub async fn enroll_folded(
         None => roomlerd::machine::derive_machine_id(config_path),
     };
     let fresh = roomlerd::enrollment::enroll_with(
-        &client()?,
+        &client(bound)?,
         EnrollInputs {
             server_url: server,
             enrollment_token: token,
             machine_id: &machine_id,
             machine_name: device_name,
             install: Some(install),
+            program: wizard_program(),
         },
     )
     .await?;
-    fold(existing, fresh)
+    // #4352 — a refused fold (an ephemeral answer for a second org) writes
+    // nothing and removes the row the enrollment made.
+    match fold(existing, fresh) {
+        Err(e) => Err(roomlerd::enrollment::remove_refused_row(e).await),
+        folded => folded,
+    }
+}
+
+/// #3565 — every enroll of the wizard names the wizard, with the version it
+/// was built as, which need not be the daemon's it installs. The server keeps
+/// it as how the device was enrolled; the device's version is its daemon's
+/// own, from its hello.
+fn wizard_program() -> EnrollingProgram {
+    EnrollingProgram::new(
+        EnrollingProgramName::RoomlerSetup,
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 /// #3432 — the wizard's client for an enroll: the one its other requests use
 /// (`wizard_shared::http`), whose resolver fails with a type of its own, so a
-/// name that does not resolve is told from a refused connection. No timeout
-/// and no User-Agent, as `reqwest::Client::new()` had before.
-fn client() -> anyhow::Result<reqwest::Client> {
+/// name that does not resolve is told from a refused connection. No
+/// User-Agent, as `reqwest::Client::new()` had before. #4815: and `bound`,
+/// where that client had none.
+fn client(bound: Bound) -> anyhow::Result<reqwest::Client> {
     use anyhow::Context as _;
-    wizard_shared::http::builder()
+    wizard_shared::http::builder(bound)
         .build()
         .context("building the enroll's HTTP client")
 }
@@ -169,22 +242,25 @@ fn client() -> anyhow::Result<reqwest::Client> {
 /// #3609 — the enroll alone, as the person at the screen: the server's answer
 /// for `machine_id`, not yet a config. The fold is the writer's
 /// (`machine_write::write`), in this process or in the administrator step that
-/// writes a background-service install's machine config.
+/// writes a background-service install's machine config. `bound` is
+/// [`ENROLL`] outside tests.
 pub async fn enroll_issued(
     machine_id: &str,
     server: &str,
     token: &str,
     device_name: &str,
     install: InstallInfo,
+    bound: Bound,
 ) -> anyhow::Result<roomlerd::enrollment::Issued> {
     roomlerd::enrollment::enroll_issued_with(
-        &client()?,
+        &client(bound)?,
         EnrollInputs {
             server_url: server,
             enrollment_token: token,
             machine_id,
             machine_name: device_name,
             install: Some(install),
+            program: wizard_program(),
         },
     )
     .await
@@ -195,23 +271,25 @@ pub async fn enroll_issued(
 /// (`machine::root_half_machine_id`) because the person cannot read the one
 /// root's config holds. The fold into that config happens as root, in the
 /// privileged half (`roomlerd adopt-enrollment`), exactly as for a Linux
-/// system scope.
+/// system scope. `bound` is [`ENROLL`] outside tests.
 pub async fn enroll_fresh_as(
     server: &str,
     token: &str,
     device_name: &str,
     machine_id: &str,
     install: InstallInfo,
+    bound: Bound,
 ) -> anyhow::Result<Enrolled> {
     tracing::info!(%machine_id, "enrolling with the machine fingerprint the caller chose");
     let fresh = roomlerd::enrollment::enroll_with(
-        &client()?,
+        &client(bound)?,
         EnrollInputs {
             server_url: server,
             enrollment_token: token,
             machine_id,
             machine_name: device_name,
             install: Some(install),
+            program: wizard_program(),
         },
     )
     .await?;
@@ -453,5 +531,149 @@ mod tests {
         assert_eq!(moved.cfg.overlay_wg_secret_key, None);
         assert_eq!(moved.previous_row.expect("a new row").agent_id, "aid");
         assert!(moved.cfg.overlay_enabled, "everything else stays");
+    }
+
+    /// #4815 — a bound short enough for a test, shaped like [`ENROLL`]: the
+    /// connect phase is half of the whole.
+    const SHORT: Bound = Bound::new(Duration::from_secs(2), Duration::from_secs(1));
+
+    /// How late past its bound a path may end on a loaded runner.
+    const SLACK: Duration = Duration::from_secs(5);
+
+    /// How long the test waits for a path before it calls it unbounded: past
+    /// every bound it gives, slack included.
+    const GIVE_UP: Duration = Duration::from_secs(20);
+
+    /// A server that accepts every connection and never says a word: a
+    /// TLS-inspecting middlebox, a proxy that keeps the connection and never
+    /// answers, a path whose far end is gone. Its port, held until the test ends.
+    async fn silent_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        });
+        port
+    }
+
+    fn install() -> InstallInfo {
+        InstallInfo::new(
+            roomlerd::enrollment::InstallMethod::Wizard,
+            roomlerd::enrollment::InstallScope::Unknown,
+        )
+    }
+
+    /// How one path ended: its error and how long it took, or why it did not
+    /// end with an error.
+    type Ended = Result<(anyhow::Error, Duration), String>;
+
+    async fn timed<T>(enroll: impl std::future::Future<Output = anyhow::Result<T>>) -> Ended {
+        let started = std::time::Instant::now();
+        match tokio::time::timeout(GIVE_UP, enroll).await {
+            Err(_) => Err(format!("still waiting after {GIVE_UP:?}")),
+            Ok(Ok(_)) => Err("enrolled against a server that never answers".to_string()),
+            Ok(Err(e)) => Ok((e, started.elapsed())),
+        }
+    }
+
+    /// Every enroll the wizard sends, to `server` at once, with [`SHORT`]:
+    /// the three daemon paths and the tunnel client's.
+    async fn every_enroll(server: &str) -> Vec<(&'static str, Ended)> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let tunnel = wizard_shared::tunnel_enroll::enroll(
+            server, "t", "lap", "mid-3", None, "0.0.0", "test", SHORT,
+        );
+        let (folded, issued, fresh, tunnel) = tokio::join!(
+            timed(enroll_folded(
+                &config,
+                None,
+                server,
+                "t",
+                "lap",
+                install(),
+                SHORT
+            )),
+            timed(enroll_issued("mid", server, "t", "lap", install(), SHORT)),
+            timed(enroll_fresh_as(
+                server,
+                "t",
+                "lap-daemon",
+                "mid-2",
+                install(),
+                SHORT
+            )),
+            timed(tunnel),
+        );
+        vec![
+            ("enroll_folded", folded),
+            ("enroll_issued", issued),
+            ("enroll_fresh_as", fresh),
+            ("tunnel_enroll", tunnel),
+        ]
+    }
+
+    /// What is wrong with how each path ended. Each must fail `timed_out`,
+    /// as `enroll_network` in the diagnostics, at `bound` after it began
+    /// (`SLACK` at most past it), and its words must say the token may be
+    /// spent exactly when the request was `sent`.
+    fn wrong_in(ended: Vec<(&str, Ended)>, bound: Duration, sent: bool) -> Vec<String> {
+        use crate::failure::{Failure, Kind, MAY_HAVE_SPENT_THE_TOKEN};
+        use roomler_ai_remote_control::setup_diagnostics::ErrorCode;
+        let mut wrong = Vec::new();
+        for (path, ended) in ended {
+            let (err, took) = match ended {
+                Ok(ended) => ended,
+                Err(why) => {
+                    wrong.push(format!("{path}: {why}"));
+                    continue;
+                }
+            };
+            let code = crate::diagnostics::enroll_error_code(&err);
+            let f = Failure::build(crate::steps::StepId::Enroll, code, false, &err);
+            // What each path reads (shown with `--nocapture`).
+            println!("{path} after {took:?}: {}: {}", f.kind.wire(), f.words);
+            if f.kind != Kind::TimedOut || code != ErrorCode::EnrollNetwork {
+                wrong.push(format!("{path}: {:?} ({code:?}): {:?}", f.kind, f.chain));
+            }
+            if took < bound || took >= bound + SLACK {
+                wrong.push(format!(
+                    "{path}: ended after {took:?}, at a bound of {bound:?}"
+                ));
+            }
+            if f.words.contains(MAY_HAVE_SPENT_THE_TOKEN) != sent {
+                wrong.push(format!(
+                    "{path}: sent = {sent}, but the words read {:?}",
+                    f.words
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// #4815 — a network that accepts the enroll's connection and never
+    /// answers ends every enroll path at its bound, as `timed_out` with a
+    /// Retry, instead of leaving the step on its hourglass. The request went
+    /// out, so the words say that the server may have spent the token.
+    #[tokio::test]
+    async fn an_enroll_that_gets_no_answer_fails_as_timed_out() {
+        let port = silent_server().await;
+        let ended = every_enroll(&format!("http://127.0.0.1:{port}")).await;
+        let wrong = wrong_in(ended, SHORT.total(), true);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #4815 — a TLS handshake that never finishes ends every enroll path at
+    /// its connect phase's bound, as `timed_out`. Nothing was sent, so the
+    /// words say nothing of the token: the Retry can use it.
+    #[tokio::test]
+    async fn an_enroll_whose_handshake_never_finishes_fails_at_the_connect_bound() {
+        let port = silent_server().await;
+        let ended = every_enroll(&format!("https://127.0.0.1:{port}")).await;
+        let wrong = wrong_in(ended, SHORT.connect(), false);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

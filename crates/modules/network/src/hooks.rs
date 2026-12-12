@@ -29,9 +29,21 @@ pub struct NetworkHooks {
 
 #[async_trait]
 impl FleetLifecycle for NetworkHooks {
-    /// Release the overlay lease BEFORE the row delete and BEFORE the kick
-    /// (the kick's WS teardown runs `handle_overlay_leave`, which must find an
-    /// already-tombstoned node rather than race the release CAS).
+    /// Release the overlay lease BEFORE the row delete and BEFORE the kick:
+    /// the machine's live node that belongs to this agent goes through the
+    /// one release (tombstone, then the pool, then the peers' `removes`), and
+    /// its address is the removal's answer.
+    ///
+    /// FR-158 P2 (O7 a) — then end the device's kept tunnel sessions at once,
+    /// connected or not, rather than at their `resume_by`; bounded, so a slow
+    /// read never holds the removal: what it misses ends at the kick or at its
+    /// `resume_by`. At window 0 this step is skipped: it reads nothing and
+    /// waits on nothing.
+    ///
+    /// [`Self::agent_row_removed`] releases again after the row. The kick
+    /// takes the hub entry out, so the socket's teardown after it runs no
+    /// `handle_overlay_leave` (`closed`, `removal_was_ours = false`, in
+    /// `crate::agent_socket`).
     async fn agent_removed(
         &self,
         tenant_id: ObjectId,
@@ -47,9 +59,45 @@ impl FleetLifecycle for NetworkHooks {
             reason,
         )
         .await;
+        if crate::tunnel_resume::removal_reads(self.state.settings.rc.tunnel_resume_secs)
+            && tokio::time::timeout(
+                crate::tunnel_resume::REMOVAL_BUDGET,
+                crate::tunnel_resume::end_removed(&self.state, tenant_id, agent_id),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!(agent = %agent_id, "a removed device's kept tunnel sessions: ending them took too long; the rest end at the kick or at resume_by");
+        }
         Ok(released.map(|r| ReleasedLease {
             overlay_ip: r.overlay_ip,
         }))
+    }
+
+    /// #4674 — the removal's release after the row, and before the kick: the
+    /// same release as [`Self::agent_removed`], of the machine's live node
+    /// that belongs to this agent. Normally the first release took it and this
+    /// finds none, which says nothing above `debug`. With the join's check of
+    /// its owner after its write (`crate::overlay::settle_join_against_owner`),
+    /// a removal and an overlay join agree in any order. A failed read or
+    /// tombstone is logged at `warn` by the release itself, and the removal
+    /// goes on: its row is already gone.
+    async fn agent_row_removed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        crate::overlay::release_overlay_node_for(
+            &self.state,
+            tenant_id,
+            machine_id,
+            &NodeRef::Agent { agent_id },
+            reason,
+        )
+        .await;
+        Ok(())
     }
 
     /// A removed device's machine is enrolling again, and its row is about to
@@ -180,6 +228,33 @@ impl FleetLifecycle for NetworkHooks {
         }
         far_turn_verdict(target_reach, browser_reach(viewer_reach))
     }
+
+    /// FR-155 P1d — the rotation committed on this pod: the overlay node goes
+    /// offline, the agent's DERP registrations below `generation` end here,
+    /// and the device is ordered to rotate its overlay key
+    /// ([`crate::credential_rotation`]).
+    async fn agent_credentials_rotated(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> anyhow::Result<()> {
+        crate::credential_rotation::run(&self.state, tenant_id, agent_id, generation).await
+    }
+
+    /// FR-155 P1d — a rotation applied from another pod's control event: the
+    /// agent's DERP registrations below `generation` end on this pod, and
+    /// the floor refuses one below it ([`crate::derp_rotation`]).
+    fn end_below_generation(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        generation: u32,
+    ) -> usize {
+        self.state
+            .derp_generations
+            .end_below_generation(agent_id, tenant_id, generation)
+    }
 }
 
 impl NetworkHooks {
@@ -281,9 +356,10 @@ impl TenantLifecycle for NetworkTenantHooks {
             }
         }
 
+        // #4674 — both reads go to the primary, as a join's check of its org does.
         let network = state
             .overlay_networks
-            .find_for_tenant(tenant_id)
+            .find_for_tenant_on_the_primary(tenant_id)
             .await
             .ok()
             .flatten();
@@ -293,7 +369,7 @@ impl TenantLifecycle for NetworkTenantHooks {
         {
             let nodes = state
                 .overlay_nodes
-                .list_active_in_network(tenant_id, net_id)
+                .list_active_in_network_on_the_primary(tenant_id, net_id)
                 .await
                 .unwrap_or_default();
             for n in &nodes {

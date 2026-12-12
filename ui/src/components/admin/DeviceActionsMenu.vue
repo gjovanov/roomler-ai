@@ -20,7 +20,7 @@
       <v-list-subheader>Maintenance</v-list-subheader>
       <v-list-item
         prepend-icon="mdi-update"
-        title="Update now"
+        title="Update…"
         :subtitle="updateBlocked"
         :disabled="updateBusy || !!updateBlocked"
         @click="emit('action', 'update')"
@@ -44,7 +44,7 @@
       <v-list-item
         v-if="mayReadDiagnostics"
         prepend-icon="mdi-text-box-search-outline"
-        title="Agent logs"
+        title="Daemon logs"
         @click="emit('action', 'logs')"
       />
       <v-list-item
@@ -208,7 +208,9 @@ const props = defineProps<{
   mayReadDiagnostics?: boolean
   updateBusy?: boolean
   rotateKeyBusy?: boolean
-  /** Why "Update now" will not take, when it will not (FR-67 P7). */
+  /** Why "Update…" will not take, when it will not (FR-67 P7). Since FR-156
+   *  P2a it opens the push's dialog, with its deadline, rather than pushing
+   *  on the click. */
   updateBlocked?: string
 }>()
 

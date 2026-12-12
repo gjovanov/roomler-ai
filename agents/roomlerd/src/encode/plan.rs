@@ -20,7 +20,8 @@
 //! instant and, where each inline value is computed later in the same pass,
 //! compares the two ([`Shadow`]). A divergence is counted per field
 //! ([`PlanDivergences`], on the heartbeat as `plan_divergences`) and logged
-//! once per session per field with both values. The retirement gate is the
+//! once per session per field with both values. A count only adds, so one
+//! divergence reads on every heartbeat after it. The retirement gate is the
 //! operator's standing rule: the counter must read **fleet-zero** before M3b
 //! flips the loop to read the plan and deletes the inline arithmetic — a
 //! divergence is then a measured bug in the plan rather than a regression in
@@ -36,7 +37,7 @@
 //!
 //! The producer reads FACTS and emits DECISIONS. What stays with the loop,
 //! deliberately: the bytes in flight, the send-wait EMA (`direct_wait_ema_ms`
-//! and its `gate_sw_*` cursors — a running MEASUREMENT of the loop's own
+//! and its `gate_send_wait` place — a running MEASUREMENT of the loop's own
 //! queue, which only reads like a decision), the live age of the frame on the
 //! wire, and the captured frame's own dims. What the plan owns: the budget
 //! triple, the cadence, the geometry, the target.
@@ -72,7 +73,7 @@
 //!   as the inline dims: a geometry difference whose inputs moved is a lag
 //!   ([`Shadow::lags`], logged once with the input that moved), and one whose
 //!   inputs held is still a `dims` divergence. An inline open built from moved
-//!   inputs is judged the same way at the tick.
+//!   inputs is judged the same way, in its own pass (M3a.5).
 //! - **The first tick after an adoption.** A replacement adopted while the
 //!   plan held is judged against the controller's first target after it. When
 //!   the controller moves on that very tick, within the ceiling the loop knew —
@@ -83,7 +84,42 @@
 //!   still a divergence: the loop could have known it, which is exactly the
 //!   `hevc_vaapi` finding above. An inline open is never exempt — the loop can
 //!   consult the controller before it opens, and the pump now does on a
-//!   persisted transport flip (the field's other finding).
+//!   persisted transport flip (the field's other finding). M3a.5 exempts one
+//!   that did consult it, when its first frame comes on a later pass.
+//!
+//! # A rebuild opens at the plan (M3a.4)
+//!
+//! The next week (AC10, 2026-11-11 to 18) found inline opens built at a size
+//! or a rate the plan no longer held, each in a burst where full rebuilds and
+//! M2 dims swaps ran within a second of each other. The open's size came from
+//! M2's pin, and its rate from the controller's target before the pass's tick.
+//! So the pump now asks [`frame_step`] whether a frame is served, dropped or
+//! opened for, and an open is at the plan's target and geometry, never the
+//! pin's. [`open_rate`] ticks the controller first on every rebuild, as M3a.3
+//! did for the flip. [`dims_move`] is M2's own decision, beside them, so one
+//! test rig drives all three in the pump's order.
+//!
+//! # A build is judged once, against the plan of its moment (M3a.5)
+//!
+//! The week after that (AC10, read 2026-11-27) found two sessions whose one
+//! divergence was the shadow's own: a build judged on a later pass, against a
+//! plan that was not its own. The shadow kept one record of the encoder the
+//! loop built and only the tick retired it, but a pass can drop its frame
+//! before its tick, and a stale adoption left the record of the encoder it
+//! replaced. So each build is judged once, against the plan of its moment:
+//!
+//! - its dims where the loop decides them: an inline open in its own pass
+//!   ([`Shadow::note_built`], under the lag rule above), and a dims swap at
+//!   its adoption, against the plan of the inputs it was decided from
+//!   ([`Shadow::swap_spawn`], [`Shadow::note_dims_swap_adopted`]);
+//! - its rate at its first frame's tick ([`Shadow::after_tick`]), where a move
+//!   the controller made since the rate was decided, within the ceiling, is a
+//!   stale tick, for an inline open that consulted the controller as for a
+//!   replacement;
+//! - and the next build replaces its record, a stale one too.
+//!
+//! A lag closes in its own pass, and a stale adoption or a stale tick never
+//! reaches a divergence count.
 //!
 //! # Knobs are read once
 //!
@@ -98,6 +134,7 @@ use super::policy::{self, DimsInputs};
 use super::rate_profile;
 use super::resample;
 use super::{PriorityCaps, aimd};
+use crate::peer::TargetResolution;
 
 /// FR-70 M3 — everything the media loop is allowed to know. Computed by
 /// [`produce`], published whole, read once at the top of a pass (M3b).
@@ -250,17 +287,9 @@ pub(crate) fn produce(inputs: &PlanInputs, knobs: &PlanKnobs, prev: Option<&Plan
         (soft, hard, knobs.direct_queue_ms)
     };
     let fps = inputs.paced_fps.unwrap_or(inputs.target_fps);
-    let dims = if inputs.dims.native_w == 0 || inputs.dims.native_h == 0 {
-        (0, 0)
-    } else {
-        resample::target_dims(
-            (inputs.dims.native_w, inputs.dims.native_h),
-            policy::plan_dims(&inputs.dims).effective_target,
-        )
-    };
     let fields = Plan {
         bitrate_bps: ladder(inputs.target_bps),
-        dims,
+        dims: geometry(&inputs.dims),
         fps,
         queue_budget_bytes,
         queue_hard_budget_bytes,
@@ -273,6 +302,18 @@ pub(crate) fn produce(inputs: &PlanInputs, knobs: &PlanKnobs, prev: Option<&Plan
         None => 1,
     };
     Plan { epoch, ..fields }
+}
+
+/// The plan's geometry for these inputs: the native dims under
+/// `policy::plan_dims`' target, or (0, 0) while the native dims are unknown.
+fn geometry(inputs: &DimsInputs) -> (u32, u32) {
+    if inputs.native_w == 0 || inputs.native_h == 0 {
+        return (0, 0);
+    }
+    resample::target_dims(
+        (inputs.native_w, inputs.native_h),
+        policy::plan_dims(inputs).effective_target,
+    )
 }
 
 /// The controller's target on the ladder the encoder applies; 0 stays 0.
@@ -358,6 +399,15 @@ pub(crate) struct StaleSwap {
     pub now_dims: (u32, u32),
 }
 
+/// M3a.5 — what a dims replacement's adoption hands the pump to log: the
+/// session's first stale adoption, and a first divergence of a replacement
+/// built at dims the plan that held does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Adoption {
+    pub stale: Option<StaleSwap>,
+    pub diverged: Vec<FirstDivergence>,
+}
+
 /// M3a.3 — a geometry difference whose inputs moved between the plan's
 /// snapshot and the inline read, for the pump to log once per session. Not a
 /// divergence: the plan was produced from the facts of its moment.
@@ -390,23 +440,24 @@ fn moved_input(plan: &DimsInputs, inline: &DimsInputs) -> Option<&'static str> {
     }
 }
 
-/// An encoder the loop built since the controller last ticked, judged at the
-/// next [`Shadow::after_tick`].
+/// M3a.5: the rate of the live encoder the loop built, waiting for the first
+/// tick of a pass that encodes, where [`Shadow::after_tick`] judges it. Its
+/// dims were judged when it was built, against the plan of that moment.
 #[derive(Debug, Clone, Copy)]
 struct Built {
+    /// `open`, `dims` or `rate`, for the stale tick's line.
+    kind: &'static str,
     /// The rate it was built at (raw; laddered at the comparison).
     rate_bps: u32,
-    /// Its dims, when they are the loop's decision (an inline open, a dims
-    /// replacement); `None` for a rate replacement, whose dims are the live
-    /// encoder's.
+    /// Its dims, for the stale tick's line; `None` for a rate replacement,
+    /// whose dims are the live encoder's.
     dims: Option<(u32, u32)>,
-    /// A make-before-break replacement adopted while the plan held, rather
-    /// than the inline open. Only a replacement's first-tick re-rate can be a
-    /// stale tick: the inline open could have consulted the controller.
-    swap: bool,
-    /// The inline open's geometry inputs had moved from the plan's snapshot
-    /// (M3a.3): a dims difference at the tick is then a lag.
-    lagged: bool,
+    /// The rung of the plan its rate was decided under: the controller's
+    /// answer an inline open consulted, or the plan a replacement was spawned
+    /// under. A tick that has moved from it is the controller's own move.
+    /// `None` for an open that had no controller to consult (the session's
+    /// first): its first tick is the controller's first answer.
+    decided_bps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,8 +497,10 @@ pub(crate) struct Shadow {
     counts: PlanDivergences,
     /// Fields already reported this session (one log line per field).
     reported: u8,
-    /// The latest encoder the loop built since the last tick. A build the
-    /// loop replaced before a tick is superseded, not judged.
+    /// M3a.5: the rate of the encoder the loop built last, until the first
+    /// tick of a pass that encodes judges it. Every build replaces it, a stale
+    /// adoption too: an encoder replaced before it encoded a frame never
+    /// served one, and nothing it was built from is the plan's any more.
     built: Option<Built>,
     /// Replacements adopted after the plan moved while they opened.
     stale_swaps: u32,
@@ -465,8 +518,8 @@ pub(crate) struct Shadow {
     lag_pending: Option<PlanLag>,
     /// Whether this session's first lag has been handed out.
     lag_reported: bool,
-    /// M3a.3 — replacements the controller re-rated on its first tick after
-    /// the adoption, within the ceiling the loop knew.
+    /// M3a.3 — builds the controller re-rated on their first frame's tick,
+    /// within the ceiling: replacements, and inline opens that asked it (M3a.5).
     stale_ticks: u32,
     /// The session's first stale tick, waiting for the pump to log it.
     stale_tick_pending: Option<StaleSwap>,
@@ -653,40 +706,62 @@ impl Shadow {
         self.lags
     }
 
-    /// The loop's inline open built an encoder at `rate_bps` and `dims`;
-    /// judged at the next [`Self::after_tick`]. It built from the inputs
-    /// [`Self::check_dims`] saw this pass, so whether they had moved from the
-    /// plan's is recorded with it.
-    pub(crate) fn note_built(&mut self, rate_bps: u32, dims: (u32, u32)) {
+    /// The loop's inline open built an encoder at `open`'s rate and `dims`.
+    ///
+    /// M3a.5: each build is judged once, against the plan of its own moment.
+    /// Its dims are judged here, against this pass's plan: the open built from
+    /// the inputs [`Self::check_dims`] read this pass, so a difference whose
+    /// inputs moved from the plan's snapshot is a lag (M3a.3). Its rate waits
+    /// for the first tick of a pass that encodes ([`Self::after_tick`]). A
+    /// pass can drop its frame after the open (the drain, the decode-pressure
+    /// skip), and a later pass's plan is not this open's: the AC10 week's
+    /// second read (2026-11-27) found an open that had agreed with the plan
+    /// judged on such a later pass, after the controller had moved, and
+    /// counted a `bitrate` divergence for the rest of the session.
+    pub(crate) fn note_built(&mut self, open: OpenRate, dims: (u32, u32)) -> Vec<FirstDivergence> {
+        let mut out = Vec::new();
+        if let Some(plan) = self.plan
+            && plan.has_dims()
+            && plan.dims != dims
+        {
+            match self.inputs_moved() {
+                Some(moved) => self.note_lag(moved, plan.dims, dims),
+                None => self.diverge(Field::Dims, plan.dims, dims, &mut out),
+            }
+        }
         self.built = Some(Built {
-            rate_bps,
+            kind: "open-first-tick",
+            rate_bps: open.bps,
             dims: Some(dims),
-            swap: false,
-            lagged: self.inputs_moved().is_some(),
+            decided_bps: open.consulted.then(|| ladder(open.bps)),
         });
+        out
     }
 
-    /// The controller ticked: its target becomes the plan's `bitrate_bps` (an
-    /// epoch move when it changed — the controller republishing, not a
-    /// divergence), and an encoder built since the last tick is judged
-    /// against the plan: built at its rate, and at its dims. A `bitrate`
-    /// divergence here is an encoder the controller re-rates on its very next
-    /// tick — on a rebuild-bound backend, a second open.
+    /// The controller ticked on a pass that encodes: its target becomes the
+    /// plan's `bitrate_bps` (an epoch move when it changed — the controller
+    /// republishing, not a divergence), and the encoder the loop built last,
+    /// whose first frame this is, has its rate judged: built at the plan's
+    /// rung. A `bitrate` divergence here is an encoder the controller re-rates
+    /// before its first frame although it did not move: on a rebuild-bound
+    /// backend, a second open.
     ///
-    /// M3a.3: `ceiling_bps` is the ceiling the loop planned this frame at. A
-    /// REPLACEMENT whose rate this very tick moved away from, while its rate
-    /// sat within that ceiling, is a stale tick ([`Self::stale_ticks`]): the
-    /// controller's own movement one tick after the adoption. Above the
-    /// ceiling it stays a divergence (the loop could have known), and an
-    /// inline open is never exempt. An inline open built from geometry inputs
-    /// that had moved from the plan's is a lag on its dims, not a divergence.
+    /// M3a.3: `ceiling_bps` is the ceiling the loop planned this frame at. An
+    /// encoder whose rate the controller has moved from since its rate was
+    /// decided ([`Built::decided_bps`]), while its rate sat within that
+    /// ceiling, is a stale tick ([`Self::stale_ticks`]): the controller's own
+    /// move. Above the ceiling it stays a divergence (the loop could have
+    /// known). M3a.5: an inline open that consulted the controller is exempt
+    /// as a replacement is, and the move is read from the rung the build was
+    /// decided under, not from this pass's snapshot: a pass that ends before
+    /// its tick carries the build to a later one. Only the session's first
+    /// open, which had nothing to consult, is never exempt.
     pub(crate) fn after_tick(&mut self, target_bps: u32, ceiling_bps: u32) -> Vec<FirstDivergence> {
         let mut out = Vec::new();
         let Some(mut plan) = self.plan else {
             self.built = None;
             return out;
         };
-        let before = plan.bitrate_bps;
         let bitrate = ladder(target_bps);
         if bitrate != plan.bitrate_bps {
             plan.bitrate_bps = bitrate;
@@ -696,43 +771,27 @@ impl Shadow {
         if let Some(built) = self.built.take() {
             let built_rung = ladder(built.rate_bps);
             if built_rung != plan.bitrate_bps {
-                let moved_this_tick = plan.bitrate_bps != before;
-                if built.swap && moved_this_tick && built_rung <= ladder(ceiling_bps) {
-                    self.note_stale_tick(&built, before, &plan);
+                let moved = built.decided_bps.is_some_and(|d| d != plan.bitrate_bps);
+                if moved && built_rung <= ladder(ceiling_bps) {
+                    self.note_stale_tick(&built, &plan);
                 } else {
                     self.diverge(Field::Bitrate, plan.bitrate_bps, built_rung, &mut out);
-                }
-            }
-            if let Some(dims) = built.dims
-                && plan.has_dims()
-                && dims != plan.dims
-            {
-                if built.lagged
-                    && let Some(moved) = self.inputs_moved()
-                {
-                    self.note_lag(moved, plan.dims, dims);
-                } else {
-                    self.diverge(Field::Dims, plan.dims, dims, &mut out);
                 }
             }
         }
         out
     }
 
-    fn note_stale_tick(&mut self, built: &Built, plan_before_bps: u32, now: &Plan) {
+    fn note_stale_tick(&mut self, built: &Built, now: &Plan) {
         self.stale_ticks = self.stale_ticks.saturating_add(1);
         if self.stale_tick_reported {
             return;
         }
         self.stale_tick_reported = true;
         self.stale_tick_pending = Some(StaleSwap {
-            kind: if built.dims.is_some() {
-                "dims-first-tick"
-            } else {
-                "rate-first-tick"
-            },
+            kind: built.kind,
             built_bps: built.rate_bps,
-            spawned_bps: plan_before_bps,
+            spawned_bps: built.decided_bps.unwrap_or(now.bitrate_bps),
             now_bps: now.bitrate_bps,
             spawned_dims: built.dims.unwrap_or(now.dims),
             now_dims: now.dims,
@@ -744,18 +803,24 @@ impl Shadow {
         self.stale_tick_pending.take()
     }
 
-    /// Replacements the controller re-rated on its first tick after the
-    /// adoption, within the ceiling.
+    /// Builds the controller re-rated on their first frame's tick, within the
+    /// ceiling: replacements, and inline opens that asked it (M3a.5).
     pub(crate) fn stale_ticks(&self) -> u32 {
         self.stale_ticks
     }
 
-    /// The plan in force when a replacement spawns; `None` before the first
-    /// plan.
+    /// The plan a replacement is decided under; `None` before the first plan.
+    /// Its rung is the pass's plan's. M3a.5: its dims are the plan's geometry
+    /// for the inputs the loop's inline read saw ([`Self::check_dims`]), which
+    /// M2 decides a dims swap from. A target that moved between the plan's
+    /// snapshot and that read is a lag of that pass, counted there; recorded
+    /// as the snapshot's dims, it read at the adoption as a plan that moved
+    /// while the swap opened (the AC10 week's second read, a `hevc_qsv`
+    /// session resizing in fit mode), and the swap stayed unjudged.
     pub(crate) fn swap_spawn(&self) -> Option<SwapSpawn> {
         self.plan.map(|p| SwapSpawn {
             bitrate_bps: p.bitrate_bps,
-            dims: p.dims,
+            dims: self.inline_inputs.as_ref().map_or(p.dims, geometry),
         })
     }
 
@@ -768,18 +833,28 @@ impl Shadow {
         rate_bps: u32,
         spawned: Option<SwapSpawn>,
     ) -> Option<StaleSwap> {
-        self.judge_swap("rate", rate_bps, None, spawned)
+        self.judge_swap("rate", rate_bps, None, spawned).1
     }
 
     /// The loop adopted a DIMS replacement built at `rate_bps` and `dims`; it
-    /// decided both.
+    /// decided both. M3a.5: its dims are judged at the adoption, against the
+    /// plan that held while it opened.
     pub(crate) fn note_dims_swap_adopted(
         &mut self,
         rate_bps: u32,
         dims: (u32, u32),
         spawned: Option<SwapSpawn>,
-    ) -> Option<StaleSwap> {
-        self.judge_swap("dims", rate_bps, Some(dims), spawned)
+    ) -> Adoption {
+        let mut diverged = Vec::new();
+        let (held, stale) = self.judge_swap("dims", rate_bps, Some(dims), spawned);
+        if held
+            && let Some(now) = self.plan
+            && now.has_dims()
+            && dims != now.dims
+        {
+            self.diverge(Field::Dims, now.dims, dims, &mut diverged);
+        }
+        Adoption { stale, diverged }
     }
 
     /// Did the plan move while the replacement opened?
@@ -801,49 +876,256 @@ impl Shadow {
     /// of its moment; the re-rate is the plan's own movement. Counted apart,
     /// as `stale_swaps`, and not judged at the next tick. With no plan at the
     /// spawn there is nothing to have moved, and it is judged as held.
+    ///
+    /// M3a.5: either way it replaces the encoder the loop built before it,
+    /// whose rate is then never judged; the first value is whether it held.
     fn judge_swap(
         &mut self,
         kind: &'static str,
         rate_bps: u32,
         dims: Option<(u32, u32)>,
         spawned: Option<SwapSpawn>,
-    ) -> Option<StaleSwap> {
-        let moved = match (spawned, self.plan) {
-            (Some(spawned), Some(now)) => {
-                let geometry_known = spawned.dims.0 > 0 && spawned.dims.1 > 0 && now.has_dims();
-                now.bitrate_bps != spawned.bitrate_bps
-                    || (dims.is_some() && geometry_known && now.dims != spawned.dims)
-            }
-            _ => false,
+    ) -> (bool, Option<StaleSwap>) {
+        let held = |decided_bps| Built {
+            kind: if dims.is_some() {
+                "dims-first-tick"
+            } else {
+                "rate-first-tick"
+            },
+            rate_bps,
+            dims,
+            decided_bps,
         };
+        self.built = None;
+        let (spawned, now) = match (spawned, self.plan) {
+            (Some(spawned), Some(now)) => (spawned, now),
+            (_, now) => {
+                self.built = Some(held(now.map(|p| p.bitrate_bps)));
+                return (true, None);
+            }
+        };
+        let geometry_known = spawned.dims.0 > 0 && spawned.dims.1 > 0 && now.has_dims();
+        let moved = now.bitrate_bps != spawned.bitrate_bps
+            || (dims.is_some() && geometry_known && now.dims != spawned.dims);
         if !moved {
-            self.built = Some(Built {
-                rate_bps,
-                dims,
-                swap: true,
-                lagged: false,
-            });
-            return None;
+            self.built = Some(held(Some(spawned.bitrate_bps)));
+            return (true, None);
         }
-        let (spawned, now) = (spawned?, self.plan?);
         self.stale_swaps = self.stale_swaps.saturating_add(1);
         if self.stale_reported {
-            return None;
+            return (false, None);
         }
         self.stale_reported = true;
-        Some(StaleSwap {
+        let line = StaleSwap {
             kind,
             built_bps: rate_bps,
             spawned_bps: spawned.bitrate_bps,
             now_bps: now.bitrate_bps,
             spawned_dims: spawned.dims,
             now_dims: now.dims,
-        })
+        };
+        (false, Some(line))
     }
 
     /// Replacements adopted after the plan moved while they opened.
     pub(crate) fn stale_swaps(&self) -> u32 {
         self.stale_swaps
+    }
+}
+
+/// FR-70 M3a.4: what a pass does with the frame it captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameStep {
+    /// The live encoder takes the frame, resampled to this target: M2's pin
+    /// while a replacement opens, the plan's own otherwise.
+    Serve(TargetResolution),
+    /// The frame is dropped and nothing opens: the live encoder cannot take
+    /// it, and either it cannot be brought to the plan's geometry or a cap
+    /// change is still reaching the capture.
+    Skip,
+    /// A new encoder opens for the frame resampled to this target, the plan's
+    /// own. Any replacement still opening is superseded.
+    Open(TargetResolution),
+}
+
+impl FrameStep {
+    /// The target the frame is resampled to; `None` when it is dropped.
+    pub(crate) fn target(self) -> Option<TargetResolution> {
+        match self {
+            FrameStep::Serve(target) | FrameStep::Open(target) => Some(target),
+            FrameStep::Skip => None,
+        }
+    }
+}
+
+/// FR-70 M3a.4: the facts [`frame_step`] decides from, read after the capture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameFacts {
+    /// The frame's dims as captured: a backend may already have scaled it.
+    pub dims: (u32, u32),
+    /// Its native dims (`Frame::native_dims`).
+    pub native: (u32, u32),
+    /// The resampler can scale it (BGRA); any other frame passes through.
+    pub scalable: bool,
+    /// A keepalive re-fed the last real frame: nothing new was captured.
+    pub keepalive: bool,
+    /// The plan's target for this frame (`policy::plan_dims`).
+    pub plan_target: TargetResolution,
+    /// M2's pin: the target the live encoder was built for, while its
+    /// replacement opens in the background.
+    pub pinned: Option<TargetResolution>,
+    /// The live encoder's dims; `None` = no encoder.
+    pub encoder: Option<(u32, u32)>,
+}
+
+/// FR-70 M3a.4: what the pump may drop after a capture-cap change before a
+/// frame the live encoder cannot take opens an encoder at its own size. A
+/// backend applies a cap from its next capture, so a frame or two are still in
+/// flight at the old dims; and a backend that scaled its last capture under the
+/// old cap re-feeds that capture on every keepalive until it captures again.
+/// Refilled at every cap change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaleBudget {
+    frames: u32,
+    keepalives: u32,
+}
+
+impl StaleBudget {
+    /// No cap change waiting: the session's start.
+    pub(crate) const SPENT: Self = StaleBudget {
+        frames: 0,
+        keepalives: 0,
+    };
+    /// A cap just changed. Three frames, as before M3a.4; and 25 keepalives,
+    /// about 1.5 s at the pump's 60 ms keepalive, for a keepalive that cannot
+    /// reach the plan's geometry. That is longer than DXGI-direct took to
+    /// capture again after a cap lifted to none (about 0.4 s in the AC10 week)
+    /// and than DRM's idle gate holds a capture back (`drm_idle::MAX_SKIP`,
+    /// 1 s), and well inside the viewer's keyframe probe, sent after 6 s with
+    /// no frames (`RC_STALL_PROBE_TICKS`): a wait with no bound left a capture
+    /// that never comes back with no encoder.
+    pub(crate) const FULL: Self = StaleBudget {
+        frames: 3,
+        keepalives: 25,
+    };
+}
+
+/// The dims `resample::apply_target_resolution` gives a frame of `dims`.
+fn resampled(dims: (u32, u32), scalable: bool, target: TargetResolution) -> (u32, u32) {
+    if scalable {
+        resample::target_dims(dims, target)
+    } else {
+        dims
+    }
+}
+
+/// FR-70 M3a.4: serve the frame to the live encoder, drop it, or open a new
+/// encoder for it. A new encoder opens at the plan's geometry for this frame
+/// (`resample::target_dims` of its native dims under the plan's target), with
+/// the frame resampled to the plan's target, never to M2's pin. So it opens at
+/// neither the capture's native size while the plan caps it, nor the pinned
+/// size of a swap the plan has moved past.
+///
+/// The AC10 week (2026-11-11 to 18) found both. An AMF host at its lock
+/// screen flapped between one display (DXGI) and the virtual screen (GDI)
+/// every few seconds: the pin was `Native`, so the GDI frame passed the
+/// resampler uncapped and the inline open built at the virtual screen's native
+/// size while the plan held a capped one. An NVENC laptop adopted a dims swap
+/// up to its native size on an idle screen; the keepalive re-fed the last real
+/// frame, scaled by the capture backend under the old cap, until the stale-skip
+/// budget ran out and an inline open built at the old size.
+///
+/// A frame that cannot be brought to the plan's geometry (scaled under a cap
+/// since raised; the resampler never upscales) is stale. A keepalive of one is
+/// a copy of an old capture and says nothing about what the capture delivers
+/// now, so it waits for a fresh capture out of an allowance of its own
+/// ([`StaleBudget::FULL`]). A real one, and a keepalive past that allowance,
+/// spend the frame budget, and past it open at their own size, so a backend
+/// that never delivers the plan's geometry still gets an encoder (and the
+/// shadow counts its dims). A frame that does reach the plan's geometry spends
+/// the frame budget only while a live encoder serves, as before M3a.4.
+pub(crate) fn frame_step(facts: &FrameFacts, budget: &mut StaleBudget) -> FrameStep {
+    let serve = facts.pinned.unwrap_or(facts.plan_target);
+    if facts.encoder == Some(resampled(facts.dims, facts.scalable, serve)) {
+        return FrameStep::Serve(serve);
+    }
+    let reach = resampled(facts.dims, facts.scalable, facts.plan_target);
+    let stale = reach != resample::target_dims(facts.native, facts.plan_target);
+    if stale && facts.keepalive && budget.keepalives > 0 {
+        budget.keepalives -= 1;
+        return FrameStep::Skip;
+    }
+    if (stale || facts.encoder.is_some()) && budget.frames > 0 {
+        budget.frames -= 1;
+        return FrameStep::Skip;
+    }
+    FrameStep::Open(facts.plan_target)
+}
+
+/// FR-70 M2: the dims swap to open in the background, decided from the plan:
+/// the plan's geometry for this frame and its target, when the live encoder
+/// was built for another target and is not at that geometry already. `None`
+/// keeps the live encoder.
+pub(crate) fn dims_move(
+    native: (u32, u32),
+    plan_target: TargetResolution,
+    built: TargetResolution,
+    encoder: (u32, u32),
+) -> Option<((u32, u32), TargetResolution)> {
+    let dims = resample::target_dims(native, plan_target);
+    (plan_target != built && dims != encoder).then_some((dims, plan_target))
+}
+
+/// FR-70 M3a.4: the rate an inline open builds its encoder at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpenRate {
+    pub bps: u32,
+    /// The controller ticked for this pass before the open; the pass's own
+    /// tick is skipped, one tick a pass.
+    pub ticked: bool,
+    /// M3a.5: `bps` is the target the controller handed out, not the
+    /// remembered seed under the ceiling ([`Shadow::note_built`]).
+    consulted: bool,
+}
+
+/// FR-70 M3a.4: a rebuild (the controller already holds a target, or a
+/// persisted transport flip dropped the encoder) ticks the controller first,
+/// under the ceiling of the dims it opens at, and opens at the target it hands
+/// out (`tick` runs the pass's tick and returns `applied_bps` after it).
+/// Opened before the tick, a rung the tick crossed re-rated the new encoder at
+/// once, a second open on a rebuild-bound backend. The controller cannot move
+/// between the open and the pass's encode; a pass that drops its frame after
+/// the open (the drain, the decode-pressure skip) leaves the first frame to a
+/// later pass, whose tick may move for the controller's own reasons (M3a.5,
+/// [`Shadow::after_tick`]). The session's first open has no controller yet:
+/// it opens at the remembered seed under the ceiling, and the pass's tick
+/// builds the controller from it.
+pub(crate) fn open_rate(
+    applied_bps: u32,
+    seed_bps: Option<u32>,
+    ceiling_bps: u32,
+    flip_pending: bool,
+    tick: impl FnOnce() -> u32,
+) -> OpenRate {
+    let first = || seed_bps.map_or(ceiling_bps, |s| ceiling_bps.min(s));
+    if !flip_pending && applied_bps == 0 {
+        return OpenRate {
+            bps: first(),
+            ticked: false,
+            consulted: false,
+        };
+    }
+    match tick() {
+        0 => OpenRate {
+            bps: first(),
+            ticked: true,
+            consulted: false,
+        },
+        target => OpenRate {
+            bps: target,
+            ticked: true,
+            consulted: true,
+        },
     }
 }
 
@@ -1213,7 +1495,7 @@ mod tests {
         );
         assert_eq!(plan.bitrate_bps, 2_000_000);
         // Built at the controller's rate (a raw 2.1 M is the same rung): clean.
-        s.note_built(2_100_000, (1920, 1200));
+        assert!(s.note_built(seed(2_100_000), (1920, 1200)).is_empty());
         assert!(s.after_tick(2_000_000, CEIL).is_empty());
         assert_eq!(s.counts(), PlanDivergences::default());
         // The controller moved mid-pass: an epoch move, not a divergence...
@@ -1223,18 +1505,19 @@ mod tests {
         assert_eq!(s.plan().unwrap().bitrate_bps, 3_000_000);
         // ...and an encoder built at the OLD rung is the finding: the
         // controller re-rates it on its first tick (a second open on QSV).
-        s.note_built(2_000_000, (1920, 1200));
+        assert!(s.note_built(seed(2_000_000), (1920, 1200)).is_empty());
         let first = s.after_tick(2_600_000, CEIL);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].field, "bitrate");
         assert_eq!(first[0].plan, "3000000");
         assert_eq!(first[0].inline, "2000000");
         assert_eq!(s.counts().bitrate, 1);
-        // Built at the plan's rate but not its dims: a dims divergence.
-        s.note_built(3_000_000, (1280, 800));
-        let first = s.after_tick(3_000_000, CEIL);
+        // Built at the plan's rate but not its dims: a dims divergence, judged
+        // at the open (M3a.5).
+        let first = s.note_built(seed(3_000_000), (1280, 800));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].field, "dims");
+        assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(
             s.counts(),
             PlanDivergences {
@@ -1295,7 +1578,7 @@ mod tests {
     fn judged_at_the_next_tick_the_stale_adoption_reads_as_the_field_s_divergence() {
         let mut s = Shadow::default();
         qsv_cascade(&mut s);
-        s.note_built(12_000_000, (1920, 1200));
+        assert!(s.note_built(seed(12_000_000), (1920, 1200)).is_empty());
         let first = s.after_tick(2_744_302, CEIL);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].field, "bitrate");
@@ -1322,7 +1605,8 @@ mod tests {
         assert_eq!(plan.bitrate_bps, 25_000_000);
         let spawned = s.swap_spawn();
         assert_eq!(
-            s.note_dims_swap_adopted(25_000_000, plan.dims, spawned),
+            s.note_dims_swap_adopted(25_000_000, plan.dims, spawned)
+                .stale,
             None,
             "the plan held: not stale"
         );
@@ -1348,7 +1632,10 @@ mod tests {
         assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(
             s.note_dims_swap_adopted(3_000_000, plan.dims, s.swap_spawn()),
-            None
+            Adoption {
+                stale: None,
+                diverged: Vec::new()
+            }
         );
         assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(s.counts(), PlanDivergences::default());
@@ -1365,14 +1652,13 @@ mod tests {
             },
             &knobs(),
         );
-        // A dims replacement built at other dims than the plan aims at.
-        assert_eq!(
-            s.note_dims_swap_adopted(3_000_000, (1280, 800), s.swap_spawn()),
-            None
-        );
-        let first = s.after_tick(3_000_000, CEIL);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].field, "dims");
+        // A dims replacement built at other dims than the plan aims at,
+        // judged at its adoption (M3a.5).
+        let adopted = s.note_dims_swap_adopted(3_000_000, (1280, 800), s.swap_spawn());
+        assert_eq!(adopted.stale, None);
+        assert_eq!(adopted.diverged.len(), 1);
+        assert_eq!(adopted.diverged[0].field, "dims");
+        assert!(s.after_tick(3_000_000, CEIL).is_empty());
         // A plan whose geometry moves while a dims replacement opens: stale,
         // and not judged at the tick.
         let spawned = s.swap_spawn();
@@ -1384,7 +1670,9 @@ mod tests {
             },
             &knobs(),
         );
-        let stale = s.note_dims_swap_adopted(3_000_000, plan.dims, spawned);
+        let stale = s
+            .note_dims_swap_adopted(3_000_000, plan.dims, spawned)
+            .stale;
         assert_eq!(stale.map(|x| x.kind), Some("dims"));
         assert!(s.after_tick(3_000_000, CEIL).is_empty());
         // A RATE replacement's geometry is the live encoder's (M2's pin), not
@@ -1458,7 +1746,7 @@ mod tests {
         );
         assert_eq!(s.take_lag(), None, "handed out once");
         // The inline open builds for the new mode in the same pass.
-        s.note_built(3_000_000, (1024, 768));
+        assert!(s.note_built(seed(3_000_000), (1024, 768)).is_empty());
         assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(s.counts(), PlanDivergences::default());
         assert_eq!(s.lags(), 2, "counted every time");
@@ -1511,10 +1799,10 @@ mod tests {
         let mut s = Shadow::default();
         s.produce(&constrained(None), &knobs());
         assert!(s.check_dims((1920, 1200), &dims(1920, 1200)).is_empty());
-        s.note_built(3_000_000, (1280, 800));
-        let first = s.after_tick(3_000_000, CEIL);
+        let first = s.note_built(seed(3_000_000), (1280, 800));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].field, "dims");
+        assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(s.lags(), 0);
     }
 
@@ -1559,9 +1847,10 @@ mod tests {
         assert_eq!(s.take_stale_tick(), None, "handed out once");
     }
 
-    /// The stale-tick rule's two negative controls: an INLINE open re-rated
-    /// on its first tick is a divergence (the loop can tick before it opens),
-    /// and a replacement whose rate the tick did NOT move is judged as before.
+    /// The stale-tick rule's two negative controls: an inline open that did
+    /// not consult the controller, re-rated on its first tick, is a
+    /// divergence (M3a.4 made every rebuild consult it), and a replacement
+    /// whose rate the tick did NOT move is judged as before.
     #[test]
     fn an_inline_open_or_an_unmoved_tick_is_never_a_stale_tick() {
         let mut s = Shadow::default();
@@ -1574,7 +1863,7 @@ mod tests {
         );
         // The field's B1: an inline open at the old transport's rate, the
         // controller raising the target under the new ceiling on that tick.
-        s.note_built(3_000_000, (1920, 1200));
+        assert!(s.note_built(seed(3_000_000), (1920, 1200)).is_empty());
         let first = s.after_tick(12_000_000, CEIL);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].field, "bitrate");
@@ -1638,5 +1927,713 @@ mod tests {
             rate_profile::hrd_pct_for("hevc_qsv", k.direct_hrd_pct),
             k.direct_hrd_pct
         );
+    }
+
+    /// An open with no controller to consult: the session's first.
+    fn seed(bps: u32) -> OpenRate {
+        OpenRate {
+            bps,
+            ticked: false,
+            consulted: false,
+        }
+    }
+
+    // FR-70 M3a.4: a rebuild opens at the plan's current size and rate.
+
+    /// A frame as the capture hands it to the pump.
+    #[derive(Debug, Clone, Copy)]
+    struct Shot {
+        dims: (u32, u32),
+        native: (u32, u32),
+        keepalive: bool,
+        /// M3a.5: a drop gate ends the pass after its frame step, before the
+        /// controller's tick: the drain (`governor.draining`) or the
+        /// decode-pressure skip (`should_skip_delta_frame`).
+        gated: bool,
+        /// M3a.5: the controller's tick on this pass is a congestion decrease.
+        cut: bool,
+        /// M3a.5: an `rc:resolution` write that lands on this pass, between
+        /// the plan's snapshot and the inline read.
+        lands: Option<TargetResolution>,
+    }
+
+    impl Shot {
+        /// A capture the backend did not scale (GDI, or no cap).
+        fn native(native: (u32, u32)) -> Self {
+            Shot {
+                dims: native,
+                native,
+                keepalive: false,
+                gated: false,
+                cut: false,
+                lands: None,
+            }
+        }
+
+        fn gated(self) -> Self {
+            Shot {
+                gated: true,
+                ..self
+            }
+        }
+
+        fn cut(self) -> Self {
+            Shot { cut: true, ..self }
+        }
+
+        fn lands(self, target: TargetResolution) -> Self {
+            Shot {
+                lands: Some(target),
+                ..self
+            }
+        }
+
+        /// A capture by a backend that scales before the readback under the
+        /// pump's cap (DXGI-direct's VideoProcessor): exactly the box, unless
+        /// the box covers the frame.
+        fn scaled(native: (u32, u32), cap: Option<(u32, u32)>) -> Self {
+            let dims = match cap {
+                Some((w, h)) if !(w >= native.0 && h >= native.1) => (w, h),
+                _ => native,
+            };
+            Shot {
+                dims,
+                ..Shot::native(native)
+            }
+        }
+
+        /// The idle keepalive's re-feed of this capture.
+        fn again(self) -> Self {
+            Shot {
+                keepalive: true,
+                ..self
+            }
+        }
+    }
+
+    /// Passes a background open takes before the loop top adopts it.
+    const OPEN_PASSES: u32 = 3;
+
+    /// The ceiling a geometry plans: a stand-in for `policy::rate_plan`, since
+    /// these cells are about which geometry the ceiling is asked for.
+    fn ceiling_of((w, h): (u32, u32)) -> u32 {
+        (w * h * 8).clamp(3_000_000, 48_000_000)
+    }
+
+    /// The controller's tick: an additive step under the ceiling it is handed.
+    fn tick(applied: u32, ceiling: u32) -> u32 {
+        (applied + 450_000).min(ceiling)
+    }
+
+    /// M3a.5: an encoder's first encoded frame, beside the plan of that pass.
+    #[derive(Debug, Clone, Copy)]
+    struct First {
+        pass: usize,
+        dims: (u32, u32),
+        rung: u32,
+        plan_dims: (u32, u32),
+        plan_rung: u32,
+    }
+
+    /// An inline open, beside the plan it was opened under.
+    #[derive(Clone, Copy)]
+    struct Opened {
+        pass: usize,
+        dims: (u32, u32),
+        /// The plan's geometry for the frame it opened on.
+        plan_dims: (u32, u32),
+        /// The rung it opened at, and the plan's rung when its first frame
+        /// encodes (after the pass's tick).
+        rung: u32,
+        plan_rung: u32,
+    }
+
+    impl Opened {
+        fn on_plan(&self) -> bool {
+            self.dims == self.plan_dims && self.rung == self.plan_rung
+        }
+
+        fn describe(&self) -> String {
+            format!(
+                "pass {}: {:?} at {} where the plan held {:?} at {}",
+                self.pass, self.dims, self.rung, self.plan_dims, self.plan_rung
+            )
+        }
+    }
+
+    /// The FFmpeg DC pump's frame path a pass at a time, in its order and
+    /// through the functions it calls: the loop top adopts a finished
+    /// background open, the shadow produces the pass's plan, the capture, M2's
+    /// make-before-break ([`dims_move`]) and its pin, the backend cap and the
+    /// stale-skip budget it resets, [`frame_step`], an inline open at
+    /// [`open_rate`], the controller's tick, the shadow's judgment.
+    struct Rig {
+        shadow: Shadow,
+        /// The control plane's long-edge cap (the merged Priority cap).
+        cap: Option<u32>,
+        /// The native dims the last frame carried (`capture_native_dims`).
+        last_native: (u32, u32),
+        encoder: Option<(u32, u32)>,
+        built: Option<TargetResolution>,
+        pending: Option<Opening>,
+        backend_cap: Option<(u32, u32)>,
+        budget: StaleBudget,
+        applied: u32,
+        pass: usize,
+        opened: Vec<Opened>,
+        /// M3a.5: the merged `rc:resolution` target.
+        target: TargetResolution,
+        /// M3a.5: the controller steps up each tick (`tick`), or holds.
+        stepping: bool,
+        /// M3a.5: the backend re-rates in place (NVENC) at a rung the tick
+        /// crosses; rebuild-bound (QSV, AMF) keeps the rate for a rate swap.
+        inplace: bool,
+        /// M3a.5: the live encoder's rate, and whether it has encoded yet.
+        rate: u32,
+        fresh: bool,
+        first: Vec<First>,
+        /// M3a.5: the shadow's counts after each pass, as a heartbeat reads
+        /// them, and the passes whose geometry inputs moved.
+        trail: Vec<PlanDivergences>,
+        moved: Vec<usize>,
+        lagged: Vec<usize>,
+    }
+
+    /// M2's background open, as `PendingDimsOpen` carries it.
+    #[derive(Clone, Copy)]
+    struct Opening {
+        dims: (u32, u32),
+        target: TargetResolution,
+        /// The plan it was spawned under.
+        spawned: Option<SwapSpawn>,
+        rate: u32,
+        /// Passes left until it has opened.
+        left: u32,
+    }
+
+    impl Rig {
+        /// A session mid-flight: an encoder at `encoder`, built for `built`,
+        /// the backend capped to it, and the controller at `applied`.
+        fn live(
+            cap: Option<u32>,
+            native: (u32, u32),
+            encoder: (u32, u32),
+            built: TargetResolution,
+            applied: u32,
+        ) -> Self {
+            Rig {
+                shadow: Shadow::default(),
+                cap,
+                last_native: native,
+                encoder: Some(encoder),
+                built: Some(built),
+                pending: None,
+                backend_cap: match built {
+                    TargetResolution::Native => None,
+                    TargetResolution::Fixed { width, height } => Some((width, height)),
+                },
+                budget: StaleBudget::SPENT,
+                applied,
+                pass: 0,
+                opened: Vec::new(),
+                target: TargetResolution::Native,
+                stepping: true,
+                inplace: true,
+                rate: applied,
+                fresh: false,
+                first: Vec::new(),
+                trail: Vec::new(),
+                moved: Vec::new(),
+                lagged: Vec::new(),
+            }
+        }
+
+        fn inputs(&self, native: (u32, u32)) -> DimsInputs {
+            DimsInputs {
+                merged_priority_cap: self.cap,
+                merged_target: self.target,
+                ..dims(native.0, native.1)
+            }
+        }
+
+        /// The controller's answer on this pass, under `ceiling`.
+        fn answer(&self, ceiling: u32, cut: bool) -> u32 {
+            if cut {
+                self.applied / 100 * 85
+            } else if self.stepping {
+                tick(self.applied, ceiling)
+            } else {
+                self.applied.min(ceiling)
+            }
+        }
+
+        /// The end of a pass: what its heartbeat would read.
+        fn end(&mut self, step: FrameStep, lags_before: u32) -> FrameStep {
+            if self.shadow.lags() > lags_before {
+                self.lagged.push(self.pass);
+            }
+            self.trail.push(self.shadow.counts());
+            step
+        }
+
+        fn step(&mut self, shot: Shot) -> FrameStep {
+            self.pass += 1;
+            let lags_before = self.shadow.lags();
+            if let Some(o) = self.pending.as_mut() {
+                o.left = o.left.saturating_sub(1);
+                if o.left == 0 {
+                    let o = *o;
+                    self.pending = None;
+                    self.encoder = Some(o.dims);
+                    self.built = Some(o.target);
+                    self.rate = o.rate;
+                    self.fresh = true;
+                    let _ = self
+                        .shadow
+                        .note_dims_swap_adopted(o.rate, o.dims, o.spawned);
+                }
+            }
+            let _ = self.shadow.produce(
+                &PlanInputs {
+                    target_bps: self.applied,
+                    dims: self.inputs(self.last_native),
+                    ..direct(CEIL, 100)
+                },
+                &knobs(),
+            );
+            if shot.native != self.last_native || shot.lands.is_some() {
+                self.moved.push(self.pass);
+            }
+            if let Some(target) = shot.lands {
+                self.target = target;
+            }
+            self.last_native = shot.native;
+            let inline = self.inputs(shot.native);
+            let plan_target = policy::plan_dims(&inline).effective_target;
+            let plan_dims = resample::target_dims(shot.native, plan_target);
+            let _ = self.shadow.check_dims(plan_dims, &inline);
+            if let (Some(built), None, Some(encoder)) = (self.built, self.pending, self.encoder)
+                && let Some((dims, target)) = dims_move(shot.native, plan_target, built, encoder)
+            {
+                self.pending = Some(Opening {
+                    dims,
+                    target,
+                    spawned: self.shadow.swap_spawn(),
+                    rate: policy::replacement_open_bps(ceiling_of(dims), self.applied, None),
+                    left: OPEN_PASSES,
+                });
+            }
+            let pinned = self.pending.and(self.built);
+            let cap = match pinned.unwrap_or(plan_target) {
+                TargetResolution::Native => None,
+                TargetResolution::Fixed { width, height } => Some((width, height)),
+            };
+            if cap != self.backend_cap {
+                self.backend_cap = cap;
+                self.budget = StaleBudget::FULL;
+            }
+            let facts = FrameFacts {
+                dims: shot.dims,
+                native: shot.native,
+                scalable: true,
+                keepalive: shot.keepalive,
+                plan_target,
+                pinned,
+                encoder: self.encoder,
+            };
+            let step = frame_step(&facts, &mut self.budget);
+            let Some(target) = step.target() else {
+                return self.end(step, lags_before);
+            };
+            let encoded = resample::target_dims(shot.dims, target);
+            let ceiling = ceiling_of(encoded);
+            let mut ticked = false;
+            if step == FrameStep::Open(target) {
+                let answer = self.answer(ceiling, false);
+                let open = open_rate(self.applied, None, ceiling, false, || {
+                    self.applied = answer;
+                    answer
+                });
+                ticked = open.ticked;
+                self.encoder = Some(encoded);
+                self.built = Some(target);
+                self.pending = None;
+                self.rate = open.bps;
+                self.fresh = true;
+                let _ = self.shadow.note_built(open, encoded);
+                self.opened.push(Opened {
+                    pass: self.pass,
+                    dims: encoded,
+                    plan_dims,
+                    rung: ladder(open.bps),
+                    plan_rung: 0,
+                });
+            }
+            if shot.gated {
+                return self.end(step, lags_before);
+            }
+            if !ticked {
+                let next = self.answer(ceiling, shot.cut);
+                if self.inplace && ladder(next) != ladder(self.rate) {
+                    self.rate = next;
+                }
+                self.applied = next;
+            }
+            let _ = self.shadow.after_tick(self.applied, ceiling);
+            if let (FrameStep::Open(_), Some(o)) = (step, self.opened.last_mut()) {
+                o.plan_rung = ladder(self.applied);
+            }
+            // The live encoder takes the frame.
+            if std::mem::take(&mut self.fresh)
+                && let Some(dims) = self.encoder
+            {
+                self.first.push(First {
+                    pass: self.pass,
+                    dims,
+                    rung: ladder(self.rate),
+                    plan_dims,
+                    plan_rung: ladder(self.applied),
+                });
+            }
+            self.end(step, lags_before)
+        }
+
+        /// M3a.5: the rule this phase makes true, read from a run. Every
+        /// encoder's size and rung are the plan's when its first frame
+        /// encodes; every field reads zero at every pass; and a lag lasts
+        /// only the pass whose input moved.
+        fn verdict(&self) -> Vec<String> {
+            let mut off: Vec<String> = self
+                .first
+                .iter()
+                .filter(|f| f.dims != f.plan_dims || f.rung != f.plan_rung)
+                .map(|f| {
+                    format!(
+                        "pass {}: first frame at {:?} on {} where the plan held {:?} on {}",
+                        f.pass, f.dims, f.rung, f.plan_dims, f.plan_rung
+                    )
+                })
+                .collect();
+            if let Some((i, c)) = self
+                .trail
+                .iter()
+                .enumerate()
+                .find(|(_, c)| **c != PlanDivergences::default())
+            {
+                let apart = self.trail[i..]
+                    .iter()
+                    .filter(|c| **c != PlanDivergences::default());
+                off.push(format!(
+                    "from pass {} on, {} of {} passes read {c}",
+                    i + 1,
+                    apart.count(),
+                    self.trail.len()
+                ));
+            }
+            off.extend(
+                self.lagged
+                    .iter()
+                    .filter(|p| !self.moved.contains(p))
+                    .map(|p| format!("pass {p}: a lag with no input moved on it")),
+            );
+            off
+        }
+
+        /// The inline opens built off the plan's size or rate, described.
+        fn off_plan(&self) -> Vec<String> {
+            self.opened
+                .iter()
+                .filter(|o| !o.on_plan())
+                .map(Opened::describe)
+                .collect()
+        }
+    }
+
+    /// (a) A full rebuild racing an M2 dims swap: in flight, and just adopted.
+    #[test]
+    fn a_rebuild_racing_a_dims_swap_opens_at_the_plan_s_size_and_rate() {
+        // In flight: the plan caps a 2560x1600 desktop at 1280 (a Priority cap),
+        // the replacement opens behind a `Native` pin, and the display mode
+        // switches to 1920x1200 before it lands. The plan for the new mode is
+        // 1280x800; the live encoder cannot take the frame.
+        let (n0, n1) = ((2560, 1600), (1920, 1200));
+        let mut flight = Rig::live(None, n0, n0, TargetResolution::Native, 9_100_000);
+        flight.cap = Some(1280);
+        flight.step(Shot::native(n0));
+        let spawned = flight.pending.is_some();
+        for _ in 0..8 {
+            flight.step(Shot::native(n1));
+        }
+        // Just adopted: an idle screen capped at 1920x1200 by the capture
+        // backend; the cap lifts, the swap to native is adopted, and only the
+        // keepalive's re-feed of the last capture arrives until the backend
+        // delivers a native frame.
+        let n = (2560, 1600);
+        let capped = Shot::scaled(n, Some((1920, 1200)));
+        let box_target = TargetResolution::Fixed {
+            width: 1920,
+            height: 1200,
+        };
+        let mut adopted = Rig::live(Some(1920), n, (1920, 1200), box_target, 9_100_000);
+        adopted.cap = None;
+        for _ in 0..12 {
+            adopted.step(capped.again());
+        }
+        adopted.step(Shot::native(n));
+
+        let off: Vec<_> = flight
+            .off_plan()
+            .into_iter()
+            .chain(adopted.off_plan())
+            .collect();
+        let opens = flight.opened.len() + adopted.opened.len();
+        assert!(
+            off.is_empty(),
+            "{} of {opens} rebuilds opened off the plan: {off:?}",
+            off.len()
+        );
+        // And the races ran: the cap opened a replacement, the mode switch
+        // under its pin took an inline open, and the swap to native was
+        // adopted and serves the native frame with nothing reopened.
+        assert!(spawned);
+        assert_eq!(flight.opened.len(), 1);
+        assert_eq!(flight.encoder, Some((1280, 800)));
+        assert_eq!(adopted.encoder, Some(n));
+        assert!(adopted.opened.is_empty());
+    }
+
+    /// (b) A rebuild racing a native-geometry flap: the capture flips between
+    /// one display (DXGI, scaling under the cap) and the virtual screen (GDI,
+    /// never scaled) every 5 s, under a cap that binds only the virtual screen.
+    #[test]
+    fn a_rebuild_through_a_native_geometry_flap_opens_at_the_plan_s_size_and_rate() {
+        let (display, virtual_screen) = ((1920, 1080), (3840, 1080));
+        let mut rig = Rig::live(
+            Some(2560),
+            display,
+            display,
+            TargetResolution::Native,
+            9_100_000,
+        );
+        // 10 passes a second, five 5-second phases.
+        for phase in 0..5 {
+            for _ in 0..50 {
+                let shot = if phase % 2 == 0 {
+                    Shot::scaled(display, rig.backend_cap)
+                } else {
+                    Shot::native(virtual_screen)
+                };
+                rig.step(shot);
+            }
+        }
+        let off = rig.off_plan();
+        assert!(
+            off.is_empty(),
+            "{} of {} rebuilds opened off the plan: {off:?}",
+            off.len(),
+            rig.opened.len()
+        );
+        // The flap forced a rebuild each time the virtual screen came back.
+        assert_eq!(rig.opened.len(), 2);
+    }
+
+    /// (c) A rate move during an encoder open: the controller's next target
+    /// crosses a rung from the one it held when the rebuild began.
+    #[test]
+    fn an_inline_open_is_built_at_the_rate_the_plan_holds_when_its_first_frame_encodes() {
+        // (the target before the pass, the controller's next): up over a rung,
+        // down under one, up from the 8 M rung, and one that holds its rung.
+        let moves = [
+            (22_300_000, 22_750_000),
+            (20_000_000, 17_000_000),
+            (9_000_000, 10_200_000),
+            (15_000_000, 15_400_000),
+        ];
+        let mut s = Shadow::default();
+        let mut off = Vec::new();
+        for (before, next) in moves {
+            let _ = s.produce(
+                &PlanInputs {
+                    target_bps: before,
+                    ..direct(CEIL, 100)
+                },
+                &knobs(),
+            );
+            let applied = std::cell::Cell::new(before);
+            let open = open_rate(before, None, CEIL, false, || {
+                applied.set(next);
+                next
+            });
+            if !open.ticked {
+                applied.set(next);
+            }
+            let _ = s.note_built(open, (1920, 1200));
+            let _ = s.after_tick(applied.get(), CEIL);
+            let (rung, plan_rung) = (ladder(open.bps), ladder(applied.get()));
+            if rung != plan_rung {
+                off.push((before, next, rung, plan_rung));
+            }
+        }
+        assert!(
+            off.is_empty(),
+            "{} of {} rebuilds opened off the plan's rate (before, next, opened rung, plan rung): {off:?}",
+            off.len(),
+            moves.len()
+        );
+        assert_eq!(s.counts().bitrate, 0);
+    }
+
+    /// (d) A capture that never delivers the plan's geometry still gets an
+    /// encoder: a swap up to a larger box is adopted on a still screen, and the
+    /// backend, which scaled the last capture under the old box, captures
+    /// nothing new (DXGI-direct redelivers only on a cap lifted to none). The
+    /// keepalives wait about 1.5 s for the plan's geometry, then one opens at
+    /// its own size, as before M3a.4, and the encoder serves the rest: the
+    /// viewer's keyframe probe (after 6 s of no frames) is answered.
+    #[test]
+    fn a_capture_that_never_reaches_the_plan_s_geometry_still_gets_an_encoder() {
+        let n = (2560, 1600);
+        let old_box = TargetResolution::Fixed {
+            width: 1280,
+            height: 800,
+        };
+        let mut rig = Rig::live(Some(1280), n, (1280, 800), old_box, 9_100_000);
+        rig.cap = Some(1920);
+        let stale = Shot::scaled(n, Some((1280, 800))).again();
+        let mut dropped = 0;
+        for _ in 0..80 {
+            if rig.step(stale) == FrameStep::Skip {
+                dropped += 1;
+            }
+        }
+        // The swap opened and was adopted while the old encoder served.
+        assert_eq!(
+            rig.built,
+            Some(TargetResolution::Fixed {
+                width: 1920,
+                height: 1200
+            })
+        );
+        // One open, at the capture's own size, after a bounded wait.
+        let opens: Vec<_> = rig.opened.iter().map(|o| (o.pass, o.dims)).collect();
+        assert_eq!(opens.len(), 1, "opens (pass, dims): {opens:?}");
+        assert_eq!(opens[0].1, (1280, 800));
+        // 25 keepalives and then the 3 every cap change allows, 60 ms apart.
+        assert_eq!(dropped, 28);
+        assert_eq!(rig.encoder, Some((1280, 800)));
+    }
+
+    // FR-70 M3a.5: once the plan and an encoder agree again, every field reads
+    // zero again.
+
+    /// (e) A native geometry move through the capture fallback, and back, on a
+    /// backend that re-rates in place. DXGI-direct's output grows from
+    /// 1920x1080 to 3440x1440; AccessLost repeats and capture falls back to
+    /// GDI's virtual screen (6000x1440); the inline open for it lands inside a capture
+    /// stall, so its pass drops the frame (the drain; in the field it was the decode-pressure
+    /// skip, which since #4513 passes it), and the controller's next tick is a congestion
+    /// decrease; capture then returns to DXGI at 1920x1080 and the encoder reopens there.
+    #[test]
+    fn a_native_move_through_the_capture_fallback_and_back_reads_zero_at_every_pass() {
+        let (display, wide, virtual_screen) = ((1920, 1080), (3440, 1440), (6000, 1440));
+        let mut rig = Rig::live(None, display, display, TargetResolution::Native, 1_842_375);
+        rig.stepping = false;
+        for _ in 0..30 {
+            rig.step(Shot::native(display));
+        }
+        for _ in 0..60 {
+            rig.step(Shot::native(wide));
+        }
+        rig.step(Shot::native(virtual_screen).gated());
+        rig.step(Shot::native(virtual_screen).cut());
+        for _ in 0..120 {
+            rig.step(Shot::native(virtual_screen));
+        }
+        for _ in 0..60 {
+            rig.step(Shot::native(display));
+        }
+        let off = rig.verdict();
+        assert!(
+            off.is_empty(),
+            "{} findings over {} passes (lags {}, stale ticks {}): {off:?}",
+            off.len(),
+            rig.pass,
+            rig.shadow.lags(),
+            rig.shadow.stale_ticks()
+        );
+        // The shape ran: three opens, the second inside the stall, and the
+        // decrease after it counted apart, as the controller's own move.
+        let opens: Vec<_> = rig.opened.iter().map(|o| o.dims).collect();
+        assert_eq!(opens, [wide, virtual_screen, display]);
+        assert_eq!(rig.first.len(), 3);
+        assert_eq!(rig.shadow.stale_ticks(), 1);
+        assert_eq!(rig.lagged, [31, 91, 213]);
+        assert_eq!(rig.encoder, Some(display));
+    }
+
+    /// (f) A viewer resizing in fit mode on an idle screen, on a rebuild-bound
+    /// backend: five `rc:resolution` moves in about 2.2 s (a pass is one 60 ms
+    /// keepalive), each starting an M2 swap that opens in three passes. The
+    /// capture scales under the capture cap and captures again only now and
+    /// then, so after an adoption the keepalives re-feed a capture scaled under
+    /// the old cap; the third move lands between the plan's snapshot and the
+    /// inline read, and the swap it starts is adopted after the snapshot moved.
+    #[test]
+    fn a_viewer_resizing_in_fit_mode_reads_zero_at_every_pass() {
+        let native = (1920, 1080);
+        let fixed = |width, height| TargetResolution::Fixed { width, height };
+        let mut rig = Rig::live(None, native, (1294, 728), fixed(1294, 728), 9_000_000);
+        rig.target = fixed(1550, 728);
+        rig.stepping = false;
+        rig.inplace = false;
+        // pass -> (the box written before it, or landing on it; a capture).
+        let moves = [
+            (6, fixed(1510, 708), false),
+            (23, fixed(1550, 728), false),
+            (29, fixed(1634, 768), true),
+            (35, fixed(1716, 810), false),
+            (43, fixed(1758, 830), false),
+        ];
+        let captures = [1, 12, 33, 39, 47];
+        let mut last = Shot::scaled(native, rig.backend_cap);
+        for pass in 1..=150 {
+            if captures.contains(&pass) {
+                last = Shot::scaled(native, rig.backend_cap);
+            }
+            let mut shot = if captures.contains(&pass) {
+                last
+            } else {
+                last.again()
+            };
+            if let Some(&(_, target, lands)) = moves.iter().find(|m| m.0 == pass) {
+                if lands {
+                    shot = shot.lands(target);
+                } else {
+                    rig.target = target;
+                }
+            }
+            rig.step(shot);
+        }
+        let off = rig.verdict();
+        assert!(
+            off.is_empty(),
+            "{} findings over {} passes (lags {}, stale swaps {}): {off:?}",
+            off.len(),
+            rig.pass,
+            rig.shadow.lags(),
+            rig.shadow.stale_swaps()
+        );
+        // The shape ran: the five swaps adopted, the one the landing started
+        // at the size the plan held at its adoption, so it is not stale.
+        let firsts: Vec<_> = rig.first.iter().map(|f| f.dims).collect();
+        assert_eq!(
+            firsts,
+            [(1258, 708), (1364, 768), (1440, 810), (1474, 830)],
+            "the swap to 1294x728 never encoded: its keepalives could not reach it"
+        );
+        assert_eq!(rig.lagged, [29]);
+        assert_eq!(rig.shadow.stale_swaps(), 0);
+        assert_eq!(rig.encoder, Some((1474, 830)));
+        assert!(rig.opened.is_empty());
     }
 }

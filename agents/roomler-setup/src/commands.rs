@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::role::Role;
+use crate::role::{Layout, Role};
 
 // ─── Probing / status ─────────────────────────────────────────────────────────
 
@@ -88,6 +88,21 @@ pub struct AgentDetect {
     /// with nothing installed, an existing install's own flavour otherwise.
     /// `null` = no preselection (the person picks).
     pub default_role: Option<Role>,
+    /// FR-141 P3 — this Mac is one row already, in the words the Welcome
+    /// page shows ([`crate::reinstall_guard::stop`]): no device install goes
+    /// on from it, and nothing is preselected. `None` off macOS, with the
+    /// server's guard off, and whenever the root daemon could not say.
+    pub one_row_stop: Option<String>,
+    /// FR-141 P2 — the macOS daemon card with "Join the overlay network"
+    /// ticked makes this Mac ONE device ([`crate::one_row_form`]): the server
+    /// offers it, the Mac is enrolled nowhere, and the release knows it.
+    /// `false` everywhere else, and on a Mac that is one row already.
+    pub one_row_open: bool,
+    /// FR-141 P2 — why that form is closed on this Mac, in the words the page
+    /// shows beside the card ([`crate::one_row_form::Closed::note`]): `None`
+    /// when it is open, or when nothing changes for the person (the server's
+    /// switch is off, or this is not a Mac).
+    pub one_row_note: Option<String>,
 }
 
 /// Tunnel-CLI probe half. Mirrors the legacy tunnel wizard's
@@ -122,8 +137,28 @@ pub async fn cmd_detect_install(server: Option<String>) -> Result<DetectResult, 
             let server = server
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(cmd_default_server_url);
-            let asked = crate::features::ask(&server).await;
-            detect_unix(os, &server, asked, tunnel.installed)
+            // FR-141 P3 — the root daemon's word on a one-row Mac, asked
+            // beside the server (each bounded; off macOS it asks nothing).
+            let (asked, one_row) = tokio::join!(
+                crate::features::ask(&server),
+                crate::reinstall_guard::one_row_here()
+            );
+            // FR-141 P2 — the one-row form on that answer: off macOS, or with
+            // the switch off, it asks nothing more; the release last.
+            let form = crate::one_row_form::read_here(
+                &server,
+                asked.features,
+                crate::unix_daemon::kept_one_row(&server),
+            )
+            .await;
+            detect_unix(
+                os,
+                &server,
+                asked,
+                tunnel.installed,
+                one_row.as_ref(),
+                &form,
+            )
         }
     };
     Ok(DetectResult { agent, tunnel })
@@ -168,6 +203,9 @@ fn detect_windows_install(os: crate::role::HostOs) -> AgentDetect {
         role_limit: crate::role::RoleLimit::None,
         tunnel_offered: true,
         default_role: None,
+        one_row_stop: None,
+        one_row_open: false,
+        one_row_note: None,
     };
     match detect_existing_install() {
         ExistingInstall::Clean => base,
@@ -221,15 +259,23 @@ fn read_system_context_switch() -> crate::role::SystemContextSwitch {
 
 /// Linux and macOS (FR-129 B1): the daemon binary and the two enrollments,
 /// and the server's switch for this OS — a card is shown only on its `true`.
+/// FR-141 P3: `one_row` is the root daemon's word that this Mac is one row
+/// already ([`crate::reinstall_guard::one_row_here`]). FR-141 P2: `form` is
+/// whether a new one-row install is open here
+/// ([`crate::one_row_form::read_here`]).
 fn detect_unix(
     os: crate::role::HostOs,
     server: &str,
     asked: crate::features::Asked,
     tunnel_installed: bool,
+    one_row: Option<&crate::reinstall_guard::OneRowMac>,
+    form: &Result<(), crate::one_row_form::Closed>,
 ) -> AgentDetect {
     let d = crate::unix_daemon::detect(os);
     let roles = crate::role::daemon_roles(os);
     let offered = asked.features.daemon_offered(os);
+    let one_row_stop =
+        crate::reinstall_guard::stop(os, asked.features.reinstall_guard_on(), one_row, server);
     let kind = match (d.per_user_config, d.system_config) {
         (true, true) => "ambiguous",
         (true, false) => "peruser",
@@ -256,30 +302,73 @@ fn detect_unix(
         role_limit: crate::role::RoleLimit::None,
         tunnel_offered: true,
         // FR-129 C1: the switch is Windows-only and never asked here.
-        default_role: crate::role::default_role(
-            &crate::role::WelcomeFacts {
-                os,
-                offered: if supported { roles } else { &[] },
-                kind,
-                tunnel_offered: true,
-                tunnel_installed,
-                server_answered: asked.answered,
-            },
-            read_system_context_switch,
-        ),
+        // FR-141 P3: a one-row Mac preselects nothing, not even the tunnel
+        // client: the person reads the note and picks.
+        default_role: if one_row_stop.is_some() {
+            None
+        } else {
+            crate::role::default_role(
+                &crate::role::WelcomeFacts {
+                    os,
+                    offered: if supported { roles } else { &[] },
+                    kind,
+                    tunnel_offered: true,
+                    tunnel_installed,
+                    server_answered: asked.answered,
+                },
+                read_system_context_switch,
+            )
+        },
+        // FR-141 P2: a Mac that is one row already installs nothing, so no
+        // form is open or explained there.
+        one_row_open: one_row_stop.is_none() && form.is_ok(),
+        one_row_note: closed_form_note(form, one_row),
+        one_row_stop,
     }
+}
+
+/// FR-141 P2 — the closed form's note for the page, or `None`. Never to a Mac
+/// whose root daemon says it is one row, the reinstall guard on or off: the
+/// note speaks of a Mac with two rows or a person's row, and such a Mac hears
+/// P3's stop instead (or, with the guard off, nothing new).
+fn closed_form_note(
+    form: &Result<(), crate::one_row_form::Closed>,
+    one_row: Option<&crate::reinstall_guard::OneRowMac>,
+) -> Option<String> {
+    if one_row.is_some() {
+        return None;
+    }
+    form.as_ref()
+        .err()
+        .and_then(crate::one_row_form::Closed::note)
 }
 
 /// FR-129 B1 — the server's switches, for the Server page: when the URL
 /// changes, the SPA asks here whether the daemon role it holds is still
 /// offered there, on this OS (B1-s2: `daemonOffered`, the per-OS rule applied
 /// here, not in the page). Never cached; anything but a JSON `true` is
-/// `false`.
+/// `false`. FR-141 P2: and whether that server's one-row form is open on
+/// this Mac, with the note when it is closed, as `cmd_detect_install` says.
 #[tauri::command]
 pub async fn cmd_setup_features(server: String) -> crate::features::FeaturesView {
-    crate::features::ask(&server)
-        .await
-        .view(crate::role::HostOs::current())
+    let asked = crate::features::ask(&server).await;
+    let form = crate::one_row_form::read_here(
+        &server,
+        asked.features,
+        crate::unix_daemon::kept_one_row(&server),
+    )
+    .await;
+    // As on the Welcome page; the root daemon is asked only when there is a
+    // note to hold back.
+    let one_row = match &form {
+        Err(closed) if closed.note().is_some() => crate::reinstall_guard::one_row_here().await,
+        _ => None,
+    };
+    crate::features::FeaturesView {
+        one_row_open: form.is_ok(),
+        one_row_note: closed_form_note(&form, one_row.as_ref()),
+        ..asked.view(crate::role::HostOs::current())
+    }
 }
 
 /// FR-129 B1 — the terminal fallback's "I've run it": the privileged half
@@ -418,24 +507,18 @@ pub async fn cmd_relaunch_elevated(
     }
 }
 
-/// The legacy tunnel wizard's config.toml probe, verbatim: resolve
-/// the platform-default path, read + TOML-parse best-effort for the
+/// The legacy tunnel wizard's config.toml probe: find the config (FR-159
+/// D6: the platform-default path, else on Windows the old place it is
+/// moved from, moving nothing), read + TOML-parse best-effort for the
 /// machine_name.
 fn probe_tunnel_install() -> TunnelDetect {
-    let Ok(path) = roomler_cli::config::default_config_path() else {
+    let Some(path) = roomler_cli::config::found_config_path() else {
         return TunnelDetect {
             installed: false,
             machine_name: None,
             config_path: None,
         };
     };
-    if !path.exists() {
-        return TunnelDetect {
-            installed: false,
-            machine_name: None,
-            config_path: None,
-        };
-    }
     let machine_name = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| toml::from_str::<roomler_cli::config::TunnelConfig>(&s).ok())
@@ -660,6 +743,11 @@ pub struct DoneReport {
     /// Done page lists them.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// FR-141 P2 — the install made this Mac ONE device: the principal is
+    /// root's service, which runs its screen sharing, remote control and
+    /// private network. `false` everywhere else.
+    #[serde(default)]
+    pub one_row: bool,
 }
 
 /// FR-129 B2 — the device the macOS root half enrolled as, for the Done page.
@@ -706,6 +794,13 @@ pub struct RootHalfReport {
 /// also installs the ROOT HALF, a second device with a token of its own: the
 /// pairing's second token, or on the pasted path `rootToken`, the second
 /// token the person pasted (required then, and never the first one again).
+///
+/// FR-141 P2 — the one-row form is read again here, before anything is
+/// spent ([`crate::one_row_form::layout_for`]): where it is open, the box
+/// makes ONE device, with the one token as root's. `oneRow` is the form the
+/// page showed: on the pasted path the page is the approval, so an install
+/// whose fresh read differs is refused, as a pairing's layout refuses
+/// another (`shown_form_holds`).
 #[tauri::command(rename_all = "camelCase")]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_install(
@@ -716,25 +811,21 @@ pub async fn cmd_install(
     device_name: String,
     advanced: Option<crate::orchestrator_agent::AdvancedOptions>,
     use_paired: Option<bool>,
+    one_row: Option<bool>,
     on_event: tauri::ipc::Channel<wizard_shared::progress::ProgressEvent>,
 ) -> Result<DoneReport, crate::failure::Failure> {
     refuse_a_role_this_run_cannot_install(role).map_err(refused_before_the_run)?;
     let store = crate::pairing::PairStore::global();
-    let root_half = crate::role::wants_root_half(
-        crate::role::HostOs::current(),
-        role,
-        advanced.as_ref().and_then(|a| a.overlay_enabled),
-    );
-    let (tokens, paired) = resolve_install_tokens(
-        store, role, &server, token, root_token, use_paired, root_half,
-    )
-    .map_err(refused_before_the_run)?;
-    let crate::pairing::InstallTokens {
-        main: token,
-        root_half: root_token,
-    } = tokens;
+    let overlay_box = advanced.as_ref().and_then(|a| a.overlay_enabled);
+    let layout = crate::one_row_form::layout_for(&server, role, overlay_box).await;
+    shown_form_holds(use_paired.unwrap_or(false), one_row, layout)
+        .map_err(refused_before_the_run)?;
+    let (tokens, paired) =
+        resolve_install_tokens(store, role, &server, token, root_token, use_paired, layout)
+            .map_err(refused_before_the_run)?;
     let report = match role {
         Role::TunnelClient => {
+            let token = tokens.into_device().map_err(refused_before_the_run)?;
             // Advanced options are daemon-config keys — the SPA hides the
             // section for this role; ignore whatever arrives.
             crate::orchestrator_tunnel::run_install(role, server, token, device_name, on_event)
@@ -745,6 +836,7 @@ pub async fn cmd_install(
         // implement, and a server that does not allow it).
         Role::DaemonSystem | Role::DaemonUser | Role::DaemonMachine => {
             if crate::role::HostOs::current() == crate::role::HostOs::Windows {
+                let token = tokens.into_device().map_err(refused_before_the_run)?;
                 crate::orchestrator_agent::run_install(
                     role,
                     server,
@@ -758,8 +850,7 @@ pub async fn cmd_install(
                 crate::orchestrator_unix::run_install(
                     role,
                     server,
-                    token,
-                    root_token,
+                    tokens,
                     device_name,
                     advanced.unwrap_or_default(),
                     on_event,
@@ -772,6 +863,29 @@ pub async fn cmd_install(
         store.finish();
     }
     report
+}
+
+/// FR-141 P2 — on the pasted path the page is the approval: the form it
+/// showed (`shown`, one device or not; `None` from a page that did not say)
+/// must be the layout this install makes, read afresh. A paired install is
+/// held by its pairing instead (rule 2, [`crate::pairing::PairStore::tokens_for`]).
+fn shown_form_holds(paired: bool, shown: Option<bool>, layout: Layout) -> Result<(), String> {
+    let makes_one = layout == Layout::OneRow;
+    match shown {
+        // Only a Mac's daemon with the box ticked has two forms to tell apart.
+        Some(shown) if !paired && layout != Layout::Device && shown != makes_one => Err(format!(
+            "This Mac's form changed since the page showed it: this install would make it {}, \
+             and the page said {}. Nothing was installed, and no token was used: go back to the \
+             first page, which reads this Mac again.",
+            if makes_one {
+                "one device"
+            } else {
+                "two devices"
+            },
+            if shown { "one" } else { "two" },
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// #3432 — `cmd_install` refused before any step ran (a role this run cannot
@@ -789,12 +903,13 @@ fn refused_before_the_run(words: String) -> crate::failure::Failure {
 }
 
 /// Which tokens `cmd_install` enrolls with: the pasted ones as given, or —
-/// `use_paired` — the ones the pairing delivered for this role and server,
-/// cloned out of the store. `root_half` (FR-129 B2): the install adds the
-/// macOS root half, which needs a second token — the pairing's second, or
-/// the second one pasted. Returns the tokens and whether they came from the
-/// pairing (so a success can close the session). A pasted call never reads
-/// the store, so a pairing left behind cannot leak into a paste.
+/// `use_paired` — the ones the pairing delivered for this role, server and
+/// layout, cloned out of the store. [`Layout::TwoRows`] (FR-129 B2): the
+/// install adds the macOS root half, which needs a second token — the
+/// pairing's second, or the second one pasted. Returns the tokens and whether
+/// they came from the pairing (so a success can close the session). A pasted
+/// call never reads the store, so a pairing left behind cannot leak into a
+/// paste.
 fn resolve_install_tokens(
     store: &crate::pairing::PairStore,
     role: Role,
@@ -802,13 +917,20 @@ fn resolve_install_tokens(
     pasted: String,
     pasted_root: Option<String>,
     use_paired: Option<bool>,
-    root_half: bool,
+    layout: Layout,
 ) -> Result<(crate::pairing::InstallTokens, bool), String> {
+    use crate::pairing::InstallTokens;
     if use_paired.unwrap_or(false) {
-        return Ok((store.tokens_for(role, server, root_half)?, true));
+        return Ok((store.tokens_for(role, server, layout)?, true));
     }
-    let root_half = if root_half {
-        let root = pasted_root
+    let tokens = match layout {
+        Layout::Device => InstallTokens::Device(pasted),
+        // FR-141 P2, rule 3: the one pasted token is root's, as a paired one
+        // is, so the paste makes the same one-row Mac; a second paste goes
+        // nowhere (the one-row form shows no second field).
+        Layout::OneRow => InstallTokens::OneRow { root: pasted },
+        Layout::TwoRows => {
+            let root = pasted_root
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
@@ -817,24 +939,20 @@ fn resolve_install_tokens(
                  screen sharing only"
                     .to_string()
             })?;
-        if root == pasted.trim() {
-            return Err(
-                "the two tokens are the same token — each enrolls one device and works once, so \
-                 the private network needs a second, different one"
-                    .to_string(),
-            );
+            if root == pasted.trim() {
+                return Err(
+                    "the two tokens are the same token — each enrolls one device and works once, \
+                     so the private network needs a second, different one"
+                        .to_string(),
+                );
+            }
+            InstallTokens::TwoRows {
+                person: pasted,
+                root,
+            }
         }
-        Some(root)
-    } else {
-        None
     };
-    Ok((
-        crate::pairing::InstallTokens {
-            main: pasted,
-            root_half,
-        },
-        false,
-    ))
+    Ok((tokens, false))
 }
 
 /// Pre-spawn cancel: flips the process-wide
@@ -924,6 +1042,10 @@ pub enum PairStartView {
         verification_uri: String,
         expires_in: u64,
         interval: u64,
+        /// FR-141 P2 — the approval makes this Mac ONE device
+        /// ([`Layout::OneRow`]), as this start read the form: the page's
+        /// approval summary says what the pairing holds, not its own guess.
+        one_row: bool,
     },
     Unavailable,
 }
@@ -936,7 +1058,10 @@ pub enum PairStartView {
 /// `rootHalf` (FR-129 B2) is the private-network box as the SPA shows it:
 /// on macOS the daemon role with it ticked adds the root half, so the
 /// pairing asks for `halves: 2` — one approval, two tokens. Anywhere else it
-/// changes nothing ([`crate::role::wants_root_half`]).
+/// changes nothing ([`crate::role::wants_root_half`]). FR-141 P2: with the
+/// one-row form open on this Mac ([`crate::one_row_form::layout_for`], read
+/// here) the ticked box makes ONE device instead, `halves: 1`, and the
+/// pairing holds that layout for the install (rule 2).
 ///
 /// The verification URI must be a web address: the wizard opens it with
 /// the shell plugin, and a server that answered anything else is refused
@@ -950,17 +1075,17 @@ pub async fn cmd_pair_start(
 ) -> Result<PairStartView, String> {
     use roomlerd::pairing::{StartOutcome, StartRequest, host_arch, host_os};
     refuse_a_role_this_run_cannot_install(role)?;
-    let halves = crate::role::pair_halves(crate::role::wants_root_half(
-        crate::role::HostOs::current(),
-        role,
-        root_half,
-    ));
+    // FR-141 P3 — no approval for a row the install would refuse to make.
+    if let Some(stop) = crate::reinstall_guard::stop_for(role, &server).await {
+        return Err(stop);
+    }
+    let layout = crate::one_row_form::layout_for(&server, role, root_half).await;
     let request = StartRequest {
         machine_name: device_name,
         os: host_os(),
         arch: host_arch(),
         role: role.pair_role(),
-        halves,
+        halves: layout.halves(),
         client: "wizard".to_string(),
         client_version: env!("CARGO_PKG_VERSION").to_string(),
     };
@@ -981,8 +1106,9 @@ pub async fn cmd_pair_start(
         verification_uri: started.verification_uri.clone(),
         expires_in: started.expires_in,
         interval: started.interval,
+        one_row: layout == Layout::OneRow,
     };
-    crate::pairing::PairStore::global().begin(server, role, halves, started);
+    crate::pairing::PairStore::global().begin(server, role, layout, started);
     Ok(view)
 }
 
@@ -1055,6 +1181,147 @@ fn open_in_browser(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// FR-159 D1 — a tunnel client's id is bound to the computer name of the
+    /// type this wizard pre-fills as a device's name, read by agent-core
+    /// through `GetComputerNameExW` as the `gethostname` crate reads it here.
+    /// Never printed: the name is this machine's, and a CI log is public.
+    #[cfg(windows)]
+    #[test]
+    fn the_id_binds_the_computer_name_this_wizard_prefills() {
+        let prefilled = gethostname::gethostname().into_string().ok();
+        let bound = roomler_node_core::machine::read_windows_facts()
+            .computer_name
+            .ok();
+        assert!(prefilled.is_some(), "the wizard reads no name here");
+        assert!(bound == prefilled, "the two reads name the computer apart");
+    }
+
+    /// FR-141 P2 — the one-row form as a server with the switch off leaves
+    /// it: every detect before P2 read this.
+    const NOT_OFFERED: Result<(), crate::one_row_form::Closed> =
+        Err(crate::one_row_form::Closed::NotOffered);
+
+    /// FR-141 P2 — the Welcome page's one-row form: open on a new Mac, with
+    /// no note; closed on an enrolled one with its own road named; with the
+    /// switch off nothing changes and nothing is said; and a Mac that is one
+    /// row already has no form at all, only P3's stop.
+    #[test]
+    fn the_welcome_page_says_whether_a_new_mac_is_one_device() {
+        use crate::features::{Asked, SetupFeatures};
+        use crate::one_row_form::Closed;
+        use crate::role::HostOs;
+        let said = Asked {
+            features: SetupFeatures {
+                pairing: true,
+                wizard_macos_daemon: true,
+                wizard_macos_one_row: true,
+                ..SetupFeatures::default()
+            },
+            answered: true,
+        };
+        let server = "https://a.invalid";
+        let d = detect_unix(HostOs::Macos, server, said, false, None, &Ok(()));
+        assert!(d.one_row_open && d.one_row_note.is_none());
+        assert_eq!(
+            d.default_role,
+            Some(Role::DaemonUser),
+            "the card is still preselected"
+        );
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains(r#""oneRowOpen":true"#), "{json}");
+
+        let d = detect_unix(
+            HostOs::Macos,
+            server,
+            said,
+            false,
+            None,
+            &Err(Closed::RootEnrolled),
+        );
+        assert!(!d.one_row_open);
+        let note = d.one_row_note.expect("the enrolled Mac's road");
+        assert!(note.contains("sudo roomlerd one-row"), "{note}");
+
+        let d = detect_unix(HostOs::Macos, server, said, false, None, &NOT_OFFERED);
+        assert!(
+            !d.one_row_open && d.one_row_note.is_none(),
+            "nothing changes"
+        );
+
+        let mac = crate::reinstall_guard::OneRowMac {
+            name: "Studio Mac".into(),
+            migrated: false,
+        };
+        let d = detect_unix(HostOs::Macos, server, said, false, Some(&mac), &Ok(()));
+        assert!(d.one_row_stop.is_some());
+        assert!(
+            !d.one_row_open && d.one_row_note.is_none(),
+            "P3's stop alone"
+        );
+
+        // With the guard off a one-row Mac has no stop, and still hears no
+        // note written for a Mac with two rows.
+        let guard_off = Asked {
+            features: SetupFeatures {
+                reinstall_guard_off: true,
+                ..said.features
+            },
+            answered: true,
+        };
+        let enrolled = Err(Closed::RootEnrolled);
+        let d = detect_unix(
+            HostOs::Macos,
+            server,
+            guard_off,
+            false,
+            Some(&mac),
+            &enrolled,
+        );
+        assert!(d.one_row_stop.is_none(), "the operator's off");
+        assert!(
+            d.one_row_note.is_none(),
+            "no two-device note to a one-row Mac"
+        );
+        let d = detect_unix(HostOs::Macos, server, guard_off, false, None, &enrolled);
+        assert!(
+            d.one_row_note.is_some(),
+            "a Mac with two rows hears its road"
+        );
+    }
+
+    /// FR-141 P2 — on the pasted path the page is the approval: an install
+    /// whose fresh read makes the Mac otherwise than the page showed is
+    /// refused before anything is spent. The pairing holds its own layout,
+    /// and a screen-only or off-macOS install has one form only.
+    #[test]
+    fn a_pasted_install_makes_the_form_the_page_showed() {
+        assert!(shown_form_holds(false, Some(true), Layout::OneRow).is_ok());
+        assert!(shown_form_holds(false, Some(false), Layout::TwoRows).is_ok());
+        let closed = shown_form_holds(false, Some(true), Layout::TwoRows).unwrap_err();
+        assert!(
+            closed.contains("make it two devices, and the page said one"),
+            "{closed}"
+        );
+        assert!(closed.contains("no token was used"), "{closed}");
+        let opened = shown_form_holds(false, Some(false), Layout::OneRow).unwrap_err();
+        assert!(
+            opened.contains("make it one device, and the page said two"),
+            "{opened}"
+        );
+        assert!(
+            shown_form_holds(true, Some(false), Layout::OneRow).is_ok(),
+            "the pairing's"
+        );
+        assert!(
+            shown_form_holds(false, Some(true), Layout::Device).is_ok(),
+            "one form"
+        );
+        assert!(
+            shown_form_holds(false, None, Layout::OneRow).is_ok(),
+            "not said"
+        );
+    }
+
     // Synthetic JWTs mirroring the server's emitted shape (snake_case
     // `token_type` claim, NO `aud`). Header + signature are
     // placeholder segments (introspection doesn't validate them);
@@ -1099,6 +1366,9 @@ mod tests {
                 role_limit: crate::role::RoleLimit::NoElevation,
                 tunnel_offered: true,
                 default_role: Some(Role::DaemonUser),
+                one_row_stop: None,
+                one_row_open: false,
+                one_row_note: None,
             },
             tunnel: TunnelDetect {
                 installed: true,
@@ -1159,8 +1429,11 @@ mod tests {
             wizard_linux_daemon: true,
             wizard_macos_daemon: true,
             wizard_unix_daemon: true,
+            reinstall_guard_off: false,
+            wizard_macos_one_row: false,
         });
-        let detect_unix = |os, server, asked| detect_unix(os, server, asked, false);
+        let detect_unix =
+            |os, server, asked| detect_unix(os, server, asked, false, None, &NOT_OFFERED);
         // FR-129 C1 — the default follows the same switch; the kind is
         // whatever this box has, so the expectation is per kind.
         let clean_or_none = |d: &AgentDetect, clean: Option<Role>| {
@@ -1217,6 +1490,101 @@ mod tests {
         ));
     }
 
+    /// FR-141 P3 — a Mac whose root daemon says it is one row: the Welcome
+    /// page gets the stop, in its words, the card stays (with the note) and
+    /// nothing is preselected. The server's `false` and an unknown root (no
+    /// answer) give back today's page, and it is a Mac's alone.
+    #[test]
+    fn a_one_row_mac_is_told_so_on_the_welcome_page() {
+        use crate::features::{Asked, SetupFeatures};
+        use crate::reinstall_guard::OneRowMac;
+        use crate::role::HostOs;
+        let on = SetupFeatures {
+            pairing: true,
+            wizard_macos_daemon: true,
+            ..SetupFeatures::default()
+        };
+        let said = |features| Asked {
+            features,
+            answered: true,
+        };
+        let mac = OneRowMac {
+            name: "Studio Mac".into(),
+            migrated: false,
+        };
+        let server = "https://a.invalid";
+
+        let d = detect_unix(
+            HostOs::Macos,
+            server,
+            said(on),
+            false,
+            Some(&mac),
+            &NOT_OFFERED,
+        );
+        let stop = d.one_row_stop.as_deref().expect("the stop");
+        assert!(stop.contains("«Studio Mac»"), "{stop}");
+        // The way forward names the server the page asked (#4133's first note).
+        assert!(
+            stop.contains(
+                "`curl -fsSL https://a.invalid/api/setup/install.sh | sh -s -- --uninstall`"
+            ),
+            "{stop}"
+        );
+        assert!(d.supported, "the card stays, under the note");
+        assert_eq!(d.default_role, None, "nothing preselected");
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(
+            json.contains(r#""oneRowStop":"This Mac is one device already"#),
+            "{json}"
+        );
+
+        // Before the stop, a Mac with a card preselects it: the stop is what
+        // takes the preselection away.
+        let unknown = detect_unix(HostOs::Macos, server, said(on), false, None, &NOT_OFFERED);
+        assert_eq!(unknown.one_row_stop, None, "unknown is never one row");
+        assert_eq!(unknown.default_role, Some(Role::DaemonUser));
+
+        let guard_off = SetupFeatures {
+            reinstall_guard_off: true,
+            ..on
+        };
+        let d = detect_unix(
+            HostOs::Macos,
+            server,
+            said(guard_off),
+            false,
+            Some(&mac),
+            &NOT_OFFERED,
+        );
+        assert_eq!(d.one_row_stop, None, "the operator's off");
+        assert_eq!(d.default_role, Some(Role::DaemonUser));
+
+        // No answer from the server keeps the guard on (and the card off).
+        let d = detect_unix(
+            HostOs::Macos,
+            server,
+            Asked::default(),
+            false,
+            Some(&mac),
+            &NOT_OFFERED,
+        );
+        assert!(
+            d.one_row_stop.is_some(),
+            "an unanswered server keeps the guard"
+        );
+
+        let d = detect_unix(
+            HostOs::Linux,
+            server,
+            said(on),
+            false,
+            Some(&mac),
+            &NOT_OFFERED,
+        );
+        assert_eq!(d.one_row_stop, None, "a Mac's guard");
+    }
+
     /// FR-129 B1-s2 — each OS's cards follow that OS's switch, read from the
     /// server's answer as the wizard parses it. A split server with Linux on
     /// alone sends `wizard_unix_daemon: false`, the key every wizard released
@@ -1228,8 +1596,17 @@ mod tests {
         use crate::features::read_answer;
         use crate::role::HostOs;
         let server = "https://a.invalid";
-        let supported =
-            |os, body: &[u8]| detect_unix(os, server, read_answer(200, body), false).supported;
+        let supported = |os, body: &[u8]| {
+            detect_unix(
+                os,
+                server,
+                read_answer(200, body),
+                false,
+                None,
+                &NOT_OFFERED,
+            )
+            .supported
+        };
 
         let linux_only = br#"{"pairing": true, "wizard_linux_daemon": true, "wizard_macos_daemon": false, "wizard_unix_daemon": false, "wizard_pairing": false}"#;
         assert!(supported(HostOs::Linux, linux_only), "Linux is on");
@@ -1285,8 +1662,11 @@ mod tests {
                 name: "lab-daemon".to_string(),
                 config_path: "/etc/roomler/config.toml".to_string(),
             }),
+            one_row: false,
         };
         let json = serde_json::to_string(&r).unwrap();
+        // FR-141 P2: the one-row flag binds camelCase.
+        assert!(json.contains(r#""oneRow":false"#), "{json}");
         // FR-129 B2: the root half's report binds camelCase too.
         assert!(
             json.contains(r#""rootHalf":{"principalId":"507f1f77bcf86cd799439012""#),
@@ -1622,8 +2002,10 @@ mod tests {
             verification_uri: "https://roomler.ai/pair".into(),
             expires_in: 900,
             interval: 5,
+            one_row: true,
         };
         let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains(r#""oneRow":true"#), "{json}");
         assert!(json.contains(r#""kind":"started""#), "{json}");
         assert!(json.contains(r#""userCode":"BCDF-GHJK""#), "{json}");
         assert!(
@@ -1681,7 +2063,7 @@ mod tests {
         assert!(!is_web_address(""));
     }
 
-    /// One token, no root half: what `cmd_install` enrolls with.
+    /// One token, one device: what `cmd_install` enrolls with.
     fn resolve_install_token(
         store: &crate::pairing::PairStore,
         role: Role,
@@ -1689,12 +2071,16 @@ mod tests {
         pasted: String,
         use_paired: Option<bool>,
     ) -> Result<(String, bool), String> {
-        resolve_install_tokens(store, role, server, pasted, None, use_paired, false).map(
-            |(t, paired)| {
-                assert!(t.root_half.is_none());
-                (t.main, paired)
-            },
+        resolve_install_tokens(
+            store,
+            role,
+            server,
+            pasted,
+            None,
+            use_paired,
+            Layout::Device,
         )
+        .map(|(t, paired)| (t.into_device().expect("one device's token"), paired))
     }
 
     fn started_pairing() -> roomlerd::pairing::Started {
@@ -1746,7 +2132,12 @@ mod tests {
             .unwrap_err();
         assert!(e.contains("no pairing in progress"), "{e}");
 
-        let generation = store.begin(server.to_string(), Role::DaemonSystem, 1, started_pairing());
+        let generation = store.begin(
+            server.to_string(),
+            Role::DaemonSystem,
+            Layout::Device,
+            started_pairing(),
+        );
         let e = resolve_install_token(&store, Role::DaemonSystem, server, "".into(), Some(true))
             .unwrap_err();
         assert!(e.contains("not been approved"), "{e}");
@@ -1802,12 +2193,17 @@ mod tests {
             "eyJ.user.sig".into(),
             Some(" eyJ.root.sig\n".into()),
             None,
-            true,
+            Layout::TwoRows,
         )
         .unwrap();
         assert!(!paired);
-        assert_eq!(t.main, "eyJ.user.sig");
-        assert_eq!(t.root_half.as_deref(), Some("eyJ.root.sig"));
+        assert_eq!(
+            t,
+            crate::pairing::InstallTokens::TwoRows {
+                person: "eyJ.user.sig".into(),
+                root: "eyJ.root.sig".into(),
+            }
+        );
 
         for missing in [None, Some(String::new()), Some("  \n".into())] {
             let e = resolve_install_tokens(
@@ -1817,7 +2213,7 @@ mod tests {
                 "eyJ.user.sig".into(),
                 missing,
                 None,
-                true,
+                Layout::TwoRows,
             )
             .unwrap_err();
             assert!(
@@ -1832,7 +2228,7 @@ mod tests {
             "eyJ.same.sig".into(),
             Some("eyJ.same.sig ".into()),
             None,
-            true,
+            Layout::TwoRows,
         )
         .unwrap_err();
         assert!(e.contains("same token"), "{e}");
@@ -1845,13 +2241,21 @@ mod tests {
             "eyJ.user.sig".into(),
             Some("eyJ.root.sig".into()),
             None,
-            false,
+            Layout::Device,
         )
         .unwrap();
-        assert!(t.root_half.is_none());
+        assert_eq!(
+            t,
+            crate::pairing::InstallTokens::Device("eyJ.user.sig".into())
+        );
 
         // Paired: the two the approval delivered, in order.
-        let generation = store.begin(server.to_string(), Role::DaemonUser, 2, started_pairing());
+        let generation = store.begin(
+            server.to_string(),
+            Role::DaemonUser,
+            Layout::TwoRows,
+            started_pairing(),
+        );
         store.apply_poll(generation, approved_with(&["eyJ.p1.sig", "eyJ.p2.sig"]), 5);
         let (t, paired) = resolve_install_tokens(
             &store,
@@ -1860,12 +2264,73 @@ mod tests {
             String::new(),
             None,
             Some(true),
-            true,
+            Layout::TwoRows,
         )
         .unwrap();
         assert!(paired);
-        assert_eq!(t.main, "eyJ.p1.sig");
-        assert_eq!(t.root_half.as_deref(), Some("eyJ.p2.sig"));
+        assert_eq!(
+            t,
+            crate::pairing::InstallTokens::TwoRows {
+                person: "eyJ.p1.sig".into(),
+                root: "eyJ.p2.sig".into(),
+            }
+        );
+    }
+
+    /// FR-141 P2, rules 1 and 3 — the paste is the one-row form's kill-switch
+    /// and offline-mint fallback, so it must make the same Mac a pairing
+    /// makes: its ONE token is root's, and a second paste goes nowhere (the
+    /// field is gone). Paired, the approval's one token goes to root just the
+    /// same.
+    #[test]
+    fn a_one_row_install_gives_its_one_token_to_root_pasted_or_paired() {
+        use crate::pairing::InstallTokens;
+        let store = crate::pairing::PairStore::new();
+        let server = "https://example.invalid";
+        for second in [None, Some("eyJ.second.sig".to_string())] {
+            let (t, paired) = resolve_install_tokens(
+                &store,
+                Role::DaemonUser,
+                server,
+                "eyJ.root.sig".into(),
+                second,
+                None,
+                Layout::OneRow,
+            )
+            .unwrap();
+            assert!(!paired);
+            assert_eq!(
+                t,
+                InstallTokens::OneRow {
+                    root: "eyJ.root.sig".into()
+                }
+            );
+        }
+
+        let generation = store.begin(
+            server.to_string(),
+            Role::DaemonUser,
+            Layout::OneRow,
+            started_pairing(),
+        );
+        store.apply_poll(generation, approved_with(&["eyJ.paired.sig"]), 5);
+        let (t, paired) = resolve_install_tokens(
+            &store,
+            Role::DaemonUser,
+            server,
+            String::new(),
+            None,
+            Some(true),
+            Layout::OneRow,
+        )
+        .unwrap();
+        assert!(paired);
+        assert_eq!(
+            t,
+            InstallTokens::OneRow {
+                root: "eyJ.paired.sig".into()
+            }
+        );
     }
 
     #[test]

@@ -159,7 +159,7 @@ On the frozen end's pair to a lab node that kept running, which rode `/derp` in 
 
 - **[R] The hook.** FR-55 P4's `sleep_notice` listens on all three OSes (`agents/roomlerd/src/sleep_notice.rs:46-51`):
   logind's `PrepareForSleep` on Linux, which needs D-Bus (`portal-capture`, `:26`, part of `full`,
-  `agents/roomlerd/Cargo.toml:756`) and logind at run time; `PowerRegisterSuspendResumeNotification` on Windows;
+  `agents/roomlerd/Cargo.toml:761`) and logind at run time; `PowerRegisterSuspendResumeNotification` on Windows;
   IOKit's `IORegisterForSystemPower` on macOS. It starts only while one of FR-55's two switches is on (`start`,
   `sleep_notice.rs:534-550`), and only the control WS's reconnect hold reads it (`hold_while_asleep`, called at
   `signaling.rs:1206`).
@@ -171,7 +171,7 @@ On the frozen end's pair to a lab node that kept running, which rode `/derp` in 
   reconnecting anyway (FR-55 P4)` (`:339`) means the timer did. On Windows the hold's timer runs on `Instant`, which
   counts the sleep, so after any sleep over 60 s both are ready at the wake and either can win (*reasoned*): only
   `awake again` proves the callback. Both lines reach `agent_logs`, because the upload layer takes every line the
-  filter passes (`crates/agent-core/src/logging.rs:212-219`). P0 reads them.
+  filter passes (`crates/agent-core/src/logging.rs:213-220`). P0 reads them.
 - **[R] The notice says that a sleep happened, not how long it lasted.** `woke()` (`sleep_notice.rs:446`) is also
   what a cancelled or failed sleep calls: macOS's `kIOMessageSystemWillNotSleep` (`:898`), and logind's
   `PrepareForSleep(false)` (`:676`), which logind also sends when a suspend fails. Windows may deliver both
@@ -183,7 +183,7 @@ On the frozen end's pair to a lab node that kept running, which rode `/derp` in 
 #3540, closed into this FR on 2026-11-08: a 30–65 s freeze during a remote session forces an exit through the
 encoder's and the capture's 30 s thresholds, because the async watchdog resets its pumps only once a scan is more than
 5 + 60 = 65 s late (`watchdog.rs:561`); under that, the pause counts against each pump's age. On master both pumps
-are registered inactive (`agents/roomlerd/src/app.rs:4518-4519`) and nothing gates them on (only the signaling pump
+are registered inactive (`agents/roomlerd/src/app.rs:4432-4433`) and nothing gates them on (only the signaling pump
 is gated, `signaling.rs:816`, `:823`), so the class is dormant and no field RED is possible on the release. Its RED is
 a unit test at the pin with a 30 s pump gated on. Its proposal is P4 here: take the scan's own lateness off every
 pump's age, still catch a real stall at most one scan later, and pin both with an injected-clock test like
@@ -373,7 +373,7 @@ environment or its config file sets it. The skew rules stay in the code behind t
 | with | where the two meet | the line between them |
 |---|---|---|
 | [FR-139](FR-139-carrier-transitions-make-before-break.md) (#3541), the demote-follow | `PathMonitor` (`path.rs`), not one function | This FR calls `on_resume` (`:794`) unchanged, from a new trigger, and touches neither the demote-follow nor `on_peer_relayed_instead` (`:609`). `on_resume` leaves the relayed-instead holdoff (`:376-384`) as it is: whether a resume clears it is FR-139's D5. A clean slate on the slept side looks like a restart from the far end, so FR-139's restart split can follow it until FR-139's fix lands, and every cell in §6 names whether its build carries that fix. #3539's round 11 settled by demote-follow, at +64.8 s |
-| FR-138 | `ConnExit` (`session_table.rs:98-102`, `kind()` at `:168-178`; `docs/remote-control.md:3639`), and `run`'s gap (`signaling.rs:1206-1218`) | **The line is FR-138's, as its owner set it on 2026-11-10:** a measured pause of at least `RESUME_SKEW_MIN` ends the control connection as `ResumeFromSuspend`, which closes the sessions FR-138 keeps, and a shorter pause stays transient, so they are kept. This FR measures the pause and does not move the line. (1) FR-138's finding M2 (§2.1): a Windows sleep with no goodbye ends as `RxDeadline` today, which P2a keeps however long the sleep. FR-138's P2a-2, not yet started, fixes it on the RX-deadline exit (`ResumeFromSuspend` when the measured pause is at least `RESUME_SKEW_MIN`) and may land first, as agent code in 0.4.209 or later; P3 here then swaps in the one signal without changing the outcome. (2) FR-138's finding L12: a sleep that starts during the gap closes nothing; P3's gap reader closes the kept sessions (§3.4). A freeze stays `RxDeadline`, and a step stops ending sessions. FR-138's owner reviews P3 |
+| FR-138 | `ConnExit` (`session_table.rs:98-102`, `kind()` at `:168-178`; `docs/remote-control.md:4182`), and `run`'s gap (`signaling.rs:1206-1218`) | **The line is FR-138's, as its owner set it on 2026-11-10:** a measured pause of at least `RESUME_SKEW_MIN` ends the control connection as `ResumeFromSuspend`, which closes the sessions FR-138 keeps, and a shorter pause stays transient, so they are kept. This FR measures the pause and does not move the line. (1) FR-138's finding M2 (§2.1): a Windows sleep with no goodbye ends as `RxDeadline` today, which P2a keeps however long the sleep. FR-138's P2a-2, not yet started, fixes it on the RX-deadline exit (`ResumeFromSuspend` when the measured pause is at least `RESUME_SKEW_MIN`) and may land first, as agent code in 0.4.209 or later; P3 here then swaps in the one signal without changing the outcome. (2) FR-138's finding L12: a sleep that starts during the gap closes nothing; P3's gap reader closes the kept sessions (§3.4). A freeze stays `RxDeadline`, and a step stops ending sessions. FR-138's owner reviews P3 |
 | FR-55 P4 | `sleep_notice.rs` | The hook stays listen-only. `will_sleep` and `woke()` gain one call each into the module, and the goodbye and the hold do not change. D4 decides whether the hook starts while both FR-55 switches are off |
 | #3528 (fixed by #3602) | the clean slate's handshakes | A forward step's false clean slate handshakes again at the stepped clock and raises every peer's replay mark. With D5 = A a step no longer does that |
 

@@ -13,18 +13,21 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
 };
 use bson::oid::ObjectId;
 use roomler_ai_db::models::role::permissions;
-use roomler_ai_mod_fleet::agent::org_accepts_enrollment;
+use roomler_ai_mod_fleet::agent::{
+    AgentPresence, derive_tunnel_client_presence, org_accepts_enrollment,
+    tunnel_client_presence_batch,
+};
 use roomler_ai_remote_control::models::{
-    AgentStatus, DestinationRule, NodeRef, OsKind, PolicySubject, PolicyTarget,
+    AgentStatus, DestinationRule, NodeRef, OsKind, PolicySubject, PolicyTarget, TunnelClient,
 };
 use roomler_ai_services::auth::SpendPurpose;
 use roomler_ai_services::dao::base::{DaoError, PaginationParams};
-use roomler_ai_services::dao::tunnel_client::ReviveScope;
+use roomler_ai_services::dao::tunnel_client::{Claim, ReviveScope};
 use roomler_ai_services::quota;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +35,10 @@ use roomler_core::guards::require_permission;
 use roomler_core::{ApiError, extractors::auth::AuthUser};
 
 use crate::NetworkState;
+use crate::tunnel_admission;
+use crate::tunnel_enrollment::{
+    self, Action, By, Cap, Found, IfTaken, InstanceRead, KeyedBy, Need, Refusal, Scope, Step,
+};
 
 /// 10 minutes — same TTL as the agent enrollment token (see plan
 /// §"Security model"; matches `ENROLLMENT_TTL_SECS` in
@@ -83,10 +90,17 @@ pub async fn issue_tunnel_enrollment_token(
 #[derive(Debug, Deserialize)]
 pub struct TunnelEnrollRequest {
     pub enrollment_token: String,
+    /// The id every server keys a client by: a hash of the client's name and
+    /// its host (`derive_machine_id`). An FR-159 client goes on sending it,
+    /// beside its `instance_id`, so the row it enrolled before is found (D2).
     pub machine_id: String,
     pub machine_name: String,
     pub os: OsKind,
     pub client_version: String,
+    /// FR-159 — the id the install keeps on its machine: 32 lowercase hex.
+    /// Absent, or `null`, from an older client.
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +108,10 @@ pub struct TunnelEnrollResponse {
     pub tunnel_client_id: String,
     pub tenant_id: String,
     pub tunnel_client_token: String,
+    /// FR-159 — which id the row is found by again, told only to a request
+    /// that carried an `instance_id` ([`tunnel_enrollment::keyed_by`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyed_by: Option<KeyedBy>,
 }
 
 /// What a re-enrollment of a LIVE tunnel client answers (409) when the
@@ -102,6 +120,16 @@ pub const SOMEONE_ELSES_TUNNEL_CLIENT: &str = "This machine is already enrolled 
      else's tunnel client in this organization. Only its owner, or someone with the Manage \
      devices permission, can enroll it again. Enroll this machine under a different name, or \
      ask an organization administrator.";
+
+/// What a re-enrollment answers (409) when the row the request's own
+/// `instance_id` holds is someone else's live tunnel client (FR-159). The id
+/// is the install's, not its name's, so another name changes nothing: the
+/// sentence says what does.
+pub const SOMEONE_ELSES_TUNNEL_INSTANCE: &str = "This tunnel client is already enrolled as \
+     someone else's in this organization: the id its configuration keeps on this machine names \
+     their client. Only its owner, or someone with the Manage devices permission, can enroll it \
+     again. Enroll from another configuration, or ask the client's owner or an organization \
+     administrator.";
 
 /// What a re-enrollment of a REMOVED tunnel client answers (409) when the
 /// enrollment token was minted for someone without `MANAGE_AGENTS`, its
@@ -119,23 +147,33 @@ pub const ENROLLER_LEFT_THE_ORG: &str = "This enrollment token was issued to som
 
 /// POST /api/tunnel-client/enroll — public (no user JWT);
 /// authenticates via the tunnel-enrollment token and returns a
-/// long-lived TunnelClient JWT. Rehydrates an existing
-/// `(tenant_id, machine_id)` row if one is found (covers soft-deleted
-/// tombstones too — see [`TunnelClientDao::find_by_tenant_and_machine`]).
+/// long-lived TunnelClient JWT. Rehydrates an existing row if one is found
+/// (covers soft-deleted tombstones too — see
+/// [`TunnelClientDao::find_by_tenant_and_machine`]): for an older client, the
+/// row with its `(tenant_id, machine_id)`; for an FR-159 client, the row its
+/// `instance_id` holds, else an unclaimed row with its `machine_id`, which it
+/// claims ([`tunnel_enrollment`]).
 ///
 /// The request carries no user session, so the enrollment acts for the
 /// person the token was minted for (its `sub`): a new row is theirs
 /// (`owner_user_id`), and so is the minted token's owner.
 ///
 /// #3328 — the order is the contract:
+/// 0. FR-159 — an `instance_id` that is not 32 lowercase hex is a 400 while
+///    `rc.tunnel_instance_id` is on: the request's shape, read before the
+///    token, as the body's own parse is;
 /// 1. the token is verified, and comes back unspent;
 /// 2. the archived-org gate (#3042);
 /// 3. the person the token was minted for is still a member of its org
 ///    (403 [`ENROLLER_LEFT_THE_ORG`] otherwise): a tunnel client acts for
 ///    them, and ends with their membership (`crate::membership`);
-/// 4. a known machine id re-enrolls only for its owner, while the client
-///    is live, or for a holder of `MANAGE_AGENTS` ([`revive_scope`], 409
-///    otherwise); a new one meets the plan's tunnel-client cap (403);
+/// 4. the rows, by each id, and what to do with them
+///    ([`tunnel_enrollment::decide`]): a row found again re-enrolls only for
+///    its owner, while the client is live, or for a holder of
+///    `MANAGE_AGENTS` ([`revive_scope`], 409 otherwise); a new row meets the
+///    plan's tunnel-client cap (403). For an FR-159 client that met someone
+///    else's live row by its `machine_id` alone, the new row is its own (D4),
+///    and a claim reads the cap too, for the row a lost race makes;
 /// 5. the token is spent on the used-token ledger: 401 if it was spent
 ///    before, a retryable 503 if the ledger cannot answer;
 /// 6. the row is written; the membership is asked again (a removal that
@@ -145,10 +183,22 @@ pub const ENROLLER_LEFT_THE_ORG: &str = "This enrollment token was issued to som
 ///    client's token is minted from the spent token.
 ///
 /// Every refusal before step 5 leaves the token unspent and writes nothing.
+/// After it, only a race refuses: a row that left the scope decided in step
+/// 4 (409), or a claim lost to another install while the plan was at its cap
+/// (403).
 pub async fn enroll_tunnel_client(
     State(state): State<NetworkState>,
     Json(body): Json<TunnelEnrollRequest>,
 ) -> Result<Json<TunnelEnrollResponse>, ApiError> {
+    // FR-159 — the request's own id first: a malformed one is refused 400
+    // before anything is read or spent. With the switch off, a request that
+    // carries one is read as an older client's.
+    let read = tunnel_enrollment::read_instance_id(
+        body.instance_id.as_deref(),
+        state.fleet.settings.rc.tunnel_instance_id,
+    )
+    .map_err(|why| ApiError::BadRequest(why.to_string()))?;
+
     let token = state
         .auth
         .verify_tunnel_enrollment_token(&body.enrollment_token)?;
@@ -174,71 +224,119 @@ pub async fn enroll_tunnel_client(
         return Err(ApiError::Forbidden(ENROLLER_LEFT_THE_ORG.to_string()));
     }
 
-    let existing = state
-        .tunnel_clients
-        .find_by_tenant_and_machine(tid, &body.machine_id)
-        .await?;
-    let revival = match existing {
-        Some(row) => {
-            let scope = revive_scope(&state, tid, enroller, &row).await?;
-            Some((row, scope))
+    // The rows, by each id, live or removed: the install's own first, and the
+    // legacy hash only when no row holds it. An older client has only the
+    // hash.
+    let by_instance = match read {
+        InstanceRead::Used(instance_id) => {
+            state
+                .tunnel_clients
+                .find_by_tenant_and_instance(tid, instance_id)
+                .await?
         }
+        InstanceRead::Absent | InstanceRead::Ignored => None,
+    };
+    let by_machine = match by_instance {
+        Some(_) => None,
         None => {
-            // S5 — plan tunnel-client cap. Mirrors the device cap in
-            // `enroll_agent`: only NEW rows consume a slot.
-            let tenant = state.tenants.base.find_by_id(tid).await?;
-            let used = state.tunnel_clients.count_active_for_tenant(tid).await?;
-            // FR-32: decision + record in `quota::check`. `MaxTunnelClients` is
-            // an established limit, so it refuses whatever the mode says.
-            // FR-102 P4 — through core, which also counts the collision per org.
-            if let Err(d) =
-                roomler_core::quota::check(&state, &tenant, quota::Limit::MaxTunnelClients, used)
-            {
-                return Err(ApiError::Forbidden(format!(
-                    "Tunnel-client limit reached for the {:?} plan ({} of {} used). \
-                     Upgrade the plan or remove a tunnel client first.",
-                    d.plan, d.used, d.max
-                )));
+            state
+                .tunnel_clients
+                .find_by_tenant_and_machine(tid, &body.machine_id)
+                .await?
+        }
+    };
+    let found = Found {
+        by_instance: by_instance.as_ref().map(found_row).transpose()?,
+        by_machine: by_machine.as_ref().map(found_row).transpose()?,
+    };
+
+    // What to do is one pure function of what was read. It asks for the
+    // scope's answer, and then for the cap's, only when it needs one: an
+    // owner's revival reads neither, and a cap read for a row nobody makes
+    // would count a collision that never happened.
+    let scope = match tunnel_enrollment::decide(read, &found, None, None) {
+        Step::Need(Need::Scope(by)) => {
+            let row = match by {
+                By::Instance => by_instance.as_ref(),
+                By::Machine => by_machine.as_ref(),
             }
-            None
+            .ok_or_else(|| {
+                ApiError::Internal("the enrollment asked the scope of no row".to_string())
+            })?;
+            Some(revive_scope(&state, tid, enroller, row).await?)
+        }
+        _ => None,
+    };
+    let cap = match tunnel_enrollment::decide(read, &found, scope, None) {
+        Step::Need(Need::Cap) => Some(plan_cap(&state, tid).await?),
+        _ => None,
+    };
+    let action = match tunnel_enrollment::decide(read, &found, scope, cap.as_ref()) {
+        Step::Decided(Ok(action)) => action,
+        Step::Decided(Err(refusal)) => {
+            tracing::info!(
+                tenant_id = %tid, %enroller, ?refusal,
+                "tunnel-client: enrollment refused before the spend"
+            );
+            return Err(refused(refusal));
+        }
+        Step::Need(need) => {
+            return Err(ApiError::Internal(format!(
+                "the enrollment's decision still needs {need:?}"
+            )));
         }
     };
 
     // #3328 — the token's one use, after every refusal above and before every
-    // write below. On BOTH branches: a replay against a known machine id would
+    // write below. On EVERY branch: a replay against a known machine id would
     // still mint a fresh year-long token for that client.
     let spent = state
         .used_tokens
         .spend(token, SpendPurpose::TunnelEnroll)
         .await?;
 
-    let client = match revival {
-        Some((row, scope)) => {
-            let id = row
-                .id
-                .ok_or_else(|| ApiError::Internal("tunnel client missing _id".to_string()))?;
-            // `None`: the row left the scope decided above in the meantime (an
-            // admin removed it, say). The token is spent by now, but bringing
-            // the client back would undo a removal this enrollment may not
-            // undo, so it is refused like any other.
-            state
-                .tunnel_clients
-                .rehydrate(id, &body.machine_name, body.os, &body.client_version, scope)
-                .await?
-                .ok_or_else(|| ApiError::Conflict(REMOVED_TUNNEL_CLIENT.to_string()))?
-        }
-        None => {
-            state
-                .tunnel_clients
-                .create(
-                    tid,
-                    enroller,
-                    body.machine_name,
-                    body.machine_id,
-                    body.os,
-                    body.client_version,
-                )
-                .await?
+    // `None` from a revival: the row left the scope decided above in the
+    // meantime (an admin removed it, say). The token is spent by now, but
+    // bringing the client back would undo a removal this enrollment may not
+    // undo, so it is refused like any other.
+    let client = match action {
+        Action::Revive { id, scope } => state
+            .tunnel_clients
+            .rehydrate(id, &body.machine_name, body.os, &body.client_version, scope)
+            .await?
+            .ok_or_else(|| ApiError::Conflict(REMOVED_TUNNEL_CLIENT.to_string()))?,
+        Action::Claim {
+            id,
+            instance_id,
+            scope,
+            if_taken,
+        } => match state
+            .tunnel_clients
+            .claim(
+                id,
+                instance_id,
+                &body.machine_name,
+                body.os,
+                &body.client_version,
+                scope,
+            )
+            .await?
+        {
+            Claim::Claimed(row) | Claim::Revived(row) => row,
+            // Another install claimed it first: this one gets a row of its
+            // own, under the cap read before the spend.
+            Claim::TakenByAnother => match if_taken {
+                IfTaken::Create => {
+                    create_row(&state, tid, enroller, &body, Some(instance_id)).await?
+                }
+                IfTaken::Refuse(refusal) => return Err(refused(refusal)),
+            },
+            Claim::OutOfScope => {
+                return Err(ApiError::Conflict(REMOVED_TUNNEL_CLIENT.to_string()));
+            }
+        },
+        Action::Create { instance_id } => {
+            create_row(&state, tid, enroller, &body, instance_id).await?
         }
     };
 
@@ -291,17 +389,20 @@ pub async fn enroll_tunnel_client(
         tunnel_client_id: client_id.to_hex(),
         tenant_id: tid.to_hex(),
         tunnel_client_token,
+        keyed_by: tunnel_enrollment::keyed_by(read),
     }))
 }
 
 /// #3328 — may the person an enrollment token was minted for re-enroll a
-/// machine id that already has a tunnel client in the org? Its owner may,
-/// while the client is live. A holder of `MANAGE_AGENTS` may, live or
-/// removed: a removed client comes back only through one, its owner
+/// tunnel client the org already has, found by either of the request's ids?
+/// Its owner may, while the client is live. A holder of `MANAGE_AGENTS` may,
+/// live or removed: a removed client comes back only through one, its owner
 /// included, and comes back as theirs (the reviver owns it, as its new token
-/// acts for them; a live client keeps its owner). Anyone else is refused 409,
-/// here, before the token is spent, so nothing is written and the token can
-/// still enroll a machine of its own.
+/// acts for them; a live client keeps its owner). Anyone else is out of
+/// scope: [`tunnel_enrollment::decide`] refuses them 409 before the token is
+/// spent, so nothing is written and the token can still enroll a machine of
+/// its own. The one exception is FR-159's D4: an install that met someone
+/// else's LIVE row by the legacy `machine_id` alone gets a row of its own.
 ///
 /// The answer is also the scope the write holds (`ReviveScope`), so a
 /// removal that lands between this read and that write is not undone.
@@ -314,11 +415,11 @@ async fn revive_scope(
     state: &NetworkState,
     tid: ObjectId,
     enroller: ObjectId,
-    row: &roomler_ai_remote_control::models::TunnelClient,
-) -> Result<ReviveScope, ApiError> {
+    row: &TunnelClient,
+) -> Result<Scope, ApiError> {
     let removed = row.deleted_at.is_some();
     if !removed && row.owner_user_id == enroller {
-        return Ok(ReviveScope::LiveOwnedBy(enroller));
+        return Ok(Scope::In(ReviveScope::LiveOwnedBy(enroller)));
     }
     let manages_devices = match state.tenants.get_member_permissions(tid, enroller).await {
         Ok(held) => permissions::has(held, permissions::MANAGE_AGENTS),
@@ -326,20 +427,86 @@ async fn revive_scope(
         Err(e) => return Err(e.into()),
     };
     if manages_devices {
-        return Ok(ReviveScope::LiveOrRemoved(enroller));
+        return Ok(Scope::In(ReviveScope::LiveOrRemoved(enroller)));
     }
     tracing::info!(
         tenant_id = %tid, tunnel_client_id = ?row.id, %enroller, removed,
-        "tunnel-client: re-enrollment refused: not the owner of a live client, and no MANAGE_AGENTS"
+        "tunnel-client: out of the enroller's scope: not the owner of a live client, and no MANAGE_AGENTS"
     );
-    Err(ApiError::Conflict(
-        if removed {
-            REMOVED_TUNNEL_CLIENT
-        } else {
-            SOMEONE_ELSES_TUNNEL_CLIENT
+    Ok(if removed {
+        Scope::Removed
+    } else {
+        Scope::SomeoneElses
+    })
+}
+
+/// S5 — the plan's tunnel-client cap, for a new row. Mirrors the device cap
+/// in `enroll_agent`: only NEW rows consume a slot, so it is read only when
+/// the decision can make one.
+async fn plan_cap(state: &NetworkState, tid: ObjectId) -> Result<Cap, ApiError> {
+    let tenant = state.tenants.base.find_by_id(tid).await?;
+    let used = state.tunnel_clients.count_active_for_tenant(tid).await?;
+    // FR-32: decision + record in `quota::check`. `MaxTunnelClients` is an
+    // established limit, so it refuses whatever the mode says. FR-102 P4 —
+    // through core, which also counts the collision per org.
+    Ok(
+        match roomler_core::quota::check(state, &tenant, quota::Limit::MaxTunnelClients, used) {
+            Ok(()) => Cap::Room,
+            Err(d) => Cap::Full(format!(
+                "Tunnel-client limit reached for the {:?} plan ({} of {} used). \
+                 Upgrade the plan or remove a tunnel client first.",
+                d.plan, d.used, d.max
+            )),
+        },
+    )
+}
+
+/// What the decision reads of a row the route found.
+fn found_row(row: &TunnelClient) -> Result<tunnel_enrollment::Row<'_>, ApiError> {
+    Ok(tunnel_enrollment::Row {
+        id: row
+            .id
+            .ok_or_else(|| ApiError::Internal("tunnel client missing _id".to_string()))?,
+        instance_id: row.instance_id.as_deref(),
+    })
+}
+
+/// A refusal's answer, with its sentence.
+fn refused(refusal: Refusal) -> ApiError {
+    match refusal {
+        Refusal::SomeoneElses => ApiError::Conflict(SOMEONE_ELSES_TUNNEL_CLIENT.to_string()),
+        Refusal::SomeoneElsesInstance => {
+            ApiError::Conflict(SOMEONE_ELSES_TUNNEL_INSTANCE.to_string())
         }
-        .to_string(),
-    ))
+        Refusal::Removed => ApiError::Conflict(REMOVED_TUNNEL_CLIENT.to_string()),
+        Refusal::Cap(why) => ApiError::Forbidden(why),
+    }
+}
+
+/// A row of its own, the enroller's. An FR-159 client's row takes its
+/// `instance_id` as its `machine_id` too: unique under the `machine_id`
+/// index, and a value no older client sends. An older client's row keeps
+/// the hash it sent.
+async fn create_row(
+    state: &NetworkState,
+    tid: ObjectId,
+    enroller: ObjectId,
+    body: &TunnelEnrollRequest,
+    instance_id: Option<&str>,
+) -> Result<TunnelClient, ApiError> {
+    let machine_id = instance_id.map_or_else(|| body.machine_id.clone(), str::to_string);
+    Ok(state
+        .tunnel_clients
+        .create(
+            tid,
+            enroller,
+            body.machine_name.clone(),
+            machine_id,
+            instance_id.map(str::to_string),
+            body.os,
+            body.client_version.clone(),
+        )
+        .await?)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -404,11 +571,14 @@ pub async fn list_tenant_agents(
 }
 
 /// FR-103 — the tunnel-client twin of fleet's `accepted_agent`: the row the
-/// claims name, refused if it is deleted or quarantined (the same rule the
-/// tunnel-client socket applies at connect) or if the token predates the
-/// client's removal (`generation_refusal`). A lookup FAILURE is a 500, never
-/// a 401: a database wobble must not tell a healthy client its credential is
-/// dead. `NotFound` is the authoritative "no such client".
+/// claims name, refused with 401 and the rule's reason when the tunnel-client
+/// admission rule ([`tunnel_admission::admission`]: the row and its owner's
+/// membership, FR-163), asked with the token's generation, refuses it. It is
+/// the rule the tunnel-client socket applies at its upgrade, at every 60 s
+/// check and at each `rc:tunnel.open`. A lookup FAILURE, of the row or of the
+/// membership, is a 500, never a 401: a database wobble must not tell a
+/// healthy client its credential is dead. `NotFound` is the authoritative "no
+/// such client".
 async fn accepted_tunnel_client(
     state: &NetworkState,
     sub: &str,
@@ -429,24 +599,20 @@ async fn accepted_tunnel_client(
             }
             other => ApiError::Internal(format!("tunnel-client lookup: {other}")),
         })?;
-    if client.deleted_at.is_some()
-        || matches!(
-            client.status,
-            roomler_ai_remote_control::models::AgentStatus::Quarantined
-        )
-    {
-        return Err(ApiError::Unauthorized(
-            "tunnel client has been deleted or quarantined".to_string(),
-        ));
-    }
-    if let Some(reason) = roomler_ai_mod_fleet::auth_agent::generation_refusal(
+    match tunnel_admission::admission(
+        &state.tenants,
+        &client,
         generation,
-        client.token_gen,
         state.fleet.settings.rc.token_generation_check,
-    ) {
-        return Err(ApiError::Unauthorized(reason.to_string()));
+    )
+    .await
+    {
+        Ok(None) => Ok(client),
+        Ok(Some(refusal)) => Err(ApiError::Unauthorized(refusal.reason().to_string())),
+        Err(e) => Err(ApiError::Internal(format!(
+            "tunnel-client owner's membership: {e}"
+        ))),
     }
-    Ok(client)
 }
 
 /// FR-103 — what `POST /api/tunnel-client/renew` answers.
@@ -536,12 +702,22 @@ pub struct TunnelClientResponse {
     pub machine_id: String,
     pub os: OsKind,
     pub client_version: String,
+    /// `online`/`offline` = active, written `offline` with the row; only a write
+    /// to the database sets `quarantined` or `unenrolled` (#4671). Never presence (#4553).
     pub status: AgentStatus,
     pub last_seen_at: String,
+    /// #4553 — `online` | `stale` | `offline`, from the client's live
+    /// tunnel socket (`fleet::agent::derive_tunnel_client_presence`, the
+    /// derivation the unified device list reads too).
+    pub presence: AgentPresence,
+    /// `presence == online`, as on an agent.
+    pub is_online: bool,
 }
 
 fn to_tunnel_client_response(
     c: roomler_ai_remote_control::models::TunnelClient,
+    presence: AgentPresence,
+    is_online: bool,
 ) -> TunnelClientResponse {
     TunnelClientResponse {
         id: c.id.map(|i| i.to_hex()).unwrap_or_default(),
@@ -555,12 +731,14 @@ fn to_tunnel_client_response(
         client_version: c.client_version,
         status: c.status,
         last_seen_at: c.last_seen_at.try_to_rfc3339_string().unwrap_or_default(),
+        presence,
+        is_online,
     }
 }
 
 /// GET /api/tenant/{tenant_id}/tunnel-client — paginated list of
-/// enrolled tunnel clients for the tenant. Mirrors `list_agents`.
-/// T2 extends with the WS-live `is_online` derivation.
+/// enrolled tunnel clients for the tenant. Mirrors `list_agents`: each row
+/// carries its client's presence, read from its live socket (#4553).
 pub async fn list_tunnel_clients(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -575,10 +753,15 @@ pub async fn list_tunnel_clients(
     }
 
     let page = state.tunnel_clients.list_for_tenant(tid, &params).await?;
+    let directory = tunnel_client_presence_batch(&state.fleet, &page.items).await;
     let items: Vec<TunnelClientResponse> = page
         .items
         .into_iter()
-        .map(to_tunnel_client_response)
+        .map(|c| {
+            let (presence, is_online) =
+                derive_tunnel_client_presence(&state.fleet, &c, directory.as_ref());
+            to_tunnel_client_response(c, presence, is_online)
+        })
         .collect();
 
     Ok(Json(serde_json::json!({
@@ -599,20 +782,25 @@ pub struct UpdateTunnelClientRequest {
 }
 
 /// PUT /api/tenant/{tenant_id}/tunnel-client/{client_id} — rename / relabel a
-/// tunnel client SERVER-side. This is the only in-place rename there is: a
-/// client-side rename derives a fresh machine_id and enrolls a brand-new row.
+/// tunnel client SERVER-side. For an older client this is the only in-place
+/// rename there is: its client-side rename derives a fresh machine_id and
+/// enrolls a brand-new row. An FR-159 client keeps its `instance_id` across a
+/// rename, so its re-enrollment renames its row in place, unless an admin set
+/// the name (`name_admin_set`).
 /// Mirrors `remote_control::update_agent` incl. the overlay/MagicDNS
-/// propagation and the additive response envelope. `MANAGE_AGENTS`.
+/// propagation and the additive response envelope. `MANAGE_AGENTS`, decided
+/// before the client id is parsed or the body read (#4218): a caller without
+/// it gets the gate's answer whatever the id and the body are. A holder is
+/// answered a body that does not parse as the `Json` extractor answered it
+/// (`ApiError::JsonBody`), whatever the id.
 pub async fn update_tunnel_client(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, client_id)): Path<(String, String)>,
-    Json(body): Json<UpdateTunnelClientRequest>,
+    body: Result<Json<UpdateTunnelClientRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".to_string()))?;
-    let cid = ObjectId::parse_str(&client_id)
-        .map_err(|_| ApiError::BadRequest("Invalid client_id".to_string()))?;
 
     require_permission(
         &state,
@@ -622,6 +810,9 @@ pub async fn update_tunnel_client(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Json(body) = body?;
+    let cid = ObjectId::parse_str(&client_id)
+        .map_err(|_| ApiError::BadRequest("Invalid client_id".to_string()))?;
 
     // Tenant-scope the target first, LIVE — a bogus, foreign or REMOVED id
     // 404s (#1829). The setters below are live-scoped on their own too; this
@@ -664,9 +855,12 @@ pub async fn update_tunnel_client(
     }
 
     let client = state.tunnel_clients.find_live_in_tenant(tid, cid).await?;
+    let directory = tunnel_client_presence_batch(&state.fleet, std::slice::from_ref(&client)).await;
+    let (presence, is_online) =
+        derive_tunnel_client_presence(&state.fleet, &client, directory.as_ref());
     Ok(Json(serde_json::json!({
         "updated": true,
-        "client": to_tunnel_client_response(client),
+        "client": to_tunnel_client_response(client, presence, is_online),
         "dns_renamed": dns_renamed,
         "dns_name": dns_name,
     })))
@@ -786,12 +980,17 @@ pub async fn delete_tunnel_client(
 /// internal hosts and ports included. Membership alone authorizes neither
 /// (security-baseline.md §3).
 ///
-/// Decided FIRST, before the policy id is parsed, the body validated or the
-/// policy looked up. A member without the bit therefore gets one 403
+/// Decided FIRST, before the policy id is parsed, the body read or the policy
+/// looked up (#4187). A member without the bit therefore gets one 403
 /// `forbidden` whatever the id names (a policy of theirs, another org's,
-/// nothing) and whatever the body says. It is never `not_a_member`, the one 403
+/// nothing) and whatever the body is. It is never `not_a_member`, the one 403
 /// the web app leaves the org on; someone outside the org still gets that,
 /// from the membership read inside `require_permission`.
+///
+/// So the writes take their body as `Result<Json<T>, JsonRejection>` and read
+/// it after this: as an extractor, `Json<T>` answered a body that does not
+/// parse with a 400, 415 or 422 before the handler ran. A holder is answered
+/// such a body as before (`ApiError::JsonBody`).
 ///
 /// ⚠️ The forward itself (`crate::tunnel::handle_forward_request`) reads no
 /// permission bit, and must not: the policy IS the grant. It exists to let
@@ -815,10 +1014,10 @@ async fn tunnel_policy_manager(
     Ok(tid)
 }
 
-/// Wire shape for create + update. `subjects`, `targets`, and
-/// `allowlist` re-use the BSON serde representation of the
-/// `roomler_ai_remote_control::models` types — adjacently-tagged
-/// (`{kind: "...", id: "..."}` / `{kind: "...", value: "..."}`).
+/// Wire shape for create + update: the `roomler_ai_remote_control::models`
+/// types as they deserialize. A subject or target is `{kind, id}`, a
+/// catch-all `{kind}`; an id is the 24-hex string or bson's `{"$oid"}`,
+/// both stored as an ObjectId. Answers carry the hex (`PolicySubjectView`).
 #[derive(Debug, Deserialize)]
 pub struct TunnelPolicyCreateRequest {
     pub name: String,
@@ -872,8 +1071,8 @@ pub struct TunnelPolicyResponse {
     pub id: String,
     pub tenant_id: String,
     pub name: String,
-    pub subjects: Vec<PolicySubject>,
-    pub targets: Vec<PolicyTarget>,
+    pub subjects: Vec<PolicySubjectView>,
+    pub targets: Vec<PolicyTargetView>,
     pub allowlist: Vec<DestinationRule>,
     pub max_concurrent_flows: Option<u32>,
     pub max_bytes_per_session: Option<u64>,
@@ -887,8 +1086,8 @@ impl From<roomler_ai_remote_control::models::TunnelPolicy> for TunnelPolicyRespo
             id: p.id.map(|i| i.to_hex()).unwrap_or_default(),
             tenant_id: p.tenant_id.to_hex(),
             name: p.name,
-            subjects: p.subjects,
-            targets: p.targets,
+            subjects: p.subjects.into_iter().map(Into::into).collect(),
+            targets: p.targets.into_iter().map(Into::into).collect(),
             allowlist: p.allowlist,
             max_concurrent_flows: p.max_concurrent_flows,
             max_bytes_per_session: p.max_bytes_per_session,
@@ -935,17 +1134,32 @@ fn validate_policy_input(
     Ok(())
 }
 
+/// The role ids a policy's `RoleId` subjects name.
+fn subject_role_ids(subjects: &[PolicySubject]) -> Vec<ObjectId> {
+    subjects
+        .iter()
+        .filter_map(|s| match s {
+            PolicySubject::RoleId { role_id } => Some(*role_id),
+            _ => None,
+        })
+        .collect()
+}
+
 /// POST /api/tenant/{tenant_id}/tunnel-policy — create a new policy.
-/// `MANAGE_AGENTS`, decided before the body is validated
-/// ([`tunnel_policy_manager`]).
+/// `MANAGE_AGENTS`, decided before the body is read
+/// ([`tunnel_policy_manager`]). A role subject names a role of this org, or
+/// the body is a 400 (`require_org_roles`).
 pub async fn create_tunnel_policy(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Json(body): Json<TunnelPolicyCreateRequest>,
+    body: Result<Json<TunnelPolicyCreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<TunnelPolicyResponse>), ApiError> {
     let tid = tunnel_policy_manager(&state, &tenant_id, &auth).await?;
+    let Json(body) = body?;
     validate_policy_input(&body.name, &body.subjects, &body.targets, &body.allowlist)?;
+    roomler_core::guards::require_org_roles(&state, tid, &subject_role_ids(&body.subjects), &[])
+        .await?;
 
     let policy = state
         .tunnel_policies
@@ -1008,20 +1222,34 @@ pub async fn get_tunnel_policy(
 /// write underneath it is live-scoped on its own, so neither a stale page nor
 /// a caller that skips the read can edit a tombstone back into service.
 ///
-/// `MANAGE_AGENTS`, decided before the id is looked up or the body validated
+/// `MANAGE_AGENTS`, decided before the id is looked up or the body read
 /// ([`tunnel_policy_manager`]): editing a policy's subjects is granting.
 pub async fn update_tunnel_policy(
     State(state): State<NetworkState>,
     auth: AuthUser,
     Path((tenant_id, policy_id)): Path<(String, String)>,
-    Json(body): Json<TunnelPolicyUpdateRequest>,
+    body: Result<Json<TunnelPolicyUpdateRequest>, JsonRejection>,
 ) -> Result<Json<TunnelPolicyResponse>, ApiError> {
     let tid = tunnel_policy_manager(&state, &tenant_id, &auth).await?;
+    // Read straight after the gate, before the id: a holder is answered a
+    // body that does not parse as before, whatever the id (#4187).
+    let Json(body) = body?;
     let pid = ObjectId::parse_str(&policy_id)
         .map_err(|_| ApiError::BadRequest("Invalid policy_id".to_string()))?;
     // Resolve the target LIVE before touching it — a removed policy is a 404
     // whatever the body says, like a bogus or foreign id.
-    state.tunnel_policies.find_live_in_tenant(tid, pid).await?;
+    let stored = state.tunnel_policies.find_live_in_tenant(tid, pid).await?;
+    // A role subject names a role of this org; one the stored policy already
+    // names is accepted back (`require_org_roles`).
+    if let Some(s) = &body.subjects {
+        roomler_core::guards::require_org_roles(
+            &state,
+            tid,
+            &subject_role_ids(s),
+            &subject_role_ids(&stored.subjects),
+        )
+        .await?;
+    }
     // Validate only the fields that ARE being updated.
     if let Some(n) = &body.name
         && n.trim().is_empty()
@@ -1080,11 +1308,15 @@ pub async fn update_tunnel_policy(
 }
 
 /// DELETE /api/tenant/{tenant_id}/tunnel-policy/{policy_id} —
-/// soft-delete. Existing flows on live sessions are not killed; new
-/// `TcpForwardRequest`s using only this policy will start being
-/// denied at the next policy fetch (every request — there's no
-/// cache, see `list_active_for_tenant`). `MANAGE_AGENTS`, decided before
-/// the id is looked up ([`tunnel_policy_manager`]).
+/// soft-delete. A new `TcpForwardRequest` or `UdpForwardRequest` that only
+/// this policy admitted is denied from the next policy fetch on (every
+/// request — there's no cache, see `list_active_for_tenant`). FR-163 P2 — for
+/// a live flow that only this policy admitted, its pod's next re-check
+/// (`rc.access_recheck_secs`) sends its exit, when the exit advertises
+/// `tunnel-flow-end`, the frame that ends it ([`crate::flows`]); the delete
+/// itself starts no pass.
+/// `MANAGE_AGENTS`, decided before the id is looked up
+/// ([`tunnel_policy_manager`]).
 pub async fn delete_tunnel_policy(
     State(state): State<NetworkState>,
     auth: AuthUser,
@@ -1098,4 +1330,311 @@ pub async fn delete_tunnel_policy(
         return Err(ApiError::NotFound("Tunnel policy not found".into()));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A policy subject as a tunnel-policy answer carries it (#3636): its id the
+/// 24-hex string `docs/api.md` promises, never bson's `{"$oid": …}`, which
+/// the web app printed as `[object Object]` and could not edit. The kinds and
+/// the `id` key are the model's (`PolicySubject`), so what a page saves back
+/// is what the request types read. Serialize only, built at the route: what
+/// Mongo stores and what the forward gate compiles stay the model's.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicySubjectView {
+    UserId {
+        #[serde(rename = "id")]
+        user_id: String,
+    },
+    RoleId {
+        #[serde(rename = "id")]
+        role_id: String,
+    },
+    TunnelClientId {
+        #[serde(rename = "id")]
+        tunnel_client_id: String,
+    },
+    AgentId {
+        #[serde(rename = "id")]
+        agent_id: String,
+    },
+    AllUsers,
+}
+
+/// No `_` arm and no `..`: a subject kind or field the model gains does not
+/// compile until its answer is written here.
+impl From<PolicySubject> for PolicySubjectView {
+    fn from(subject: PolicySubject) -> Self {
+        match subject {
+            PolicySubject::UserId { user_id } => Self::UserId {
+                user_id: user_id.to_hex(),
+            },
+            PolicySubject::RoleId { role_id } => Self::RoleId {
+                role_id: role_id.to_hex(),
+            },
+            PolicySubject::TunnelClientId { tunnel_client_id } => Self::TunnelClientId {
+                tunnel_client_id: tunnel_client_id.to_hex(),
+            },
+            PolicySubject::AgentId { agent_id } => Self::AgentId {
+                agent_id: agent_id.to_hex(),
+            },
+            PolicySubject::AllUsers => Self::AllUsers,
+        }
+    }
+}
+
+/// A policy target as an answer carries it; see [`PolicySubjectView`].
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyTargetView {
+    AgentId {
+        #[serde(rename = "id")]
+        agent_id: String,
+    },
+    AllAgents,
+}
+
+impl From<PolicyTarget> for PolicyTargetView {
+    fn from(target: PolicyTarget) -> Self {
+        match target {
+            PolicyTarget::AgentId { agent_id } => Self::AgentId {
+                agent_id: agent_id.to_hex(),
+            },
+            PolicyTarget::AllAgents => Self::AllAgents,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! #3636 — what a tunnel-policy answer carries on the wire. Every id is
+    //! the 24-hex string `docs/api.md` promises: the web app reads it as a
+    //! string, names the subject by it, and sends it back when it saves.
+
+    use super::*;
+    use bson::DateTime;
+    use roomler_ai_remote_control::models::{HostPattern, PortRange, ProtocolKind, TunnelPolicy};
+    use serde_json::{Value, json};
+
+    /// A stored policy that names every subject and target kind there is:
+    /// a user, a role, a tunnel client and a device as subjects, the two
+    /// catch-alls, and the device as a target. The four ids, in that order.
+    fn every_kind() -> (TunnelPolicy, [ObjectId; 4]) {
+        let ids = [
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+        ];
+        let [user, role, client, device] = ids;
+        let now = DateTime::now();
+        let policy = TunnelPolicy {
+            id: Some(ObjectId::new()),
+            tenant_id: ObjectId::new(),
+            name: "every kind".into(),
+            subjects: vec![
+                PolicySubject::UserId { user_id: user },
+                PolicySubject::RoleId { role_id: role },
+                PolicySubject::TunnelClientId {
+                    tunnel_client_id: client,
+                },
+                PolicySubject::AgentId { agent_id: device },
+                PolicySubject::AllUsers,
+            ],
+            targets: vec![
+                PolicyTarget::AgentId { agent_id: device },
+                PolicyTarget::AllAgents,
+            ],
+            allowlist: vec![DestinationRule {
+                host_pattern: HostPattern::Cidr("192.0.2.1/32".into()),
+                port_range: PortRange { low: 9, high: 9 },
+                proto: ProtocolKind::Tcp,
+            }],
+            max_concurrent_flows: None,
+            max_bytes_per_session: None,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        (policy, ids)
+    }
+
+    fn is_hex24(s: &str) -> bool {
+        s.len() == 24 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// What is wrong with `entries` as the browser reads them, against
+    /// `want`: `(kind, the id)`, `None` for a catch-all. An id must be the
+    /// 24-hex string of the stored one; a catch-all is the single key `kind`;
+    /// nothing is lost, added or reordered.
+    fn wire_problems(
+        what: &str,
+        entries: &Value,
+        want: &[(&str, Option<ObjectId>)],
+    ) -> Vec<String> {
+        let Some(got) = entries.as_array() else {
+            return vec![format!("{what}: not an array: {entries}")];
+        };
+        let mut wrong = Vec::new();
+        if got.len() != want.len() {
+            wrong.push(format!(
+                "{what}: {} entries, want {}: {entries}",
+                got.len(),
+                want.len()
+            ));
+        }
+        for (i, (entry, (kind, id))) in got.iter().zip(want).enumerate() {
+            let at = format!("{what}[{i}] ({kind})");
+            if entry["kind"] != *kind {
+                wrong.push(format!("{at}: the kind is {}", entry["kind"]));
+            }
+            let keys = entry.as_object().map_or(0, |o| o.len());
+            match id {
+                None if keys != 1 => wrong.push(format!(
+                    "{at}: a catch-all is the single key `kind`: {entry}"
+                )),
+                None => {}
+                Some(id) => match entry["id"].as_str() {
+                    None => wrong.push(format!("{at}: the id is not a string: {entry}")),
+                    Some(s) if !is_hex24(s) => {
+                        wrong.push(format!("{at}: the id is not 24 lowercase hex: {s}"))
+                    }
+                    Some(s) if s != id.to_hex() => {
+                        wrong.push(format!("{at}: the id {s} is not the stored {id}"))
+                    }
+                    Some(_) if keys != 2 => {
+                        wrong.push(format!("{at}: `kind` and `id` only: {entry}"))
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+        wrong
+    }
+
+    /// The answer of every tunnel-policy route (create, list, get, update)
+    /// is a `TunnelPolicyResponse`: its subject and target ids are hex
+    /// strings, never bson's extended JSON `{"$oid": …}`, which the web app
+    /// printed as `[object Object]` and could not edit.
+    #[test]
+    fn a_policy_answer_names_every_subject_and_target_id_as_a_hex_string() {
+        let (policy, [user, role, client, device]) = every_kind();
+        let answer = serde_json::to_value(TunnelPolicyResponse::from(policy)).expect("serialises");
+        let mut wrong = wire_problems(
+            "subjects",
+            &answer["subjects"],
+            &[
+                ("user_id", Some(user)),
+                ("role_id", Some(role)),
+                ("tunnel_client_id", Some(client)),
+                ("agent_id", Some(device)),
+                ("all_users", None),
+            ],
+        );
+        wrong.extend(wire_problems(
+            "targets",
+            &answer["targets"],
+            &[("agent_id", Some(device)), ("all_agents", None)],
+        ));
+        let text = answer.to_string();
+        if text.contains("$oid") {
+            wrong.push(format!("the answer carries `$oid`: {text}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Every subject kind, with the JSON an answer carries for it, written
+    /// out: the kind strings are a compatibility surface the web app matches.
+    fn every_subject() -> Vec<(PolicySubject, Value)> {
+        let [user, role, client, device] = [(); 4].map(|()| ObjectId::new());
+        vec![
+            (
+                PolicySubject::UserId { user_id: user },
+                json!({ "kind": "user_id", "id": user.to_hex() }),
+            ),
+            (
+                PolicySubject::RoleId { role_id: role },
+                json!({ "kind": "role_id", "id": role.to_hex() }),
+            ),
+            (
+                PolicySubject::TunnelClientId {
+                    tunnel_client_id: client,
+                },
+                json!({ "kind": "tunnel_client_id", "id": client.to_hex() }),
+            ),
+            (
+                PolicySubject::AgentId { agent_id: device },
+                json!({ "kind": "agent_id", "id": device.to_hex() }),
+            ),
+            (PolicySubject::AllUsers, json!({ "kind": "all_users" })),
+        ]
+    }
+
+    /// Every target kind, as [`every_subject`].
+    fn every_target() -> Vec<(PolicyTarget, Value)> {
+        let device = ObjectId::new();
+        vec![
+            (
+                PolicyTarget::AgentId { agent_id: device },
+                json!({ "kind": "agent_id", "id": device.to_hex() }),
+            ),
+            (PolicyTarget::AllAgents, json!({ "kind": "all_agents" })),
+        ]
+    }
+
+    fn subject_answer(subject: &PolicySubject) -> Value {
+        serde_json::to_value(PolicySubjectView::from(subject.clone())).expect("serialises")
+    }
+
+    fn target_answer(target: &PolicyTarget) -> Value {
+        serde_json::to_value(PolicyTargetView::from(target.clone())).expect("serialises")
+    }
+
+    #[test]
+    fn each_subject_and_target_kind_answers_its_kind_and_its_hex_id() {
+        for (subject, want) in every_subject() {
+            assert_eq!(subject_answer(&subject), want, "{subject:?}");
+        }
+        for (target, want) in every_target() {
+            assert_eq!(target_answer(&target), want, "{target:?}");
+        }
+    }
+
+    /// The view writes the model's own kind and keys, so a kind the model
+    /// renamed or a key it moved cannot leave the answers behind.
+    #[test]
+    fn an_answer_names_the_kind_and_the_keys_the_model_writes() {
+        fn keys(v: &Value) -> Vec<&String> {
+            v.as_object().expect("an object").keys().collect()
+        }
+        for (subject, _) in every_subject() {
+            let (answer, model) = (
+                subject_answer(&subject),
+                serde_json::to_value(&subject).unwrap(),
+            );
+            assert_eq!(answer["kind"], model["kind"], "{subject:?}");
+            assert_eq!(keys(&answer), keys(&model), "{subject:?}");
+        }
+        for (target, _) in every_target() {
+            let (answer, model) = (
+                target_answer(&target),
+                serde_json::to_value(&target).unwrap(),
+            );
+            assert_eq!(answer["kind"], model["kind"], "{target:?}");
+            assert_eq!(keys(&answer), keys(&model), "{target:?}");
+        }
+    }
+
+    /// What an answer carries reads back through the request types as the
+    /// stored value it came from: the editor's save is a round trip.
+    #[test]
+    fn an_answer_reads_back_as_the_subject_or_target_it_came_from() {
+        for (subject, _) in every_subject() {
+            let back: PolicySubject = serde_json::from_value(subject_answer(&subject)).unwrap();
+            assert_eq!(back, subject);
+        }
+        for (target, _) in every_target() {
+            let back: PolicyTarget = serde_json::from_value(target_answer(&target)).unwrap();
+            assert_eq!(back, target);
+        }
+    }
 }

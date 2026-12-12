@@ -143,7 +143,7 @@ pub(crate) async fn hello_with(
 }
 
 /// The device's `rc:agent.hello`, advertising `rpc` and claiming back `kept`.
-fn hello_frame(rpc: &[&str], kept: &[ObjectId], max_sessions: u8) -> Value {
+pub(crate) fn hello_frame(rpc: &[&str], kept: &[ObjectId], max_sessions: u8) -> Value {
     let mut hello = json!({
         "t": "rc:agent.hello",
         "machine_name": "fr138 test box",
@@ -204,15 +204,40 @@ pub(crate) async fn answer_for(ws: &mut Ws, sid: ObjectId, within: Duration) -> 
     None
 }
 
-/// Open a session as `token` and drive it LIVE the way the two ends do: the
-/// agent consents and answers the controller's offer. The controller's
-/// socket and the session id.
+/// Once `app`'s hub holds `agent_id`. The pod registers a device only after
+/// it has read the hello and finished its database calls, so a viewer's
+/// request sent right after the hello can reach the hub first and is then
+/// answered `agent_offline` (#4383). The hub is the pod's own: ask the pod
+/// the device's socket is on. A viewer on another pod reaches the device
+/// through its presence record instead, and waits for that
+/// (`rc_cross_pod_hangup_tests::seen_from`). This waits on the hub, not on a
+/// frame: `rc:agent.resume_window` stays unread for the tests that read it,
+/// and at window 0 none is sent. It sees whether the hub holds the device, not
+/// which connection: an older connection the hub still holds passes it too,
+/// so it does not serve a test that asks right after a redial.
+pub(crate) async fn registered(app: &TestApp, agent_id: ObjectId) {
+    let deadline = Instant::now() + WITHIN;
+    while !app.state.fleet().rc_hub.is_agent_online(agent_id) {
+        assert!(
+            Instant::now() < deadline,
+            "device {agent_id} never registered on the pod at {} within {WITHIN:?}",
+            app.addr
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Open a session as `token`, once `app`'s hub holds the device
+/// ([`registered`]), and drive it LIVE the way the two ends do: the agent
+/// consents and answers the controller's offer. The controller's socket and
+/// the session id.
 pub(crate) async fn go_live(
     app: &TestApp,
     token: &str,
     agent_id: ObjectId,
     agent: &mut Ws,
 ) -> (Ws, ObjectId) {
+    registered(app, agent_id).await;
     let url = format!("ws://{}/ws?token={}", app.addr, urlencode(token));
     let (mut ctl, _) = connect_async(&url).await.expect("controller ws");
     let _ = tokio::time::timeout(Duration::from_millis(200), ctl.next()).await;
@@ -1337,4 +1362,99 @@ async fn a_resumed_session_keeps_the_maximum_length_it_went_live_under() {
     );
     let r = wait_row(&app2, sid, "the row ends", ended).await;
     assert_eq!(end_reason(&r), Some("idle_timeout"), "{r}");
+}
+
+/// Off is today, three (FR-138 P4-0): a resume scope the server cannot read at
+/// the hello announces no window, though it would cover the device, and the
+/// session then ends at the socket loss as it always has, never kept on a
+/// guess. Once the scope reads again, the device's next hello is announced its
+/// window: the positive control.
+#[tokio::test]
+async fn a_scope_that_cannot_be_read_at_the_hello_announces_no_window() {
+    let app = one(WINDOW).await;
+    let seeded = app.seed_tenant("fr138unread").await;
+    let (agent_id, token) = enroll(&app, &seeded, "fr138-unread").await;
+    unreadable_scope(&app).await;
+
+    let mut agent = hello(&app, &token, &[RESUME], &[]).await;
+    assert!(
+        next_of(&mut agent, "rc:agent.resume_window", QUIET)
+            .await
+            .is_none(),
+        "no window from a scope that cannot be read"
+    );
+    let (mut ctl, sid) = go_live(&app, &seeded.admin.access_token, agent_id, &mut agent).await;
+    wait_row(&app, sid, "the session goes live", open).await;
+    drop_socket(agent).await;
+    let end = next_of(&mut ctl, "rc:terminate", WITHIN)
+        .await
+        .expect("the viewer is told the session ended, as today");
+    assert_eq!(end["reason"], "agent_disconnect", "{end}");
+    let r = wait_row(&app, sid, "the row ends as today", ended).await;
+    assert_eq!(end_reason(&r), Some("agent_disconnect"), "{r}");
+    assert!(!r.contains_key("detached_at"), "{r}");
+
+    readable_scope_all(&app).await;
+    let mut agent = hello(&app, &token, &[RESUME], &[]).await;
+    let window = next_of(&mut agent, "rc:agent.resume_window", WITHIN)
+        .await
+        .expect("a window once the scope reads");
+    assert_eq!(window["secs"], WINDOW, "{window}");
+}
+
+/// The resume scope's collection replaced by a view whose pipeline fails on
+/// every read. Its one row is `all`, so a read that worked would cover every
+/// device.
+async fn unreadable_scope(app: &TestApp) {
+    use roomler_ai_services::dao::rc_resume_scope::RC_RESUME_SCOPE;
+    const SOURCE: &str = "fr138_unreadable_scope";
+    app.db
+        .collection::<Document>(RC_RESUME_SCOPE)
+        .drop()
+        .await
+        .expect("the scope's collection drops");
+    app.db
+        .collection::<Document>(SOURCE)
+        .insert_one(doc! { "kind": "all", "zero": 0 })
+        .await
+        .expect("the row the view fails on");
+    // A field, not a constant, so the division fails on each read, never at
+    // the view's creation; in a `$match`, so no projection can skip it.
+    app.db
+        .run_command(doc! {
+            "create": RC_RESUME_SCOPE,
+            "viewOn": SOURCE,
+            "pipeline": [ { "$match": { "$expr": { "$gt": [ { "$divide": [1, "$zero"] }, 0 ] } } } ],
+        })
+        .await
+        .expect("the failing view");
+    assert!(
+        app.state
+            .fleet()
+            .rc_resume_scope
+            .covers(ObjectId::new(), ObjectId::new())
+            .await
+            .is_err(),
+        "the hello's read of the scope fails"
+    );
+}
+
+/// The view gone, and the scope `all` again, as a collection.
+async fn readable_scope_all(app: &TestApp) {
+    use roomler_ai_services::dao::rc_resume_scope::RC_RESUME_SCOPE;
+    app.db
+        .collection::<Document>(RC_RESUME_SCOPE)
+        .drop()
+        .await
+        .expect("the view drops");
+    scope_all(app).await;
+    assert!(
+        app.state
+            .fleet()
+            .rc_resume_scope
+            .covers(ObjectId::new(), ObjectId::new())
+            .await
+            .expect("the scope reads"),
+        "`all` covers every device"
+    );
 }

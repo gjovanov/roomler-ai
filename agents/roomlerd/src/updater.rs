@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! Self-update against GitHub Releases.
+//! Self-update against the release feed.
 //!
-//! Polls `https://api.github.com/repos/gjovanov/roomler-ai/releases/latest`
-//! every ~6 h, compares the release tag to the running binary's
-//! `CARGO_PKG_VERSION`, and — when newer — downloads the platform-
+//! Reads the update feed on roomler.ai ([`DEFAULT_PROXY_URL`], a cached copy
+//! of GitHub's release list) every 4 h, compares the newest tag to the running
+//! binary's `CARGO_PKG_VERSION`, and — when newer — downloads the platform-
 //! appropriate installer (MSI / .deb / .pkg) and spawns it detached.
 //!
 //! Scope: the agent exits after spawning the installer so the installer
@@ -14,9 +14,9 @@
 //! minute of the install (Windows, the registration's one-shot starts,
 //! #3292) or immediately (Restart=on-failure on Linux, KeepAlive on macOS).
 //!
-//! Trust model: we assume GitHub-over-TLS is sufficient for now. No
-//! signature check beyond the MSI's cargo-wix / codesign identity
-//! (which the OS verifies at install time).
+//! Trust model: the feed is not a trust anchor. `download_asset` checks
+//! whose bytes they are (Authenticode and the publisher, or the pinned `.asc`)
+//! and which release they are (`artifact_version`) before anything runs.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -31,9 +31,9 @@ pub const RELEASES_REPO: &str = "gjovanov/roomler-ai";
 /// Default proxy endpoint that caches GitHub's releases response on
 /// the roomler-ai API server. Eliminates the per-IP GitHub rate
 /// limit (60 req/hr unauth) that bites fleets of agents behind one
-/// NAT. Override via `ROOMLERD_UPDATE_URL` env var for self-
-/// hosted deployments or to bypass the proxy in dev. When the proxy
-/// is unreachable we fall back to direct GitHub.
+/// NAT. Override via `ROOMLERD_UPDATE_URL` env var for self-hosted
+/// deployments or in dev. The update check falls back to direct GitHub
+/// when it is unreachable; a lookup by tag follows `release_sources`.
 pub const DEFAULT_PROXY_URL: &str = "https://roomler.ai/api/agent/latest-release";
 
 /// How often `run_periodic` wakes up and checks for a newer release.
@@ -70,17 +70,17 @@ pub const MIN_INSTALLER_BYTES: usize = 1_000_000;
 /// up + reach the clean-run threshold.
 pub const STARTUP_UPDATE_COOLDOWN: Duration = Duration::from_secs(300);
 
-/// rc.19: short-cycle interval when the auto-updater defers because
-/// file transfers are in flight. Keeps checking every hour so the
-/// install fires shortly after the operator's last upload completes,
-/// without waiting the full 24h CHECK_INTERVAL between checks.
+/// rc.19, #3429: short-cycle interval when the auto-updater defers for
+/// live work (a session, SSH, an exec run, a transfer or a recording).
+/// Keeps checking every hour so the install fires shortly after the work
+/// ends, without waiting the full 4 h [`CHECK_INTERVAL`] between checks.
 pub const TRANSFER_DEFER_RECHECK: Duration = Duration::from_secs(3600);
 
 /// rc.19: max number of consecutive defers before the auto-updater
 /// fires anyway. Prevents a power-user who uploads every few hours
 /// from indefinitely delaying security patches. 7 consecutive
-/// defers at 1h cadence = ~7h max delay window (after the original
-/// 24h interval elapsed); 7 at 24h = ~7 days.
+/// defers at 1h cadence = ~7h max delay window (after the 4 h
+/// [`CHECK_INTERVAL`] elapsed); 7 at 4 h = ~28 h.
 pub const MAX_CONSECUTIVE_DEFERS: u32 = 7;
 
 /// R5b — the network moved within this window ⇒ defer the periodic
@@ -163,10 +163,10 @@ pub fn recheck_after(
     }
 }
 
-/// rc.19: gating decision for the periodic loop given the current
-/// active-transfer count and consecutive-defer counter. Pure helper
-/// so the gating logic is unit-testable without spinning the full
-/// loop.
+/// rc.19: gating decision for the periodic loop given the count of live
+/// work a restart would cut (#3429: `busy::Busy::cuttable_count`) and the
+/// consecutive-defer counter. Pure helper so the gating logic is
+/// unit-testable without spinning the full loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeferDecision {
     /// Run the update check this cycle.
@@ -178,11 +178,30 @@ pub enum DeferDecision {
     ForceAfterDefers,
 }
 
-/// Decide whether to gate the update check this cycle. Returns
-/// `Proceed` when nothing gates (no transfers active, no fresh network
-/// transition) OR the consecutive-defer limit has been reached. Pure /
-/// no I/O — tested directly.
-pub fn decide_defer(active: usize, net_transition: bool, consecutive_defers: u32) -> DeferDecision {
+/// Decide whether to gate the update check this cycle: `Proceed` when
+/// nothing gates (no live work, no wedge), else a defer, until the
+/// consecutive-defer limit forces it through over live work. FR-156 P2b: the
+/// cap never forces over a wedge (`Busy::unforceable`: a move of the control
+/// path in the last 10 min, an install in flight), which is waited out, up to
+/// D6's backstop ([`periodic_gate_with`]). Pure / no I/O — tested directly.
+pub fn decide_defer(active: usize, wedge: bool, consecutive_defers: u32) -> DeferDecision {
+    if active == 0 && !wedge {
+        DeferDecision::Proceed
+    } else if consecutive_defers >= MAX_CONSECUTIVE_DEFERS && !wedge {
+        DeferDecision::ForceAfterDefers
+    } else {
+        DeferDecision::DeferOnce
+    }
+}
+
+/// [`decide_defer`] as it was before FR-156 P2b: the cap forces over a move
+/// too. The rule of `ROOMLERD_UPDATE_DEADLINE=0` (K2b), and of the Mac's
+/// helper until P2c ([`GateRules::AS_BEFORE`]). Pure.
+pub fn decide_defer_as_before(
+    active: usize,
+    net_transition: bool,
+    consecutive_defers: u32,
+) -> DeferDecision {
     if active == 0 && !net_transition {
         DeferDecision::Proceed
     } else if consecutive_defers >= MAX_CONSECUTIVE_DEFERS {
@@ -207,17 +226,17 @@ pub(crate) fn active_work() -> usize {
     transfers + recording
 }
 
-/// R5b — did a material MAJOR network change land inside
-/// [`NET_TRANSITION_WINDOW`]? Feature-shaped: no-overlay builds have no
+/// R5b — did the network move inside [`NET_TRANSITION_WINDOW`]? FR-156 D6: the
+/// move [`gate_moved`] waits out. Feature-shaped: no-overlay builds have no
 /// netstate and never defer on this input.
 pub(crate) fn net_transition_recent() -> bool {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
-        tunnel_core::overlay::netstate::last_major_within(NET_TRANSITION_WINDOW)
+        gate_moved(control_path_move_only(), netstate_moves())
     }
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        false
+        gate_moved(control_path_move_only(), NetMoves::default())
     }
 }
 
@@ -243,10 +262,22 @@ pub fn record_update_attempt() -> bool {
     let Some(p) = update_attempt_marker_path() else {
         return false;
     };
+    let stamp = format!("{}\n", chrono::Utc::now().to_rfc3339());
+    // FR-145 P2 — in a process that holds its `service-logs`, by handle.
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+        return match held.write_file(name, stamp.as_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %p.display(), "could not write update-attempt marker");
+                false
+            }
+        };
+    }
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::write(&p, format!("{}\n", chrono::Utc::now().to_rfc3339())) {
+    match std::fs::write(&p, stamp) {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(error = %e, path = %p.display(), "could not write update-attempt marker");
@@ -288,9 +319,11 @@ fn recent_update_attempt_at(marker_path: &std::path::Path, cooldown: Duration) -
 
 /// The least time between two update-helper runs — launchd's `ThrottleInterval`
 /// (`com.roomler.update.plist`), made explicit for systemd. Locked to the plist
-/// by `update_helper_min_gap_matches_launchd_throttle_interval`.
-#[cfg(target_os = "linux")]
-const UPDATE_HELPER_MIN_GAP: Duration = Duration::from_secs(60);
+/// by `update_helper_min_gap_matches_launchd_throttle_interval`. FR-151: a
+/// Mac's waiting helper spaces the wakes it reads by the same gap
+/// (`helper_gate::next_step`), so a wake costs at most one cycle a minute
+/// whether launchd or the helper itself reads it.
+pub(crate) const UPDATE_HELPER_MIN_GAP: Duration = Duration::from_secs(60);
 
 /// The helper's run-spacing stamp, beside `update-attempt` in the root-owned
 /// log dir. Only root can write it, so no local user can shorten the gap.
@@ -461,7 +494,7 @@ pub struct GithubRelease {
     pub prerelease: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GithubAsset {
     pub name: String,
     pub browser_download_url: String,
@@ -877,7 +910,7 @@ fn pick_linux_asset<'a>(
 /// landed. Always pull the full list and let `pick_latest_release`
 /// apply our own filter (draft=false + tag prefix + parseable).
 async fn fetch_latest_release() -> Result<GithubRelease> {
-    let proxy_url = node_env("UPDATE_URL").unwrap_or_else(|| DEFAULT_PROXY_URL.to_string());
+    let proxy_url = update_feed_url();
     // Proxy first — handles rate limiting, returns the same JSON shape
     // as GitHub's /releases endpoint (slimmed to fields we read).
     match fetch_releases_from(&proxy_url).await {
@@ -894,6 +927,21 @@ async fn fetch_latest_release() -> Result<GithubRelease> {
     // but fine for occasional use when the proxy is offline.
     let github_url = format!("https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=30");
     fetch_releases_from(&github_url).await
+}
+
+/// The update feed's URL, read where the update check reads it:
+/// `ROOMLERD_UPDATE_URL` when set, else [`DEFAULT_PROXY_URL`].
+fn update_feed_url() -> String {
+    update_feed_url_from(node_env("UPDATE_URL"))
+}
+
+/// [`update_feed_url`] from the override as read, so a test needs no
+/// environment. A blank override counts as none: a lookup that asks the feed
+/// alone would otherwise fail on every try.
+fn update_feed_url_from(over: Option<String>) -> String {
+    over.map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROXY_URL.to_string())
 }
 
 async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
@@ -944,7 +992,7 @@ async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
                 })
                 .unwrap_or(0);
             bail!(
-                "GitHub API returned 403 Forbidden — rate-limited (limit={limit}, remaining={remaining}, resets in {resets_in_secs}s). Multiple agents on one IP share the unauthenticated 60/hr quota; cadence has been bumped to 24h to stay under it."
+                "GitHub API returned 403 Forbidden — rate-limited (limit={limit}, remaining={remaining}, resets in {resets_in_secs}s). Multiple devices on one IP share the unauthenticated 60/hr quota; the check reads GitHub only when the update feed fails, and runs every 4 h by default."
             );
         }
         bail!("GitHub API returned {}", status);
@@ -1387,7 +1435,11 @@ fn discard_download(path: &std::path::Path) {
 /// (`agent-v0.3.0-rc.458`). It is not decoration: the artifact has to
 /// self-identify as that release or it is discarded — see
 /// [`crate::artifact_version`] for the downgrade this closes.
+///
+/// An asset's name must be a plain file name ([`plain_file_name`]); any other
+/// is refused before anything is downloaded or written.
 pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -> Result<PathBuf> {
+    let file_name = plain_file_name(&asset.name)?;
     let client = reqwest::Client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(600))
@@ -1428,7 +1480,7 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
         );
     }
     let dir = stage_dir().context("creating the staging dir")?;
-    let path = dir.join(&asset.name);
+    let path = dir.join(file_name);
     write_installer(&path, &bytes).context("writing installer to disk")?;
 
     // Publisher check — the anchor the serving channel cannot forge. Whatever
@@ -1454,7 +1506,7 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
                 discard_download(&path);
                 bail!(
                     "refusing to install {}: {e}. The download was discarded and this \
-                     agent keeps its current version.",
+                     device keeps its current version.",
                     asset.name
                 );
             }
@@ -1506,7 +1558,7 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
                 discard_download(&path);
                 bail!(
                     "refusing to install {}: {e:#}. The download was discarded and this \
-                     agent keeps its current version.",
+                     device keeps its current version.",
                     asset.name
                 );
             }
@@ -1543,13 +1595,30 @@ pub(crate) async fn download_asset(asset: &GithubAsset, claimed_release: &str) -
             discard_download(&path);
             bail!(
                 "refusing to install {}: {e}. The download was discarded and this \
-                 agent keeps its current version.",
+                 device keeps its current version.",
                 asset.name
             );
         }
     }
 
     Ok(path)
+}
+
+/// An asset's name must be a plain file name: exactly one normal path
+/// component, with no separator of either kind, no colon and no control
+/// character.
+fn plain_file_name(name: &str) -> Result<&str> {
+    use std::path::{Component, Path};
+    let mut parts = Path::new(name).components();
+    let one_normal = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(only)), None) if only == std::ffi::OsStr::new(name)
+    );
+    let odd_char = name.contains(|c: char| matches!(c, '/' | '\\' | ':') || c.is_control());
+    if !one_normal || odd_char {
+        bail!("refusing the asset {name:?}: an asset's name must be a plain file name");
+    }
+    Ok(name)
 }
 
 /// Verify a payload's SHA256 against a `"<algo>:<hex>"` formatted
@@ -1581,21 +1650,175 @@ pub(crate) fn verify_sha256(bytes: &[u8], digest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch a specific release by tag from GitHub. Bypasses the
-/// roomler-ai proxy because pinning is rare (per-agent crash-loop
-/// recovery, not a fleet-wide poll), so the proxy's per-IP rate-
-/// limit insulation isn't needed and the round-trip via our backend
-/// would just add latency to a path that's already on the slow side
-/// of the agent's failure recovery.
+/// #3818 — what a release is looked up FOR, which decides where
+/// ([`release_sources`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseLookup {
+    /// This daemon's OWN release, `agent-v<CARGO_PKG_VERSION>`: the Windows
+    /// tray refresh (`companion::refresh_inner`) and the Linux companion's
+    /// package sync (`companion::package_sync`), both through
+    /// [`fetch_release_by_tag`].
+    Own,
+    /// A PINNED release, through [`pin_version`]: the crash-loop rollback's
+    /// last known good version, or an operator's pin.
+    Pinned,
+}
+
+/// #3818 — one place a release can be looked up by its tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReleaseSource {
+    /// The update feed (`/api/agent/latest-release` on roomler.ai, or
+    /// `ROOMLERD_UPDATE_URL`): the list of releases the update check reads,
+    /// searched for the tag.
+    Feed(String),
+    /// GitHub's by-tag endpoint, unauthenticated: that one release.
+    GithubByTag(String),
+}
+
+impl ReleaseSource {
+    /// The URL this source asks.
+    pub(crate) fn url(&self) -> &str {
+        match self {
+            Self::Feed(url) | Self::GithubByTag(url) => url,
+        }
+    }
+
+    /// What a log line or an error calls this source.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Feed(_) => "the update feed",
+            Self::GithubByTag(_) => "GitHub by tag",
+        }
+    }
+}
+
+/// #3818 — where a lookup of `tag` asks, in order: the first source that
+/// names the release wins. `feed` is the update feed ([`update_feed_url`]).
+///
+/// - [`ReleaseLookup::Own`] asks the feed alone. Every device asks for its own
+///   release at every release, and behind a corporate network's shared egress
+///   address GitHub's unauthenticated per-address limit refused that call
+///   (403). A lookup that fails is the caller's skip-and-retry.
+/// - [`ReleaseLookup::Pinned`] asks the feed, then GitHub by tag. The feed
+///   lists the newest releases only (the server's cache of GitHub's first
+///   page), and a pinned lookup runs on one device, once per crash loop or per
+///   operator's pin, where reaching the release counts for more than one
+///   origin.
+pub(crate) fn release_sources(lookup: ReleaseLookup, feed: &str, tag: &str) -> Vec<ReleaseSource> {
+    let feed = ReleaseSource::Feed(feed.to_string());
+    match lookup {
+        ReleaseLookup::Own => vec![feed],
+        ReleaseLookup::Pinned => vec![
+            feed,
+            ReleaseSource::GithubByTag(github_release_by_tag_url(tag)),
+        ],
+    }
+}
+
+/// GitHub's by-tag endpoint for `tag`.
+fn github_release_by_tag_url(tag: &str) -> String {
+    format!("https://api.github.com/repos/{RELEASES_REPO}/releases/tags/{tag}")
+}
+
+/// #3818 — this daemon's OWN release by its tag, `agent-v<CARGO_PKG_VERSION>`,
+/// for the Windows tray refresh (`companion::refresh_inner`) and the Linux
+/// companion's package sync (`companion::package_sync`): looked up in the
+/// update feed alone ([`ReleaseLookup::Own`]), never at GitHub's API. An error
+/// is the caller's to log, and its retry's to clear.
 pub(crate) async fn fetch_release_by_tag(tag: &str) -> Result<GithubRelease> {
-    let url = format!("https://api.github.com/repos/{RELEASES_REPO}/releases/tags/{tag}");
+    fetch_release_from(
+        &release_sources(ReleaseLookup::Own, &update_feed_url(), tag),
+        tag,
+    )
+    .await
+}
+
+/// #3818 — look `tag` up in `sources`, in order; the first that names the
+/// release wins. A source that cannot is logged when another follows it (the
+/// pinned lookup's fallback), and the last one's error is the lookup's, after
+/// the earlier ones' (each named by its source).
+async fn fetch_release_from(sources: &[ReleaseSource], tag: &str) -> Result<GithubRelease> {
+    let mut earlier: Vec<String> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let found = match source {
+            ReleaseSource::Feed(url) => fetch_release_in_feed(url, tag).await,
+            ReleaseSource::GithubByTag(url) => fetch_github_release(url, tag).await,
+        };
+        let e = match found {
+            Ok(release) => return Ok(release),
+            Err(e) => e,
+        };
+        let Some(next) = sources.get(i + 1) else {
+            if earlier.is_empty() {
+                return Err(e);
+            }
+            earlier.push(source.label().to_string());
+            return Err(e.context(earlier.join("; ")));
+        };
+        tracing::info!(
+            %tag,
+            source = source.label(),
+            next = next.label(),
+            next_url = %next.url(),
+            error = %format!("{e:#}"),
+            "release lookup: a source could not name the release; asking the next"
+        );
+        earlier.push(format!("{}: {e:#}", source.label()));
+    }
+    bail!("no source to look release {tag} up in")
+}
+
+/// #3818 — the release tagged exactly `tag` in the update feed at `url`. A
+/// draft never counts.
+async fn fetch_release_in_feed(url: &str, tag: &str) -> Result<GithubRelease> {
+    let releases = fetch_feed(url).await?;
+    pick_release_by_tag(releases, tag)
+        .ok_or_else(|| anyhow::anyhow!("release {tag} is not in the update feed {url}"))
+}
+
+/// #3818 — every release the update feed at `url` lists. Its errors keep the
+/// updater's split: a transport failure stays a `reqwest::Error` in the chain
+/// ([`is_transport_failure`]), and an HTTP status is a verdict.
+async fn fetch_feed(url: &str) -> Result<Vec<GithubRelease>> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
         .context("building reqwest client")?;
     let resp = client
-        .get(&url)
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("GET the update feed {url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("the update feed {url} answered {status}");
+    }
+    resp.json()
+        .await
+        .with_context(|| format!("parsing the update feed {url}"))
+}
+
+/// #3818 — the release tagged exactly `tag` in a feed's list, never a draft.
+pub(crate) fn pick_release_by_tag(
+    releases: Vec<GithubRelease>,
+    tag: &str,
+) -> Option<GithubRelease> {
+    releases
+        .into_iter()
+        .find(|release| !release.draft && release.tag_name == tag)
+}
+
+/// One release from GitHub's by-tag endpoint at `url`.
+async fn fetch_github_release(url: &str, tag: &str) -> Result<GithubRelease> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("roomlerd/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("building reqwest client")?;
+    let resp = client
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -1619,7 +1842,12 @@ pub const ROLLBACK_CAN_DOWNGRADE: bool = cfg!(not(target_os = "windows"));
 
 /// Pin to a specific release tag. Used by the rollback path when
 /// the crash-loop detector decides the current version is broken
-/// and the last known-good version should be reinstalled.
+/// and the last known-good version should be reinstalled, and by an
+/// operator's pinned update (`rc:agent.update`).
+///
+/// #3818 — the release is looked up in the update feed first, and at
+/// GitHub's by-tag endpoint only when the feed cannot name it
+/// (`ReleaseLookup::Pinned`).
 ///
 /// Returns `CheckOutcome::UpdateReady` with an installer path on
 /// success — caller spawns the installer. Returns `Skipped` on any
@@ -1627,11 +1855,13 @@ pub const ROLLBACK_CAN_DOWNGRADE: bool = cfg!(not(target_os = "windows"));
 /// running (broken rollback is better than a hard exit because
 /// "the rollback recovery itself failed").
 ///
-/// Network errors fold into `Skipped` like the rest of the
-/// updater paths so a flaky link can't crash the agent.
+/// Network errors fold into `Unreachable`, verdicts into `Skipped`
+/// (`failed`), like the rest of the updater paths, so a flaky link
+/// can't crash the agent.
 pub async fn pin_version(tag: &str) -> CheckOutcome {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let release = match fetch_release_by_tag(tag).await {
+    let sources = release_sources(ReleaseLookup::Pinned, &update_feed_url(), tag);
+    let release = match fetch_release_from(&sources, tag).await {
         Ok(r) => r,
         Err(e) => return failed(&format!("pin fetch {tag}"), e),
     };
@@ -1660,10 +1890,31 @@ pub async fn pin_version(tag: &str) -> CheckOutcome {
 /// `Unreachable(...)` (#1755) and verdicts into `Skipped(...)`, so a flaky
 /// link doesn't crash the agent.
 pub async fn check_once() -> CheckOutcome {
+    match probe_once().await {
+        Ok(newer) => download_newer(newer).await,
+        Err(outcome) => outcome,
+    }
+}
+
+/// FR-151 — a newer release with an installer for this platform, found by
+/// [`probe_once`] and not yet downloaded.
+#[derive(Debug, Clone)]
+pub struct NewerRelease {
+    pub current: String,
+    pub latest: String,
+    asset: GithubAsset,
+}
+
+/// FR-151 — [`check_once`]'s first half: the feed, and nothing downloaded.
+/// `Ok` when a newer release has an installer for this platform; otherwise
+/// the outcome `check_once` gives. The Mac's helper reads live work between
+/// the two halves, so a busy Mac with nothing to install never waits, and a
+/// deferred cycle downloads nothing ([`download_asset`] keeps no cache).
+pub async fn probe_once() -> Result<NewerRelease, CheckOutcome> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let release = match fetch_latest_release().await {
         Ok(r) => r,
-        Err(e) => return failed("fetch", e),
+        Err(e) => return Err(failed("fetch", e)),
     };
     // Drafts are always skipped; prereleases are tolerated because
     // our 0.x release history marked them all `prerelease: true` and
@@ -1671,31 +1922,53 @@ pub async fn check_once() -> CheckOutcome {
     // /releases/latest endpoint excludes them. pick_latest_release
     // has already filtered by tag prefix.
     if release.draft {
-        return CheckOutcome::Skipped(format!("latest release is draft: {}", release.tag_name));
+        return Err(CheckOutcome::Skipped(format!(
+            "latest release is draft: {}",
+            release.tag_name
+        )));
     }
     let latest_parsed = match parse_version(&release.tag_name) {
         Some(_) => release.tag_name.clone(),
-        None => return CheckOutcome::Skipped(format!("unparseable tag {}", release.tag_name)),
-    };
-    if !is_newer(&latest_parsed, &current) {
-        return CheckOutcome::UpToDate {
-            current,
-            latest: latest_parsed,
-        };
-    }
-    let asset = match pick_asset_for_platform(&release.assets) {
-        Some(a) => a,
         None => {
-            return CheckOutcome::Skipped(format!(
-                "no installer asset for this platform in release {latest_parsed}"
-            ));
+            return Err(CheckOutcome::Skipped(format!(
+                "unparseable tag {}",
+                release.tag_name
+            )));
         }
     };
-    let downloaded = download_asset(asset, &latest_parsed).await;
-    match downloaded {
-        Ok(path) => CheckOutcome::UpdateReady {
+    if !is_newer(&latest_parsed, &current) {
+        return Err(CheckOutcome::UpToDate {
             current,
             latest: latest_parsed,
+        });
+    }
+    let asset = match pick_asset_for_platform(&release.assets) {
+        Some(a) => a.clone(),
+        None => {
+            return Err(CheckOutcome::Skipped(format!(
+                "no installer asset for this platform in release {latest_parsed}"
+            )));
+        }
+    };
+    Ok(NewerRelease {
+        current,
+        latest: latest_parsed,
+        asset,
+    })
+}
+
+/// FR-151 — [`check_once`]'s second half: download and verify the newer
+/// release's installer.
+pub async fn download_newer(newer: NewerRelease) -> CheckOutcome {
+    let NewerRelease {
+        current,
+        latest,
+        asset,
+    } = newer;
+    match download_asset(&asset, &latest).await {
+        Ok(path) => CheckOutcome::UpdateReady {
+            current,
+            latest,
             installer_path: path,
         },
         Err(e) => failed("download", e),
@@ -1709,10 +1982,10 @@ pub async fn check_once() -> CheckOutcome {
 /// - **Windows**: `msiexec /i <path> /qn /norestart`. Requires
 ///   per-user MSI (no UAC) — which is what cargo-wix emits by
 ///   default for our install mode.
-/// - **Linux**: `pkexec apt-get install -y <path>`. Requires policykit
-///   plus sudo-equivalent; a non-interactive fallback uses
-///   `dpkg --install` directly (works when run as the user who
-///   owns /usr/bin, e.g. in a cargo-installed dev env).
+/// - **Linux**: a `.deb` through `linux_install_candidates` (root: `apt-get`,
+///   then `dpkg`; otherwise `pkexec`, then `sudo -n`, each in front of
+///   `apt-get`), with dpkg's [`tunnel_core::dpkg::OPTIONS`] and a null stdin;
+///   a `.tar.gz` in-process (`install_tarball_linux`).
 /// - **macOS**: `installer -pkg <path> -target /` — the same target
 ///   `scripts/install.sh` uses. It must be the volume root: the payload
 ///   paths are absolute and the launchd plists name them literally.
@@ -1985,31 +2258,15 @@ pub fn spawn_installer_as_flavour(
 /// invocation re-asserts the env var via the WiX `EnableSystemContext`
 /// CA instead of stripping it via `DisableSystemContext`.
 ///
-/// Thin wrapper around [`preserve_system_context_property_for`] that
-/// reads the SCM env block; the inner pure helper is unit-tested
-/// against synthetic env-var values without an SCM dependency.
+/// Thin wrapper around [`preserve_system_context_property_for`], which
+/// makes the SCM read only for a perMachine install (#3889); the helper
+/// is unit-tested against synthetic reads without an SCM dependency.
 #[cfg(target_os = "windows")]
 fn preserve_system_context_property(flavour: WindowsInstallFlavour) -> Vec<(String, String)> {
-    let env_value =
+    preserve_system_context_property_for(flavour, || {
         crate::win_service::environment::read_service_env_var("ROOMLERD_ENABLE_SYSTEM_SWAP")
-            .map_err(|e| {
-                tracing::warn!(
-                    error = %e,
-                    "updater: failed to read SCM env var ROOMLERD_ENABLE_SYSTEM_SWAP; \
-                     not passing ENABLE_SYSTEM_CONTEXT to msiexec (auto-update will proceed \
-                     but may strip SystemContext if it was enabled)"
-                );
-                format!("{e}")
-            });
-    let result = preserve_system_context_property_for(flavour, env_value);
-    if !result.is_empty() {
-        tracing::info!(
-            "updater: detected ROOMLERD_ENABLE_SYSTEM_SWAP=1 in service env; \
-             passing ENABLE_SYSTEM_CONTEXT=1 to msiexec to preserve SystemContext mode \
-             across auto-update (rc.56 hotfix)"
-        );
-    }
-    result
+            .map_err(|e| format!("{e}"))
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2021,27 +2278,32 @@ fn preserve_system_context_property(_flavour: WindowsInstallFlavour) -> Vec<(Str
 /// rc.56 pure decision logic. Split from the SCM read so the rules
 /// are unit-testable without mocking the registry.
 ///
+/// #3889 — the flavour comes FIRST: `read_service_env` is called only for
+/// a PerMachine install. A perUser install registers no service, so the
+/// read could only fail, and its WARN named a SystemContext that install
+/// cannot have, on every perUser self-update.
+///
 /// Returns `vec![("ENABLE_SYSTEM_CONTEXT", "1")]` iff:
 ///   * flavour is PerMachine (perUser installs have no SCM service)
-///   * env_value == Ok(Some("1")) — the SCM block has the swap on
+///   * the read answers Ok(Some("1")) — the SCM block has the swap on
 ///
 /// All other paths return an empty vec (pass nothing to msiexec):
-///   * PerUser flavour
+///   * PerUser flavour: no read, and no log line
 ///   * env var absent (plain perMachine install — DisableSystemContext
 ///     is a harmless idempotent no-op)
 ///   * env var present but != "1" (operator may have set a non-"1"
 ///     truthy variant the agent's `system_swap_enabled` accepts, but
 ///     the WiX CA condition compares strictly against the string
 ///     `"1"`; we follow WiX's strictness here)
-///   * SCM read error (best-effort; falling back matches pre-rc.56
+///   * SCM read error (best-effort, WARNed; falling back matches pre-rc.56
 ///     behaviour — `enable-system-context` CLI remains the manual
 ///     escape hatch)
 //
 // cfg-gate so the function is only compiled where it's actually
-// reachable: on Windows (the SCM wrapper at line 869 calls it) and
-// under `cfg(test)` (the unit tests at lines 1959+ exercise it
-// directly without going through the Windows wrapper). Without the
-// gate, the Linux clippy job fails with `-D dead_code` because the
+// reachable: on Windows (`preserve_system_context_property` calls it) and
+// under `cfg(test)` (the `preserve_system_context_*` and #3889 tests
+// exercise it directly without going through the Windows wrapper). Without
+// the gate, the Linux clippy job fails with `-D dead_code` because the
 // non-Windows `preserve_system_context_property` stub returns early
 // and never reaches this helper. Pre-existing master regression
 // repro'd in CI run 26375071253; fix landed alongside the
@@ -2049,14 +2311,30 @@ fn preserve_system_context_property(_flavour: WindowsInstallFlavour) -> Vec<(Str
 #[cfg(any(target_os = "windows", test))]
 fn preserve_system_context_property_for(
     flavour: WindowsInstallFlavour,
-    env_value: Result<Option<String>, String>,
+    read_service_env: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Vec<(String, String)> {
     if flavour != WindowsInstallFlavour::PerMachine {
         return Vec::new();
     }
-    match env_value {
-        Ok(Some(v)) if v == "1" => vec![("ENABLE_SYSTEM_CONTEXT".to_string(), "1".to_string())],
-        _ => Vec::new(),
+    match read_service_env() {
+        Ok(Some(v)) if v == "1" => {
+            tracing::info!(
+                "updater: detected ROOMLERD_ENABLE_SYSTEM_SWAP=1 in service env; \
+                 passing ENABLE_SYSTEM_CONTEXT=1 to msiexec to preserve SystemContext mode \
+                 across auto-update (rc.56 hotfix)"
+            );
+            vec![("ENABLE_SYSTEM_CONTEXT".to_string(), "1".to_string())]
+        }
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "updater: failed to read SCM env var ROOMLERD_ENABLE_SYSTEM_SWAP; \
+                 not passing ENABLE_SYSTEM_CONTEXT to msiexec (auto-update will proceed \
+                 but may strip SystemContext if it was enabled)"
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -2156,38 +2434,29 @@ pub fn spawn_installer_for_flavour_with_properties(
 /// spawn succeeded, pkexec died immediately, nothing was installed, and
 /// the agent exited anyway — a silent no-op that left field hosts pinned
 /// to an old build across many update attempts.
+///
+/// Every candidate hands dpkg [`tunnel_core::dpkg::OPTIONS`] (#3932): a
+/// configuration file the host edited stays as it is, and dpkg asks nothing.
+/// `dpkg` takes them before its action, `apt-get` as
+/// `-o Dpkg::Options::=<option>`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_install_candidates(euid: u32, path: &str) -> Vec<(&'static str, Vec<String>)> {
-    let apt = |prefix: Vec<&str>| {
-        let mut a: Vec<String> = prefix.into_iter().map(String::from).collect();
-        a.extend(["apt-get", "install", "-y", path].map(String::from));
-        a
-    };
+    use tunnel_core::dpkg;
+    // apt-get's own arguments, whoever runs it.
+    let mut apt: Vec<String> = vec!["install".into(), "-y".into()];
+    apt.extend(dpkg::apt_get_args());
+    apt.push(path.into());
     if euid == 0 {
-        vec![
-            ("apt-get", vec!["install".into(), "-y".into(), path.into()]),
-            ("dpkg", vec!["--install".into(), path.into()]),
-        ]
+        let mut by_dpkg: Vec<String> = dpkg::dpkg_args().collect();
+        by_dpkg.extend(["--install", path].map(String::from));
+        vec![("apt-get", apt), ("dpkg", by_dpkg)]
     } else {
-        vec![("pkexec", apt(vec![])), ("sudo", apt(vec!["-n"]))]
+        let pkexec = [vec!["apt-get".to_string()], apt].concat();
+        let sudo = [vec!["-n".to_string()], pkexec.clone()].concat();
+        vec![("pkexec", pkexec), ("sudo", sudo)]
     }
 }
 
-/// Run [`linux_install_candidates`] in order and return the pid of the
-/// first one that exits 0.
-///
-/// Deliberately WAITS on each child instead of firing and forgetting:
-/// dpkg replacing a running `/usr/bin/roomlerd` is safe on Linux (it
-/// unlinks and recreates) and takes seconds, and waiting is the only way
-/// to know the install actually happened. The returned pid belongs to an
-/// already-exited process, which is what the post-install watcher expects
-/// on Unix anyway: `wait_pid_unix` reads `ESRCH`, reports `Exited(0)`, and
-/// `verify_new_binary` re-runs `--version` — now a truthful check, because
-/// the install really did finish before we got here.
-///
-/// Every candidate failing is a hard `Err`, so `run_periodic`'s existing
-/// "installer spawn failed; will retry next cycle" branch keeps the
-/// daemon ALIVE rather than exiting into a pointless restart.
 /// The payload members a tarball MUST carry, relative to its prefix dir.
 /// Asserted before anything installed is touched — a truncated download that
 /// cleared the size floor must not half-install a host.
@@ -2231,7 +2500,7 @@ fn install_tarball_linux(euid: u32, tarball: &std::path::Path) -> Result<u32> {
         // extracting into /usr needs the privilege directly. Say so plainly
         // rather than failing deep inside a copy.
         bail!(
-            "the tarball install needs root (euid {euid}); run the agent as a \
+            "the tarball install needs root (euid {euid}); run the daemon as a \
              system service, or install {} manually",
             tarball.display()
         );
@@ -2348,14 +2617,34 @@ fn install_tarball_linux(euid: u32, tarball: &std::path::Path) -> Result<u32> {
     Ok(std::process::id())
 }
 
+/// Run [`linux_install_candidates`] in order and return the pid of the
+/// first one that exits 0.
+///
+/// Deliberately WAITS on each child instead of firing and forgetting:
+/// dpkg replacing a running `/usr/bin/roomlerd` is safe on Linux (it
+/// unlinks and recreates) and takes seconds, and waiting is the only way
+/// to know the install actually happened. The returned pid belongs to an
+/// already-exited process, which is what the post-install watcher expects
+/// on Unix anyway: `wait_pid_unix` reads `ESRCH`, reports `Exited(0)`, and
+/// `verify_new_binary` re-runs `--version` — now a truthful check, because
+/// the install really did finish before we got here.
+///
+/// Every candidate failing is a hard `Err`, so `run_periodic`'s existing
+/// "installer spawn failed; will retry next cycle" branch keeps the
+/// daemon ALIVE rather than exiting into a pointless restart.
+///
+/// Each candidate reads its own `/dev/null` (#3932), never the daemon's
+/// stdin, which is a person's terminal for a daemon or a `roomlerd
+/// self-update` started by hand: no install takes an answer from there.
 #[cfg(target_os = "linux")]
 fn run_linux_install_candidates(euid: u32, path: &str) -> Result<u32> {
     let mut attempts: Vec<String> = Vec::new();
     for (bin, args) in linux_install_candidates(euid, path) {
         let mut cmd = std::process::Command::new(bin);
         cmd.args(&args);
-        // The installer may outlive this daemon: it keeps its stdio and
-        // nothing else of ours.
+        // The installer may outlive this daemon: it keeps our stdout and
+        // stderr and nothing else of ours, and reads its own /dev/null.
+        cmd.stdin(std::process::Stdio::null());
         tunnel_core::child::inherit_only_stdio(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -2452,8 +2741,8 @@ fn spawn_installer_for_flavour_inner(installer_path: &std::path::Path) -> Result
         if euid != 0 {
             bail!(
                 "refusing to self-update: `installer -target /` requires root, but this \
-                 agent runs as uid {euid} (the per-user LaunchAgent). Exiting here would \
-                 take the agent offline without installing anything. Updates on macOS are \
+                 daemon runs as uid {euid} (the per-user LaunchAgent). Exiting here would \
+                 take the daemon offline without installing anything. Updates on macOS are \
                  owned by the root update helper (com.roomler.update) — wake it with \
                  `touch {MACOS_UPDATE_TRIGGER}` and watch /var/log/roomler/update.log, \
                  or install by hand: `sudo installer -pkg <pkg> -target /`."
@@ -2787,6 +3076,12 @@ fn spawn_watcher(
     // ...and it keeps nothing else of ours either.
     #[cfg(unix)]
     tunnel_core::child::inherit_only_stdio(&mut cmd);
+    // #4302 — nor our console: it gets one of its own ([`watcher_creation_flags`]).
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(watcher_creation_flags());
+    }
     let _child = cmd
         .spawn()
         .context("spawning post-install-watch subprocess")?;
@@ -2802,6 +3097,62 @@ fn spawn_watcher(
     Ok(())
 }
 
+/// #4302 — the watcher's creation flags on Windows: a console of its own, with
+/// no window. With no flag a console program shares the console of the process
+/// that started it, so the watcher was in the old worker's console, and a
+/// control event sent to that console reaches every process in it. Not
+/// `DETACHED_PROCESS`: with no console at all, a console tool the watcher runs
+/// (`taskkill` on a wedge) would open a window of its own on the signed-in
+/// desktop. Not a new process group either: that turns Ctrl+C off for the
+/// watcher, and Restart Manager must still be able to stop it.
+#[cfg(target_os = "windows")]
+fn watcher_creation_flags() -> u32 {
+    windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+}
+
+/// #4302 — the runtime libraries both MSIs place beside `roomlerd.exe`
+/// (`VcRedistCrt`), which are what its import table names besides Windows'
+/// own. A staged copy of the EXE gets them beside it too
+/// ([`stage_runtime_libs`]), so everything the copy loads sits beside it.
+#[cfg(target_os = "windows")]
+const WATCHER_RUNTIME_LIBS: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+/// Whether [`stage_watcher_exe`] places the runtime libraries beside the copy:
+/// only in a staging dir of ours ([`is_staging_dir`]), made by this process
+/// holding the SYSTEM token ([`create_fresh_protected_dir`]). Anywhere else
+/// the copy is staged exactly as before.
+#[cfg(target_os = "windows")]
+fn may_stage_runtime_libs(staging: &std::path::Path, as_system: bool) -> bool {
+    as_system && is_staging_dir(staging)
+}
+
+/// Copy each of [`WATCHER_RUNTIME_LIBS`] found beside `exe` into `staging`.
+/// A library that is not beside `exe` (a build that does not ship it) is
+/// skipped. Returns how many were placed. Best effort: a failed copy is
+/// logged, and the watcher still runs.
+#[cfg(target_os = "windows")]
+fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize {
+    let Some(exe_dir) = exe.parent() else {
+        return 0;
+    };
+    let mut placed = 0;
+    for lib in WATCHER_RUNTIME_LIBS {
+        let from = exe_dir.join(lib);
+        if !from.is_file() {
+            continue;
+        }
+        match std::fs::copy(&from, staging.join(lib)) {
+            Ok(_) => placed += 1,
+            Err(e) => tracing::warn!(
+                error = %e,
+                lib,
+                "could not place a runtime library beside the staged watcher"
+            ),
+        }
+    }
+    placed
+}
+
 /// Copy the running daemon EXE into the update staging directory
 /// (the installer's own directory) and return the path to launch the
 /// watcher from, plus whether it IS a staged copy. Fallback chain:
@@ -2811,6 +3162,9 @@ fn spawn_watcher(
 /// (pre-fix behaviour — a watcher RestartManager may kill beats no
 /// watcher at all).
 ///
+/// #4302 — in a staging dir of ours ([`may_stage_runtime_libs`]) the copy
+/// gets its runtime libraries beside it ([`stage_runtime_libs`]).
+///
 /// The name deliberately avoids the "install"/"setup"/"update"/
 /// "patch" substrings (Windows UAC's installer-detection heuristic
 /// auto-elevates EXEs matching them — the P4 lib-naming rule).
@@ -2819,6 +3173,19 @@ fn stage_watcher_exe(
     exe: &std::path::Path,
     installer_path: &std::path::Path,
 ) -> (std::path::PathBuf, bool) {
+    let with_libs = installer_path
+        .parent()
+        .is_some_and(|dir| may_stage_runtime_libs(dir, running_as_system()));
+    stage_watcher_exe_with(exe, installer_path, with_libs)
+}
+
+/// [`stage_watcher_exe`] with the runtime-library decision made by the caller.
+#[cfg(target_os = "windows")]
+fn stage_watcher_exe_with(
+    exe: &std::path::Path,
+    installer_path: &std::path::Path,
+    with_libs: bool,
+) -> (std::path::PathBuf, bool) {
     let Some(staging) = installer_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2826,24 +3193,32 @@ fn stage_watcher_exe(
         return (exe.to_path_buf(), false);
     };
     let fixed = staging.join("roomlerd-watch.exe");
-    match std::fs::copy(exe, &fixed) {
-        Ok(_) => return (fixed, true),
+    let staged = match std::fs::copy(exe, &fixed) {
+        Ok(_) => Some(fixed),
         Err(e) => {
-            tracing::debug!(error = %e, dest = %fixed.display(), "watcher stage copy (fixed name) failed; trying pid-suffixed name")
+            tracing::debug!(error = %e, dest = %fixed.display(), "watcher stage copy (fixed name) failed; trying pid-suffixed name");
+            let suffixed = staging.join(format!("roomlerd-watch-{}.exe", std::process::id()));
+            match std::fs::copy(exe, &suffixed) {
+                Ok(_) => Some(suffixed),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "staging watcher copy failed; spawning watcher from the install-dir EXE \
+                         (RestartManager may shut it down mid-install)"
+                    );
+                    None
+                }
+            }
         }
+    };
+    let Some(copy) = staged else {
+        return (exe.to_path_buf(), false);
+    };
+    if with_libs {
+        let placed = stage_runtime_libs(exe, staging);
+        tracing::info!(placed, "runtime libraries placed beside the staged watcher");
     }
-    let suffixed = staging.join(format!("roomlerd-watch-{}.exe", std::process::id()));
-    match std::fs::copy(exe, &suffixed) {
-        Ok(_) => (suffixed, true),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "staging watcher copy failed; spawning watcher from the install-dir EXE \
-                 (RestartManager may shut it down mid-install)"
-            );
-            (exe.to_path_buf(), false)
-        }
-    }
+    (copy, true)
 }
 
 /// Resolve the effective update-check cadence for this run. Order:
@@ -2885,28 +3260,116 @@ pub(crate) fn resolve_check_interval_with(
     CHECK_INTERVAL
 }
 
-/// S1a — process-wide forced-update trigger. The WS handler
-/// (`rc:agent.update`) calls [`request_update_now`]; the periodic loop
-/// consumes the channel. A `OnceLock` (not a threaded parameter) so the
-/// signaling stack's signatures stay untouched — one updater per
-/// process makes the singleton honest.
-static UPDATE_TRIGGER: std::sync::OnceLock<tokio::sync::mpsc::Sender<Option<String>>> =
+/// S1a — process-wide update trigger. The WS handler (`rc:agent.update`)
+/// calls [`request_update_now`], and the signalling loop calls
+/// [`request_update_recheck`] when its control socket comes back after a long
+/// outage; the periodic loop consumes the channel. A `OnceLock` (not a
+/// threaded parameter) so the signaling stack's signatures stay untouched —
+/// one updater per process makes the singleton honest.
+static UPDATE_TRIGGER: std::sync::OnceLock<tokio::sync::mpsc::Sender<UpdateAsk>> =
     std::sync::OnceLock::new();
 
-/// Create the forced-update trigger channel and register its sender — for
-/// a daemon whose updater will run. Called once from `run_cmd`; the
-/// receiver goes to [`run_periodic`].
+/// #4245 — who asked for an update cycle out of turn: what the trigger
+/// channel carries. Only an operator's push leaves the timer's gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAsk {
+    /// An operator's push (`rc:agent.update`, [`request_update_now`]): its
+    /// pin (`None` = the latest release), its deadline and its id
+    /// ([`Push`]). It waits for live work until its deadline ([`look_at_push`],
+    /// FR-156 P2b); with the switch off it skips the live-work gate, and the
+    /// warning names what the update cuts ([`forced_update_warning`]).
+    Operator(Push),
+    /// The daemon's own recheck when its control socket comes back after a
+    /// long outage ([`request_update_recheck`]; `UPDATE_RECHECK_AFTER_DOWN` in
+    /// `signaling.rs`): the timer's cycle, run early. It goes through the
+    /// same gate, on the same defer budget.
+    OutageRecheck,
+}
+
+impl UpdateAsk {
+    /// The ask as a log line names it: the push by its frame, the recheck by
+    /// what started it. A recheck is never called `rc:agent.update`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            UpdateAsk::Operator(_) => "rc:agent.update",
+            UpdateAsk::OutageRecheck => "the update recheck after a long control-socket outage",
+        }
+    }
+}
+
+/// FR-151 — who asked this daemon for an update, as its [`AskBook`] keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedBy {
+    /// An operator's push to this daemon's row (`rc:agent.update`), with its
+    /// pin, which a Mac's helper ignores: it installs the latest release.
+    Operator { pin: Option<String> },
+    /// The person this daemon runs as, through "Apply update"
+    /// (`tunnel_core::localapi::Request::AskForUpdate`).
+    Person,
+}
+
+/// FR-151 — one recorded ask: when, on the wall clock, and by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedAsk {
+    pub at: std::time::SystemTime,
+    pub by: AskedBy,
+}
+
+/// FR-151 — the newest ask for an update this daemon recorded, which the
+/// LocalAPI's `live_work` answers as an age. The Mac's root update helper
+/// reads it to tell an operator's push, or the person's own ask, from a plain
+/// wake of `com.roomler.update`, whose wake file carries nothing
+/// ([`MACOS_UPDATE_TRIGGER`]). Kept in memory only: a daemon that restarts
+/// has recorded none.
+#[derive(Debug, Default)]
+pub struct AskBook(std::sync::Mutex<Option<RecordedAsk>>);
+
+impl AskBook {
+    /// Record an ask now.
+    pub fn record(&self, by: AskedBy) {
+        self.record_at(by, std::time::SystemTime::now());
+    }
+
+    /// Record an ask made at `at`.
+    pub fn record_at(&self, by: AskedBy, at: std::time::SystemTime) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(RecordedAsk { at, by });
+    }
+
+    /// The newest ask recorded.
+    pub fn newest(&self) -> Option<RecordedAsk> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whole seconds since the newest ask, as of `now`. `None` when none was
+    /// recorded, or when it reads as made after `now` (the clock went back):
+    /// such an ask is never fresh.
+    pub fn age_secs(&self, now: std::time::SystemTime) -> Option<u64> {
+        let newest = self.newest()?;
+        now.duration_since(newest.at).ok().map(|age| age.as_secs())
+    }
+}
+
+/// FR-151 — this process's [`AskBook`], which the trigger forwarder writes
+/// and the LocalAPI reads.
+pub fn ask_book() -> std::sync::Arc<AskBook> {
+    static BOOK: std::sync::OnceLock<std::sync::Arc<AskBook>> = std::sync::OnceLock::new();
+    BOOK.get_or_init(Default::default).clone()
+}
+
+/// Create the update trigger channel and register its sender — for a daemon
+/// whose updater will run. Called once from `run_cmd`; the receiver goes to
+/// [`run_periodic`].
 ///
 /// ⚠️ #1689: with auto-update off, NOTHING is installed, so
-/// [`request_update_now`] reports `false` and its callers say so (the
-/// `rc:agent.update` arm warns the push was dropped). Installing it anyway
-/// with the receiver merely unused — the doc once promised it would be
-/// "simply dropped" — kept that receiver alive for the whole of `run_cmd`:
-/// every push queued into a channel nobody reads and reported delivered,
-/// while the device stayed where it was.
+/// [`request_update_now`] and [`request_update_recheck`] report `false` and
+/// their callers say so (the `rc:agent.update` arm warns the push was
+/// dropped). Installing it anyway with the receiver merely unused — the doc
+/// once promised it would be "simply dropped" — kept that receiver alive for
+/// the whole of `run_cmd`: every push queued into a channel nobody reads and
+/// reported delivered, while the device stayed where it was.
 pub fn install_update_trigger(
     auto_update_enabled: bool,
-) -> Option<tokio::sync::mpsc::Receiver<Option<String>>> {
+) -> Option<tokio::sync::mpsc::Receiver<UpdateAsk>> {
     if !auto_update_enabled {
         return None;
     }
@@ -2937,15 +3400,44 @@ pub(crate) fn update_mode_for(is_primary: bool, takes_triggers: bool) -> &'stati
     }
 }
 
-/// Request an immediate update cycle (server-pushed `rc:agent.update`).
-/// `pin` = optional release tag; `None` = latest. Returns `false` when
-/// nothing is listening (auto-update disabled, trigger not installed)
-/// or the small queue is full.
-pub fn request_update_now(pin: Option<String>) -> bool {
+/// Request an immediate update cycle (server-pushed `rc:agent.update`): an
+/// operator's push, which waits for live work until its deadline. `push` carries
+/// its pin (`None` = latest), deadline and id ([`Push::from_frame`]). Returns
+/// `false` when nothing is listening (auto-update disabled, trigger not
+/// installed) or the small queue is full.
+pub fn request_update_now(push: Push) -> bool {
+    ask_for_update(UpdateAsk::Operator(push))
+}
+
+/// #4245 — request the daemon's own update recheck, when its control socket
+/// comes back after a long outage: the periodic cycle, run early, through the
+/// live-work gate and on its defer budget. `false` as for
+/// [`request_update_now`].
+pub fn request_update_recheck() -> bool {
+    ask_for_update(UpdateAsk::OutageRecheck)
+}
+
+/// Queue `ask` on the trigger channel: `false` with no channel installed, or
+/// with its small queue full.
+fn ask_for_update(ask: UpdateAsk) -> bool {
+    #[cfg(test)]
+    if let Some(here) = TRIGGER_HERE.with(|t| t.borrow().clone()) {
+        return here.try_send(ask).is_ok();
+    }
     match UPDATE_TRIGGER.get() {
-        Some(tx) => tx.try_send(pin).is_ok(),
+        Some(tx) => tx.try_send(ask).is_ok(),
         None => false,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(sender)` is the trigger channel on this thread, as
+    /// `busy::EXEC_RUNS_HERE` is the exec count: a test reads its own asks,
+    /// and never installs the process-wide [`UPDATE_TRIGGER`] (see
+    /// `a_disabled_updater_reports_a_push_undeliverable`).
+    static TRIGGER_HERE: std::cell::RefCell<Option<tokio::sync::mpsc::Sender<UpdateAsk>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Act on a check outcome: log, and on `UpdateReady` spawn the
@@ -2953,6 +3445,16 @@ pub fn request_update_now(pin: Option<String>) -> bool {
 /// exit (installer running, agent about to be replaced). Shared by the
 /// periodic and forced paths.
 fn act_on_outcome(outcome: CheckOutcome, shutdown_tx: &tokio::sync::watch::Sender<bool>) -> bool {
+    act_on_outcome_with(outcome, shutdown_tx, spawn_installer_with_watch)
+}
+
+/// [`act_on_outcome`] with the installer's spawn handed in, so a test reaches
+/// the shutdown an update signals without running an installer (FR-138 AC6).
+fn act_on_outcome_with(
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    spawn: impl FnOnce(&std::path::Path, Option<&str>) -> Result<()>,
+) -> bool {
     match outcome {
         CheckOutcome::UpToDate { current, latest } => {
             tracing::info!(current = %current, latest = %latest, "up to date");
@@ -2987,7 +3489,7 @@ fn act_on_outcome(outcome: CheckOutcome, shutdown_tx: &tokio::sync::watch::Sende
                 path = %installer_path.display(),
                 "new release available — spawning installer and exiting"
             );
-            if let Err(e) = spawn_installer_with_watch(&installer_path, Some(&latest)) {
+            if let Err(e) = spawn(&installer_path, Some(&latest)) {
                 tracing::error!(error = %e, "installer spawn failed; will retry next cycle");
                 // A failed install is otherwise INVISIBLE: the version the
                 // server sees simply never moves, which reads as "the update
@@ -3020,19 +3522,26 @@ fn act_on_outcome(outcome: CheckOutcome, shutdown_tx: &tokio::sync::watch::Sende
 /// spawns the installer and sends `true` on the shutdown channel so
 /// the rest of the agent tears down cleanly.
 ///
-/// `trigger_rx` (S1a) delivers operator-forced cycles pushed over the
-/// WS (`rc:agent.update`): those bypass the transfer-defer gate (the
-/// operator asked NOW; a warn is logged if transfers are active) but
-/// still honour the install-storm cooldown marker.
+/// `trigger_rx` (S1a) delivers the asks that wake the loop early
+/// ([`UpdateAsk`], #4245), each through [`cycle_arm_with`]. An operator's push
+/// over the WS (`rc:agent.update`) waits for live work until its deadline
+/// (FR-156 P2b, [`look_at_push`]), on its own looks and its own budget; with
+/// `ROOMLERD_UPDATE_DEADLINE=0` it bypasses the live-work gate as before (a
+/// warn names the live work, #3429). The recheck after a long control-socket
+/// outage is the timer's cycle run early: the same gate, on the same defer
+/// budget. Both honour the install-storm cooldown marker, which a waiting
+/// push waits out instead. `rc_sessions` is the daemon's registry.
 pub async fn run_periodic(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     interval: Duration,
-    mut trigger_rx: tokio::sync::mpsc::Receiver<Option<String>>,
+    mut trigger_rx: tokio::sync::mpsc::Receiver<UpdateAsk>,
+    rc_sessions: crate::rc_sessions::RcSessionRegistry,
 ) {
     // macOS: the agent processes install NOTHING — `com.roomler.update`
     // (the root update helper) owns check+download+verify+install, and this
-    // loop reduces to forwarding rc:agent.update triggers to its wake file.
+    // loop reduces to forwarding each ask (an rc:agent.update push, the
+    // outage recheck) to its wake file.
     // A runtime `cfg!` (not an attribute) so both bodies stay type-checked
     // on every platform.
     if cfg!(target_os = "macos") {
@@ -3046,11 +3555,8 @@ pub async fn run_periodic(
     // it just made stale: `restart_old_user_daemon`).
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        let enabled = helper_enable_link_in(&UPDATE_HELPER_ENABLE_LINKS.map(std::path::Path::new));
-        let helper_switch = tunnel_core::env::flag("UPDATE_HELPER", true);
-        match decide_update_owner(euid, helper_switch, enabled) {
+        let owner = linux_owner();
+        match &owner.owner {
             UpdateOwner::Helper(link) => {
                 tracing::info!(
                     enabled_by = %link.display(),
@@ -3080,9 +3586,7 @@ pub async fn run_periodic(
             // download every release only to fail pkexec and sudo. Wait for the
             // helper instead. Not under the kill switch: that one is AC7's
             // "today's behaviour exactly".
-            UpdateOwner::InProcess(_)
-                if helper_switch && !can_install_in_process(euid, no_new_privs()) =>
-            {
+            UpdateOwner::InProcess(_) if owner.path() == InstallPath::Nowhere => {
                 return wait_for_the_helper(shutdown, trigger_rx, interval).await;
             }
             UpdateOwner::InProcess(why) => {
@@ -3102,9 +3606,31 @@ pub async fn run_periodic(
     // #1755 — checks in a row that failed on the transport.
     let mut transport_failures: u32 = 0;
     // The recheck the LAST defer chose (fast for a net transition, the
-    // hour for transfers) or a transport failure's early retry (#1755);
-    // `None` = full periodic interval.
+    // hour for transfers), a held outage recheck's look (#4407), or a
+    // transport failure's early retry (#1755); `None` = full periodic interval.
     let mut defer_recheck: Option<Duration> = None;
+    // #4407 — the last cycle held an outage recheck ([`CycleArm::Held`]), so
+    // this one never holds: one hold per recheck, never two in a row.
+    let mut after_hold = false;
+    // FR-156 P2b — the one operator's push this loop keeps while it waits for
+    // live work ([`take_push`]), looked at on its own clock.
+    let mut pending: Option<Pending> = None;
+    // FR-156 P2b — when the timer's cycle comes. A push's look leaves it where
+    // it was, so a push neither delays the timer's cycle nor spends its budget
+    // (W6); every other cycle sets it again, as before.
+    let mut timer_due: Option<tokio::time::Instant> = None;
+    // FR-156 D6 — how long the looks have read a wedge, for the backstop.
+    let mut wedge = WedgeClock::default();
+    // FR-156 P2b — the push the last process installed for is answered `done`
+    // when this process runs the version that install brought.
+    if let Some(word) = done_word(read_push_record(), env!("CARGO_PKG_VERSION"), now_unix()) {
+        tracing::info!(
+            push_id = %word.push_id,
+            version = word.version.as_deref().unwrap_or("-"),
+            "auto-updater: the operator's push the last process installed for is done"
+        );
+        report(word);
+    }
     loop {
         if *shutdown.borrow() {
             return;
@@ -3119,7 +3645,7 @@ pub async fn run_periodic(
         // operators verifying the storm fix in the field can grep the
         // log for "suppressed by recent-install cooldown" within the
         // 5-min window — the previous (0.1.62) ordering put the log
-        // *after* the 24h sleep, which made the suppression invisible
+        // *after* the 24h sleep (4 h since A5), which made the suppression invisible
         // until the next periodic wake-up. Field repro on operator
         // 2026-05-02: cooldown was working (no storm) but verification
         // by grep failed because the line hadn't been written yet.
@@ -3138,11 +3664,18 @@ pub async fn run_periodic(
         // for transfers, [`NET_DEFER_RECHECK`] for a network transition —
         // so the install fires soon after the gate clears instead of
         // waiting the full periodic interval again.
-        let next_interval = defer_recheck.take().unwrap_or(interval);
-        let mut forced: Option<Option<String>> = None;
+        let due = *timer_due.get_or_insert_with(|| {
+            tokio::time::Instant::now() + defer_recheck.take().unwrap_or(interval)
+        });
+        // What woke this cycle out of turn; `None` = the timer.
+        let mut ask: Option<UpdateAsk> = None;
+        // FR-156 P2b — the pending push's look woke it.
+        let mut look = false;
         if !first || skip_first_check {
+            let look_at = pending.as_ref().map(|p| p.look_at);
             tokio::select! {
-                _ = tokio::time::sleep(next_interval) => {},
+                _ = tokio::time::sleep_until(due) => {},
+                _ = sleep_until_some(look_at) => look = true,
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() { return; }
                 },
@@ -3150,93 +3683,201 @@ pub async fn run_periodic(
                     // Sender lives in the process-wide OnceLock, so None
                     // (channel closed) is unreachable in practice; guard
                     // anyway so a closed channel can't hot-loop us.
-                    if let Some(pin) = maybe {
-                        forced = Some(pin);
+                    if let Some(woke) = maybe {
+                        ask = Some(woke);
                     }
                 },
             }
         }
         first = false;
 
-        // S1a — operator-forced cycle (rc:agent.update). Bypasses the
-        // transfer-defer gate (explicit operator intent) but keeps the
-        // install-storm cooldown; a pinned tag skips the is-newer check
-        // (pin_version semantics — the admin chose the version).
-        if let Some(pin) = forced {
-            if recent_update_attempt(STARTUP_UPDATE_COOLDOWN) {
-                tracing::info!(
-                    "forced update suppressed by recent-install cooldown; try again shortly"
-                );
-                continue;
-            }
-            let active = active_work();
-            if active > 0 {
-                tracing::warn!(
-                    active,
-                    "forced update proceeding despite in-flight file transfers or a recording"
-                );
-            }
-            let outcome = match pin {
-                Some(tag) => pin_version(&tag).await,
-                None => check_once().await,
-            };
-            // FR-117 P1 — an operator's update moves the companion too: on a
-            // device whose daemon is already current, the companion lagging
-            // behind it is all there is to update.
-            #[cfg(target_os = "linux")]
-            if !matches!(outcome, CheckOutcome::UpdateReady { .. }) {
-                crate::companion::sync_package().await;
-            }
-            let retry = recheck_after(&outcome, &mut transport_failures, interval);
-            if act_on_outcome(outcome, &shutdown_tx) {
+        // #4245 — one arm per cycle, from what woke it ([`cycle_arm_with`]). An ask
+        // keeps the install-storm cooldown, whoever asked; with FR-156 P2b's
+        // switch off, only an operator's push skips the live-work gate. The
+        // cooldown marker is read for an ask only: the timer's carve-out is the
+        // skipped first check above.
+        let in_cooldown = ask.is_some() && recent_update_attempt(STARTUP_UPDATE_COOLDOWN);
+        let busy = crate::busy::gate_now(&rc_sessions).await;
+        // FR-156 D6 — every look notes the wedge, the timer's and a push's, and
+        // the backstop is due after a day of it at a look whose control path
+        // has been still for [`BACKSTOP_QUIET`].
+        let now_ms = PUSH_CLOCK.now_ms();
+        wedge.note(busy.unforceable(), now_ms);
+        let rules = GateRules {
+            waits: push_waits(),
+            backstop: wedge.due(now_ms, !moved_within(BACKSTOP_QUIET)),
+        };
+        if look {
+            let looked = look_at_push(
+                &mut pending,
+                &busy,
+                &mut wedge,
+                &rc_sessions,
+                &shutdown_tx,
+                &mut transport_failures,
+                interval,
+            )
+            .await;
+            if after_push_look(
+                looked,
+                &mut timer_due,
+                &mut defer_recheck,
+                transport_failures,
+            ) {
                 return;
             }
-            schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
             continue;
         }
-
-        // rc.19 gate: don't fire an installer while file transfers
-        // are in flight. Pair with resumable transfers — even with
-        // resume the install + restart kills the WebRTC peer for
-        // several seconds, which is a UX nuisance. Skip the cycle
-        // when active > 0 unless we've deferred MAX_CONSECUTIVE_DEFERS
-        // times in a row (security-vs-uptime trade-off documented in
-        // the rc.19 plan M3 fix).
-        let active = active_work();
-        let net_transition = net_transition_recent();
-        match decide_defer(active, net_transition, consecutive_defers) {
-            DeferDecision::DeferOnce => {
-                consecutive_defers = consecutive_defers.saturating_add(1);
-                // R5b — a transition defer rechecks fast (the network
-                // settles in minutes); a transfer defer keeps its hour.
-                let recheck = if net_transition && active == 0 {
-                    NET_DEFER_RECHECK
+        let cycle = cycle_name(ask.as_ref());
+        let arm = cycle_arm_with(
+            ask.as_ref(),
+            &busy,
+            consecutive_defers,
+            in_cooldown,
+            after_hold,
+            rules,
+        );
+        // A push's arm is no cycle of the timer's: its sleep, its hold and its
+        // budget stay as they were. Every other arm sets the timer again.
+        if !matches!(arm, CycleArm::Push(_)) {
+            timer_due = None;
+            after_hold = matches!(arm, CycleArm::Held { .. });
+        }
+        let defers_before = consecutive_defers;
+        consecutive_defers = arm.defers_after(consecutive_defers);
+        match arm {
+            // FR-156 P2b — the push waits for live work until its deadline, and
+            // waits out a wedge: it is the pending push now, looked at at once.
+            CycleArm::Push(push) => {
+                if let Some(replaced) = take_push(&mut pending, push) {
+                    tracing::info!(
+                        replaced = replaced.push_id.as_deref().unwrap_or("-"),
+                        "auto-updater: a later operator's push replaces the one waiting"
+                    );
+                }
+                let looked = look_at_push(
+                    &mut pending,
+                    &busy,
+                    &mut wedge,
+                    &rc_sessions,
+                    &shutdown_tx,
+                    &mut transport_failures,
+                    interval,
+                )
+                .await;
+                if after_push_look(
+                    looked,
+                    &mut timer_due,
+                    &mut defer_recheck,
+                    transport_failures,
+                ) {
+                    return;
+                }
+                continue;
+            }
+            CycleArm::Cooldown => {
+                if matches!(ask, Some(UpdateAsk::OutageRecheck)) {
+                    tracing::info!(
+                        %cycle,
+                        "auto-updater: recheck suppressed by recent-install cooldown; the timer checks next"
+                    );
                 } else {
-                    TRANSFER_DEFER_RECHECK
+                    tracing::info!(
+                        "forced update suppressed by recent-install cooldown; try again shortly"
+                    );
+                }
+                continue;
+            }
+            // S1a — operator-forced cycle (rc:agent.update). Bypasses the
+            // live-work gate (explicit operator intent) but keeps the
+            // install-storm cooldown; a pinned tag skips the is-newer check
+            // (pin_version semantics — the admin chose the version).
+            CycleArm::Forced { pin, warning } => {
+                if let Some(warning) = warning {
+                    tracing::warn!("{warning}");
+                }
+                let outcome = match pin {
+                    Some(tag) => pin_version(&tag).await,
+                    None => check_once().await,
                 };
+                // FR-117 P1 — an operator's update moves the companion too: on a
+                // device whose daemon is already current, the companion lagging
+                // behind it is all there is to update.
+                #[cfg(target_os = "linux")]
+                if !matches!(outcome, CheckOutcome::UpdateReady { .. }) {
+                    crate::companion::sync_package().await;
+                }
+                let retry = recheck_after(&outcome, &mut transport_failures, interval);
+                if act_on_outcome(outcome, &shutdown_tx) {
+                    return;
+                }
+                schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
+                continue;
+            }
+            // #4407 — an outage recheck met live work beside a network move,
+            // which may have ended that work unheard: no check, no defer
+            // counted, one look after the hold. That look is the timer's cycle,
+            // on the rule below, with the live work read again.
+            CycleArm::Held { recheck } => {
                 defer_recheck = Some(recheck);
                 tracing::info!(
-                    active,
-                    net_transition,
+                    %busy,
                     consecutive_defers,
                     next_check_secs = recheck.as_secs(),
-                    "auto-updater: deferring — transfers or a recording in flight, or the network just moved"
+                    %cycle,
+                    "auto-updater: deferring once, uncounted — the network just moved, and the live \
+                     work counted may have ended with it"
                 );
                 continue;
             }
-            DeferDecision::ForceAfterDefers => {
-                tracing::warn!(
-                    active,
+            // rc.19 gate, #3429: don't fire an installer over live work. The
+            // install restarts the daemon, which cuts every session, SSH
+            // connection, Fleet RPC run, transfer and recording it serves
+            // (`busy`). Skip the cycle while any is live, or the network just
+            // moved (R5b), unless we've deferred MAX_CONSECUTIVE_DEFERS times
+            // in a row (security-vs-uptime trade-off documented in the rc.19
+            // plan M3 fix). The timer's cycle, and since #4245 the recheck
+            // after a long control-socket outage (`cycle`).
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck,
+            } => {
+                defer_recheck = Some(recheck);
+                tracing::info!(
+                    %busy,
                     consecutive_defers,
+                    next_check_secs = recheck.as_secs(),
+                    %cycle,
+                    "auto-updater: deferring — live work a restart would cut, or the network just moved"
+                );
+                continue;
+            }
+            CycleArm::Gated {
+                decision: DeferDecision::ForceAfterDefers,
+                ..
+            } => {
+                tracing::warn!(
+                    %busy,
+                    consecutive_defers = defers_before,
+                    %cycle,
                     "auto-updater: forcing update after {} consecutive defers",
                     MAX_CONSECUTIVE_DEFERS
                 );
-                consecutive_defers = 0;
+                // FR-156 D6 — the cap forces over a wedge only at the backstop.
+                if rules.waits && busy.unforceable() {
+                    tracing::warn!(
+                        %busy,
+                        backstop_hours = WEDGE_BACKSTOP.as_secs() / 3600,
+                        "auto-updater: a network move or an install in flight has held updates for a \
+                         day — installing over it at FR-156 D6's backstop"
+                    );
+                }
                 // Fall through to check_once.
             }
-            DeferDecision::Proceed => {
-                consecutive_defers = 0;
-            }
+            CycleArm::Gated {
+                decision: DeferDecision::Proceed,
+                ..
+            } => {}
         }
 
         let outcome = check_once().await;
@@ -3249,11 +3890,279 @@ pub async fn run_periodic(
         if !matches!(outcome, CheckOutcome::UpdateReady { .. }) {
             crate::companion::sync_package().await;
         }
+        // FR-156 P2b — an install ends the push that waits too.
+        if let CheckOutcome::UpdateReady { latest, .. } = &outcome {
+            record_the_waiting_push(pending.as_ref(), latest);
+        }
         let retry = recheck_after(&outcome, &mut transport_failures, interval);
         if act_on_outcome(outcome, &shutdown_tx) {
             return;
         }
         schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
+    }
+}
+
+/// FR-156 P2b — sleeps until `at`, or for ever when there is none: the
+/// pending push's next look in [`run_periodic`]'s `select!`.
+async fn sleep_until_some(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// FR-156 P2b — what a push's look leaves [`run_periodic`] to do
+/// ([`look_at_push`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PushLook {
+    /// It waits, or it ended: nothing more this cycle.
+    Settled,
+    /// It ended on a check that failed on the transport: the timer's cycle
+    /// comes early, after this, as after the forced arm's check (#1755).
+    RetryAfter(Duration),
+    /// The installer runs: the loop ends.
+    Exit,
+}
+
+/// [`run_periodic`]'s bookkeeping after a push's look: `true` when the loop
+/// ends. Only a transport failure's early retry moves the timer's cycle.
+fn after_push_look(
+    looked: PushLook,
+    timer_due: &mut Option<tokio::time::Instant>,
+    defer_recheck: &mut Option<Duration>,
+    transport_failures: u32,
+) -> bool {
+    match looked {
+        PushLook::Exit => true,
+        PushLook::Settled => false,
+        PushLook::RetryAfter(after) => {
+            *timer_due = None;
+            schedule_transport_retry(defer_recheck, Some(after), transport_failures);
+            false
+        }
+    }
+}
+
+/// FR-156 P2b — one look at the pending push, on what the gate read (`busy`).
+/// Its first look finds what it installs: the tag a pin names, or the feed's
+/// newer release, and a device already up to date answers `up_to_date` and
+/// ends the push. Then [`push_step`]: a wait looks again in [`PUSH_LOOK`]; an
+/// install downloads and verifies, reads the gate again (W15), and installs or
+/// goes back to waiting. A check that fails, or an installer that does not
+/// start, answers `dropped` and ends the push.
+async fn look_at_push(
+    pending: &mut Option<Pending>,
+    busy: &crate::busy::Busy,
+    wedge: &mut WedgeClock,
+    rc_sessions: &crate::rc_sessions::RcSessionRegistry,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    transport_failures: &mut u32,
+    interval: Duration,
+) -> PushLook {
+    use roomler_ai_remote_control::models::UpdateWaitWord as W;
+    let Some(mut p) = pending.take() else {
+        return PushLook::Settled;
+    };
+    let release = match p.release.clone() {
+        Some(release) => release,
+        None => {
+            let found = match &p.push.pin {
+                Some(tag) => PushRelease::Pinned(tag.clone()),
+                None => match probe_once().await {
+                    Ok(newer) => PushRelease::Newer(newer),
+                    Err(outcome) => {
+                        let (state, version) = match &outcome {
+                            CheckOutcome::UpToDate { current, .. } => {
+                                (W::UP_TO_DATE, Some(bare_version(current)))
+                            }
+                            _ => (W::DROPPED, None),
+                        };
+                        return push_ends(
+                            &p.push,
+                            state,
+                            version,
+                            outcome,
+                            shutdown_tx,
+                            transport_failures,
+                            interval,
+                        )
+                        .await;
+                    }
+                },
+            };
+            p.release = Some(found.clone());
+            found
+        }
+    };
+    let version = Some(release.version());
+    let backstop = wedge.due(PUSH_CLOCK.now_ms(), !moved_within(BACKSTOP_QUIET));
+    let past_deadline = p.push.past_deadline(PUSH_CLOCK.now_ms());
+    if let PushStep::Wait { bounded } = push_step(busy, past_deadline, backstop) {
+        keep_waiting(&mut p, busy, bounded, version);
+        *pending = Some(p);
+        return PushLook::Settled;
+    }
+    if let Some(word) = word_for(&p.push, W::INSTALLING, version.clone()) {
+        report(word);
+    }
+    let outcome = match release {
+        PushRelease::Pinned(tag) => pin_version(&tag).await,
+        PushRelease::Newer(newer) => download_newer(newer).await,
+    };
+    let CheckOutcome::UpdateReady {
+        current,
+        latest,
+        installer_path,
+    } = outcome
+    else {
+        return push_ends(
+            &p.push,
+            W::DROPPED,
+            version,
+            outcome,
+            shutdown_tx,
+            transport_failures,
+            interval,
+        )
+        .await;
+    };
+    // W15 — the gate again: live work may have started, or the network moved,
+    // while the download ran.
+    let busy = crate::busy::gate_now(rc_sessions).await;
+    let now_ms = PUSH_CLOCK.now_ms();
+    wedge.note(busy.unforceable(), now_ms);
+    let backstop = wedge.due(now_ms, !moved_within(BACKSTOP_QUIET));
+    match push_step(&busy, p.push.past_deadline(now_ms), backstop) {
+        PushStep::Wait { bounded } => {
+            discard_download(&installer_path);
+            keep_waiting(&mut p, &busy, bounded, version);
+            *pending = Some(p);
+            PushLook::Settled
+        }
+        PushStep::Install { warning, backstop } => {
+            if let Some(warning) = warning {
+                tracing::warn!(
+                    push_id = p.push.push_id.as_deref().unwrap_or("-"),
+                    "{warning}"
+                );
+            }
+            if backstop {
+                tracing::warn!(
+                    %busy,
+                    backstop_hours = WEDGE_BACKSTOP.as_secs() / 3600,
+                    "auto-updater: a network move or an install in flight has held the operator's \
+                     push for a day — installing over it at FR-156 D6's backstop"
+                );
+            }
+            let push_id = p.push.push_id.clone();
+            if let Some(push_id) = &push_id {
+                record_push(&PushRecord {
+                    push_id: push_id.clone(),
+                    version: bare_version(&latest),
+                    at_unix: now_unix(),
+                });
+            }
+            let ready = CheckOutcome::UpdateReady {
+                current,
+                latest,
+                installer_path,
+            };
+            if act_on_outcome(ready, shutdown_tx) {
+                return PushLook::Exit;
+            }
+            // The installer did not start (logged, the attention sentinel
+            // raised): the record answers no start, and the push ends.
+            if let Some(push_id) = push_id {
+                record_push(&PushRecord {
+                    push_id,
+                    version: String::new(),
+                    at_unix: now_unix(),
+                });
+            }
+            if let Some(word) = word_for(&p.push, W::DROPPED, version) {
+                report(word);
+            }
+            PushLook::Settled
+        }
+    }
+}
+
+/// FR-156 P2b — a push that ends on `outcome`, which installs nothing:
+/// answered `state`, logged as the forced arm logged its check, with the
+/// companion moved (FR-117 P1) and #1755's bookkeeping kept.
+async fn push_ends(
+    push: &Push,
+    state: &str,
+    version: Option<String>,
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    transport_failures: &mut u32,
+    interval: Duration,
+) -> PushLook {
+    if let Some(word) = word_for(push, state, version) {
+        report(word);
+    }
+    #[cfg(target_os = "linux")]
+    crate::companion::sync_package().await;
+    let retry = recheck_after(&outcome, transport_failures, interval);
+    if act_on_outcome(outcome, shutdown_tx) {
+        return PushLook::Exit;
+    }
+    retry.map_or(PushLook::Settled, PushLook::RetryAfter)
+}
+
+/// FR-156 P2b — a push that waits: looked at again in [`PUSH_LOOK`], answered
+/// `waiting` with what it waits for, and its deadline while live work holds
+/// it, and logged when that changes.
+fn keep_waiting(p: &mut Pending, busy: &crate::busy::Busy, bounded: bool, version: Option<String>) {
+    let waits_for = busy.words();
+    let until_unix = bounded.then_some(p.push.until_unix);
+    let waiting = Some((bounded, waits_for.clone()));
+    if p.waiting != waiting {
+        tracing::info!(
+            push_id = p.push.push_id.as_deref().unwrap_or("-"),
+            %busy,
+            until_unix = until_unix.unwrap_or(0),
+            "auto-updater: the operator's push waits — {}",
+            if bounded {
+                "for live work a restart would cut, until its deadline"
+            } else {
+                "out a network move or an install in flight"
+            }
+        );
+        p.waiting = waiting;
+    }
+    if let Some(mut word) = word_for(
+        &p.push,
+        roomler_ai_remote_control::models::UpdateWaitWord::WAITING,
+        version,
+    ) {
+        word.waits_for = waits_for;
+        word.until_unix = until_unix;
+        report(word);
+    }
+    p.look_at = tokio::time::Instant::now() + PUSH_LOOK;
+}
+
+/// FR-156 P2b — an install by the timer's cycle while a push waits ends that
+/// push too: it is recorded for the next start's `done`, unless it pins
+/// another version than the one installing.
+fn record_the_waiting_push(pending: Option<&Pending>, latest: &str) {
+    let Some(p) = pending else {
+        return;
+    };
+    let version = bare_version(latest);
+    let pinned_elsewhere = p
+        .push
+        .pin
+        .as_deref()
+        .is_some_and(|pin| bare_version(pin) != version);
+    if let (Some(push_id), false) = (&p.push.push_id, pinned_elsewhere) {
+        record_push(&PushRecord {
+            push_id: push_id.clone(),
+            version,
+            at_unix: now_unix(),
+        });
     }
 }
 
@@ -3270,6 +4179,759 @@ fn schedule_transport_retry(
             "auto-updater: rechecking early — the last check failed on the network"
         );
         *defer_recheck = Some(after);
+    }
+}
+
+/// [`periodic_gate_with`] with the switch on and the backstop not due: the
+/// cells' shorthand.
+#[cfg(test)]
+pub(crate) fn periodic_gate(
+    busy: &crate::busy::Busy,
+    consecutive_defers: u32,
+) -> (DeferDecision, Duration) {
+    periodic_gate_with(busy, consecutive_defers, GateRules::ON)
+}
+
+/// #3429 — the periodic check's gate, on what [`crate::busy::now`] read. The
+/// work a restart would cut (`Busy::cuttable_count`: sessions, SSH
+/// connections, Fleet RPC runs, transfers and a recording) is
+/// [`decide_defer`]'s `active`, on the budget transfers always had: a recheck
+/// after [`TRANSFER_DEFER_RECHECK`], forced after [`MAX_CONSECUTIVE_DEFERS`]
+/// defers in a row. FR-156 P2b: a wedge (a move of the control path in the
+/// last 10 min, an install in flight) is never forced: it defers, rechecked
+/// after [`NET_DEFER_RECHECK`] alone or at the cap, and the hour beside live
+/// work under the cap. At D6's backstop (`rules`) the cap forces over the
+/// wedge too, with the warning. With the switch off, the rule before P2b: the
+/// move alone is waited out, an install in flight is no input, and the cap
+/// forces over both (K2b). Pure: the unit cells' entry, and the loop's.
+pub(crate) fn periodic_gate_with(
+    busy: &crate::busy::Busy,
+    consecutive_defers: u32,
+    rules: GateRules,
+) -> (DeferDecision, Duration) {
+    let active = busy.cuttable_count();
+    if !rules.waits {
+        let decision = decide_defer_as_before(active, busy.net_transition, consecutive_defers);
+        // R5b — a transition defer rechecks fast (the network settles in
+        // minutes); a defer for live work keeps its hour.
+        let recheck = if busy.net_transition && active == 0 {
+            NET_DEFER_RECHECK
+        } else {
+            TRANSFER_DEFER_RECHECK
+        };
+        return (decision, recheck);
+    }
+    let wedge = busy.unforceable();
+    let at_cap = consecutive_defers >= MAX_CONSECUTIVE_DEFERS;
+    let decision = if wedge && at_cap && rules.backstop {
+        DeferDecision::ForceAfterDefers
+    } else {
+        decide_defer(active, wedge, consecutive_defers)
+    };
+    // A wedge settles in minutes: alone, or at the cap, where the force over
+    // the live work waits only for it, it rechecks fast. Live work under the
+    // cap keeps its hour, a move beside it too.
+    let recheck = if wedge && (active == 0 || at_cap) {
+        NET_DEFER_RECHECK
+    } else {
+        TRANSFER_DEFER_RECHECK
+    };
+    (decision, recheck)
+}
+
+/// #3429 — what a forced update warns before it proceeds anyway: everything a
+/// restart now cuts or wedges, in `Busy`'s words. `None` when that is
+/// nothing. Pure.
+pub(crate) fn forced_update_warning(busy: &crate::busy::Busy) -> Option<String> {
+    (busy.cuttable() || busy.unforceable())
+        .then(|| format!("forced update proceeding despite: {busy}"))
+}
+
+/// #4407 — how long an outage recheck that meets live work beside a network
+/// move is held, once and uncounted ([`CycleArm::Held`]): the move's own
+/// window, [`NET_TRANSITION_WINDOW`]. FR-156's D4 keeps it. P1 counts an SSH
+/// connection or a tunnel flow until it goes 90 s unheard (D1), so one the
+/// move ended still counts at a recheck within those 90 s, as when the move
+/// brought the control socket back. P1 proves no other work: a remote-control
+/// session, a transfer, a Fleet RPC run, a recording. With the proof off
+/// (`ROOMLERD_LIVE_WORK_PROOF=0`), a quiet SSH session's end is heard only at
+/// its 10-minute inactivity timeout (`ssh.rs`), run since the move. The move
+/// came before the recheck, so the look after the hold is past its window and
+/// those timers: what the move ended is gone, and work still counted is live.
+pub const OUTAGE_RECHECK_HOLD: Duration = NET_TRANSITION_WINDOW;
+
+/// #4245 — the arm one cycle of [`run_periodic`] takes ([`cycle_arm_with`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CycleArm {
+    /// An ask inside the install-storm cooldown ([`STARTUP_UPDATE_COOLDOWN`]):
+    /// nothing runs this cycle.
+    Cooldown,
+    /// An operator's push (S1a) with FR-156 P2b's switch off: a check now,
+    /// live work or not, of `pin` when it names a release. `warning` names
+    /// what the update cuts.
+    Forced {
+        pin: Option<String>,
+        warning: Option<String>,
+    },
+    /// The live-work gate's verdict ([`periodic_gate_with`]). `DeferOnce` runs no
+    /// check and looks again after `recheck`; the other two check now.
+    Gated {
+        decision: DeferDecision,
+        recheck: Duration,
+    },
+    /// #4407 — an outage recheck that met live work beside a network move:
+    /// no check, and one look again after `recheck` ([`OUTAGE_RECHECK_HOLD`]),
+    /// with no defer counted.
+    Held { recheck: Duration },
+    /// FR-156 P2b — an operator's push, with the switch on: it becomes the
+    /// pending push ([`take_push`]) and is looked at now ([`push_step`]),
+    /// inside the install cooldown too, whose install in flight it waits out.
+    Push(Push),
+}
+
+impl CycleArm {
+    /// The consecutive-defer count after this cycle: ONE budget, whichever
+    /// cycle spends it. A defer adds one, a check the gate let through
+    /// (forced at the cap or not) starts it again, and an operator's push, a
+    /// suppressed ask or a held recheck (#4407) leaves it as it was.
+    pub(crate) fn defers_after(&self, consecutive_defers: u32) -> u32 {
+        match self {
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                ..
+            } => consecutive_defers.saturating_add(1),
+            CycleArm::Gated { .. } => 0,
+            CycleArm::Cooldown
+            | CycleArm::Forced { .. }
+            | CycleArm::Held { .. }
+            | CycleArm::Push(_) => consecutive_defers,
+        }
+    }
+}
+
+/// [`cycle_arm_with`] with the switch on and the backstop not due: the cells'
+/// shorthand.
+#[cfg(test)]
+pub(crate) fn cycle_arm(
+    ask: Option<&UpdateAsk>,
+    busy: &crate::busy::Busy,
+    consecutive_defers: u32,
+    in_cooldown: bool,
+    after_hold: bool,
+) -> CycleArm {
+    cycle_arm_with(
+        ask,
+        busy,
+        consecutive_defers,
+        in_cooldown,
+        after_hold,
+        GateRules::ON,
+    )
+}
+
+/// #4245 — which arm a cycle of [`run_periodic`] takes. `ask` is what woke
+/// it, `None` for the loop's own timer; `in_cooldown`, an install attempt
+/// younger than [`STARTUP_UPDATE_COOLDOWN`], suppresses an ask of either
+/// kind (the timer has its own carve-out, the skipped first check), except an
+/// operator's push under FR-156 P2b (`rules`), which takes the push's arm
+/// ([`CycleArm::Push`]) and waits the install out. With P2b's switch off, an
+/// operator's push takes the forced arm, as before. The recheck after a long
+/// control-socket outage is the timer's cycle run early: before #4245 it
+/// took the push's arm and installed over live work. Since #4407 it holds
+/// once instead where the gate would defer it for live work beside a
+/// network move ([`CycleArm::Held`]); `after_hold`, the cycle before this
+/// one held, keeps that to one hold. Pure: the cells' entry, and the loop's.
+pub(crate) fn cycle_arm_with(
+    ask: Option<&UpdateAsk>,
+    busy: &crate::busy::Busy,
+    consecutive_defers: u32,
+    in_cooldown: bool,
+    after_hold: bool,
+    rules: GateRules,
+) -> CycleArm {
+    match ask {
+        // FR-156 P2b — the push waits for live work until its deadline, and
+        // waits out the install the cooldown guards (W8).
+        Some(UpdateAsk::Operator(push)) if rules.waits => CycleArm::Push(push.clone()),
+        Some(_) if in_cooldown => CycleArm::Cooldown,
+        // S1a — the operator asked NOW: with the switch off, the one ask the
+        // gate never holds.
+        Some(UpdateAsk::Operator(push)) => CycleArm::Forced {
+            pin: push.pin.clone(),
+            warning: forced_update_warning(busy),
+        },
+        // The gate, on the one defer budget: a recheck that defers counts,
+        // and one at the cap forces, as the timer's cycle does.
+        Some(UpdateAsk::OutageRecheck) | None => {
+            let (decision, recheck) = periodic_gate_with(busy, consecutive_defers, rules);
+            // #4407 — but a recheck the gate would defer for live work beside
+            // a network move holds once instead, uncounted: the move may have
+            // ended that work, which counts until its end is heard or, under
+            // P1, for up to 90 s unheard (`OUTAGE_RECHECK_HOLD`). The look after
+            // the hold is the timer's cycle, which never holds. Not right after
+            // a hold, and not at the cap: before FR-156 P2b the gate forced
+            // there, and since, a move at the cap rechecks in 2 min, which
+            // the hold's 10 min would only delay. Only the hour's defer holds.
+            let hold = matches!(ask, Some(UpdateAsk::OutageRecheck))
+                && !after_hold
+                && decision == DeferDecision::DeferOnce
+                && recheck == TRANSFER_DEFER_RECHECK
+                && busy.net_transition
+                && busy.cuttable();
+            if hold {
+                CycleArm::Held {
+                    recheck: OUTAGE_RECHECK_HOLD,
+                }
+            } else {
+                CycleArm::Gated { decision, recheck }
+            }
+        }
+    }
+}
+
+/// #4245 — the `cycle` the gate's log lines carry: `periodic` for the timer's
+/// own cycle, `outage_recheck` for the recheck after a long control-socket
+/// outage, which takes the same gate.
+fn cycle_name(ask: Option<&UpdateAsk>) -> &'static str {
+    match ask {
+        None => "periodic",
+        Some(UpdateAsk::OutageRecheck) => "outage_recheck",
+        Some(UpdateAsk::Operator(_)) => "operator_push",
+    }
+}
+
+// ── FR-156 P2b: an operator's push waits for live work until its deadline ──
+
+/// FR-156 P2b — a push's deadline when its frame names none: a server older
+/// than P2a, or one rolled back to it (Decision 12). The server names one on
+/// every push since P2a.
+pub const PUSH_DEADLINE_DEFAULT: Duration = Duration::from_secs(900);
+
+/// FR-156 P2b — the longest deadline the daemon keeps, whatever the frame
+/// says: the periodic budget, seven defers of an hour. The server clamps to
+/// the same, and the daemon clamps again.
+pub const PUSH_DEADLINE_MAX: Duration =
+    Duration::from_secs(MAX_CONSECUTIVE_DEFERS as u64 * TRANSFER_DEFER_RECHECK.as_secs());
+
+/// FR-156 P2b — how soon a waiting push looks again.
+pub const PUSH_LOOK: Duration = Duration::from_secs(60);
+
+/// FR-156 D6 — how long a wedge holds the push and the cap before they install
+/// over it: a day, the replaced-binary watch's `CEILING`.
+pub const WEDGE_BACKSTOP: Duration = Duration::from_secs(24 * 3600);
+
+/// FR-156 D6 — at the backstop, how long the control path must have been
+/// still: the install comes at the first look whose last move is older.
+pub const BACKSTOP_QUIET: Duration = Duration::from_secs(120);
+
+/// FR-156 P2b — how long the report keeps a word for a push that ended (up to
+/// date, done, dropped) on the caps. A page follows its own push until such a
+/// word, at most its deadline and 15 min.
+pub const ENDED_WORD_KEPT: Duration = Duration::from_secs(3600);
+
+/// FR-156 P2b — the clock a push's deadline and D6's wedge run on: P1's host
+/// clock, which counts the time the host slept, so a device that slept past
+/// its deadline reads it as passed (W18).
+pub(crate) const PUSH_CLOCK: tunnel_core::liveness::Clock = tunnel_core::liveness::Clock::Host;
+
+/// FR-156 P2b — an operator's push as the daemon keeps it: the release it
+/// names, how long it may wait for live work, and the id its report answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    /// The release tag it pins (`agent-v0.4.243`), or `None` for the latest.
+    pub pin: Option<String>,
+    /// How long it waits for live work from its arrival: the frame's number,
+    /// [`PUSH_DEADLINE_DEFAULT`] when it names none (Decision 12), never over
+    /// [`PUSH_DEADLINE_MAX`].
+    pub deadline: Duration,
+    /// The server's id for it, which the report repeats: `None` from a server
+    /// older than P2a, or for an id this daemon will not repeat
+    /// ([`push_id_ok`]). No word answers such a push.
+    pub push_id: Option<String>,
+    /// When it arrived, on [`PUSH_CLOCK`].
+    pub arrived_ms: u64,
+    /// When its deadline passes, unix seconds on this device's clock: the
+    /// report's `until_unix`.
+    pub until_unix: u64,
+}
+
+impl Push {
+    /// The push a frame carries, arriving now.
+    pub fn from_frame(
+        pin: Option<String>,
+        deadline_secs: Option<u32>,
+        push_id: Option<String>,
+    ) -> Push {
+        Push::from_frame_at(pin, deadline_secs, push_id, PUSH_CLOCK.now_ms(), now_unix())
+    }
+
+    /// [`Self::from_frame`], arriving at `arrived_ms` on the push's clock and
+    /// at `now_unix` on the wall clock. Pure.
+    pub(crate) fn from_frame_at(
+        pin: Option<String>,
+        deadline_secs: Option<u32>,
+        push_id: Option<String>,
+        arrived_ms: u64,
+        now_unix: u64,
+    ) -> Push {
+        let deadline = deadline_secs
+            .map_or(PUSH_DEADLINE_DEFAULT, |secs| {
+                Duration::from_secs(u64::from(secs))
+            })
+            .min(PUSH_DEADLINE_MAX);
+        Push {
+            pin,
+            deadline,
+            push_id: push_id.filter(|id| push_id_ok(id)),
+            arrived_ms,
+            until_unix: now_unix.saturating_add(deadline.as_secs()),
+        }
+    }
+
+    /// Whether its deadline has passed at `now_ms` on the push's clock.
+    pub(crate) fn past_deadline(&self, now_ms: u64) -> bool {
+        let deadline_ms = u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX);
+        now_ms.saturating_sub(self.arrived_ms) >= deadline_ms
+    }
+}
+
+/// An id the report repeats: what the server mints (an ObjectId's hex), 1 to
+/// 64 letters, digits, `-` and `_`, and nothing a reader could take for markup
+/// or a path.
+fn push_id_ok(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Now, unix seconds on the wall clock; 0 before 1970.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A version as the report names it: `agent-v0.4.243` and `v0.4.243` read
+/// `0.4.243`.
+pub(crate) fn bare_version(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches("agent-")
+        .trim_start_matches('v')
+        .to_string()
+}
+
+/// FR-156 P2b — what a cycle's arm reads besides `Busy` and the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateRules {
+    /// `ROOMLERD_UPDATE_DEADLINE`, on by default ([`push_waits`]): a push waits
+    /// for live work until its deadline and waits out a wedge, and the cap
+    /// never forces over a wedge. Off: a push installs at once, and the cap
+    /// forces over a move, as before P2b (K2b).
+    pub waits: bool,
+    /// D6's backstop is due ([`WedgeClock::due`]): the cap forces over the
+    /// wedge, with the warning.
+    pub backstop: bool,
+}
+
+impl GateRules {
+    /// The switch on, and the backstop not due: the cells' shorthand.
+    #[cfg(test)]
+    pub const ON: GateRules = GateRules {
+        waits: true,
+        backstop: false,
+    };
+    /// The rule before P2b: `ROOMLERD_UPDATE_DEADLINE=0`, and the Mac's helper until P2c.
+    pub const AS_BEFORE: GateRules = GateRules {
+        waits: false,
+        backstop: false,
+    };
+}
+
+/// FR-156 P2b's kill switch, `ROOMLERD_UPDATE_DEADLINE` (default on). On
+/// Windows the service hands it to the worker that runs this loop
+/// (`tunnel_core::env::LIVE_WORK_SWITCHES`).
+pub(crate) fn push_waits() -> bool {
+    tunnel_core::env::flag(tunnel_core::env::UPDATE_DEADLINE, true)
+}
+
+/// FR-156 P2b — what one look of a push does ([`push_step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PushStep {
+    /// Look again in [`PUSH_LOOK`]. `bounded`: live work holds it, and its
+    /// deadline ends the wait; otherwise a wedge does, which only D6's
+    /// backstop ends.
+    Wait { bounded: bool },
+    /// Download, verify and install. `warning` names what the install cuts or
+    /// wedges ([`forced_update_warning`]); `backstop`: over a wedge, at D6's
+    /// backstop.
+    Install {
+        warning: Option<String>,
+        backstop: bool,
+    },
+}
+
+/// FR-156 P2b — a push's look, on what the gate read: at each look, and again
+/// after the download (W15). A wedge is waited out, deadline or not, up to
+/// D6's backstop, where the push installs over it with the warning. With
+/// nothing cuttable it installs. Live work holds it until its deadline has
+/// passed, and then the install cuts that work, with the warning (P3 puts the
+/// notice before it). Pure: the cells' entry, and the loop's.
+pub(crate) fn push_step(busy: &crate::busy::Busy, past_deadline: bool, backstop: bool) -> PushStep {
+    if busy.unforceable() {
+        return if backstop {
+            PushStep::Install {
+                warning: forced_update_warning(busy),
+                backstop: true,
+            }
+        } else {
+            PushStep::Wait { bounded: false }
+        };
+    }
+    if !busy.cuttable() {
+        return PushStep::Install {
+            warning: None,
+            backstop: false,
+        };
+    }
+    if past_deadline {
+        PushStep::Install {
+            warning: forced_update_warning(busy),
+            backstop: false,
+        }
+    } else {
+        PushStep::Wait { bounded: true }
+    }
+}
+
+/// FR-156 P2b — what a pending push installs, once its first look found it.
+#[derive(Debug, Clone)]
+pub(crate) enum PushRelease {
+    /// The tag the push pins: `pin_version` fetches it.
+    Pinned(String),
+    /// The feed's newer release: `download_newer` fetches it.
+    Newer(NewerRelease),
+}
+
+impl PushRelease {
+    /// Its version, as the report names it.
+    pub(crate) fn version(&self) -> String {
+        match self {
+            PushRelease::Pinned(tag) => bare_version(tag),
+            PushRelease::Newer(newer) => bare_version(&newer.latest),
+        }
+    }
+}
+
+/// FR-156 P2b — the one push the loop keeps while it waits.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    pub push: Push,
+    /// What its first look found to install; `None` before that look.
+    pub release: Option<PushRelease>,
+    /// When it looks next, on the loop's own clock.
+    pub look_at: tokio::time::Instant,
+    /// What its last wait logged: whether live work held it, and what it
+    /// waited for. A look logs only a change.
+    pub waiting: Option<(bool, Vec<String>)>,
+}
+
+/// FR-156 P2b — keep `push` as the pending one, to look at now: a later push
+/// replaces the one pending, its deadline and its pin with it, and its first
+/// look reads the feed again (W5). Returns the push it replaced.
+pub(crate) fn take_push(pending: &mut Option<Pending>, push: Push) -> Option<Push> {
+    pending
+        .replace(Pending {
+            push,
+            release: None,
+            look_at: tokio::time::Instant::now(),
+            waiting: None,
+        })
+        .map(|replaced| replaced.push)
+}
+
+/// FR-156 D6 — how long the loop has read a wedge, on [`PUSH_CLOCK`]: from
+/// the first look that read one, until a look reads none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WedgeClock {
+    since_ms: Option<u64>,
+}
+
+impl WedgeClock {
+    /// What a look read at `now_ms`.
+    pub(crate) fn note(&mut self, wedged: bool, now_ms: u64) {
+        if !wedged {
+            self.since_ms = None;
+        } else if self.since_ms.is_none() {
+            self.since_ms = Some(now_ms);
+        }
+    }
+
+    /// Whether D6's backstop is due at `now_ms`: a wedge read for
+    /// [`WEDGE_BACKSTOP`], at a look whose control path has not moved for
+    /// [`BACKSTOP_QUIET`] (`quiet`).
+    pub(crate) fn due(&self, now_ms: u64, quiet: bool) -> bool {
+        let day = u64::try_from(WEDGE_BACKSTOP.as_millis()).unwrap_or(u64::MAX);
+        quiet
+            && self
+                .since_ms
+                .is_some_and(|since| now_ms.saturating_sub(since) >= day)
+    }
+}
+
+// The report (Decision 15): the word for the push this daemon answers, which
+// `signaling::stub_caps` stamps on the primary enrollment's caps at every
+// announcement.
+
+/// The report's word, and when its push ended (an ended word leaves the caps
+/// [`ENDED_WORD_KEPT`] later).
+struct Reported {
+    word: roomler_ai_remote_control::models::UpdateWaitWord,
+    ended_at: Option<std::time::Instant>,
+}
+
+static REPORTED: std::sync::Mutex<Option<Reported>> = std::sync::Mutex::new(None);
+
+/// Whether `state` ends its push: nothing more is said about it.
+fn ends_the_push(state: &str) -> bool {
+    use roomler_ai_remote_control::models::UpdateWaitWord as W;
+    [W::UP_TO_DATE, W::DONE, W::DROPPED].contains(&state)
+}
+
+/// FR-156 P2b — say `word` about its push, from the next announcement on.
+pub(crate) fn report(word: roomler_ai_remote_control::models::UpdateWaitWord) {
+    let ended_at = ends_the_push(&word.state).then(std::time::Instant::now);
+    *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reported { word, ended_at });
+}
+
+/// FR-156 P2b — the report's word as an announcement stamps it: `None` before
+/// any push is answered, and once an ended word is [`ENDED_WORD_KEPT`] old.
+pub(crate) fn update_wait_word() -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
+    #[cfg(test)]
+    if let Some(here) = WORD_HERE.with(|w| w.borrow().clone()) {
+        return here;
+    }
+    let reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let reported = reported.as_ref()?;
+    if reported
+        .ended_at
+        .is_some_and(|at| at.elapsed() >= ENDED_WORD_KEPT)
+    {
+        return None;
+    }
+    Some(reported.word.clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(word)` is the report's word on this thread, as `TRIGGER_HERE` is
+    /// the trigger: an announcement cell reads its own word, and never the
+    /// process-wide [`REPORTED`].
+    static WORD_HERE: std::cell::RefCell<
+        Option<Option<roomler_ai_remote_control::models::UpdateWaitWord>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// The report's word on this thread for a test, until the guard drops.
+#[cfg(test)]
+pub(crate) fn word_here_for_test(
+    word: Option<roomler_ai_remote_control::models::UpdateWaitWord>,
+) -> WordHereGuard {
+    WORD_HERE.with(|w| *w.borrow_mut() = Some(word));
+    WordHereGuard
+}
+
+#[cfg(test)]
+pub(crate) struct WordHereGuard;
+
+#[cfg(test)]
+impl Drop for WordHereGuard {
+    fn drop(&mut self) {
+        WORD_HERE.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// FR-156 P2b — a word about `push`. Pure.
+pub(crate) fn word_for(
+    push: &Push,
+    state: &str,
+    version: Option<String>,
+) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
+    Some(roomler_ai_remote_control::models::UpdateWaitWord {
+        push_id: push.push_id.clone()?,
+        state: state.to_string(),
+        waits_for: Vec::new(),
+        until_unix: None,
+        version,
+    })
+}
+
+/// FR-156 P2b — the report for a push as it arrives, on the enrollment that
+/// got it (W19): `dropped` on the primary when the updater did not take it
+/// (auto-update off, or its queue full). A secondary drops a push as before
+/// and says nothing, and a push the updater took is its loop's to answer.
+pub(crate) fn arrival_report(
+    is_primary: bool,
+    taken: bool,
+    push: &Push,
+) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
+    if is_primary && !taken {
+        word_for(
+            push,
+            roomler_ai_remote_control::models::UpdateWaitWord::DROPPED,
+            None,
+        )
+    } else {
+        None
+    }
+}
+
+/// FR-156 P2b — a push the daemon installs, kept beside the `update-attempt`
+/// marker so the process the install starts can say `done`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PushRecord {
+    pub push_id: String,
+    /// The version it installs, bare.
+    pub version: String,
+    /// When it was written, unix seconds.
+    pub at_unix: u64,
+}
+
+/// How long a [`PushRecord`] answers for its push.
+pub(crate) const PUSH_RECORD_FRESH: Duration = Duration::from_secs(3600);
+
+/// The record's path: `update-push` beside `update-attempt`.
+fn push_record_path() -> Option<PathBuf> {
+    crate::logging::log_dir().map(|d| d.join("update-push"))
+}
+
+/// FR-156 P2b — keep `record` for the next start. Best-effort, as the marker.
+pub(crate) fn record_push(record: &PushRecord) {
+    if let Some(p) = push_record_path() {
+        record_push_at(&p, record);
+    }
+}
+
+/// [`record_push`] at `path`.
+fn record_push_at(path: &std::path::Path, record: &PushRecord) {
+    let Ok(bytes) = serde_json::to_vec(record) else {
+        return;
+    };
+    // FR-145 P2 — in a process that holds its `service-logs`, by handle.
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
+        if let Err(e) = held.write_file(name, &bytes) {
+            tracing::warn!(error = %e, path = %path.display(), "could not write the push record");
+        }
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(path, bytes) {
+        tracing::warn!(error = %e, path = %path.display(), "could not write the push record");
+    }
+}
+
+/// The largest record read: an id, a version and a number.
+const PUSH_RECORD_MAX_BYTES: u64 = 1024;
+
+/// FR-156 P2b — the push record the last install left, if any.
+pub(crate) fn read_push_record() -> Option<PushRecord> {
+    read_push_record_at(&push_record_path()?)
+}
+
+/// [`read_push_record`] at `path`: bounded, and strict.
+fn read_push_record_at(path: &std::path::Path) -> Option<PushRecord> {
+    #[cfg(windows)]
+    if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
+        let bytes = held.read_file(name, PUSH_RECORD_MAX_BYTES).ok()??;
+        return serde_json::from_slice(&bytes).ok();
+    }
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(PUSH_RECORD_MAX_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// FR-156 P2b — the `done` word a start says for the push the last process
+/// installed: when this process runs the version the record names, and the
+/// record is fresh ([`PUSH_RECORD_FRESH`]; one dated more than 5 min ahead of
+/// this clock is not). Pure.
+pub(crate) fn done_word(
+    record: Option<PushRecord>,
+    running: &str,
+    now_unix: u64,
+) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
+    let record = record?;
+    let fresh = now_unix.saturating_sub(record.at_unix) <= PUSH_RECORD_FRESH.as_secs()
+        && record.at_unix <= now_unix.saturating_add(300);
+    (fresh && push_id_ok(&record.push_id) && bare_version(running) == record.version).then(|| {
+        roomler_ai_remote_control::models::UpdateWaitWord {
+            push_id: record.push_id,
+            state: roomler_ai_remote_control::models::UpdateWaitWord::DONE.to_string(),
+            waits_for: Vec::new(),
+            until_unix: None,
+            version: Some(record.version),
+        }
+    })
+}
+
+/// FR-156 P2b — who installs this daemon's updates, as the verb reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum InstallPath {
+    /// This daemon, in-process: it runs a push's wait itself.
+    Itself,
+    /// A root update helper: a Mac's, or a per-user Linux daemon's under its
+    /// helper. The push is forwarded; the helper's wait is P2b2's and P2c's.
+    Helper,
+    /// Nobody until a helper is enabled: a per-user Linux daemon that cannot install.
+    Nowhere,
+}
+
+/// FR-156 P2b — whether a daemon says `update-wait` (W16): with the switch on
+/// (`waits`), auto-update on (`takes_triggers`), where this daemon installs
+/// itself, so its own loop runs the push's wait. A Mac's or a per-user Linux
+/// daemon's helper installs as before P2b until P2c and P2b2. Pure.
+pub(crate) fn update_wait_verb(waits: bool, takes_triggers: bool, path: InstallPath) -> bool {
+    waits && takes_triggers && path == InstallPath::Itself
+}
+
+/// Who installs this daemon's updates: Windows' daemon itself, a Mac's helper,
+/// and on Linux what [`linux_owner`] decided at the start.
+pub(crate) fn install_path() -> InstallPath {
+    #[cfg(target_os = "linux")]
+    {
+        linux_owner().path()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        InstallPath::Helper
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        InstallPath::Itself
+    }
+}
+
+/// FR-156 P2b — whether this enrollment's caps say `update-wait`: the
+/// primary's, on a daemon whose loop runs a push's wait.
+pub(crate) fn advertises_update_wait(is_primary: bool) -> bool {
+    is_primary && update_wait_verb(push_waits(), UPDATE_TRIGGER.get().is_some(), install_path())
+}
+
+/// FR-156 P2b — `update-wait` written into, or taken out of, `rpc`.
+pub(crate) fn apply_update_wait_verb(rpc: &mut Vec<String>, on: bool) {
+    let word = roomler_ai_remote_control::models::RpcCap::UpdateWait.wire();
+    if !on {
+        rpc.retain(|w| w != word);
+    } else if !rpc.iter().any(|w| w == word) {
+        rpc.push(word.to_string());
     }
 }
 
@@ -3386,7 +5048,7 @@ const ENABLE_THE_HELPER: &str = "sudo systemctl enable --now roomler-update.time
 #[cfg(target_os = "linux")]
 async fn wait_for_the_helper(
     shutdown: tokio::sync::watch::Receiver<bool>,
-    trigger_rx: tokio::sync::mpsc::Receiver<Option<String>>,
+    trigger_rx: tokio::sync::mpsc::Receiver<UpdateAsk>,
     interval: Duration,
 ) {
     tracing::warn!(
@@ -3413,27 +5075,27 @@ async fn wait_for_the_helper_with(
     helper_on: impl Fn() -> Option<PathBuf>,
     recheck: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-    mut trigger_rx: tokio::sync::mpsc::Receiver<Option<String>>,
+    mut trigger_rx: tokio::sync::mpsc::Receiver<UpdateAsk>,
 ) {
     loop {
-        let pushed = tokio::select! {
+        let asked = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() { return; }
                 continue;
             }
-            _ = tokio::time::sleep(recheck) => false,
+            _ = tokio::time::sleep(recheck) => None,
             maybe = trigger_rx.recv() => {
                 // The sender lives in a process-wide OnceLock, so a closed
                 // channel is unreachable in practice; never hot-loop on one.
-                if maybe.is_none() { return; }
-                true
+                let Some(ask) = maybe else { return };
+                Some(ask.label())
             }
         };
         let Some(link) = helper_on() else {
-            if pushed {
+            if let Some(asked) = asked {
                 tracing::warn!(
                     how = ENABLE_THE_HELPER,
-                    "rc:agent.update received, but this daemon cannot install updates and the root \
+                    "{asked} received, but this daemon cannot install updates and the root \
                      update helper is not enabled"
                 );
             }
@@ -3443,17 +5105,17 @@ async fn wait_for_the_helper_with(
             enabled_by = %link.display(),
             "auto-updater: the root update helper is enabled now — handing updates to it"
         );
-        if pushed {
+        if let Some(asked) = asked {
             match queue_update_check_at(wake) {
                 Ok(()) => tracing::info!(
                     trigger = %wake.display(),
-                    "rc:agent.update queued for the root update helper (roomler-update.service); \
+                    "{asked} queued for the root update helper (roomler-update.service); \
                      watch `journalctl -u roomler-update.service`"
                 ),
                 Err(e) => tracing::warn!(error = %e, "could not write the update-helper wake file"),
             }
         }
-        return forward_triggers_to(wake, shutdown, trigger_rx).await;
+        return forward_triggers_to(wake, &ask_book(), shutdown, trigger_rx).await;
     }
 }
 
@@ -3470,6 +5132,56 @@ enum UpdateOwner {
     /// installing (AC4: a system install is unchanged), and the caller warns:
     /// two updaters can race on the package manager's lock.
     InProcessBesideHelper(PathBuf),
+}
+
+/// FR-156 P2b — who installs this Linux daemon's updates, decided once, at
+/// the first read: [`run_periodic`] takes its body from it at the daemon's
+/// start, and the verb ([`install_path`]) reads the same answer, so the caps
+/// never say a wait this loop does not run.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct LinuxOwner {
+    owner: UpdateOwner,
+    /// `ROOMLERD_UPDATE_HELPER` (FR-96's kill switch).
+    helper_switch: bool,
+    /// This process can install a release itself ([`can_install_in_process`]).
+    can_install: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxOwner {
+    /// The install path this owner gives. FR-96 P5: a per-user daemon that
+    /// cannot install, on a host whose helper is off, waits for the helper
+    /// ([`wait_for_the_helper`]); not under the helper's kill switch, which is
+    /// AC7's "today's behaviour exactly".
+    fn path(&self) -> InstallPath {
+        match &self.owner {
+            UpdateOwner::Helper(_) => InstallPath::Helper,
+            UpdateOwner::InProcess(_) if self.helper_switch && !self.can_install => {
+                InstallPath::Nowhere
+            }
+            UpdateOwner::InProcess(_) | UpdateOwner::InProcessBesideHelper(_) => {
+                InstallPath::Itself
+            }
+        }
+    }
+}
+
+/// This process's [`LinuxOwner`].
+#[cfg(target_os = "linux")]
+fn linux_owner() -> &'static LinuxOwner {
+    static OWNER: std::sync::OnceLock<LinuxOwner> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let enabled = helper_enable_link_in(&UPDATE_HELPER_ENABLE_LINKS.map(std::path::Path::new));
+        let helper_switch = tunnel_core::env::flag("UPDATE_HELPER", true);
+        LinuxOwner {
+            owner: decide_update_owner(euid, helper_switch, enabled),
+            helper_switch,
+            can_install: can_install_in_process(euid, no_new_privs()),
+        }
+    })
 }
 
 /// FR-96 P2a — pure, so every combination is a unit test.
@@ -3535,9 +5247,10 @@ pub(crate) fn queue_update_check_at(path: &std::path::Path) -> std::io::Result<(
 }
 
 /// The [`run_periodic`] body wherever a root update helper owns updates:
-/// forward every `rc:agent.update` trigger to the wake file and do nothing
-/// else. The periodic cadence lives in the helper's own schedule (the plist's
-/// `StartInterval` on macOS, `roomler-update.timer` on Linux) — ONE owner of
+/// forward every ask, an `rc:agent.update` push or the outage recheck
+/// ([`UpdateAsk`]), to the wake file and do nothing else. The periodic
+/// cadence lives in the helper's own schedule (the plist's `StartInterval` on
+/// macOS, `roomler-update.timer` on Linux) — ONE owner of
 /// "check+download+verify+install", zero in-process installs.
 ///
 /// Taken by every macOS agent, and from FR-96 P2a by a Linux per-user daemon
@@ -3546,22 +5259,27 @@ pub(crate) fn queue_update_check_at(path: &std::path::Path) -> std::io::Result<(
 /// type-checking in cross-platform CI lanes.
 async fn forward_triggers(
     shutdown: tokio::sync::watch::Receiver<bool>,
-    trigger_rx: tokio::sync::mpsc::Receiver<Option<String>>,
+    trigger_rx: tokio::sync::mpsc::Receiver<UpdateAsk>,
 ) {
     forward_triggers_to(
         std::path::Path::new(update_trigger_path()),
+        &ask_book(),
         shutdown,
         trigger_rx,
     )
     .await
 }
 
-/// [`forward_triggers`] against an explicit wake path, so a test can prove a
-/// push writes the wake file and takes no install path at all.
+/// [`forward_triggers`] against an explicit wake path and [`AskBook`], so a
+/// test can prove a push writes the wake file and takes no install path at
+/// all. FR-151: an operator's push is recorded in `book` before the wake
+/// file is written, so the helper it wakes reads the push; the outage
+/// recheck records nothing, and is a plain wake.
 async fn forward_triggers_to(
     wake: &std::path::Path,
+    book: &AskBook,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-    mut trigger_rx: tokio::sync::mpsc::Receiver<Option<String>>,
+    mut trigger_rx: tokio::sync::mpsc::Receiver<UpdateAsk>,
 ) {
     loop {
         tokio::select! {
@@ -3569,8 +5287,16 @@ async fn forward_triggers_to(
                 if *shutdown.borrow() { return; }
             }
             maybe = trigger_rx.recv() => {
-                let Some(pin) = maybe else { return };
-                if let Some(tag) = pin {
+                let Some(ask) = maybe else { return };
+                let asked = ask.label();
+                // FR-151 — before the wake file, so the helper it wakes reads
+                // the push. The recheck is a plain wake: nothing recorded.
+                if let UpdateAsk::Operator(push) = &ask {
+                    book.record(AskedBy::Operator {
+                        pin: push.pin.clone(),
+                    });
+                }
+                if let UpdateAsk::Operator(Push { pin: Some(tag), .. }) = ask {
                     // Deliberate: pins do NOT cross the trigger boundary
                     // (see MACOS_UPDATE_TRIGGER — content is untrusted).
                     // The helper installs LATEST; a pinned downgrade is a
@@ -3597,12 +5323,12 @@ async fn forward_triggers_to(
                 match queue_update_check_at(wake) {
                     Ok(()) if cfg!(target_os = "macos") => tracing::info!(
                         trigger = %wake.display(),
-                        "rc:agent.update queued for the root update helper (com.roomler.update); \
+                        "{asked} queued for the root update helper (com.roomler.update); \
                          watch /var/log/roomler/update.log"
                     ),
                     Ok(()) => tracing::info!(
                         trigger = %wake.display(),
-                        "rc:agent.update queued for the root update helper (roomler-update.service); \
+                        "{asked} queued for the root update helper (roomler-update.service); \
                          watch `journalctl -u roomler-update.service`"
                     ),
                     Err(e) if cfg!(target_os = "macos") => tracing::warn!(
@@ -3618,7 +5344,7 @@ async fn forward_triggers_to(
                     Err(e) => tracing::warn!(
                         error = %e,
                         wake = %wake.display(),
-                        "could not write the update-helper wake file — the push waits for the \
+                        "could not write the update-helper wake file — the check waits for the \
                          helper's own timer (every 6 h). Read-only file system = this daemon's \
                          unit predates FR-96 P2a: re-run install.sh to refresh it"
                     ),
@@ -3706,8 +5432,12 @@ pub fn auto_update_decision(setting: Option<&str>, marker: Option<&'static str>)
 /// - Linux: the root ladder the in-process updater uses on a system install
 ///   (`apt-get`/`dpkg`, or the tarball's own placement). A per-user daemon runs
 ///   the new binary from its next restart.
+///
+/// FR-151: `stop` resolves on SIGTERM. Only the Mac's gate polls it, while
+/// it reads the halves and while it waits, so the handler is installed then
+/// and not before; Linux never polls it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub async fn run_update_helper() -> anyhow::Result<()> {
+pub async fn run_update_helper(stop: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
     use anyhow::bail;
 
     // SAFETY: geteuid takes no arguments and cannot fail.
@@ -3725,12 +5455,12 @@ pub async fn run_update_helper() -> anyhow::Result<()> {
     // job, and a `systemctl stop` during the Linux gate's sleep finds the file
     // already gone and does not re-trigger the path unit.
     #[cfg(target_os = "macos")]
-    {
-        // launchd WatchPaths is edge-triggered and ThrottleInterval spaces
-        // relaunches, so macOS needs no in-helper gate. `remove_file` never
-        // follows a symlink, so a planted link is unlinked, not dereferenced.
-        let _ = std::fs::remove_file(update_trigger_path());
-    }
+    let wake = {
+        // The helper keeps its own file at the wake path and reads a wake as a
+        // change to it, so its own consume no longer starts launchd again;
+        // anything else at the path is replaced once (#4372, `helper_gate::wake`).
+        crate::helper_gate::wake::settle(std::path::Path::new(update_trigger_path()), euid)
+    };
     #[cfg(target_os = "linux")]
     {
         match consume_wake(std::path::Path::new(LINUX_UPDATE_TRIGGER)) {
@@ -3825,21 +5555,430 @@ pub async fn run_update_helper() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    match check_once().await {
-        CheckOutcome::UpToDate { current, latest } => {
-            tracing::info!(%current, %latest, "update-helper: up to date");
-            Ok(())
+    // FR-151 — a Mac's install restarts both halves: the gate reads them
+    // first, and waits in place for live work to end.
+    #[cfg(target_os = "macos")]
+    {
+        mac_gate::run(stop, wake).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // A per-user Linux install's helper only replaces the binary: the
+        // daemon restarts onto it when it reads idle (`replaced_binary`).
+        // It never waits, so it never reads the stop signal either.
+        drop(stop);
+        match check_once().await {
+            CheckOutcome::UpToDate { current, latest } => {
+                tracing::info!(%current, %latest, "update-helper: up to date");
+                Ok(())
+            }
+            // #1755 — no early retry here: the unit owns this helper's cadence.
+            CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason) => {
+                tracing::info!(%reason, "update-helper: check skipped");
+                Ok(())
+            }
+            CheckOutcome::UpdateReady {
+                current,
+                latest,
+                installer_path,
+            } => install_from_helper(current, latest, installer_path).await,
         }
-        // #1755 — no early retry here: launchd owns this helper's cadence.
-        CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason) => {
-            tracing::info!(%reason, "update-helper: check skipped");
-            Ok(())
+    }
+}
+
+/// FR-151 — the Mac helper's gate, its effects: the lock, the budget's file,
+/// the two readings, a cycle and the wait. Every decision is
+/// [`crate::helper_gate`]'s, pure and tested on every OS.
+#[cfg(target_os = "macos")]
+mod mac_gate {
+    use super::*;
+    use crate::helper_gate::wake::Watch;
+    use crate::helper_gate::{self as gate, Budget, HelperArm, Observed, ProbeSaid, Reading, Step};
+    use std::future::Future;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::path::Path;
+    use std::pin::Pin;
+
+    /// How a cycle ended.
+    enum Ended {
+        /// It installed, found the Mac up to date, or did nothing: exit.
+        Done,
+        /// It deferred: wait for the next due cycle or a wake.
+        Waiting,
+    }
+
+    /// The helper's cycles, and its wait between them.
+    pub(super) async fn run(stop: impl Future<Output = ()>, mut wake: Watch) -> anyhow::Result<()> {
+        tokio::pin!(stop);
+        let dir = crate::logging::log_dir();
+        let _lock = match dir.as_deref().map(take_lock) {
+            Some(Ok(Some(lock))) => Some(lock),
+            Some(Ok(None)) => {
+                tracing::info!("update-helper: another update helper runs; exiting");
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "update-helper: its lock could not be taken; going on");
+                None
+            }
+            None => None,
+        };
+        let path = dir.as_ref().map(|d| d.join(gate::BUDGET_FILE));
+        let mut budget = path.as_deref().map_or(Budget::RESET, read_budget);
+        let started = std::time::Instant::now();
+        let exe = std::env::current_exe().ok();
+        let program = exe.as_deref().and_then(program_id);
+        let mut stopped = false;
+        loop {
+            match cycle(&mut budget, path.as_deref(), &mut stop).await? {
+                Ended::Done => return Ok(()),
+                Ended::Waiting => {}
+            }
+            let last_cycle = std::time::Instant::now();
+            loop {
+                let seen = Observed {
+                    stop: stopped,
+                    opt_out: opt_out_marker().is_some(),
+                    kill_switch: Path::new(gate::KILL_SWITCH).exists(),
+                    program_replaced: program.is_some()
+                        && exe.as_deref().and_then(program_id) != program,
+                    awake: started.elapsed(),
+                    now: unix_now(),
+                    wake: wake.look(),
+                    since_cycle: last_cycle.elapsed(),
+                };
+                match gate::next_step(&seen, budget) {
+                    Step::Exit(why) => {
+                        tracing::info!(
+                            ?why,
+                            consecutive_defers = budget.defers,
+                            "update-helper: stops waiting without installing; the budget \
+                             stays for the next run"
+                        );
+                        return Ok(());
+                    }
+                    Step::InstallOverAll | Step::Cycle => {
+                        // The wake file stays as it is: the baseline becomes
+                        // this tick's read, so a write made during the cycle
+                        // is the next tick's wake.
+                        wake.cycled();
+                        break;
+                    }
+                    Step::Wait(rest) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(rest.min(gate::TICK)) => {}
+                            _ = stop.as_mut() => stopped = true,
+                        }
+                    }
+                }
+            }
         }
-        CheckOutcome::UpdateReady {
-            current,
-            latest,
-            installer_path,
-        } => install_from_helper(current, latest, installer_path).await,
+    }
+
+    /// One cycle: the cooldown, the probe, the readings and the arm, the
+    /// download, the second reading, `installer(8)`.
+    async fn cycle<F: Future<Output = ()>>(
+        budget: &mut Budget,
+        path: Option<&Path>,
+        stop: &mut Pin<&mut F>,
+    ) -> anyhow::Result<Ended> {
+        if let Some(marker) = opt_out_marker() {
+            tracing::info!(marker = %marker, "auto-update opted out — exiting");
+            return Ok(Ended::Done);
+        }
+        if recent_update_attempt(STARTUP_UPDATE_COOLDOWN) {
+            tracing::info!(
+                cooldown_secs = STARTUP_UPDATE_COOLDOWN.as_secs(),
+                "update-helper: suppressed by recent-install cooldown"
+            );
+            return Ok(Ended::Done);
+        }
+        // SIGTERM ends the cycle at every await before `installer(8)`: once the
+        // gate has polled `stop`, the handler holds SIGTERM for the whole run,
+        // so nothing else would end a probe or a download that it reaches.
+        let probed = tokio::select! {
+            biased;
+            _ = stop.as_mut() => {
+                tracing::info!(
+                    "update-helper: SIGTERM while checking; exiting without installing"
+                );
+                return Ok(Ended::Done);
+            }
+            probed = probe_once() => probed,
+        };
+        let newer = match probed {
+            Ok(newer) => newer,
+            Err(CheckOutcome::UpToDate { current, latest }) => {
+                tracing::info!(%current, %latest, "update-helper: up to date");
+                let after = gate::budget_after_probe(ProbeSaid::UpToDate, *budget);
+                save(budget, after, path);
+                return Ok(Ended::Done);
+            }
+            Err(CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason)) => {
+                tracing::info!(%reason, "update-helper: check skipped");
+                return Ok(Ended::Done);
+            }
+            Err(CheckOutcome::UpdateReady { .. }) => return Ok(Ended::Done),
+        };
+        let now = unix_now();
+        let first = if gate::reads_before_install(Path::new(gate::KILL_SWITCH).exists()) {
+            let Some((root, person)) = read_halves(stop).await else {
+                tracing::info!("update-helper: SIGTERM while reading; exiting without installing");
+                return Ok(Ended::Done);
+            };
+            let arm = gate::helper_arm(&root, &person, *budget, now);
+            if let HelperArm::Defer {
+                budget: kept,
+                counted,
+            } = arm
+            {
+                tracing::warn!(
+                    "update-helper: deferring the install: {}",
+                    gate::defer_line(&root, &person, kept, now, counted)
+                );
+                save(budget, kept, path);
+                return Ok(Ended::Waiting);
+            }
+            tracing::info!(
+                root = root.word(),
+                person = person.word(),
+                "update-helper: the install goes ahead"
+            );
+            arm
+        } else {
+            tracing::warn!(
+                switch = gate::KILL_SWITCH,
+                "update-helper: installing over live work with no reading (the kill switch)"
+            );
+            HelperArm::Install {
+                warning: None,
+                forced: true,
+            }
+        };
+        let downloaded = tokio::select! {
+            biased;
+            _ = stop.as_mut() => {
+                tracing::info!(
+                    "update-helper: SIGTERM while downloading; exiting without installing"
+                );
+                return Ok(Ended::Done);
+            }
+            downloaded = download_newer(newer) => downloaded,
+        };
+        let (current, latest, installer_path) = match downloaded {
+            CheckOutcome::UpdateReady {
+                current,
+                latest,
+                installer_path,
+            } => (current, latest, installer_path),
+            CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason) => {
+                tracing::info!(%reason, "update-helper: download skipped");
+                return Ok(Ended::Done);
+            }
+            CheckOutcome::UpToDate { .. } => return Ok(Ended::Done),
+        };
+        let arm = match first {
+            HelperArm::Install { forced: true, .. } => first,
+            _ => {
+                let Some((root, person)) = read_halves(stop).await else {
+                    tracing::info!(
+                        "update-helper: SIGTERM while reading; exiting without installing"
+                    );
+                    let _ = std::fs::remove_file(&installer_path);
+                    return Ok(Ended::Done);
+                };
+                let arm = gate::second_arm(&first, &root, &person, *budget, now);
+                if let HelperArm::Defer {
+                    budget: kept,
+                    counted,
+                } = arm
+                {
+                    tracing::warn!(
+                        "update-helper: deferring the install after the download: {}",
+                        gate::defer_line(&root, &person, kept, now, counted)
+                    );
+                    let _ = std::fs::remove_file(&installer_path);
+                    save(budget, kept, path);
+                    return Ok(Ended::Waiting);
+                }
+                arm
+            }
+        };
+        if let HelperArm::Install {
+            warning: Some(warning),
+            ..
+        } = &arm
+        {
+            tracing::warn!("update-helper: {warning}");
+        }
+        // One last look before `installer(8)`: a SIGTERM after the last await
+        // (a forced install reads no half after its download) ends it too.
+        if futures::FutureExt::now_or_never(stop.as_mut()).is_some() {
+            tracing::info!("update-helper: SIGTERM before installing; exiting without installing");
+            let _ = std::fs::remove_file(&installer_path);
+            return Ok(Ended::Done);
+        }
+        // The budget resets just before `installer(8)` is spawned.
+        save(budget, gate::budget_for(&arm, *budget), path);
+        install_from_helper(current, latest, installer_path).await?;
+        Ok(Ended::Done)
+    }
+
+    /// Both halves, or `None` when SIGTERM came first.
+    async fn read_halves<F: Future<Output = ()>>(
+        stop: &mut Pin<&mut F>,
+    ) -> Option<(Reading, Reading)> {
+        tokio::select! {
+            halves = async { (read_root_half().await, read_persons_half().await) } => Some(halves),
+            _ = stop.as_mut() => None,
+        }
+    }
+
+    /// The root half, over the system socket, kept only when root serves it.
+    async fn read_root_half() -> Reading {
+        crate::one_row_home::read_live_work(
+            async {
+                let mut client = tunnel_core::localapi::connect_unix_served_by_root(
+                    tunnel_core::localapi::system_socket_path(),
+                )
+                .await?;
+                client.live_work().await
+            },
+            gate::ASK_TIMEOUT,
+        )
+        .await
+        .reading()
+    }
+
+    /// The console person's half, through FR-147's child as that person:
+    /// `one-row-home live-work`, read bounded and parsed strictly. Nobody at
+    /// the console (the login window is root's) is `not_running`.
+    async fn read_persons_half() -> Reading {
+        let uid = match std::fs::metadata("/dev/console") {
+            Ok(m) if m.uid() == 0 => return Reading::NotRunning,
+            Ok(m) => m.uid(),
+            Err(e) => {
+                tracing::warn!(error = %e, "update-helper: who is at the console could not be read");
+                return Reading::NoAnswer;
+            }
+        };
+        let Some(account) = crate::one_row::person_account(uid) else {
+            tracing::warn!(
+                uid,
+                "update-helper: the console's account could not be read"
+            );
+            return Reading::NoAnswer;
+        };
+        let verb = crate::one_row_home::Verb::LiveWork;
+        let out = match crate::one_row::spawn_person(&account, verb, b"").await {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::warn!(error = %e, uid, "update-helper: the person's live-work child did not run");
+                return Reading::NoAnswer;
+            }
+        };
+        match crate::one_row::reply_of(&account, verb, &out) {
+            Ok(reply) => reply.live_work.map_or(Reading::NoAnswer, |a| a.reading()),
+            Err(fail) => {
+                tracing::warn!(why = %fail.why, uid, "update-helper: the person's live-work reply was not read");
+                Reading::NoAnswer
+            }
+        }
+    }
+
+    /// One helper at a time: an exclusive `flock` on [`gate::LOCK_FILE`].
+    /// `Ok(None)` when another helper holds it.
+    fn take_lock(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(gate::LOCK_FILE))?;
+        // SAFETY: flock on a descriptor this process owns; it never blocks.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+
+    /// The budget root wrote, or no chain: never through a link, a regular
+    /// file only, bounded, parsed strictly ([`Budget::parse`]).
+    fn read_budget(path: &Path) -> Budget {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Budget::RESET,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "update-helper: the defer budget could not be read; no chain is pending");
+                return Budget::RESET;
+            }
+        };
+        let regular = file.metadata().is_ok_and(|m| m.is_file());
+        let mut bytes = Vec::new();
+        let read = regular
+            && (&file)
+                .take(gate::BUDGET_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok();
+        match read.then(|| Budget::parse(&bytes)).flatten() {
+            Some(budget) => budget,
+            None => {
+                tracing::warn!(path = %path.display(), "update-helper: the defer budget is not one root wrote; no chain is pending");
+                Budget::RESET
+            }
+        }
+    }
+
+    /// Root's write: a new file of its own (0600), synced, renamed over.
+    fn write_budget(path: &Path, budget: &Budget) -> std::io::Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(&budget.to_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Keep `new` (it counts in memory whatever the write does), and write it.
+    fn save(mem: &mut Budget, new: Budget, path: Option<&Path>) {
+        if *mem == new {
+            return;
+        }
+        let wrote = gate::keep_budget(mem, new, |budget| match path {
+            Some(path) => write_budget(path, budget),
+            None => Err(std::io::Error::other("root has no log folder")),
+        });
+        if let Err(e) = wrote {
+            tracing::warn!(error = %e, "update-helper: the defer budget was not written; it counts in memory for this run");
+        }
+    }
+
+    /// The program's device and inode: another means a manual install.
+    fn program_id(path: &Path) -> Option<(u64, u64)> {
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
     }
 }
 
@@ -3879,7 +6018,9 @@ async fn install_from_helper(
     }
     tracing::info!(
         %latest,
-        "update-helper: installed — postinstall re-bootstrapped the agent halves"
+        "update-helper: installer(8) exited 0; this helper cannot see what postinstall \
+         reloaded. /var/log/install.log says it: the root daemon when it is enabled, a \
+         person's login items when that person is signed in, and any WARNING"
     );
     Ok(())
 }
@@ -4012,6 +6153,165 @@ pub fn helper_owns_updates() -> Option<PathBuf> {
     }
 }
 
+/// #4352 rule 2 — the row a run started as: its primary enrollment's server,
+/// org, device id and kind, kept from the config the run starts from
+/// (`run_cmd`), never read again from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRow {
+    pub server_url: String,
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub ephemeral: bool,
+}
+
+impl RunRow {
+    /// The primary of `cfg`, the config a run starts from.
+    pub fn of(cfg: &crate::config::AgentConfig) -> Self {
+        Self {
+            server_url: cfg.server_url.clone(),
+            tenant_id: cfg.tenant_id.clone(),
+            agent_id: cfg.agent_id.clone(),
+            ephemeral: cfg.ephemeral,
+        }
+    }
+}
+
+/// What an OS stop removes ([`stop_removal`]): a row's server, and the token to
+/// remove it with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StopRemoval {
+    pub server_url: String,
+    pub agent_token: String,
+}
+
+/// Never prints the agent token.
+impl std::fmt::Debug for StopRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopRemoval")
+            .field("server_url", &self.server_url)
+            .field("agent_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// #4352 rule 2 — which row a stop removes, and with which token: the second
+/// pure helper of the stop, after [`should_self_unenroll`] (which decides
+/// whether, from the RUN's own `ephemeral`). `run` is the row the run started
+/// as and `run_token` the token it holds now (its live slot); `file` is the
+/// config as the stop reads it, `None` when it does not load. A worker with no
+/// enrollment (`unenrolled`) is no row at all.
+pub fn stop_removal(
+    run: &RunRow,
+    run_token: &str,
+    file: Option<&crate::config::AgentConfig>,
+    unenrolled: bool,
+    os_initiated_stop: bool,
+    update_in_flight: bool,
+) -> Option<StopRemoval> {
+    // The gate decides from the RUN's own kind: a row the file names and the
+    // run did not start as is never this stop's to remove.
+    if !should_self_unenroll(
+        run.ephemeral && !unenrolled,
+        os_initiated_stop,
+        update_in_flight,
+    ) {
+        return None;
+    }
+    // The run's own row, with the newest token for it: the file's while the
+    // file still names that row (an FR-103 renewal, a re-enrollment of the
+    // same row, `org set-primary` moving it to an `[[orgs]]` entry), else the
+    // run's own.
+    let agent_token = file
+        .and_then(|file| token_the_file_holds_for(file, run))
+        .unwrap_or(run_token)
+        .to_string();
+    Some(StopRemoval {
+        server_url: run.server_url.clone(),
+        agent_token,
+    })
+}
+
+/// The token `file` holds for the run's row, found as FR-103's renewal finds
+/// it (`RemoteConfigServices::stored_agent_token`): by the enrollment's
+/// (server, org), as the primary or an `[[orgs]]` entry, and only while that
+/// enrollment still names the run's device.
+fn token_the_file_holds_for<'a>(
+    file: &'a crate::config::AgentConfig,
+    run: &RunRow,
+) -> Option<&'a str> {
+    let (token, agent_id) = if file.is_primary_identity(&run.server_url, &run.tenant_id) {
+        (&file.agent_token, &file.agent_id)
+    } else {
+        let org = file
+            .orgs
+            .iter()
+            .find(|o| o.server_url == run.server_url && o.tenant_id == run.tenant_id)?;
+        (&org.agent_token, &org.agent_id)
+    };
+    (*agent_id == run.agent_id).then_some(token.as_str())
+}
+
+// ── FR-156 D6: the network move the update gate waits out ─────────────────
+
+/// What netstate saw move inside a window: any material Major, and the
+/// control path (`netstate::last_control_path_move_within`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NetMoves {
+    pub any_major: bool,
+    pub control_path: bool,
+}
+
+/// Netstate's two stamps, read for [`NET_TRANSITION_WINDOW`].
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+fn netstate_moves() -> NetMoves {
+    use tunnel_core::overlay::netstate;
+    NetMoves {
+        any_major: netstate::last_major_within(NET_TRANSITION_WINDOW),
+        control_path: netstate::last_control_path_move_within(NET_TRANSITION_WINDOW),
+    }
+}
+
+/// FR-156 D6 — the move [`net_transition_recent`] reports, and so every gate
+/// that reads `Busy`'s: with the switch on, a move of the control path; off,
+/// any material Major, as before.
+fn gate_moved(control_path_only: bool, moves: NetMoves) -> bool {
+    if control_path_only {
+        moves.control_path
+    } else {
+        moves.any_major
+    }
+}
+
+/// FR-156 D6's kill switch, `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (default on).
+/// On Windows the service hands it to the worker that runs this gate
+/// (`tunnel_core::env::LIVE_WORK_SWITCHES`).
+fn control_path_move_only() -> bool {
+    tunnel_core::env::flag(tunnel_core::env::UPDATE_CONTROL_PATH_MOVE, true)
+}
+
+/// FR-156 D6's backstop — whether the gate's move came inside `window`: a move
+/// of the control path, or with D6's switch off any material Major, as
+/// [`net_transition_recent`] reads it for its own window. No overlay, no
+/// netstate: never.
+fn moved_within(window: Duration) -> bool {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        use tunnel_core::overlay::netstate;
+        gate_moved(
+            control_path_move_only(),
+            NetMoves {
+                any_major: netstate::last_major_within(window),
+                control_path: netstate::last_control_path_move_within(window),
+            },
+        )
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 // RETIRED-NAME-ANCHOR-BEGIN
 // The fixtures below are REAL published release-asset names. Rewriting them would
 // make these tests assert against files that never existed, and the picker they
@@ -4107,8 +6407,12 @@ mod tests {
             "a disabled updater must install no trigger"
         );
         assert!(
-            !super::request_update_now(None),
+            !super::request_update_now(a_push(None)),
             "a push to a daemon whose updater is off must report undeliverable"
+        );
+        assert!(
+            !super::request_update_recheck(),
+            "#4245: so must the recheck after a long control-socket outage"
         );
     }
 
@@ -4214,6 +6518,12 @@ mod tests {
 
     use super::*;
 
+    /// FR-156 P2b — an operator's push as a frame from P2a's server carries
+    /// it: `pin`, 900 s, and an id.
+    fn a_push(pin: Option<&str>) -> Push {
+        Push::from_frame_at(pin.map(String::from), Some(900), Some("p".into()), 0, 0)
+    }
+
     /// A non-root macOS agent must FAIL the spawn rather than report a
     /// successful handoff.
     ///
@@ -4244,7 +6554,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_check_interval_default_is_24h() {
+    fn resolve_check_interval_default_is_the_builtin() {
         assert_eq!(
             resolve_check_interval_with(None, None),
             CHECK_INTERVAL,
@@ -4378,6 +6688,151 @@ mod tests {
                 want,
                 "ephemeral={ephemeral} os_initiated_stop={os_stop} update_in_flight={in_flight}"
             );
+        }
+    }
+
+    // ---- #4352 rule 2: a stop removes only the row its run started as -----
+
+    const STOP_SERVER: &str = "https://roomler.invalid";
+
+    /// Row A, the one the run started as: ephemeral unless said otherwise.
+    fn run_a(ephemeral: bool) -> RunRow {
+        RunRow {
+            server_url: STOP_SERVER.into(),
+            tenant_id: "t-1".into(),
+            agent_id: "row-a".into(),
+            ephemeral,
+        }
+    }
+
+    /// The config file as the stop reads it, its primary naming `agent_id`.
+    fn file_naming(
+        tenant_id: &str,
+        agent_id: &str,
+        token: &str,
+        ephemeral: bool,
+    ) -> crate::config::AgentConfig {
+        let mut cfg = crate::config::test_fixture();
+        cfg.server_url = STOP_SERVER.into();
+        cfg.tenant_id = tenant_id.into();
+        cfg.agent_id = agent_id.into();
+        cfg.agent_token = token.into();
+        cfg.ephemeral = ephemeral;
+        cfg
+    }
+
+    fn removal(token: &str) -> Option<StopRemoval> {
+        Some(StopRemoval {
+            server_url: STOP_SERVER.into(),
+            agent_token: token.into(),
+        })
+    }
+
+    /// An OS stop with no update in flight, of an enrolled worker.
+    fn os_stop(
+        run: &RunRow,
+        run_token: &str,
+        file: Option<&crate::config::AgentConfig>,
+    ) -> Option<StopRemoval> {
+        stop_removal(run, run_token, file, false, true, false)
+    }
+
+    /// T7 — the run started ephemeral as row A, and the file now names an
+    /// ephemeral row B (a re-enrollment written while the daemon ran, then
+    /// any OS stop): A is removed, with the run's token; B is not. Also when
+    /// B is in another org (`enroll --replace`), and when the file does not
+    /// load at the stop.
+    #[test]
+    fn t7_a_stop_removes_the_runs_row_not_the_one_the_file_names() {
+        let run = run_a(true);
+        let b_same_org = file_naming("t-1", "row-b", "B-TOK", true);
+        let b_other_org = file_naming("t-2", "row-b", "B-TOK", true);
+        for (case, file) in [
+            ("B in the same org", Some(&b_same_org)),
+            ("B in another org", Some(&b_other_org)),
+            ("a file that does not load", None),
+        ] {
+            assert_eq!(os_stop(&run, "A-TOK", file), removal("A-TOK"), "{case}");
+        }
+    }
+
+    /// T8 — the run started PERMANENT as row A, and the file names an
+    /// ephemeral row B: nothing is removed.
+    #[test]
+    fn t8_a_permanent_run_removes_nothing_whatever_the_file_names() {
+        let run = run_a(false);
+        let b = file_naming("t-1", "row-b", "B-TOK", true);
+        assert_eq!(os_stop(&run, "A-TOK", Some(&b)), None);
+    }
+
+    /// T9 — the common case is unchanged: the run started ephemeral as row A,
+    /// the file still names A, with a newer token (an FR-103 renewal, or a
+    /// re-enrollment of the same row): A is removed, with the newer token.
+    /// The same when `org set-primary` has moved A to an `[[orgs]]` entry.
+    #[test]
+    fn t9_the_runs_row_still_in_the_file_is_removed_with_the_files_newer_token() {
+        let run = run_a(true);
+        let a = file_naming("t-1", "row-a", "A-NEWER-TOK", true);
+        assert_eq!(os_stop(&run, "A-TOK", Some(&a)), removal("A-NEWER-TOK"));
+        let same = file_naming("t-1", "row-a", "A-TOK", true);
+        assert_eq!(os_stop(&run, "A-TOK", Some(&same)), removal("A-TOK"));
+    }
+
+    /// T9 — row A moved beside a new primary by `org set-primary`: the file
+    /// still names A, in its `[[orgs]]` entry, and that entry's token is used.
+    #[test]
+    fn t9_the_runs_row_moved_to_an_org_entry_takes_that_entrys_token() {
+        let run = run_a(true);
+        let mut file = file_naming("t-9", "row-c", "C-TOK", false);
+        file.orgs = vec![crate::config::OrgEntry {
+            label: "was-primary".into(),
+            server_url: STOP_SERVER.into(),
+            ws_url: None,
+            agent_token: "A-ENTRY-TOK".into(),
+            agent_id: "row-a".into(),
+            tenant_id: "t-1".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        }];
+        assert_eq!(os_stop(&run, "A-TOK", Some(&file)), removal("A-ENTRY-TOK"));
+    }
+
+    /// T10 — today's table is unchanged: the internal arm (the updater
+    /// restarting us), an update in flight, and a worker with no enrollment
+    /// remove nothing, whatever the file names.
+    #[test]
+    fn t10_the_internal_arm_an_update_and_unenrolled_remove_nothing() {
+        let run = run_a(true);
+        let a = file_naming("t-1", "row-a", "A-TOK", true);
+        let b = file_naming("t-1", "row-b", "B-TOK", true);
+        for file in [Some(&a), Some(&b), None] {
+            for (case, unenrolled, os_initiated_stop, update_in_flight) in [
+                ("the internal arm", false, false, false),
+                ("the internal arm, an update in flight", false, false, true),
+                ("an update in flight", false, true, true),
+                ("unenrolled", true, true, false),
+                ("unenrolled, the internal arm", true, false, false),
+            ] {
+                assert_eq!(
+                    stop_removal(
+                        &run,
+                        "A-TOK",
+                        file,
+                        unenrolled,
+                        os_initiated_stop,
+                        update_in_flight
+                    ),
+                    None,
+                    "{case}, file {:?}",
+                    file.map(|f| &f.agent_id)
+                );
+            }
         }
     }
 
@@ -4698,7 +7153,9 @@ mod tests {
             // only thing under test here.
             return;
         }
-        let err = run_update_helper().await.expect_err("must refuse non-root");
+        let err = run_update_helper(std::future::pending())
+            .await
+            .expect_err("must refuse non-root");
         assert!(
             err.to_string().contains("must run as root"),
             "unexpected refusal: {err:#}"
@@ -5465,7 +7922,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    async fn drained(tx: &tokio::sync::mpsc::Sender<Option<String>>) {
+    async fn drained(tx: &tokio::sync::mpsc::Sender<UpdateAsk>) {
         for _ in 0..200 {
             if tx.capacity() == tx.max_capacity() {
                 return;
@@ -5515,21 +7972,39 @@ mod tests {
             .await
         });
 
-        trigger_tx.send(None).await.expect("push");
+        trigger_tx
+            .send(UpdateAsk::Operator(a_push(None)))
+            .await
+            .expect("push");
         drained(&trigger_tx).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!wake.exists(), "with the helper off, a push wakes nothing");
 
         on.store(true, std::sync::atomic::Ordering::SeqCst);
-        trigger_tx.send(None).await.expect("push");
+        trigger_tx
+            .send(UpdateAsk::Operator(a_push(None)))
+            .await
+            .expect("push");
         assert!(
             appears_soon(&wake).await,
             "the push that finds the helper on is forwarded"
         );
 
         std::fs::remove_file(&wake).expect("the helper consumes it");
-        trigger_tx.send(None).await.expect("push");
+        trigger_tx
+            .send(UpdateAsk::Operator(a_push(None)))
+            .await
+            .expect("push");
         assert!(appears_soon(&wake).await, "and so is every later one");
+
+        // #4245 — the recheck after a long control-socket outage wakes the
+        // helper as a push does.
+        std::fs::remove_file(&wake).expect("the helper consumes it");
+        trigger_tx
+            .send(UpdateAsk::OutageRecheck)
+            .await
+            .expect("recheck");
+        assert!(appears_soon(&wake).await, "a recheck is forwarded too");
 
         shutdown_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(5), task)
@@ -5569,7 +8044,10 @@ mod tests {
             !wake.exists(),
             "the recheck hands over without inventing a wake"
         );
-        trigger_tx.send(None).await.expect("push");
+        trigger_tx
+            .send(UpdateAsk::Operator(a_push(None)))
+            .await
+            .expect("push");
         assert!(appears_soon(&wake).await, "the next push is forwarded");
 
         shutdown_tx.send(true).expect("shutdown");
@@ -5581,16 +8059,21 @@ mod tests {
 
     /// A push, on a host whose helper owns updates, writes the wake file and
     /// nothing else — a pinned push too (the pin never crosses the boundary;
-    /// the helper installs the latest). The loop ends on shutdown.
+    /// the helper installs the latest). #4245 cell 8: the recheck after a long
+    /// control-socket outage writes it as a push does, and its line names the
+    /// recheck, never `rc:agent.update`. The loop ends on shutdown.
     #[tokio::test]
-    async fn a_forwarded_push_writes_the_wake_file_and_nothing_else() {
+    async fn a_forwarded_push_or_recheck_writes_the_wake_file_and_nothing_else() {
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
         let tmp = tempfile::tempdir().expect("tempdir");
         let wake = tmp.path().join("roomler-update-check");
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel(4);
         let w = wake.clone();
+        let book = std::sync::Arc::new(AskBook::default());
+        let b = book.clone();
         let task =
-            tokio::spawn(async move { forward_triggers_to(&w, shutdown_rx, trigger_rx).await });
+            tokio::spawn(async move { forward_triggers_to(&w, &b, shutdown_rx, trigger_rx).await });
 
         async fn appears(p: &std::path::Path) -> bool {
             for _ in 0..200 {
@@ -5602,17 +8085,51 @@ mod tests {
             false
         }
 
-        trigger_tx.send(None).await.expect("push");
+        assert_eq!(book.newest(), None);
+        trigger_tx
+            .send(UpdateAsk::Operator(a_push(None)))
+            .await
+            .expect("push");
         assert!(appears(&wake).await, "a push writes the wake file");
+        // FR-151 D3 — recorded before the wake file was written, so the
+        // helper it wakes reads the push.
+        assert_eq!(
+            book.newest().map(|ask| ask.by),
+            Some(AskedBy::Operator { pin: None }),
+            "a push is recorded before its wake"
+        );
 
         std::fs::remove_file(&wake).expect("the helper consumes it");
         trigger_tx
-            .send(Some("agent-v0.4.1".to_string()))
+            .send(UpdateAsk::Operator(a_push(Some("agent-v0.4.1"))))
             .await
             .expect("pinned push");
         assert!(
             appears(&wake).await,
             "a pinned push still only wakes the helper"
+        );
+        let pinned = book.newest().expect("the pinned push is recorded");
+        assert_eq!(
+            pinned.by,
+            AskedBy::Operator {
+                pin: Some("agent-v0.4.1".to_string())
+            },
+            "with its pin, which the helper ignores"
+        );
+
+        std::fs::remove_file(&wake).expect("the helper consumes it");
+        trigger_tx
+            .send(UpdateAsk::OutageRecheck)
+            .await
+            .expect("recheck");
+        assert!(
+            appears(&wake).await,
+            "a recheck writes the wake file as a push does"
+        );
+        assert_eq!(
+            book.newest(),
+            Some(pinned),
+            "a recheck records no ask: on a Mac it is a plain wake"
         );
 
         shutdown_tx.send(true).expect("shutdown");
@@ -5620,6 +8137,24 @@ mod tests {
             .await
             .expect("the forwarder ends on shutdown")
             .expect("no panic");
+
+        let text = log.text();
+        let queued: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("queued for the root update helper"))
+            .collect();
+        assert_eq!(queued.len(), 3, "one line a wake:\n{text}");
+        for push in &queued[..2] {
+            assert!(push.contains("rc:agent.update queued"), "{push}");
+        }
+        assert!(
+            queued[2].contains("the update recheck after a long control-socket outage queued"),
+            "{text}"
+        );
+        assert!(
+            !queued[2].contains("rc:agent.update"),
+            "a recheck is never called rc:agent.update: {text}"
+        );
     }
 
     /// FR-96 P3 — the words `install.sh` matches are the words this binary
@@ -5719,6 +8254,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #3932 — every candidate hands dpkg `tunnel_core::dpkg::OPTIONS` where
+    /// dpkg reads them: `dpkg` before its action (it stops reading options at
+    /// the first argument that is not one), `apt-get` as
+    /// `-o Dpkg::Options::=<option>`. These are the argv the real-dpkg cell
+    /// ran: an edited configuration file stays, exit 0, the package
+    /// configured, nothing read from stdin.
+    #[test]
+    fn linux_install_candidates_keep_an_edited_configuration_file() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let to_dpkg = "Dpkg::Options::=--force-confold";
+        assert_eq!(
+            linux_install_candidates(0, DEB),
+            vec![
+                ("apt-get", s(&["install", "-y", "-o", to_dpkg, DEB])),
+                ("dpkg", s(&["--force-confold", "--install", DEB])),
+            ]
+        );
+        let apt = s(&["apt-get", "install", "-y", "-o", to_dpkg, DEB]);
+        let sudo = [s(&["-n"]), apt.clone()].concat();
+        assert_eq!(
+            linux_install_candidates(1000, DEB),
+            vec![("pkexec", apt), ("sudo", sudo)]
+        );
+        // The vectors above are the whole set: a new option is a new cell run.
+        assert_eq!(tunnel_core::dpkg::OPTIONS, ["--force-confold"]);
     }
 
     fn mk_release(tag: &str, draft: bool, prerelease: bool) -> GithubRelease {
@@ -6210,6 +8772,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&staging);
     }
 
+    /// #4302 — asked, the copy gets the runtime libraries that sit beside the
+    /// EXE; not asked, it is staged alone, as before.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn staged_watcher_gets_its_runtime_libraries_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let staging = root.path().join("staging");
+        let bare = root.path().join("bare");
+        for dir in [&install, &staging, &bare] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = install.join("roomlerd.exe");
+        std::fs::write(&exe, b"MZ-fake").unwrap();
+        for lib in WATCHER_RUNTIME_LIBS {
+            std::fs::write(install.join(lib), lib.as_bytes()).unwrap();
+        }
+
+        let (launch, staged) = stage_watcher_exe_with(&exe, &staging.join("pkg.msi"), true);
+        assert!(staged);
+        assert_eq!(launch, staging.join("roomlerd-watch.exe"));
+        for lib in WATCHER_RUNTIME_LIBS {
+            assert_eq!(
+                std::fs::read(staging.join(lib)).unwrap(),
+                lib.as_bytes(),
+                "{lib} is not beside the copy"
+            );
+        }
+
+        let (launch, staged) = stage_watcher_exe_with(&exe, &bare.join("pkg.msi"), false);
+        assert!(staged);
+        assert_eq!(launch, bare.join("roomlerd-watch.exe"));
+        for lib in WATCHER_RUNTIME_LIBS {
+            assert!(!bare.join(lib).exists(), "{lib} placed without being asked");
+        }
+    }
+
+    /// #4302 — the libraries go beside the copy only in a staging dir of ours,
+    /// made holding the SYSTEM token.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn runtime_libraries_only_in_a_staging_dir_of_ours() {
+        let ours = stage_dir().expect("stage_dir");
+        assert!(may_stage_runtime_libs(&ours, true));
+        assert!(!may_stage_runtime_libs(&ours, false), "not holding SYSTEM");
+        let other = std::env::temp_dir().join("rw-libs-not-ours");
+        assert!(!may_stage_runtime_libs(&other, true), "not a staging dir");
+        let _ = std::fs::remove_dir_all(&ours);
+    }
+
+    /// #4302 — the list is what both MSIs place beside the EXE. `wintun.dll` is
+    /// the one library left out: the overlay opens it when it starts, and the
+    /// watcher never starts the overlay. A library added to either MSI fails
+    /// here until it is placed on this list or left out by name.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watcher_runtime_libraries_are_what_the_msis_ship() {
+        let mut ours = WATCHER_RUNTIME_LIBS.to_vec();
+        ours.sort_unstable();
+        for table in [
+            include_str!("../wix/main.wxs"),
+            include_str!("../wix-perMachine/main.wxs"),
+        ] {
+            let mut shipped: Vec<&str> = table
+                .split("Name='")
+                .skip(1)
+                .filter_map(|rest| rest.split('\'').next())
+                .filter(|name| name.ends_with(".dll") && *name != "wintun.dll")
+                .collect();
+            shipped.sort_unstable();
+            shipped.dedup();
+            assert_eq!(shipped, ours);
+        }
+    }
+
+    /// #4302 — the watcher gets a console of its own, with no window, and is no
+    /// process without a console.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watcher_gets_a_console_of_its_own() {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        let flags = watcher_creation_flags();
+        assert_eq!(flags & CREATE_NO_WINDOW, CREATE_NO_WINDOW);
+        assert_eq!(
+            flags & (DETACHED_PROCESS | CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP),
+            0
+        );
+    }
+
     // ----- msiexec_argv (Plan rc.18 P1) -------------------------------
 
     /// #3289 — the constant is only as true as the two tables it describes. Whoever
@@ -6389,21 +9042,19 @@ mod tests {
         // property because perUser MSIs don't define the WiX
         // `EnableSystemContext` CA at all.
         assert_eq!(
-            preserve_system_context_property_for(
-                WindowsInstallFlavour::PerUser,
-                Ok(Some("1".into())),
-            ),
+            preserve_system_context_property_for(WindowsInstallFlavour::PerUser, || Ok(Some(
+                "1".into()
+            )),),
             Vec::<(String, String)>::new()
         );
         assert_eq!(
-            preserve_system_context_property_for(WindowsInstallFlavour::PerUser, Ok(None),),
+            preserve_system_context_property_for(WindowsInstallFlavour::PerUser, || Ok(None)),
             Vec::<(String, String)>::new()
         );
         assert_eq!(
-            preserve_system_context_property_for(
-                WindowsInstallFlavour::PerUser,
-                Err("nope".into()),
-            ),
+            preserve_system_context_property_for(WindowsInstallFlavour::PerUser, || Err(
+                "nope".into()
+            ),),
             Vec::<(String, String)>::new()
         );
     }
@@ -6414,10 +9065,10 @@ mod tests {
         // pass `ENABLE_SYSTEM_CONTEXT=1`. Without this assertion the
         // WiX DisableSystemContext CA would strip the env var on every
         // auto-update (field-repro WINHOST-A 2026-05-24, rc.55 self-update).
-        let result = preserve_system_context_property_for(
-            WindowsInstallFlavour::PerMachine,
-            Ok(Some("1".into())),
-        );
+        let result =
+            preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || {
+                Ok(Some("1".into()))
+            });
         assert_eq!(
             result,
             vec![("ENABLE_SYSTEM_CONTEXT".to_string(), "1".to_string())]
@@ -6431,7 +9082,7 @@ mod tests {
         // runs DisableSystemContext which is an idempotent no-op when
         // there's nothing to disable.
         assert_eq!(
-            preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, Ok(None),),
+            preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || Ok(None)),
             Vec::<(String, String)>::new()
         );
     }
@@ -6447,10 +9098,9 @@ mod tests {
         // `system_swap_enabled` to also be strict.
         for v in ["0", "true", "yes", "on", "TRUE", "", "anything"] {
             assert_eq!(
-                preserve_system_context_property_for(
-                    WindowsInstallFlavour::PerMachine,
-                    Ok(Some(v.into())),
-                ),
+                preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || Ok(
+                    Some(v.into())
+                ),),
                 Vec::<(String, String)>::new(),
                 "non-\"1\" env value {v:?} must NOT pass ENABLE_SYSTEM_CONTEXT"
             );
@@ -6464,11 +9114,80 @@ mod tests {
         // Operator can re-enable SystemContext manually via
         // `roomlerd enable-system-context` if needed.
         assert_eq!(
-            preserve_system_context_property_for(
-                WindowsInstallFlavour::PerMachine,
-                Err("SCM RegOpenKeyEx returned 5 ERROR_ACCESS_DENIED".into()),
-            ),
+            preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || Err(
+                "SCM RegOpenKeyEx returned 5 ERROR_ACCESS_DENIED".into()
+            ),),
             Vec::<(String, String)>::new()
+        );
+    }
+
+    /// #3889 — a per-user install registers no service, so its self-update
+    /// never asks for the service's environment and logs nothing about the
+    /// SystemContext switch: the flavour is checked first. Whatever the read
+    /// would have answered, it is never made.
+    #[test]
+    fn a_per_user_update_never_reads_the_service_environment() {
+        /// What the service's environment would have answered.
+        type Answer = fn() -> Result<Option<String>, String>;
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
+        let answers: [Answer; 3] = [
+            || Ok(Some("1".into())),
+            || Ok(None),
+            || Err("the service is not installed".into()),
+        ];
+        for answer in answers {
+            let asked = std::cell::Cell::new(false);
+            let props =
+                preserve_system_context_property_for(WindowsInstallFlavour::PerUser, || {
+                    asked.set(true);
+                    answer()
+                });
+            assert!(props.is_empty(), "{props:?}");
+            assert!(
+                !asked.get(),
+                "a per-user update asked for the service environment ({:?})",
+                answer()
+            );
+        }
+        let text = log.text();
+        assert!(
+            !text.contains("ROOMLERD_ENABLE_SYSTEM_SWAP"),
+            "a per-user update logged about the SystemContext switch:\n{text}"
+        );
+    }
+
+    /// #3889 — a per-Machine update keeps its read, one per update, its INFO
+    /// when the switch is on and its WARN when the read fails.
+    #[test]
+    fn a_per_machine_update_reads_the_service_environment_and_says_what_it_found() {
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
+        let reads = std::cell::Cell::new(0);
+        let on = preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || {
+            reads.set(reads.get() + 1);
+            Ok(Some("1".into()))
+        });
+        assert_eq!(
+            on,
+            vec![("ENABLE_SYSTEM_CONTEXT".to_string(), "1".to_string())]
+        );
+        let failed =
+            preserve_system_context_property_for(WindowsInstallFlavour::PerMachine, || {
+                reads.set(reads.get() + 1);
+                Err("SCM RegOpenKeyEx returned 5 ERROR_ACCESS_DENIED".into())
+            });
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(reads.get(), 2, "one read per update");
+        let text = log.text();
+        assert!(
+            text.lines().any(|l| l.contains("INFO")
+                && l.contains("updater: detected ROOMLERD_ENABLE_SYSTEM_SWAP=1 in service env")),
+            "no INFO for the switch that was on:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.contains("WARN")
+                && l.contains("updater: failed to read SCM env var ROOMLERD_ENABLE_SYSTEM_SWAP")
+                && l.contains("ERROR_ACCESS_DENIED")),
+            "no WARN for the read that failed:\n{text}"
         );
     }
 
@@ -6491,13 +9210,19 @@ mod tests {
     /// R5b — a fresh network transition gates exactly like an active
     /// transfer: an install restart adjacent to a VPN capture forfeits
     /// every grandfathered flow (field 2026-08-16), so the cycle defers
-    /// (fast recheck) until the window passes or the defer cap forces it.
+    /// (fast recheck) until the window passes. FR-156 P2b: the cap no longer
+    /// forces over it (W7); the rule before P2b did, and still does with the
+    /// switch off.
     #[test]
     fn decide_defer_defers_on_a_fresh_network_transition() {
         assert_eq!(decide_defer(0, true, 0), DeferDecision::DeferOnce);
         assert_eq!(decide_defer(0, true, 6), DeferDecision::DeferOnce);
         assert_eq!(
             decide_defer(0, true, MAX_CONSECUTIVE_DEFERS),
+            DeferDecision::DeferOnce
+        );
+        assert_eq!(
+            decide_defer_as_before(0, true, MAX_CONSECUTIVE_DEFERS),
             DeferDecision::ForceAfterDefers
         );
         // Both gates at once still just defers once per cycle.
@@ -6513,7 +9238,16 @@ mod tests {
         );
         // And anything above it.
         assert_eq!(
+            decide_defer(99, false, MAX_CONSECUTIVE_DEFERS + 50),
+            DeferDecision::ForceAfterDefers
+        );
+        // FR-156 P2b — but never over a wedge (W7); before P2b, over that too.
+        assert_eq!(
             decide_defer(99, true, MAX_CONSECUTIVE_DEFERS + 50),
+            DeferDecision::DeferOnce
+        );
+        assert_eq!(
+            decide_defer_as_before(99, true, MAX_CONSECUTIVE_DEFERS + 50),
             DeferDecision::ForceAfterDefers
         );
     }
@@ -6525,10 +9259,1383 @@ mod tests {
         // TRANSFER_DEFER_RECHECK should be shorter than CHECK_INTERVAL
         // (the whole point — react faster when uploads finish).
         assert!(TRANSFER_DEFER_RECHECK < CHECK_INTERVAL);
-        // MAX_CONSECUTIVE_DEFERS at 1h cadence + 24h initial = at
-        // most ~31h between successful update fires for a
+        // MAX_CONSECUTIVE_DEFERS at 1h cadence + the 4 h CHECK_INTERVAL
+        // = at most ~11h between successful update fires for a
         // chronically-busy host. Bounded.
         assert!(MAX_CONSECUTIVE_DEFERS >= 3 && MAX_CONSECUTIVE_DEFERS <= 24);
+    }
+
+    // ---- #3429 — the periodic check waits for live remote work ----
+    //
+    // Each cell reads the daemon's own counts through `busy::now`, as the
+    // loop does, and decides with `periodic_gate`. Tests share the process:
+    // a cell only ever ADDS work to what another test may hold, so each
+    // asserts what its own work decides, never that nothing else is live.
+
+    /// The daemon's registry, holding one live remote-control session as the
+    /// signalling loop registers it.
+    fn one_live_session() -> crate::rc_sessions::RcSessionRegistry {
+        let sessions = crate::rc_sessions::RcSessionRegistry::new();
+        let (kill, _) = tokio::sync::mpsc::channel(1);
+        sessions.insert(
+            bson::oid::ObjectId::new(),
+            "viewer".into(),
+            "VIEW".into(),
+            String::new(),
+            kill,
+        );
+        sessions
+    }
+
+    /// Cell 1 — a remote-control session in the registry defers the periodic
+    /// update, rechecked in the hour a transfer gets.
+    #[test]
+    fn a_live_session_defers_the_periodic_update_by_the_hour() {
+        let busy = crate::busy::now(&one_live_session());
+        assert_eq!(busy.rc_sessions, 1, "{busy}");
+        assert_eq!(
+            periodic_gate(&busy, 0),
+            (DeferDecision::DeferOnce, TRANSFER_DEFER_RECHECK),
+            "{busy}"
+        );
+    }
+
+    /// Cell 2 — an open SSH connection defers it the same way: the count
+    /// `serve_conn`, and the carry to the SYSTEM service, hold.
+    #[cfg(feature = "ssh-server")]
+    #[test]
+    fn a_live_ssh_connection_defers_the_periodic_update() {
+        let _connection = crate::ssh::LiveConnection::open();
+        let busy = crate::busy::now(&crate::rc_sessions::RcSessionRegistry::new());
+        assert!(busy.ssh_connections >= 1, "{busy}");
+        assert_eq!(
+            periodic_gate(&busy, 0),
+            (DeferDecision::DeferOnce, TRANSFER_DEFER_RECHECK),
+            "{busy}"
+        );
+    }
+
+    /// Cell 3 — a Fleet RPC run defers it: a guard on the count the gate
+    /// reads, as the exec engine holds one for each run (`busy::exec_run`).
+    /// This thread's count, so no other test's command is read here.
+    #[test]
+    fn a_live_exec_run_defers_the_periodic_update() {
+        let runs = crate::power::new_activity_counter();
+        crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = Some(runs.clone()));
+        let run = crate::power::ActivityGuard::new(&runs);
+        let during = crate::busy::now(&crate::rc_sessions::RcSessionRegistry::new());
+        drop(run);
+        let after = crate::busy::now(&crate::rc_sessions::RcSessionRegistry::new());
+        crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = None);
+        assert_eq!(during.exec_runs, 1, "{during}");
+        assert_eq!(
+            periodic_gate(&during, 0),
+            (DeferDecision::DeferOnce, TRANSFER_DEFER_RECHECK),
+            "{during}"
+        );
+        assert_eq!(after.exec_runs, 0, "{after}");
+    }
+
+    /// Cell 4 — the control: with nothing live the check proceeds, whatever
+    /// came before, so the gate never holds an idle device back.
+    #[test]
+    fn with_nothing_live_the_periodic_update_proceeds() {
+        let idle = crate::busy::Busy::IDLE;
+        assert_eq!(periodic_gate(&idle, 0).0, DeferDecision::Proceed);
+        assert_eq!(
+            periodic_gate(&idle, MAX_CONSECUTIVE_DEFERS).0,
+            DeferDecision::Proceed
+        );
+    }
+
+    /// Cell 5 — the budget is the transfers': a session that never ends is
+    /// deferred seven times in a row, and the eighth check forces through.
+    #[test]
+    fn a_session_that_stays_is_forced_after_seven_defers() {
+        let busy = crate::busy::now(&one_live_session());
+        for defers in 0..MAX_CONSECUTIVE_DEFERS {
+            assert_eq!(
+                periodic_gate(&busy, defers).0,
+                DeferDecision::DeferOnce,
+                "after {defers} defers: {busy}"
+            );
+        }
+        assert_eq!(
+            periodic_gate(&busy, MAX_CONSECUTIVE_DEFERS).0,
+            DeferDecision::ForceAfterDefers,
+            "{busy}"
+        );
+    }
+
+    /// Cell 6 — an operator's forced update still proceeds over a live
+    /// session, and its warning names the session.
+    #[test]
+    fn the_forced_updates_warning_names_a_live_session() {
+        let busy = crate::busy::now(&one_live_session());
+        let warning = forced_update_warning(&busy);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("1 remote-control session")),
+            "{warning:?} for {busy}"
+        );
+        assert_eq!(forced_update_warning(&crate::busy::Busy::IDLE), None);
+    }
+
+    /// R5b: a network transition alone rechecks in two minutes, the hour once
+    /// live work stands beside it. FR-156 P2b: at the cap it defers again, two
+    /// minutes at a time (W7), and an install of the daemon's own in flight
+    /// is a wedge the gate waits out like a move. With the switch off, the
+    /// rule before P2b: the cap forces over a move, and an install in flight
+    /// is no input here (the replaced-binary watch's alone).
+    #[test]
+    fn a_network_transition_alone_keeps_its_fast_recheck() {
+        use crate::busy::Busy;
+        let moved = Busy {
+            net_transition: true,
+            ..Busy::IDLE
+        };
+        assert_eq!(
+            periodic_gate(&moved, 0),
+            (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate(&moved, MAX_CONSECUTIVE_DEFERS),
+            (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate_with(&moved, MAX_CONSECUTIVE_DEFERS, GateRules::AS_BEFORE).0,
+            DeferDecision::ForceAfterDefers
+        );
+        let moved_in_a_session = Busy {
+            rc_sessions: 1,
+            ..moved
+        };
+        assert_eq!(
+            periodic_gate(&moved_in_a_session, 0),
+            (DeferDecision::DeferOnce, TRANSFER_DEFER_RECHECK)
+        );
+        let installing = Busy {
+            install_in_flight: true,
+            ..Busy::IDLE
+        };
+        assert_eq!(
+            periodic_gate(&installing, 0),
+            (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate_with(&installing, 0, GateRules::AS_BEFORE).0,
+            DeferDecision::Proceed
+        );
+    }
+
+    // ---- #4245 — the recheck after a long control-socket outage waits too ----
+    //
+    // The recheck is the timer's cycle run early: `cycle_arm` decides it with
+    // `periodic_gate`, on the one defer budget, and only an operator's push
+    // takes the forced arm (since FR-156 P2b, with its switch off; on, the
+    // push's own arm). Each cell decides from a `Busy` it builds or reads
+    // (as the #3429 cells above do), never through the process-wide trigger.
+
+    /// Cell 1 — an outage recheck with a remote-control session in the
+    /// daemon's registry: the gate defers it, rechecked in the hour, and no
+    /// check runs this cycle.
+    #[test]
+    fn an_outage_recheck_with_a_live_session_defers_by_the_hour() {
+        let busy = crate::busy::now(&one_live_session());
+        assert_eq!(busy.rc_sessions, 1, "{busy}");
+        assert_eq!(
+            cycle_arm(Some(&UpdateAsk::OutageRecheck), &busy, 0, false, false),
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: TRANSFER_DEFER_RECHECK,
+            },
+            "{busy}"
+        );
+    }
+
+    /// Cell 2 — an open SSH connection defers it the same way. One on the
+    /// mesh needs no control socket, so it outlives any outage of it. Built,
+    /// not opened: the count is the process's, and other cells read it
+    /// (`a_live_ssh_connection_defers_the_periodic_update` reads a real one).
+    #[test]
+    fn an_outage_recheck_with_a_live_ssh_connection_defers() {
+        let busy = crate::busy::Busy {
+            ssh_connections: 1,
+            ..crate::busy::Busy::IDLE
+        };
+        assert_eq!(
+            cycle_arm(Some(&UpdateAsk::OutageRecheck), &busy, 0, false, false),
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: TRANSFER_DEFER_RECHECK,
+            },
+            "{busy}"
+        );
+    }
+
+    /// Cell 3 — with nothing live the recheck proceeds through the gate: the
+    /// check runs at once, the fleet-heal the recheck is for.
+    #[test]
+    fn an_outage_recheck_with_nothing_live_proceeds() {
+        let arm = cycle_arm(
+            Some(&UpdateAsk::OutageRecheck),
+            &crate::busy::Busy::IDLE,
+            0,
+            false,
+            false,
+        );
+        assert!(
+            matches!(
+                arm,
+                CycleArm::Gated {
+                    decision: DeferDecision::Proceed,
+                    ..
+                }
+            ),
+            "{arm:?}"
+        );
+    }
+
+    /// Cell 4 — one budget: timer cycles and outage rechecks, in turn, with a
+    /// session that stays, spend the same consecutive-defer count, and a
+    /// recheck at [`MAX_CONSECUTIVE_DEFERS`] forces as the timer's would.
+    #[test]
+    fn an_outage_recheck_at_the_cap_forces_on_the_one_budget() {
+        let busy = crate::busy::now(&one_live_session());
+        let recheck = UpdateAsk::OutageRecheck;
+        let mut defers = 0;
+        for cycle in 0..MAX_CONSECUTIVE_DEFERS {
+            let ask = (cycle % 2 == 1).then_some(&recheck);
+            let arm = cycle_arm(ask, &busy, defers, false, false);
+            assert!(
+                matches!(
+                    arm,
+                    CycleArm::Gated {
+                        decision: DeferDecision::DeferOnce,
+                        ..
+                    }
+                ),
+                "cycle {cycle} ({ask:?}) after {defers} defers: {arm:?} for {busy}"
+            );
+            defers = arm.defers_after(defers);
+        }
+        assert_eq!(
+            defers, MAX_CONSECUTIVE_DEFERS,
+            "each defer counts once, whichever cycle it was"
+        );
+        let at_cap = cycle_arm(Some(&recheck), &busy, defers, false, false);
+        assert_eq!(
+            at_cap,
+            CycleArm::Gated {
+                decision: DeferDecision::ForceAfterDefers,
+                recheck: TRANSFER_DEFER_RECHECK,
+            },
+            "{busy}"
+        );
+        assert_eq!(
+            at_cap.defers_after(defers),
+            0,
+            "a check the gate let through starts the budget again"
+        );
+    }
+
+    /// Cell 5 — an operator's push with a session live takes the push's arm
+    /// since FR-156 P2b, its pin kept, at the cap too; with P2b's switch off it
+    /// takes the forced arm, as before, and its warning names the session.
+    /// Either way a push neither spends nor resets the defer budget.
+    #[test]
+    fn an_operators_push_with_a_live_session_takes_the_push_arm() {
+        let busy = crate::busy::now(&one_live_session());
+        let push = a_push(Some("agent-v0.4.1"));
+        let arm = cycle_arm(
+            Some(&UpdateAsk::Operator(push.clone())),
+            &busy,
+            MAX_CONSECUTIVE_DEFERS,
+            false,
+            false,
+        );
+        assert_eq!(arm, CycleArm::Push(push.clone()), "{busy}");
+        let off = cycle_arm_with(
+            Some(&UpdateAsk::Operator(a_push(None))),
+            &busy,
+            0,
+            false,
+            false,
+            GateRules::AS_BEFORE,
+        );
+        let CycleArm::Forced {
+            pin: None,
+            warning: Some(warning),
+        } = &off
+        else {
+            panic!("{off:?} for {busy}");
+        };
+        assert!(warning.contains("1 remote-control session"), "{warning}");
+        let pinned = cycle_arm_with(
+            Some(&UpdateAsk::Operator(push)),
+            &busy,
+            MAX_CONSECUTIVE_DEFERS,
+            false,
+            false,
+            GateRules::AS_BEFORE,
+        );
+        assert!(
+            matches!(&pinned, CycleArm::Forced { pin: Some(tag), .. } if tag == "agent-v0.4.1"),
+            "{pinned:?}"
+        );
+        for arm in [arm, pinned] {
+            assert_eq!(
+                arm.defers_after(3),
+                3,
+                "a push neither spends nor resets the budget"
+            );
+        }
+    }
+
+    /// Cell 6 — the long-outage path in `signaling.rs` asks for the recheck
+    /// kind, never the operator kind: `note_ws_up_and_maybe_recheck_update`
+    /// calls [`request_update_recheck`], and `request_update_now` is called
+    /// once in the signalling loop's code, by the `rc:agent.update` arm. Each
+    /// request function puts its own kind on the channel (this thread's).
+    #[test]
+    fn the_long_outage_path_asks_for_the_recheck_never_the_operator() {
+        let src = include_str!("signaling.rs").replace("\r\n", "\n");
+        let code = src.split("\nmod tests {").next().unwrap();
+        let start = code
+            .find("    fn note_ws_up_and_maybe_recheck_update(&self) {\n")
+            .expect("the long-outage path");
+        let body = &code[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        assert!(
+            body.contains("UPDATE_RECHECK_AFTER_DOWN"),
+            "not the long-outage path:\n{body}"
+        );
+        assert!(
+            !body.contains("request_update_now"),
+            "the long-outage path asks as the operator:\n{body}"
+        );
+        assert!(
+            body.contains("crate::updater::request_update_recheck()"),
+            "the long-outage path asks for no recheck:\n{body}"
+        );
+        assert_eq!(
+            code.matches("crate::updater::request_update_now(").count(),
+            1,
+            "only the rc:agent.update arm asks as the operator"
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        TRIGGER_HERE.with(|t| *t.borrow_mut() = Some(tx));
+        let recheck_sent = request_update_recheck();
+        let push_sent = request_update_now(a_push(Some("agent-v0.4.1")));
+        TRIGGER_HERE.with(|t| *t.borrow_mut() = None);
+        assert!(recheck_sent && push_sent);
+        assert_eq!(rx.try_recv().ok(), Some(UpdateAsk::OutageRecheck));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(UpdateAsk::Operator(a_push(Some("agent-v0.4.1"))))
+        );
+    }
+
+    /// Cell 7 — an outage recheck inside the install-storm cooldown is
+    /// suppressed, as it was when it took the forced arm, and so is a push
+    /// with FR-156 P2b's switch off; neither touches the budget. With the
+    /// switch on, a push takes its own arm and waits the install out (W8). The
+    /// timer's own cycle never reads the flag: its carve-out is the skipped
+    /// first check.
+    #[test]
+    fn an_outage_recheck_inside_the_install_storm_cooldown_is_suppressed() {
+        let live = crate::busy::now(&one_live_session());
+        for busy in [crate::busy::Busy::IDLE, live] {
+            for (ask, rules) in [
+                (UpdateAsk::OutageRecheck, GateRules::ON),
+                (UpdateAsk::OutageRecheck, GateRules::AS_BEFORE),
+                (UpdateAsk::Operator(a_push(None)), GateRules::AS_BEFORE),
+            ] {
+                let arm = cycle_arm_with(Some(&ask), &busy, 2, true, false, rules);
+                assert_eq!(arm, CycleArm::Cooldown, "{ask:?} with {busy}");
+                assert_eq!(arm.defers_after(2), 2, "{ask:?}");
+            }
+            let push = cycle_arm(
+                Some(&UpdateAsk::Operator(a_push(None))),
+                &busy,
+                2,
+                true,
+                false,
+            );
+            assert_eq!(push, CycleArm::Push(a_push(None)), "{busy}");
+            assert_eq!(push.defers_after(2), 2);
+        }
+        assert!(
+            matches!(
+                cycle_arm(None, &crate::busy::Busy::IDLE, 0, true, false),
+                CycleArm::Gated {
+                    decision: DeferDecision::Proceed,
+                    ..
+                }
+            ),
+            "the timer's cycle is the gate's"
+        );
+    }
+
+    /// The recheck IS the timer's cycle, run early: outside the cooldown it
+    /// takes the timer's arm for every `Busy` and every count. R5b included:
+    /// a long outage often ends because the network moved, and a transition
+    /// alone defers the recheck two minutes, as it does the timer's cycle.
+    /// One carve-out since #4407: where the timer's arm is a defer for live
+    /// work beside a network move, a recheck holds once instead; right after
+    /// a hold it takes the timer's arm there too.
+    #[test]
+    fn an_outage_recheck_is_the_timers_cycle_run_early() {
+        use crate::busy::Busy;
+        let moved = Busy {
+            net_transition: true,
+            ..Busy::IDLE
+        };
+        let recheck = UpdateAsk::OutageRecheck;
+        for busy in busy_cases() {
+            for defers in [0, 1, MAX_CONSECUTIVE_DEFERS - 1, MAX_CONSECUTIVE_DEFERS] {
+                let timer = cycle_arm(None, &busy, defers, false, false);
+                assert_eq!(
+                    cycle_arm(Some(&recheck), &busy, defers, false, true),
+                    timer,
+                    "{busy} after {defers} defers, right after a hold"
+                );
+                let held = busy.net_transition && busy.cuttable() && timer == the_hour();
+                assert_eq!(
+                    cycle_arm(Some(&recheck), &busy, defers, false, false),
+                    if held { the_hold() } else { timer },
+                    "{busy} after {defers} defers"
+                );
+            }
+        }
+        assert_eq!(
+            cycle_arm(Some(&UpdateAsk::OutageRecheck), &moved, 0, false, false),
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: NET_DEFER_RECHECK,
+            }
+        );
+    }
+
+    /// #4245 — the gate's lines say which cycle they decided, and no line
+    /// calls a recheck `rc:agent.update`.
+    #[test]
+    fn the_gate_lines_name_the_outage_recheck() {
+        assert_eq!(cycle_name(None), "periodic");
+        assert_eq!(
+            cycle_name(Some(&UpdateAsk::OutageRecheck)),
+            "outage_recheck"
+        );
+        assert_eq!(
+            cycle_name(Some(&UpdateAsk::Operator(a_push(None)))),
+            "operator_push"
+        );
+        assert_eq!(
+            UpdateAsk::Operator(a_push(Some("agent-v0.4.1"))).label(),
+            "rc:agent.update"
+        );
+        assert!(!UpdateAsk::OutageRecheck.label().contains("rc:agent.update"));
+    }
+
+    // ---- #4407 — the outage recheck holds once for work a network move ended ----
+    //
+    // A move during a long control-socket outage can end an SSH session on the
+    // mesh that the device still counts when the socket comes back: it hears
+    // the end only once the mesh carries it. The outage recheck that finds live
+    // work beside a move holds once, for `OUTAGE_RECHECK_HOLD`, with no defer
+    // counted, and the look after it is the timer's cycle on #3429's rule,
+    // deciding from what it reads then. Each cell decides from `Busy` values it
+    // builds, as the #4245 cells above do.
+
+    /// What the outage recheck read in #4407's lab case: one SSH connection
+    /// (the session the move ended, still open on the device's side), and the
+    /// network moved in the last 10 min.
+    fn moved_with_a_session() -> crate::busy::Busy {
+        crate::busy::Busy {
+            ssh_connections: 1,
+            net_transition: true,
+            ..crate::busy::Busy::IDLE
+        }
+    }
+
+    /// The `Busy` values the arm cells sweep: nothing, each kind of live work
+    /// alone, a move alone, a move beside a session and beside an SSH
+    /// connection, and an install in flight.
+    fn busy_cases() -> [crate::busy::Busy; 9] {
+        use crate::busy::Busy;
+        let session = Busy {
+            rc_sessions: 1,
+            ..Busy::IDLE
+        };
+        [
+            Busy::IDLE,
+            session,
+            Busy {
+                ssh_connections: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                exec_runs: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                work: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                net_transition: true,
+                ..Busy::IDLE
+            },
+            Busy {
+                net_transition: true,
+                ..session
+            },
+            moved_with_a_session(),
+            Busy {
+                install_in_flight: true,
+                ..Busy::IDLE
+            },
+        ]
+    }
+
+    /// `run_periodic`'s bookkeeping over a run of cycles outside the
+    /// install-storm cooldown, each cycle given by what woke it and the `Busy`
+    /// it read: every cycle's arm, with the defer count after it.
+    fn cycles(run: &[(Option<UpdateAsk>, crate::busy::Busy)]) -> Vec<(CycleArm, u32)> {
+        let (mut defers, mut after_hold) = (0, false);
+        run.iter()
+            .map(|(ask, busy)| {
+                let arm = cycle_arm(ask.as_ref(), busy, defers, false, after_hold);
+                after_hold = matches!(arm, CycleArm::Held { .. });
+                defers = arm.defers_after(defers);
+                (arm, defers)
+            })
+            .collect()
+    }
+
+    /// How long a run of cycles waits in all: each hold's or defer's recheck.
+    fn waited(run: &[(CycleArm, u32)]) -> Duration {
+        run.iter()
+            .map(|(arm, _)| match arm {
+                CycleArm::Held { recheck }
+                | CycleArm::Gated {
+                    decision: DeferDecision::DeferOnce,
+                    recheck,
+                } => *recheck,
+                _ => Duration::ZERO,
+            })
+            .sum()
+    }
+
+    /// The arm of a defer for live work: rechecked in the hour, counted.
+    fn the_hour() -> CycleArm {
+        CycleArm::Gated {
+            decision: DeferDecision::DeferOnce,
+            recheck: TRANSFER_DEFER_RECHECK,
+        }
+    }
+
+    /// The arm of the one hold.
+    fn the_hold() -> CycleArm {
+        CycleArm::Held {
+            recheck: OUTAGE_RECHECK_HOLD,
+        }
+    }
+
+    /// RED first (#4407): the outage recheck finds an SSH session beside a
+    /// network move. Before #4407 it deferred by the hour and counted the
+    /// defer. It holds once: no check, a look again after
+    /// [`OUTAGE_RECHECK_HOLD`], and the count as it was.
+    #[test]
+    fn an_outage_recheck_with_a_session_beside_a_move_holds_once_uncounted() {
+        let busy = moved_with_a_session();
+        let arm = cycle_arm(Some(&UpdateAsk::OutageRecheck), &busy, 0, false, false);
+        assert_eq!(arm, the_hold(), "{busy}");
+        assert_eq!(arm.defers_after(0), 0, "the hold counted a defer");
+        assert_eq!(arm.defers_after(3), 3, "the hold reset the count");
+    }
+
+    /// Criterion 1 (#4407): the session the move ended is gone by the look.
+    /// The hold is the move's own window, and the move came before the
+    /// recheck, so the look is the first check after that window, and it
+    /// checks, as a recheck with no session does once R5b's window has passed.
+    /// Had the network moved again meanwhile, the look takes R5b's 2-minute
+    /// recheck as the timer's cycle does, and the check after it proceeds.
+    #[test]
+    fn the_look_after_the_hold_checks_once_the_ended_session_is_gone() {
+        use crate::busy::Busy;
+        const {
+            assert!(OUTAGE_RECHECK_HOLD.as_secs() >= NET_TRANSITION_WINDOW.as_secs());
+            assert!(OUTAGE_RECHECK_HOLD.as_secs() < TRANSFER_DEFER_RECHECK.as_secs());
+        }
+        let recheck = Some(UpdateAsk::OutageRecheck);
+        let run = cycles(&[
+            (recheck.clone(), moved_with_a_session()),
+            (None, Busy::IDLE),
+        ]);
+        assert_eq!(run[0], (the_hold(), 0));
+        assert_eq!(
+            waited(&run[..1]),
+            OUTAGE_RECHECK_HOLD,
+            "the look comes after the hold, not the hour"
+        );
+        assert!(
+            matches!(
+                run[1],
+                (
+                    CycleArm::Gated {
+                        decision: DeferDecision::Proceed,
+                        ..
+                    },
+                    0
+                )
+            ),
+            "the look does not check: {:?}",
+            run[1]
+        );
+
+        let moved_again = Busy {
+            net_transition: true,
+            ..Busy::IDLE
+        };
+        let run = cycles(&[
+            (recheck, moved_with_a_session()),
+            (None, moved_again),
+            (None, Busy::IDLE),
+        ]);
+        assert_eq!(
+            run[1],
+            (
+                CycleArm::Gated {
+                    decision: DeferDecision::DeferOnce,
+                    recheck: NET_DEFER_RECHECK,
+                },
+                1
+            )
+        );
+        assert!(
+            matches!(
+                run[2].0,
+                CycleArm::Gated {
+                    decision: DeferDecision::Proceed,
+                    ..
+                }
+            ),
+            "{:?}",
+            run[2]
+        );
+    }
+
+    /// Criterion 2 (#4407): a session that stays live across the recheck. The
+    /// hold counts nothing; the look reads the session and defers by the hour,
+    /// counted, as the recheck did before #4407. The force still takes seven
+    /// counted defers in a row, so it comes one hold later than before, never
+    /// sooner. At the cap the recheck never holds: beside a move it defers
+    /// again, two minutes on, since FR-156 P2b (the cap no longer forces over
+    /// a move, W7), and with P2b's switch off it forces at once, as before.
+    #[test]
+    fn a_live_session_keeps_the_hour_and_the_count_so_the_force_comes_no_sooner() {
+        let cap = MAX_CONSECUTIVE_DEFERS as usize;
+        let still_live = crate::busy::Busy {
+            ssh_connections: 1,
+            ..crate::busy::Busy::IDLE
+        };
+        let mut run = vec![(Some(UpdateAsk::OutageRecheck), moved_with_a_session())];
+        run.extend(std::iter::repeat_n((None, still_live), cap + 1));
+        let run = cycles(&run);
+        assert_eq!(run[0], (the_hold(), 0));
+        for (n, cycle) in run[1..=cap].iter().enumerate() {
+            assert_eq!(*cycle, (the_hour(), n as u32 + 1), "look {n}");
+        }
+        assert!(
+            matches!(
+                run[cap + 1].0,
+                CycleArm::Gated {
+                    decision: DeferDecision::ForceAfterDefers,
+                    ..
+                }
+            ),
+            "{:?}",
+            run[cap + 1]
+        );
+        // Before #4407 the recheck was the first of the seven counted defers,
+        // and the force came seven hours after it.
+        assert_eq!(
+            waited(&run[..=cap]),
+            OUTAGE_RECHECK_HOLD + MAX_CONSECUTIVE_DEFERS * TRANSFER_DEFER_RECHECK
+        );
+        assert_eq!(
+            cycle_arm(
+                Some(&UpdateAsk::OutageRecheck),
+                &moved_with_a_session(),
+                MAX_CONSECUTIVE_DEFERS,
+                false,
+                false,
+            ),
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: NET_DEFER_RECHECK,
+            },
+            "at the cap"
+        );
+        assert_eq!(
+            cycle_arm_with(
+                Some(&UpdateAsk::OutageRecheck),
+                &moved_with_a_session(),
+                MAX_CONSECUTIVE_DEFERS,
+                false,
+                false,
+                GateRules::AS_BEFORE,
+            ),
+            CycleArm::Gated {
+                decision: DeferDecision::ForceAfterDefers,
+                recheck: TRANSFER_DEFER_RECHECK,
+            },
+            "at the cap, the switch off"
+        );
+    }
+
+    /// Criterion 3 (#4407): one hold per recheck, and then today's rule, so no
+    /// short recheck repeats. An outage recheck right after a hold defers by
+    /// the hour and counts; the look, still reading a session beside a move,
+    /// takes the hour too, since the timer's cycle never holds; and a later
+    /// recheck, after another long outage, may hold once again.
+    #[test]
+    fn after_one_hold_the_rule_is_todays() {
+        let busy = moved_with_a_session();
+        let recheck = Some(UpdateAsk::OutageRecheck);
+        assert_eq!(
+            cycle_arm(recheck.as_ref(), &busy, 0, false, true),
+            the_hour(),
+            "a second hold in a row"
+        );
+        let run = cycles(&[
+            (recheck.clone(), busy),
+            (recheck.clone(), busy),
+            (None, busy),
+            (recheck, busy),
+        ]);
+        assert_eq!(
+            run,
+            vec![
+                (the_hold(), 0),
+                (the_hour(), 1),
+                (the_hour(), 2),
+                (the_hold(), 2)
+            ]
+        );
+    }
+
+    /// Criterion 4 (#4407): only the outage recheck holds. The timer's cycle,
+    /// an operator's push and an ask inside the install-storm cooldown never
+    /// do, for every `Busy`, every count, either side of a hold, and either
+    /// way FR-156 P2b's switch reads: a push takes its own arm with the switch
+    /// on, in the cooldown too, and the arms it took before #4407 with it off.
+    #[test]
+    fn the_timer_a_push_and_the_cooldown_never_hold() {
+        let push = UpdateAsk::Operator(a_push(None));
+        for busy in busy_cases() {
+            for defers in [0, 1, MAX_CONSECUTIVE_DEFERS - 1, MAX_CONSECUTIVE_DEFERS] {
+                for after_hold in [false, true] {
+                    for rules in [GateRules::ON, GateRules::AS_BEFORE] {
+                        let at = format!(
+                            "{busy} after {defers} defers, after a hold: {after_hold}, {rules:?}"
+                        );
+                        let (decision, recheck) = periodic_gate_with(&busy, defers, rules);
+                        assert_eq!(
+                            cycle_arm_with(None, &busy, defers, false, after_hold, rules),
+                            CycleArm::Gated { decision, recheck },
+                            "the timer, {at}"
+                        );
+                        let pushed = if rules.waits {
+                            CycleArm::Push(a_push(None))
+                        } else {
+                            CycleArm::Forced {
+                                pin: None,
+                                warning: forced_update_warning(&busy),
+                            }
+                        };
+                        assert_eq!(
+                            cycle_arm_with(Some(&push), &busy, defers, false, after_hold, rules),
+                            pushed,
+                            "a push, {at}"
+                        );
+                        assert_eq!(
+                            cycle_arm_with(
+                                Some(&UpdateAsk::OutageRecheck),
+                                &busy,
+                                defers,
+                                true,
+                                after_hold,
+                                rules
+                            ),
+                            CycleArm::Cooldown,
+                            "a recheck in the cooldown, {at}"
+                        );
+                        let in_cooldown = if rules.waits {
+                            CycleArm::Push(a_push(None))
+                        } else {
+                            CycleArm::Cooldown
+                        };
+                        assert_eq!(
+                            cycle_arm_with(Some(&push), &busy, defers, true, after_hold, rules),
+                            in_cooldown,
+                            "a push in the cooldown, {at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-156 U1 — #4407's lab case with proven liveness: the move ended the
+    /// session, its client is silent, and the connection is still open on the
+    /// device's side. Once its client was last heard more than 90 s ago it is
+    /// no live work, so the outage recheck beside the move does not hold: it
+    /// takes the transition's own 2-minute recheck, as with no session.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_recheck_beside_a_move_with_a_silent_connection_never_holds() {
+        use tunnel_core::liveness::{Clock, LiveList};
+        let open = LiveList::new();
+        let _ended_by_the_move = open.join(Clock::tokio());
+        tokio::time::advance(Duration::from_secs(91)).await;
+        let busy = crate::busy::Busy {
+            ssh_connections: crate::busy::ssh_counted(&open, true),
+            net_transition: true,
+            ..crate::busy::Busy::IDLE
+        };
+        assert_eq!(
+            cycle_arm(Some(&UpdateAsk::OutageRecheck), &busy, 0, false, false),
+            CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: NET_DEFER_RECHECK,
+            },
+            "{busy}"
+        );
+    }
+
+    // ---- FR-156 P2b — an operator's push waits for live work until its deadline ----
+    //
+    // The pure pieces the loop's push arm is made of: `push_step` at each look
+    // and after the download, `take_push` for the one pending push, `Push`'s
+    // deadline on the host clock, `WedgeClock` for D6's backstop, the gate's
+    // rules, the report's words and the verb. Each cell decides from a `Busy`
+    // it builds, never through the process-wide trigger.
+
+    /// A remote-control session: work a restart cuts.
+    fn busy_in_a_session() -> crate::busy::Busy {
+        crate::busy::Busy {
+            rc_sessions: 1,
+            ..crate::busy::Busy::IDLE
+        }
+    }
+
+    /// A move of the control path in the last 10 min, alone.
+    fn busy_moved() -> crate::busy::Busy {
+        crate::busy::Busy {
+            net_transition: true,
+            ..crate::busy::Busy::IDLE
+        }
+    }
+
+    /// An install of the daemon's own in flight, alone.
+    fn busy_installing() -> crate::busy::Busy {
+        crate::busy::Busy {
+            install_in_flight: true,
+            ..crate::busy::Busy::IDLE
+        }
+    }
+
+    /// FR-156 P2b — a frame with no number reads as 900 s (Decision 12), a
+    /// number over the periodic budget as 7 h, and an id the report would not
+    /// repeat as none.
+    #[test]
+    fn a_push_frame_with_no_number_waits_900_s_and_never_past_7_h() {
+        let at = |deadline_secs, push_id: &str| {
+            Push::from_frame_at(None, deadline_secs, Some(push_id.into()), 5_000, 1_000)
+        };
+        assert_eq!(at(None, "a1").deadline, Duration::from_secs(900));
+        assert_eq!(at(Some(0), "a1").deadline, Duration::ZERO);
+        assert_eq!(at(Some(30_000), "a1").deadline, Duration::from_secs(25_200));
+        assert_eq!(PUSH_DEADLINE_MAX, Duration::from_secs(25_200));
+        assert_eq!(at(Some(600), "a1").until_unix, 1_600);
+        assert_eq!(
+            at(Some(600), "65f0c2d4e1b3a79f00a1b2c3").push_id.as_deref(),
+            Some("65f0c2d4e1b3a79f00a1b2c3")
+        );
+        for refused in ["", "<b>", "a/b", "a b", &"x".repeat(65)] {
+            assert_eq!(at(Some(600), refused).push_id, None, "{refused:?}");
+        }
+        let push = at(Some(600), "a1");
+        assert!(!push.past_deadline(5_000 + 599_999));
+        assert!(push.past_deadline(5_000 + 600_000));
+        assert_eq!(bare_version("agent-v0.4.243"), "0.4.243");
+        assert_eq!(bare_version("v0.4.243"), "0.4.243");
+        assert_eq!(bare_version("0.4.243"), "0.4.243");
+    }
+
+    /// FR-156 W1 — a push with nothing live installs at once, with no warning.
+    /// A guard: today's push does the same.
+    #[test]
+    fn a_push_with_nothing_live_installs_at_once() {
+        assert_eq!(
+            push_step(&crate::busy::Busy::IDLE, false, false),
+            PushStep::Install {
+                warning: None,
+                backstop: false
+            }
+        );
+    }
+
+    /// FR-156 W2 — a push waits while a session is live, and looks again in
+    /// 60 s; the first look that finds the session ended installs, with no
+    /// warning.
+    #[test]
+    fn a_push_waits_for_live_work_and_installs_when_it_ends() {
+        assert_eq!(PUSH_LOOK, Duration::from_secs(60));
+        assert_eq!(
+            push_step(&busy_in_a_session(), false, false),
+            PushStep::Wait { bounded: true },
+            "a session before the deadline"
+        );
+        assert_eq!(
+            push_step(&crate::busy::Busy::IDLE, false, false),
+            PushStep::Install {
+                warning: None,
+                backstop: false
+            },
+            "the session ended"
+        );
+    }
+
+    /// FR-156 W3 — before its deadline a push waits for the session; at it, it
+    /// installs over the session with the warning that names it. No notice
+    /// comes before it until P3 (N1).
+    #[test]
+    fn a_push_at_its_deadline_installs_with_the_warning() {
+        let busy = busy_in_a_session();
+        let push = Push::from_frame_at(None, Some(300), Some("p3".into()), 0, 0);
+        assert_eq!(
+            push_step(&busy, push.past_deadline(299_999), false),
+            PushStep::Wait { bounded: true },
+            "a millisecond before its deadline"
+        );
+        assert_eq!(
+            push_step(&busy, push.past_deadline(300_000), false),
+            PushStep::Install {
+                warning: Some(
+                    "forced update proceeding despite: 1 remote-control session(s)".into()
+                ),
+                backstop: false,
+            },
+            "at its deadline"
+        );
+    }
+
+    /// FR-156 W4 — every push waits out a wedge, "now" included: a deadline of
+    /// 0 beside a move, and a passed deadline beside an install in flight.
+    #[test]
+    fn every_push_waits_out_a_wedge_now_included() {
+        let now = Push::from_frame_at(None, Some(0), Some("p4".into()), 0, 0);
+        assert!(now.past_deadline(0), "0 is now");
+        assert_eq!(
+            push_step(&busy_moved(), now.past_deadline(0), false),
+            PushStep::Wait { bounded: false },
+            "now, beside a move"
+        );
+        let passed = Push::from_frame_at(None, Some(900), Some("p4".into()), 0, 0);
+        let installing_in_a_session = crate::busy::Busy {
+            rc_sessions: 1,
+            ..busy_installing()
+        };
+        assert_eq!(
+            push_step(
+                &installing_in_a_session,
+                passed.past_deadline(900_001),
+                false
+            ),
+            PushStep::Wait { bounded: false },
+            "a passed deadline, beside an install in flight"
+        );
+    }
+
+    /// FR-156 W5 — a later push replaces the pending one, its deadline and its
+    /// pin with it, and looks at the feed again.
+    #[tokio::test]
+    async fn a_later_push_replaces_the_pending_one() {
+        let mut pending = None;
+        let first = Push::from_frame_at(
+            Some("agent-v0.4.1".into()),
+            Some(3600),
+            Some("first".into()),
+            0,
+            0,
+        );
+        let later = Push::from_frame_at(None, Some(60), Some("later".into()), 5_000, 5);
+        assert_eq!(take_push(&mut pending, first.clone()), None);
+        assert_eq!(
+            take_push(&mut pending, later.clone()),
+            Some(first),
+            "the first push is not the one replaced"
+        );
+        let kept = pending.expect("a push is pending");
+        assert_eq!(kept.push, later);
+        assert_eq!(kept.push.pin, None);
+        assert_eq!(kept.push.deadline, Duration::from_secs(60));
+        assert!(
+            kept.release.is_none(),
+            "the later push looks at the feed again"
+        );
+    }
+
+    /// FR-156 W6 — the budgets stay apart. A push's arm leaves the periodic
+    /// count as it was (a guard: today's forced arm does too), and the timer's
+    /// cap installs first when it comes first: at the cap the timer forces over
+    /// the session while the push, an hour from its deadline, still waits.
+    #[test]
+    fn a_push_leaves_the_periodic_budget_alone() {
+        let busy = busy_in_a_session();
+        let push = UpdateAsk::Operator(a_push(None));
+        for defers in [0, 3, MAX_CONSECUTIVE_DEFERS] {
+            let arm = cycle_arm(Some(&push), &busy, defers, false, false);
+            assert_eq!(arm.defers_after(defers), defers, "{arm:?}");
+        }
+        assert_eq!(
+            cycle_arm(None, &busy, MAX_CONSECUTIVE_DEFERS, false, false),
+            CycleArm::Gated {
+                decision: DeferDecision::ForceAfterDefers,
+                recheck: TRANSFER_DEFER_RECHECK,
+            },
+            "the timer at its cap"
+        );
+        let waiting = Push::from_frame_at(None, Some(7200), Some("p6".into()), 0, 0);
+        assert_eq!(
+            push_step(&busy, waiting.past_deadline(3_600_000), false),
+            PushStep::Wait { bounded: true },
+            "the push, an hour from its deadline"
+        );
+    }
+
+    /// FR-156 W7 — the cap never forces over a wedge. `decide_defer(0, true, 7)`
+    /// defers; at the cap a move, or an install in flight, defers again with
+    /// the 2-minute recheck, live work counted or not. Live work alone is still
+    /// forced at the cap.
+    #[test]
+    fn the_cap_never_forces_over_a_wedge() {
+        assert_eq!(MAX_CONSECUTIVE_DEFERS, 7);
+        assert_eq!(decide_defer(0, true, 7), DeferDecision::DeferOnce);
+        assert_eq!(decide_defer(9, true, 57), DeferDecision::DeferOnce);
+        assert_eq!(decide_defer(1, false, 7), DeferDecision::ForceAfterDefers);
+        let mut wedges = Vec::new();
+        for wedge in [busy_moved(), busy_installing()] {
+            wedges.push(wedge);
+            wedges.push(crate::busy::Busy {
+                rc_sessions: 1,
+                ..wedge
+            });
+        }
+        for busy in wedges {
+            assert_eq!(
+                periodic_gate(&busy, MAX_CONSECUTIVE_DEFERS),
+                (DeferDecision::DeferOnce, NET_DEFER_RECHECK),
+                "at the cap: {busy}"
+            );
+        }
+        assert_eq!(
+            periodic_gate(&busy_in_a_session(), MAX_CONSECUTIVE_DEFERS).0,
+            DeferDecision::ForceAfterDefers
+        );
+    }
+
+    /// FR-156 W8 — a push inside the install cooldown is no longer dropped. The
+    /// install the cooldown guards is in flight, a wedge, so the push waits it
+    /// out and then runs. A marker 3 min old is inside both windows.
+    #[test]
+    fn a_push_in_the_cooldown_waits_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("update-attempt");
+        std::fs::write(&marker, "x").unwrap();
+        let three_min_ago = std::time::SystemTime::now() - Duration::from_secs(180);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(three_min_ago)
+            .unwrap();
+        assert!(recent_update_attempt_at(&marker, STARTUP_UPDATE_COOLDOWN));
+        assert!(recent_update_attempt_at(&marker, UPDATE_STOP_WINDOW));
+        let push = UpdateAsk::Operator(a_push(None));
+        assert_ne!(
+            cycle_arm(Some(&push), &busy_installing(), 0, true, false),
+            CycleArm::Cooldown,
+            "the push was dropped in the cooldown"
+        );
+        assert_eq!(
+            push_step(&busy_installing(), false, false),
+            PushStep::Wait { bounded: false },
+            "the install in flight"
+        );
+        assert_eq!(
+            push_step(&crate::busy::Busy::IDLE, false, false),
+            PushStep::Install {
+                warning: None,
+                backstop: false
+            },
+            "then it runs"
+        );
+    }
+
+    /// FR-156 W15 — the gate is read again after the download: a session that
+    /// started during it is waited for, and so is a move, at the deadline too.
+    #[test]
+    fn a_push_reads_the_gate_again_after_its_download() {
+        assert_eq!(
+            push_step(&busy_in_a_session(), false, false),
+            PushStep::Wait { bounded: true },
+            "a session that started during the download"
+        );
+        assert_eq!(
+            push_step(&busy_moved(), true, false),
+            PushStep::Wait { bounded: false },
+            "a move during the download, the deadline passed"
+        );
+    }
+
+    /// FR-156 W16 — `update-wait` is said only where this daemon installs
+    /// itself, with the switch on and auto-update on: Windows and a Linux
+    /// system daemon. Not a Mac, a per-user Linux daemon under its helper, one
+    /// waiting for a helper, or with the switch off.
+    #[test]
+    fn update_wait_is_advertised_only_where_the_daemon_installs_itself() {
+        assert!(
+            update_wait_verb(true, true, InstallPath::Itself),
+            "this daemon installs"
+        );
+        assert!(!update_wait_verb(true, true, InstallPath::Helper));
+        assert!(!update_wait_verb(true, true, InstallPath::Nowhere));
+        assert!(
+            !update_wait_verb(false, true, InstallPath::Itself),
+            "the switch off"
+        );
+        assert!(
+            !update_wait_verb(true, false, InstallPath::Itself),
+            "auto-update off"
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(install_path(), InstallPath::Helper);
+        } else if cfg!(windows) {
+            assert_eq!(install_path(), InstallPath::Itself);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let path = |owner: UpdateOwner, helper_switch: bool, can_install: bool| {
+                LinuxOwner {
+                    owner,
+                    helper_switch,
+                    can_install,
+                }
+                .path()
+            };
+            let link =
+                || PathBuf::from("/etc/systemd/system/paths.target.wants/roomler-update.path");
+            assert_eq!(
+                path(UpdateOwner::InProcess("root"), true, true),
+                InstallPath::Itself
+            );
+            assert_eq!(
+                path(UpdateOwner::InProcessBesideHelper(link()), true, true),
+                InstallPath::Itself
+            );
+            assert_eq!(
+                path(UpdateOwner::Helper(link()), true, false),
+                InstallPath::Helper
+            );
+            assert_eq!(
+                path(UpdateOwner::InProcess("no helper"), true, false),
+                InstallPath::Nowhere
+            );
+            assert_eq!(
+                path(UpdateOwner::InProcess("FR-96's switch"), false, false),
+                InstallPath::Itself
+            );
+        }
+        let mut rpc = vec!["exec".to_string()];
+        apply_update_wait_verb(&mut rpc, true);
+        apply_update_wait_verb(&mut rpc, true);
+        assert_eq!(rpc, ["exec", "update-wait"]);
+        apply_update_wait_verb(&mut rpc, false);
+        assert_eq!(rpc, ["exec"]);
+    }
+
+    /// FR-156 W18 — a push's deadline runs on the host clock, which counts the
+    /// time the host slept: a device that slept past its deadline reads it as
+    /// passed at its next look, and installs over the session. The cell runs
+    /// on a paused test clock; the loop's is `Clock::Host`.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_deadline_runs_on_the_host_clock() {
+        assert!(matches!(PUSH_CLOCK, tunnel_core::liveness::Clock::Host));
+        let clock = tunnel_core::liveness::Clock::tokio();
+        let push = Push::from_frame_at(None, Some(900), Some("p18".into()), clock.now_ms(), 0);
+        let busy = busy_in_a_session();
+        assert_eq!(
+            push_step(&busy, push.past_deadline(clock.now_ms()), false),
+            PushStep::Wait { bounded: true },
+            "at its arrival"
+        );
+        tokio::time::advance(Duration::from_secs(3 * 3600)).await;
+        assert!(
+            push.past_deadline(clock.now_ms()),
+            "slept past its deadline"
+        );
+        assert!(matches!(
+            push_step(&busy, push.past_deadline(clock.now_ms()), false),
+            PushStep::Install {
+                warning: Some(_),
+                backstop: false
+            }
+        ));
+    }
+
+    /// FR-156 W19 — a push the device drops is answered. On the primary, a push
+    /// the updater did not take (auto-update off, or its queue full) reads
+    /// dropped. A secondary drops it as before and says no word, and a push the
+    /// updater took is its loop's to answer.
+    #[test]
+    fn a_push_the_device_drops_is_reported() {
+        use roomler_ai_remote_control::models::UpdateWaitWord;
+        let push = Push::from_frame_at(None, Some(900), Some("p19".into()), 0, 0);
+        let dropped = arrival_report(true, false, &push).expect("the primary answers the push");
+        assert_eq!(dropped.push_id, "p19");
+        assert_eq!(dropped.state, UpdateWaitWord::DROPPED);
+        assert_eq!(arrival_report(false, false, &push), None, "a secondary");
+        assert_eq!(arrival_report(true, true, &push), None, "a push taken");
+        let unnamed = Push::from_frame_at(None, Some(900), None, 0, 0);
+        assert_eq!(
+            arrival_report(true, false, &unnamed),
+            None,
+            "no id to answer"
+        );
+    }
+
+    /// FR-156 K2b — `ROOMLERD_UPDATE_DEADLINE=0`: a push takes today's forced
+    /// arm, a push in the cooldown is suppressed as today, the cap forces over a
+    /// move, an install in flight is no input to the periodic gate, and the
+    /// daemon says no `update-wait`. Green on the seam by design.
+    #[test]
+    fn the_deadline_switch_off_keeps_todays_push_and_cap() {
+        let off = GateRules::AS_BEFORE;
+        let busy = moved_with_a_session();
+        let pinned = UpdateAsk::Operator(a_push(Some("agent-v0.4.1")));
+        assert_eq!(
+            cycle_arm_with(Some(&pinned), &busy, 0, false, false, off),
+            CycleArm::Forced {
+                pin: Some("agent-v0.4.1".into()),
+                warning: forced_update_warning(&busy),
+            }
+        );
+        assert_eq!(
+            cycle_arm_with(Some(&pinned), &busy, 0, true, false, off),
+            CycleArm::Cooldown
+        );
+        assert_eq!(
+            periodic_gate_with(&busy_moved(), MAX_CONSECUTIVE_DEFERS, off).0,
+            DeferDecision::ForceAfterDefers
+        );
+        assert_eq!(
+            periodic_gate_with(&busy, MAX_CONSECUTIVE_DEFERS, off),
+            (DeferDecision::ForceAfterDefers, TRANSFER_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate_with(&busy_installing(), 0, off).0,
+            DeferDecision::Proceed
+        );
+        assert!(!update_wait_verb(false, true, InstallPath::Itself));
+        assert_eq!(
+            format!("ROOMLERD_{}", tunnel_core::env::UPDATE_DEADLINE),
+            "ROOMLERD_UPDATE_DEADLINE"
+        );
+        assert!(!tunnel_core::env::flag_value(Some("0"), true));
+        assert!(tunnel_core::env::flag_value(None, true), "on by default");
+    }
+
+    /// FR-156 D6's backstop — after a day of wedge, at the first look whose
+    /// control path has been still for 120 s, the push and the cap install
+    /// over it with the warning. A minute short of the day, or a move in the
+    /// last 120 s, still waits, and a look that reads no wedge starts the day
+    /// again.
+    #[test]
+    fn a_day_of_wedge_meets_the_backstop() {
+        let day = u64::try_from(WEDGE_BACKSTOP.as_millis()).unwrap();
+        let mut wedge = WedgeClock::default();
+        wedge.note(true, 1_000);
+        wedge.note(true, 1_000 + day / 2);
+        assert!(
+            !wedge.due(1_000 + day - 60_000, true),
+            "a minute short of a day"
+        );
+        assert!(
+            !wedge.due(1_000 + day, false),
+            "the control path moved in the last 120 s"
+        );
+        assert!(
+            wedge.due(1_000 + day, true),
+            "a day, and a still control path"
+        );
+        let mut ended = wedge;
+        ended.note(false, 1_000 + day / 2 + 1);
+        ended.note(true, 1_000 + day);
+        assert!(
+            !ended.due(1_000 + day + 1, true),
+            "a look with no wedge starts the day again"
+        );
+        let busy = moved_with_a_session();
+        assert_eq!(
+            push_step(&busy, false, true),
+            PushStep::Install {
+                warning: forced_update_warning(&busy),
+                backstop: true
+            }
+        );
+        let backstop = GateRules {
+            waits: true,
+            backstop: true,
+        };
+        assert_eq!(
+            periodic_gate_with(&busy, MAX_CONSECUTIVE_DEFERS, backstop).0,
+            DeferDecision::ForceAfterDefers
+        );
+        assert_eq!(BACKSTOP_QUIET, NET_DEFER_RECHECK);
+    }
+
+    /// FR-156 P2b — the push an install ran for is kept beside the marker, and
+    /// the next start answers it `done` when it runs the version the push
+    /// installed, within the hour. Another version, an older record, a record
+    /// too large to be one, or none, says nothing.
+    #[test]
+    fn a_push_the_install_ran_for_is_answered_done_by_the_next_start() {
+        use roomler_ai_remote_control::models::UpdateWaitWord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-push");
+        let record = PushRecord {
+            push_id: "p-done".into(),
+            version: "0.4.243".into(),
+            at_unix: 1_795_000_000,
+        };
+        record_push_at(&path, &record);
+        let read = read_push_record_at(&path);
+        assert_eq!(read.as_ref(), Some(&record));
+        let done = done_word(read.clone(), "0.4.243", 1_795_000_060)
+            .expect("the start that runs it says done");
+        assert_eq!(done.push_id, "p-done");
+        assert_eq!(done.state, UpdateWaitWord::DONE);
+        assert_eq!(done.version.as_deref(), Some("0.4.243"));
+        assert_eq!(done_word(read.clone(), "0.4.242", 1_795_000_060), None);
+        assert_eq!(done_word(read, "0.4.243", 1_795_000_000 + 3_601), None);
+        assert_eq!(done_word(None, "0.4.243", 1_795_000_060), None);
+        std::fs::write(&path, vec![b' '; 4096]).unwrap();
+        assert_eq!(read_push_record_at(&path), None, "an oversized record");
     }
 
     // ---- #1755 — a check that failed on the transport retries early ----
@@ -6703,6 +10810,562 @@ mod tests {
         assert!(
             detached < Duration::from_secs(3),
             "EOF should come when the caller exits, not the lingerer: {detached:?}"
+        );
+    }
+
+    /// FR-138 AC6 — an update ends every session as a shutdown does. Once the
+    /// installer is running, the updater sends `true` on the daemon's shutdown
+    /// watch (`app.rs` hands it a clone of the one sender), which the
+    /// connection's shutdown arm reads, and that arm closes every peer, a kept
+    /// one included (`session_table`'s `arm_shutdown_closes_every_peer`).
+    #[test]
+    fn an_update_reaches_the_shutdown_that_closes_every_peer() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut spawned = None;
+        let exits = act_on_outcome_with(
+            CheckOutcome::UpdateReady {
+                current: "0.4.216".into(),
+                latest: "agent-v0.4.217".into(),
+                installer_path: PathBuf::from("staged-installer.msi"),
+            },
+            &shutdown_tx,
+            |path, version| {
+                spawned = Some((path.to_path_buf(), version.map(str::to_owned)));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            spawned,
+            Some((
+                PathBuf::from("staged-installer.msi"),
+                Some("agent-v0.4.217".to_owned())
+            )),
+            "the installer is spawned, watched for the version it installs \
+             (a debug build under ROOMLERD_UPDATE_DRY_RUN spawns none)"
+        );
+        assert!(
+            *shutdown_rx.borrow(),
+            "the installer is running: the daemon is told to shut down"
+        );
+        assert!(exits, "and the update loop ends");
+    }
+
+    // ── #3818: where a release is looked up by its tag ──
+
+    /// The tag the field case asked for, in the agent-v0.4.218 push.
+    const TAG_3818: &str = "agent-v0.4.218";
+
+    fn urls_of(sources: &[ReleaseSource]) -> Vec<String> {
+        sources.iter().map(|s| s.url().to_string()).collect()
+    }
+
+    /// #3818 — the tray refresh, and the Linux companion's package sync, look
+    /// the daemon's own release up in the update feed on roomler.ai, the origin
+    /// the update check already reads, and nowhere else. They asked GitHub's
+    /// API by tag, unauthenticated, from every device at every release, and
+    /// behind a corporate network's shared egress GitHub answered 403.
+    #[test]
+    fn the_tray_refresh_looks_its_release_up_on_roomler_ai_alone() {
+        let urls = urls_of(&release_sources(
+            ReleaseLookup::Own,
+            &update_feed_url_from(None),
+            TAG_3818,
+        ));
+        assert_eq!(urls, ["https://roomler.ai/api/agent/latest-release"]);
+        assert!(
+            urls.iter().all(|u| !u.contains("api.github.com")),
+            "no api.github.com anywhere in the refresh's lookup: {urls:?}"
+        );
+    }
+
+    /// #3818 — a deployment that overrides the update feed
+    /// (`ROOMLERD_UPDATE_URL`) has the tray's release looked up there, as its
+    /// update check is.
+    #[test]
+    fn the_tray_refresh_reads_an_overridden_update_feed() {
+        let feed = update_feed_url_from(Some(
+            "https://feed.example/api/agent/latest-release".to_string(),
+        ));
+        assert_eq!(
+            urls_of(&release_sources(ReleaseLookup::Own, &feed, TAG_3818)),
+            ["https://feed.example/api/agent/latest-release"]
+        );
+    }
+
+    /// #3818 — a pinned release (the crash-loop rollback's, an operator's) is
+    /// looked up on roomler.ai first. GitHub's by-tag endpoint follows it only
+    /// as the fallback, for a tag the feed cannot name.
+    #[test]
+    fn a_pinned_release_is_looked_up_on_roomler_ai_first() {
+        let sources = release_sources(ReleaseLookup::Pinned, &update_feed_url_from(None), TAG_3818);
+        assert_eq!(
+            urls_of(&sources),
+            [
+                "https://roomler.ai/api/agent/latest-release",
+                "https://api.github.com/repos/gjovanov/roomler-ai/releases/tags/agent-v0.4.218",
+            ]
+        );
+    }
+
+    /// #3818 — a blank override is no override: the own-release lookup asks the
+    /// feed alone, so a blank URL would fail it on every try.
+    #[test]
+    fn a_blank_feed_override_counts_as_none() {
+        for blank in ["", "   "] {
+            assert_eq!(
+                update_feed_url_from(Some(blank.to_string())),
+                DEFAULT_PROXY_URL
+            );
+        }
+        assert_eq!(
+            update_feed_url_from(Some(" https://feed.example/x ".to_string())),
+            "https://feed.example/x"
+        );
+    }
+
+    /// #3818 — a stand-in for an HTTP endpoint on 127.0.0.1: every request is
+    /// answered with `status` and `body`, and its request line is kept.
+    struct FakeEndpoint {
+        url: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeEndpoint {
+        async fn start(path: &str, status: &'static str, body: String) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    log.lock().unwrap().push(line);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            Self { url, seen }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// A URL nothing listens on: a port that was just free.
+    fn nothing_listens_at(path: &str) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("http://127.0.0.1:{port}{path}")
+    }
+
+    const FEED_PATH: &str = "/api/agent/latest-release";
+
+    /// A release as `/api/agent/latest-release` lists one: the per-Machine
+    /// MSI and the desktop companion's EXE, each with GitHub's download URL
+    /// and a digest.
+    fn release_value(tag: &str, draft: bool) -> serde_json::Value {
+        let version = tag.trim_start_matches("agent-v");
+        let asset = |name: String| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url":
+                    format!("https://github.com/gjovanov/roomler-ai/releases/download/{tag}/{name}"),
+                "size": 16_000_000,
+                "digest": format!("sha256:{}", "ab".repeat(32)),
+            })
+        };
+        serde_json::json!({
+            "tag_name": tag,
+            "draft": draft,
+            "prerelease": false,
+            "published_at": "2026-11-12T17:00:00Z",
+            "assets": [
+                asset(format!("roomlerd-{version}-perMachine-x86_64-pc-windows-msvc.msi")),
+                asset(format!("roomler-desktop-{version}-x86_64-pc-windows-msvc.exe")),
+            ],
+        })
+    }
+
+    /// The update feed's answer: these releases, newest first.
+    fn feed_json(releases: &[(&str, bool)]) -> String {
+        serde_json::Value::Array(
+            releases
+                .iter()
+                .map(|(tag, draft)| release_value(tag, *draft))
+                .collect(),
+        )
+        .to_string()
+    }
+
+    /// The pinned lookup's sources, in `release_sources`' order, with GitHub's
+    /// by-tag endpoint swapped for `by_tag`: nothing here reaches GitHub.
+    fn pinned_sources(feed: &str, by_tag: &str, tag: &str) -> Vec<ReleaseSource> {
+        release_sources(ReleaseLookup::Pinned, feed, tag)
+            .into_iter()
+            .map(|source| match source {
+                ReleaseSource::GithubByTag(_) => ReleaseSource::GithubByTag(by_tag.to_string()),
+                feed => feed,
+            })
+            .collect()
+    }
+
+    /// #3818 — the feed names the release of the tag asked for, with the assets
+    /// the refresh picks from, their download URLs and their digests as the feed
+    /// lists them. One request, to the feed.
+    #[tokio::test]
+    async fn the_feed_names_the_release_of_its_tag_with_its_assets() {
+        let feed = FakeEndpoint::start(
+            FEED_PATH,
+            "200 OK",
+            feed_json(&[("agent-v0.4.218", false), ("agent-v0.4.217", false)]),
+        )
+        .await;
+        let tag = "agent-v0.4.217";
+        let release = fetch_release_from(&release_sources(ReleaseLookup::Own, &feed.url, tag), tag)
+            .await
+            .expect("the feed lists it");
+        assert_eq!(release.tag_name, tag);
+        let desktop = release
+            .assets
+            .iter()
+            .find(|a| a.name == "roomler-desktop-0.4.217-x86_64-pc-windows-msvc.exe")
+            .expect("the desktop companion's EXE");
+        assert_eq!(
+            desktop.browser_download_url,
+            "https://github.com/gjovanov/roomler-ai/releases/download/agent-v0.4.217/\
+             roomler-desktop-0.4.217-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            desktop.digest.as_deref(),
+            Some(format!("sha256:{}", "ab".repeat(32)).as_str())
+        );
+        assert_eq!(feed.requests(), [format!("GET {FEED_PATH} HTTP/1.1")]);
+    }
+
+    /// #3818 — a tag the feed lacks (an older release, a build never released,
+    /// a bare version) or lists only as a draft is an error that names the tag
+    /// and the feed: a verdict, not a transport failure.
+    #[tokio::test]
+    async fn a_tag_the_feed_lacks_is_an_error_naming_the_tag_and_the_feed() {
+        let feed = FakeEndpoint::start(
+            FEED_PATH,
+            "200 OK",
+            feed_json(&[("agent-v0.4.218", false), ("agent-v0.4.150", true)]),
+        )
+        .await;
+        for tag in ["agent-v0.4.150", "agent-v0.4.149", "0.4.218"] {
+            let e = fetch_release_from(&release_sources(ReleaseLookup::Own, &feed.url, tag), tag)
+                .await
+                .expect_err(tag);
+            let text = format!("{e:#}");
+            assert!(
+                text.contains(&format!(
+                    "release {tag} is not in the update feed {}",
+                    feed.url
+                )),
+                "{text}"
+            );
+            assert!(
+                matches!(failed("fetch", e), CheckOutcome::Skipped(_)),
+                "a verdict"
+            );
+        }
+        assert_eq!(
+            feed.requests().len(),
+            3,
+            "one request a lookup, to the feed"
+        );
+    }
+
+    /// #3818 — when roomler.ai cannot answer, the own-release lookup is an error
+    /// and asks nothing else: the tray refresh logs `desktop companion refresh
+    /// skipped` and its retry tries again, as it did when GitHub refused. A 503
+    /// is a verdict; a refused connection is a transport failure.
+    #[tokio::test]
+    async fn an_unavailable_feed_is_an_error_and_the_own_lookup_asks_nothing_else() {
+        let down = FakeEndpoint::start(FEED_PATH, "503 Service Unavailable", "{}".into()).await;
+        let sources = release_sources(ReleaseLookup::Own, &down.url, TAG_3818);
+        assert_eq!(sources, [ReleaseSource::Feed(down.url.clone())]);
+        let e = fetch_release_from(&sources, TAG_3818)
+            .await
+            .expect_err("a 503");
+        let text = format!("{e:#}");
+        assert!(
+            text.contains(&format!("the update feed {} answered 503", down.url)),
+            "{text}"
+        );
+        assert!(!is_transport_failure(&e), "{text}");
+        assert_eq!(down.requests().len(), 1);
+
+        let gone = nothing_listens_at(FEED_PATH);
+        let e = fetch_release_from(
+            &release_sources(ReleaseLookup::Own, &gone, TAG_3818),
+            TAG_3818,
+        )
+        .await
+        .expect_err("nothing listens");
+        let text = format!("{e:#}");
+        assert!(
+            text.contains(&format!("GET the update feed {gone}")),
+            "{text}"
+        );
+        assert!(is_transport_failure(&e), "{text}");
+        assert!(matches!(failed("fetch", e), CheckOutcome::Unreachable(_)));
+    }
+
+    /// #3818 — the pinned lookup takes the feed's answer when the feed lists the
+    /// tag, and only then leaves GitHub alone. A tag the feed lacks, or a feed
+    /// that answers 503, is asked of GitHub by tag, once.
+    #[tokio::test]
+    async fn a_pinned_lookup_asks_github_only_when_the_feed_cannot_name_the_tag() {
+        let old = "agent-v0.4.150";
+        let feed =
+            FakeEndpoint::start(FEED_PATH, "200 OK", feed_json(&[("agent-v0.4.218", false)])).await;
+        let by_tag = FakeEndpoint::start(
+            "/releases/tags/agent-v0.4.150",
+            "200 OK",
+            release_value(old, false).to_string(),
+        )
+        .await;
+
+        let r = fetch_release_from(&pinned_sources(&feed.url, &by_tag.url, TAG_3818), TAG_3818)
+            .await
+            .expect("in the feed");
+        assert_eq!(r.tag_name, TAG_3818);
+        assert!(by_tag.requests().is_empty(), "GitHub is not asked");
+
+        let r = fetch_release_from(&pinned_sources(&feed.url, &by_tag.url, old), old)
+            .await
+            .expect("from GitHub by tag");
+        assert_eq!(r.tag_name, old);
+        assert_eq!(
+            by_tag.requests(),
+            ["GET /releases/tags/agent-v0.4.150 HTTP/1.1"]
+        );
+        assert_eq!(
+            feed.requests().len(),
+            2,
+            "the feed is asked first, each time"
+        );
+
+        let down = FakeEndpoint::start(FEED_PATH, "503 Service Unavailable", "{}".into()).await;
+        let r = fetch_release_from(&pinned_sources(&down.url, &by_tag.url, old), old)
+            .await
+            .expect("from GitHub by tag");
+        assert_eq!(r.tag_name, old);
+        assert_eq!(down.requests().len(), 1);
+        assert_eq!(by_tag.requests().len(), 2);
+    }
+
+    /// #3818 — when neither source names the tag, the error says what each
+    /// answered, the feed first, and the last answer decides the outcome: a
+    /// rate-limited GitHub is a verdict, so the rollback raises its sentinel
+    /// with the reason.
+    #[tokio::test]
+    async fn a_pinned_lookup_that_finds_nothing_names_both_answers() {
+        let old = "agent-v0.4.150";
+        let feed =
+            FakeEndpoint::start(FEED_PATH, "200 OK", feed_json(&[("agent-v0.4.218", false)])).await;
+        let refused = FakeEndpoint::start(
+            "/releases/tags/agent-v0.4.150",
+            "403 Forbidden",
+            "{}".into(),
+        )
+        .await;
+        let e = fetch_release_from(&pinned_sources(&feed.url, &refused.url, old), old)
+            .await
+            .expect_err("neither names it");
+        let text = format!("{e:#}");
+        let feed_part = format!(
+            "the update feed: release {old} is not in the update feed {}",
+            feed.url
+        );
+        let github_part = format!("GitHub by tag: GitHub returned 403 Forbidden for tag {old}");
+        assert!(
+            text.contains(&feed_part) && text.contains(&github_part),
+            "{text}"
+        );
+        assert!(
+            text.find(&feed_part) < text.find(&github_part),
+            "the feed's answer first: {text}"
+        );
+        assert!(matches!(failed("pin fetch", e), CheckOutcome::Skipped(_)));
+    }
+
+    /// An asset's name must be a plain file name. Every name a release
+    /// publishes is one; a name with a separator, or with `..`, is refused.
+    #[test]
+    fn an_asset_name_must_be_a_plain_file_name() {
+        for name in [
+            "roomlerd-0.4.218-x86_64-pc-windows-msvc.msi",
+            "roomlerd-0.4.218-perMachine-x86_64-pc-windows-msvc.msi",
+            "roomler-desktop-0.4.218-x86_64-pc-windows-msvc.exe",
+            "roomlerd-0.4.218-x86_64-unknown-linux-gnu.deb",
+            "roomler-desktop-0.4.218-aarch64-unknown-linux-gnu.rpm",
+            "roomlerd-0.4.218-x86_64-unknown-linux-gnu.tar.gz",
+            "roomlerd-0.4.218-aarch64-apple-darwin.pkg",
+        ] {
+            assert_eq!(plain_file_name(name).ok(), Some(name), "{name}");
+        }
+        for name in [
+            "sub/roomlerd-0.4.218-x86_64-unknown-linux-gnu.deb",
+            r"sub\roomlerd-0.4.218-x86_64-pc-windows-msvc.msi",
+            "/roomlerd-0.4.218-x86_64-unknown-linux-gnu.deb",
+            "..",
+            "../roomlerd-0.4.218-x86_64-unknown-linux-gnu.deb",
+            r"..\roomler-desktop-0.4.218-x86_64-pc-windows-msvc.exe",
+            "",
+            ".",
+            "roomlerd-0.4.218.msi:x",
+            "roomlerd-0.4.218\n.deb",
+        ] {
+            let e = plain_file_name(name).expect_err(name);
+            assert!(
+                format!("{e:#}").contains("an asset's name must be a plain file name"),
+                "{name:?}: {e:#}"
+            );
+        }
+    }
+
+    /// The name is refused before the download is asked for: nothing listens
+    /// at the asset's URL here, so a request would have failed as a connect
+    /// error instead.
+    #[tokio::test]
+    async fn a_name_that_is_not_plain_is_refused_before_any_download() {
+        for name in [
+            "sub/roomlerd-0.4.218-x86_64-unknown-linux-gnu.deb",
+            "../roomlerd-0.4.218-x86_64-pc-windows-msvc.msi",
+        ] {
+            let asset = GithubAsset {
+                name: name.to_string(),
+                browser_download_url: nothing_listens_at("/asset"),
+                size: 0,
+                digest: None,
+            };
+            let e = download_asset(&asset, TAG_3818).await.expect_err(name);
+            let text = format!("{e:#}");
+            assert!(
+                text.contains("an asset's name must be a plain file name"),
+                "{name}: {text}"
+            );
+            assert!(!is_transport_failure(&e), "not even attempted: {text}");
+        }
+    }
+
+    /// FR-145 P2 (AC3) — a process that holds its `service-logs` writes the
+    /// update-attempt marker there by handle. With the folder swapped for a
+    /// junction, it lands in a sealed `service-logs` made again and nothing
+    /// where the junction leads, and the cooldown reads it. At its seam it goes
+    /// by path. In a child, elevated.
+    #[cfg(windows)]
+    #[test]
+    fn the_update_attempt_marker_goes_by_handle_below_the_held_folder() {
+        use roomler_node_core::logging::held_logs::test_fixture::{
+            CHECKED, Case, child, parent, swap_for_junction,
+        };
+        let Some(Case { dir, elsewhere, .. }) = child(true) else {
+            let root = tempfile::tempdir().unwrap();
+            let case = "the_update_attempt_marker_goes_by_handle_below_the_held_folder";
+            return parent(module_path!(), case, root.path());
+        };
+        swap_for_junction(&dir, &elsewhere);
+        assert!(super::record_update_attempt(), "the marker is written");
+        assert!(
+            std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+            "the marker went where the junction leads"
+        );
+        assert!(dir.join("update-attempt").is_file());
+        assert!(super::recent_update_attempt(
+            std::time::Duration::from_secs(60)
+        ));
+        println!("{CHECKED}");
+    }
+
+    // ── FR-156 D6: the network move the update gate waits out ─────────────
+
+    /// What netstate's two stamps read after a container's interface ended
+    /// and nothing else moved: a Major, and no move of the control path.
+    const A_CONTAINERS_MAJOR: NetMoves = NetMoves {
+        any_major: true,
+        control_path: false,
+    };
+
+    /// FR-156 D6 — `net_transition_recent` holds for a move of the control
+    /// path, a lookup move for one, and no longer for a container's Major
+    /// alone. Which delta stamps which is netstate's to say, in its own cells
+    /// (`netstate::tests`, the cooldown's case among them).
+    #[test]
+    fn the_gate_holds_for_a_control_path_move_and_not_for_a_containers_major_alone() {
+        let a_lookup_move = NetMoves {
+            any_major: true,
+            control_path: true,
+        };
+        assert!(
+            !gate_moved(true, A_CONTAINERS_MAJOR),
+            "a container's Major alone held the update"
+        );
+        assert!(gate_moved(true, a_lookup_move));
+        assert!(!gate_moved(true, NetMoves::default()));
+    }
+
+    /// FR-156 D6 — `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` restores today's
+    /// move, any material Major, and nothing else.
+    #[test]
+    fn the_control_path_switch_off_restores_todays_major() {
+        assert!(gate_moved(false, A_CONTAINERS_MAJOR));
+        assert!(!gate_moved(false, NetMoves::default()));
+        assert_eq!(
+            format!("ROOMLERD_{}", tunnel_core::env::UPDATE_CONTROL_PATH_MOVE),
+            "ROOMLERD_UPDATE_CONTROL_PATH_MOVE"
+        );
+        assert!(!tunnel_core::env::flag_value(Some("0"), true));
+        assert!(tunnel_core::env::flag_value(None, true), "on by default");
+    }
+
+    /// What netstate's two stamps read after the route to the server moved
+    /// and nothing else did (FR-156 P2b1b): a move of the control path, and
+    /// no Major.
+    const A_MOVE_OF_THE_ROUTE_TO_THE_SERVER: NetMoves = NetMoves {
+        any_major: false,
+        control_path: true,
+    };
+
+    /// FR-156 P2b1b — the gate holds for a move of the route to the server,
+    /// which netstate stamps as a move of the control path and never as a
+    /// Major (`netstate::tests` say which delta stamps which), and
+    /// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` still restores any material Major
+    /// and nothing else.
+    #[test]
+    fn the_gate_holds_for_a_move_of_the_route_to_the_server() {
+        assert!(
+            gate_moved(true, A_MOVE_OF_THE_ROUTE_TO_THE_SERVER),
+            "a move of the route to the server did not hold the update"
+        );
+        assert!(
+            !gate_moved(false, A_MOVE_OF_THE_ROUTE_TO_THE_SERVER),
+            "the control-path switch off waits out a Major only"
         );
     }
 }

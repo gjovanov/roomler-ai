@@ -436,7 +436,7 @@ async fn gates(
     // the verb here; it then never answers, and the bound below turns that into
     // `unavailable` — slower, never wrong.
     if !agent.capabilities.has_rpc(RpcCap::ExternalAccess) {
-        return Err("the device's agent is too old to be sent an external login");
+        return Err("the device's daemon is too old to be sent an external login");
     }
     Ok(tenant)
 }
@@ -1131,10 +1131,26 @@ async fn open_session(
     let Some(device) = agent.id else {
         return Some(unknown(attempt_id));
     };
+    // FR-162 P2 — the session marks the seat of the connection this frame came
+    // on before it is opened, here or on the pod the frame is forwarded to
+    // (`crate::seat`). On a connection the budget ended first nothing is done
+    // and nothing answered: its socket is closing.
+    let mark = match &hop {
+        Hop::Origin { connection_id, .. } => {
+            match crate::seat::take(&state.core.socket_budget, principal, connection_id) {
+                crate::seat::Seat::Busy(mark) => mark,
+                crate::seat::Seat::Ended => return None,
+            }
+        }
+        Hop::Relayed => None,
+    };
     // Before any forward, for `finish`'s reason.
     let gate = gates(state, &agent, device, principal).await;
     if !state.fleet.rc_hub.is_agent_online(device) {
         if gate.is_ok() && forward(state, &hop, device, principal, actor).await {
+            if let (Some(mark), Hop::Origin { connection_id, .. }) = (mark, &hop) {
+                crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, tx, mark);
+            }
             return None;
         }
         // `finish`'s rule too: `unavailable` only for a login this principal
@@ -1203,7 +1219,7 @@ async fn open_session(
     // is not the same promise.
     if !agent.capabilities.has_rpc(RpcCap::ExternalSession) {
         refuse(
-            "the device's agent can verify an external login but is too old to admit the session",
+            "the device's daemon can verify an external login but is too old to admit the session",
             attempt_id,
         );
         return None;
@@ -1335,6 +1351,9 @@ async fn open_session(
     }
     match session {
         Ok(session_id) => {
+            if let Some(mark) = mark {
+                state.fleet.rc_hub.keep_mark(session_id, tx, mark);
+            }
             info!(%principal, agent = %device, %attempt_id, %session_id, "extauth: session opened");
             audit_session(
                 state,
@@ -1713,5 +1732,44 @@ mod tests {
             relay.tell_of_guessing(a, t0 + GUESSING_NOTICE_EVERY),
             "a new window"
         );
+    }
+
+    /// FR-133 P2e: the external-login refusals reach the organization's
+    /// audit view (the outsider is told only `unavailable`), and the
+    /// controller's rehome message rides an `rc:error` whose code the web app
+    /// maps to its own words. Both are inline where only a live session
+    /// reaches them, so read from the source (docs anchor these files'
+    /// lines). Each names the device's daemon, never an "agent".
+    #[test]
+    fn remote_refusals_say_device_not_agent() {
+        fn code(src: &str) -> &str {
+            &src[..src.find("#[cfg(test)]").unwrap_or(src.len())]
+        }
+        let files: [(&str, &str, &[&str], &[&str]); 2] = [
+            (
+                "extauth.rs",
+                code(include_str!("extauth.rs")),
+                &[
+                    "\"the device's daemon is too old to be sent an external login\"",
+                    "\"the device's daemon can verify an external login but is too old to admit \
+                     the session\"",
+                ],
+                &["device's agent is too old", "device's agent can verify"],
+            ),
+            (
+                "controller.rs",
+                code(include_str!("controller.rs")),
+                &["\"device is homed on another pod; re-dial and retry\""],
+                &["\"agent is homed on another pod"],
+            ),
+        ];
+        for (file, code, says, said) in files {
+            for words in says {
+                assert!(code.contains(words), "{file} no longer says {words}");
+            }
+            for words in said {
+                assert!(!code.contains(words), "{file} says {words} again");
+            }
+        }
     }
 }

@@ -38,6 +38,19 @@ use super::cells::{cell_denied, denied_cells, ffmpeg_444_capable};
 // FR-135 R9 — what the probe found, and the six fields the hello takes from it.
 use super::cell_table::{ProbeFindings, ProbedFields};
 
+/// FR-135 R17 — the `gpu-cross` phase: the parent's run of its child, through
+/// [`child`]'s spawn and wait, and the child's entry point.
+mod cross;
+pub use cross::smoke as gpu_cross_smoke;
+// Only the SYSTEM worker runs the child at a session (`system_context::gpu_cross`).
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) use cross::{Knobs as GpuCrossKnobs, run as run_gpu_cross};
+
 /// #3548 — what the probe has answered, and who hears of it: the first answer, a
 /// later try's, the interim one, the generation and its news. The daemon has one,
 /// [`PROCESS`], and every free function here reads it. A test that asks whether
@@ -481,6 +494,9 @@ mod child {
         OnlyGpu,
         /// #3267 — only the cells that need no driver ([`run_software`]).
         Software,
+        /// FR-135 R17 — one duplicated frame through the D3D12 copies
+        /// (`super::cross`), and nothing else.
+        GpuCross,
     }
 
     pub(super) fn phase_from_env() -> Phase {
@@ -489,6 +505,7 @@ mod child {
             Ok("444") => Phase::Only444,
             Ok("gpu") => Phase::OnlyGpu,
             Ok("software") => Phase::Software,
+            Ok(crate::encode::gpu_cross::PHASE) => Phase::GpuCross,
             _ => Phase::Full,
         }
     }
@@ -1349,7 +1366,7 @@ mod child {
         // FR-118 P2-3 — the GPU-input forms, in a child of their own: a form
         // that kills its process costs only the GPU forms (the 4:4:4
         // lesson), and the daemon never opens one the probe has not proven.
-        // With the switch off there are no candidates, so no child (AC6).
+        // Off, or unset with no cell listed (FR-132 P2): no candidates, no child (AC6).
         let gpu_names = candidates_gpu(&report.caps, &cells::denied_with(&learned));
         if !gpu_names.is_empty() {
             let child = run(
@@ -1454,7 +1471,24 @@ mod child {
                 return None;
             }
         };
-        let started = std::time::Instant::now();
+        let phase = extra.iter().find(|(k, _)| *k == PHASE_ENV);
+        let phase = phase.map(|(_, v)| v.as_str());
+        #[cfg(test)]
+        SPAWNS.fetch_add(1, Ordering::SeqCst);
+        run_command(this, child_command(exe, list, extra), phase)
+    }
+
+    /// The `caps-probe` command: `extra` on top of the recursion guard, the S2
+    /// config fallbacks and `list`.
+    ///
+    /// FR-135 R17 — the `gpu-cross` child's inputs (`gpu_cross::INPUT_ENV`) are
+    /// removed unless `extra` names them, so a service whose environment
+    /// carries them plants nothing: a fault comes from the diagnostic alone.
+    pub(super) fn child_command(
+        exe: std::path::PathBuf,
+        list: &[LearnedDeny],
+        extra: &[(&str, String)],
+    ) -> std::process::Command {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("caps-probe")
             .env(CHILD_ENV, "1")
@@ -1463,8 +1497,11 @@ mod child {
             // default (FR-19 P4c: `relay-server` was never advertised).
             .envs(tunnel_core::env::config_fallbacks_for_child())
             // #3267 — process-local too, and the deny the next run depends on.
-            .envs(cells::list_for_child(list))
-            .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
+            .envs(cells::list_for_child(list));
+        // FR-135 R17 — a `gpu-cross` child's inputs come from `extra` alone,
+        // never from this process's own environment.
+        cmd.env_remove(crate::encode::gpu_cross::INPUT_ENV);
+        cmd.envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             // Inherited on purpose: on an attended host the child's own
@@ -1478,9 +1515,18 @@ mod child {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        cmd
+    }
 
-        #[cfg(test)]
-        SPAWNS.fetch_add(1, Ordering::SeqCst);
+    /// Spawn `cmd` and wait for it ([`wait_for_child`]), within this probe's
+    /// [`Bounds`]. `None` = could not spawn. A caller that spawns a real
+    /// `caps-probe` counts it in [`SPAWNS`] first; a test's stand-in does not.
+    pub(super) fn run_command(
+        this: &Try,
+        mut cmd: std::process::Command,
+        phase: Option<&str>,
+    ) -> Option<Run> {
+        let started = std::time::Instant::now();
         let childp = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1488,8 +1534,6 @@ mod child {
                 return None;
             }
         };
-        let phase = extra.iter().find(|(k, _)| *k == PHASE_ENV);
-        let phase = phase.map(|(_, v)| v.as_str());
         // #3439 — on #3439's loaded guest the first child started 5 to 8 s after
         // the cache miss. Said only when slow, so a field read can tell process
         // creation itself from what came before it.
@@ -1779,11 +1823,12 @@ mod child {
 
     /// FR-118 P2-3 — the encoders whose GPU-input form the third phase should
     /// try: the base matrix's QSV and (P3) NVENC cells the GPU input covers
-    /// (4:2:0), minus the cell denylist and `zero_copy_deny`; none at all with
-    /// the switch off or on a build without GPU frames. A gate the probe
-    /// honours is a gate only if the session honours it too: `gpu_input::plan`
-    /// reads the same two lists at every open. `deny` is this probe's
-    /// ([`cells::denied_with`]).
+    /// (4:2:0) that the switch admits (`capture::zero_copy_admits`: every one
+    /// with it on, none with it off, only the default list's with it unset,
+    /// FR-132 P2), minus the cell denylist and `zero_copy_deny`; none at all on
+    /// a build without GPU frames. A gate the probe honours is a gate only if
+    /// the session honours it too: `gpu_input::plan` reads the same three at
+    /// every open. `deny` is this probe's ([`cells::denied_with`]).
     pub(super) fn candidates_gpu(caps: &AgentCaps, deny: &[String]) -> Vec<String> {
         #[cfg(all(
             target_os = "windows",
@@ -1791,9 +1836,6 @@ mod child {
             any(feature = "mf-encoder", feature = "wgc-capture")
         ))]
         {
-            if !crate::capture::gpu_frame::zero_copy_enabled() {
-                return Vec::new();
-            }
             let gpu_deny = crate::encode::ffmpeg::gpu_hint::denied();
             let mut names: Vec<String> = Vec::new();
             for cell in caps.typed_cells() {
@@ -1802,6 +1844,7 @@ mod child {
                 }
                 let name = format!("{}_{}", cell.codec.wire(), cell.backend.wire());
                 if crate::encode::ffmpeg::gpu_input::gpu_cell(&name, false)
+                    && crate::capture::zero_copy_admits(&name).is_ok()
                     && !crate::encode::cells::cell_denied(deny, &name, ChromaFormat::Yuv420)
                     && !crate::encode::ffmpeg::gpu_hint::is_denied(&gpu_deny, &name)
                     && !names.contains(&name)
@@ -1811,17 +1854,14 @@ mod child {
             }
             names
         }
-        // FR-118 P5 — VideoToolbox's 4:2:0 cells, under the same switch and the
-        // same two denylists `vt_input::plan` reads at every open.
+        // FR-118 P5 — VideoToolbox's 4:2:0 cells, under the same switch (and
+        // list) and the same two denylists `vt_input::plan` reads at every open.
         #[cfg(all(
             target_os = "macos",
             feature = "ffmpeg-encoder",
             feature = "scrap-capture"
         ))]
         {
-            if !crate::capture::zero_copy_enabled() {
-                return Vec::new();
-            }
             let gpu_deny = crate::encode::ffmpeg::gpu_hint::denied();
             let mut names: Vec<String> = Vec::new();
             for cell in caps.typed_cells() {
@@ -1830,6 +1870,7 @@ mod child {
                 }
                 let name = format!("{}_{}", cell.codec.wire(), cell.backend.wire());
                 if crate::encode::ffmpeg::vt_input::gpu_cell(&name, false)
+                    && crate::capture::zero_copy_admits(&name).is_ok()
                     && !crate::encode::cells::cell_denied(deny, &name, ChromaFormat::Yuv420)
                     && !crate::encode::ffmpeg::gpu_hint::is_denied(&gpu_deny, &name)
                     && !names.contains(&name)
@@ -2113,6 +2154,9 @@ mod child {
 /// be mistaken for the result.
 pub fn print_probe_result() {
     match child::phase_from_env() {
+        // FR-135 R17 — its lines are its own (`gpu_cross::Line`), printed as
+        // it goes, so a death names the step it was in.
+        child::Phase::GpuCross => cross::child_main(),
         child::Phase::OnlyGpu => {
             let names = child::names_gpu_from_env();
             let proven = probe_gpu(&names);
@@ -2684,7 +2728,7 @@ fn with_learned_word(
             LEARNED_CODE,
             &format!(
                 "These encoder cells ended the capability probe on this host, so neither the \
-                 probe nor a session opens them: {cells}. A driver update, an agent update, a \
+                 probe nor a session opens them: {cells}. A driver update, a roomlerd update, a \
                  settings change or a restart a day later tests them again"
             ),
         ),
@@ -2869,11 +2913,11 @@ fn linux_audio_word(
     match why {
         Some(Why::NoSoundServer) => Unavailable::new(
             "no-sound-server",
-            "This host sends no sound: it has no Pulse client library (libpulse-simple), so the agent cannot reach its sound server",
+            "This host sends no sound: it has no Pulse client library (libpulse-simple), so roomlerd cannot reach its sound server",
         ),
         Some(Why::NoSession) => Unavailable::new(
             "no-session",
-            "This host sends no sound: the agent runs as root without the session helper that records a session's sound",
+            "This host sends no sound: roomlerd runs as root without the session helper that records a session's sound",
         ),
         _ => Unavailable::new(
             "no-monitor",
@@ -3041,7 +3085,7 @@ pub(crate) fn with_honest_words(mut caps: AgentCaps, facts: &HostFacts) -> Agent
             ),
             OsKind::Linux | OsKind::Windows => Unavailable::new(
                 "unsupported",
-                "This host's display cannot be switched to your window: display match needs an X11 desktop with a per-user install, or the agent's own virtual desktop; a Wayland desktop and a system install keep their screen as it is",
+                "This host's display cannot be switched to your window: display match needs an X11 desktop with a per-user install, or the daemon's own virtual desktop; a Wayland desktop and a system install keep their screen as it is",
             ),
         };
         caps.unavailable.insert("display-match".into(), why);
@@ -3793,18 +3837,20 @@ fn install_vp9_qsv_idr(_verdict: Option<(bool, bool)>) {}
 ))]
 fn install_gpu_input(proven: Vec<String>) {
     // FR-118 P3 — the capture side reads the same list to put its device on
-    // those cells' adapter.
-    crate::capture::gpu_frame::install_gpu_input_cells(proven.clone());
+    // those cells' adapter, and (FR-132 P2) to read the default list for them.
+    crate::capture::install_gpu_input_cells(proven.clone());
     crate::encode::ffmpeg::gpu_input::install_proven(proven);
 }
 
-/// FR-118 P5 — VideoToolbox's GPU forms the probe proved.
+/// FR-118 P5 — VideoToolbox's GPU forms the probe proved. FR-132 P2: the
+/// capture reads them too, for the default list.
 #[cfg(all(
     target_os = "macos",
     feature = "ffmpeg-encoder",
     feature = "scrap-capture"
 ))]
 fn install_gpu_input(proven: Vec<String>) {
+    crate::capture::install_gpu_input_cells(proven.clone());
     crate::encode::ffmpeg::vt_input::install_proven(proven);
 }
 
@@ -4533,9 +4579,22 @@ fn compute_caps_with(run_hw_probes: bool, attempt_444: bool, run_libvpx: bool) -
         // no business in the probe child. `stub_caps` fills it from the
         // daemon's own refresher at every announcement.
         desktop: None,
+        // FR-157 — `None` HERE too: whether the screen worker is attached is
+        // the daemon's live word (its delegation channel and its supervisor),
+        // never the probe child's.
+        gui_worker: None,
         // FR-101 P2b — `None` HERE for the same reason: the owner's floor is
         // live config, and `stub_caps` fills it at every announcement.
         session_policy: None,
+        // FR-67 P5 / #3332 — `None` HERE as well: the last install's verdict
+        // and the crash ladder are the host's live state, read by the daemon's
+        // own refresher (`health_words`), never by the probe child.
+        // `stub_caps` fills both at every announcement.
+        last_install: None,
+        crash_health: None,
+        // FR-156 P2a — `None` HERE too: a push's report is the daemon's live
+        // word, never the probe child's. Nothing sets it before FR-156 P2b.
+        update_wait: None,
         // FR-97 P0c — empty HERE: the honest "no" is the daemon's
         // (`with_honest_words`), like the config lists above.
         unavailable: Default::default(),
@@ -4838,6 +4897,9 @@ fn files_caps_for(browse_enabled: bool) -> Vec<String> {
     ];
     if browse_enabled {
         files.push("browse".to_string());
+        // #4121 — a listing too large for one message goes in pages to a
+        // viewer that asks; never `browse-pages`, whose prefix is `browse`.
+        files.push("dir-pages".to_string());
     }
     files
 }
@@ -4929,6 +4991,12 @@ fn rpc_caps() -> Vec<String> {
         // hold the caller for it. A property of the BUILD, like `ssh`: the
         // ack is sent even when the device refuses — that is the point.
         caps.push(RpcCap::SshGrantAck);
+        // FR-163 P2. This build ends the sessions a grant admitted, and drops
+        // a grant still pending, on `rc:ssh.revoke`, which the server sends
+        // only to a device that says this. The device's switch
+        // (`ROOMLERD_ACCESS_ENDS=0`) withdraws it at each announcement
+        // (`signaling::apply_revoke_word`).
+        caps.push(RpcCap::SshRevoke);
     }
     // FR-52 P4 — this build can ADMIT an external session: bind it to a
     // verified login, check its offer's MAC, seal its answer. The server opens
@@ -4945,6 +5013,13 @@ fn rpc_caps() -> Vec<String> {
     // an enrollment that could not keep a key says so with an empty
     // `peer_auth_key` on its hello, and signs nothing.
     caps.push(RpcCap::PeerAuth);
+    // FR-163 P2 — this build ends one flow of a tunnel session, as its exit
+    // and as an agent origin, on `rc:tunnel.tcp.end` / `rc:tunnel.udp.end`,
+    // and names the flows it carries after `rc:tunnel.resumed`; the server
+    // sends the ends only to a device that says this. Every build has the
+    // tunnel acceptor. The device's switch (`ROOMLERD_ACCESS_ENDS=0`)
+    // withdraws it at each announcement (`signaling::apply_flow_end_word`).
+    caps.push(RpcCap::TunnelFlowEnd);
     // FR-19 — advertise the org-relay SERVER only when this device has opted
     // in (`relay_server_enabled`, gate 4). The server never installs a session
     // on a device that does not advertise this, so a device that has not opted
@@ -5710,8 +5785,15 @@ mod tests {
         let on = files_caps_for(true);
         assert_eq!(
             on,
-            vec!["upload", "download", "download-folder", "resume", "browse"],
-            "browse enabled: the same four, plus `browse`"
+            vec![
+                "upload",
+                "download",
+                "download-folder",
+                "resume",
+                "browse",
+                "dir-pages"
+            ],
+            "browse enabled: the same four, plus `browse` and its paged listings (#4121)"
         );
     }
 
@@ -6359,9 +6441,15 @@ mod tests {
         };
         assert!(
             child::candidates_gpu(&caps, &denied_cells()).is_empty(),
-            "the switch is off"
+            "the switch is unset and the built-in list is empty (FR-132 P2)"
         );
         // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
+        unsafe { set("ZERO_COPY", "0") };
+        assert!(
+            child::candidates_gpu(&caps, &denied_cells()).is_empty(),
+            "off"
+        );
+        // SAFETY: as above.
         unsafe { set("ZERO_COPY", "1") };
         assert_eq!(
             child::candidates_gpu(&caps, &denied_cells()),
@@ -6387,6 +6475,76 @@ mod tests {
             child::candidates_gpu(&caps, &denied_cells()),
             vec!["hevc_qsv"]
         );
+    }
+
+    /// FR-132 P2, AC4's probe half with cells on the list: with the switch
+    /// unset, the GPU phase tries the listed cells and no other, each still
+    /// behind both denylists; `off` tries none and `on` every one, whatever
+    /// the list says (the session's half is `gpu_input`'s
+    /// `with_a_list_an_unset_switch_opens_a_listed_cell_as_on_does`).
+    #[cfg(all(
+        target_os = "windows",
+        feature = "ffmpeg-encoder",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
+    #[test]
+    fn unset_the_gpu_phase_tries_the_listed_cells_and_no_other() {
+        use tunnel_core::env::test_env::{Saved, clear, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _cells = Saved::cleared("ENCODER_CELLS_DENY");
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        let cell = |codec, backend| VideoCell::new(codec, backend, &[ChromaFormat::Yuv420], true);
+        let caps = AgentCaps {
+            video_cells: vec![
+                cell(VideoCodec::Hevc, VideoBackend::Qsv),
+                cell(VideoCodec::Av1, VideoBackend::Qsv),
+                cell(VideoCodec::H264, VideoBackend::Qsv),
+                cell(VideoCodec::Vp9, VideoBackend::Qsv),
+                cell(VideoCodec::Hevc, VideoBackend::Nvenc),
+            ],
+            ..AgentCaps::default()
+        };
+        crate::capture::with_default_cells(&["av1_qsv", "hevc_nvenc", "vp9_qsv"], || {
+            assert_eq!(
+                child::candidates_gpu(&caps, &denied_cells()),
+                vec!["av1_qsv", "hevc_nvenc"],
+                "listed, and a GPU cell (vp9_qsv is neither tried nor a GPU cell)"
+            );
+            // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
+            unsafe { set("ZERO_COPY_DENY", "av1_qsv:gpu") };
+            assert_eq!(
+                child::candidates_gpu(&caps, &denied_cells()),
+                vec!["hevc_nvenc"],
+                "zero_copy_deny wins over the list"
+            );
+            // SAFETY: as above.
+            unsafe { clear("ZERO_COPY_DENY") };
+            // SAFETY: as above.
+            unsafe { set("ENCODER_CELLS_DENY", "hevc_nvenc:yuv420") };
+            assert_eq!(
+                child::candidates_gpu(&caps, &denied_cells()),
+                vec!["av1_qsv"],
+                "and so does the cell denylist"
+            );
+            // SAFETY: as above.
+            unsafe { clear("ENCODER_CELLS_DENY") };
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "0") };
+            assert!(
+                child::candidates_gpu(&caps, &denied_cells()).is_empty(),
+                "off"
+            );
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "1") };
+            assert_eq!(
+                child::candidates_gpu(&caps, &denied_cells()),
+                vec!["hevc_qsv", "av1_qsv", "h264_qsv", "hevc_nvenc"],
+                "on: every proven-able cell, listed or not"
+            );
+        });
     }
 
     /// FR-118 P5, AC6's probe half on macOS — the GPU-input phase tries
@@ -6418,9 +6576,22 @@ mod tests {
         };
         assert!(
             child::candidates_gpu(&caps, &denied_cells()).is_empty(),
-            "the switch is off"
+            "the switch is unset and the built-in list is empty (FR-132 P2)"
         );
+        crate::capture::with_default_cells(&["h264_videotoolbox"], || {
+            assert_eq!(
+                child::candidates_gpu(&caps, &denied_cells()),
+                vec!["h264_videotoolbox"],
+                "unset: the listed cell and no other"
+            );
+        });
         // SAFETY: serialised by DENY_ENV_LOCK; the guards restore all three.
+        unsafe { set("ZERO_COPY", "0") };
+        assert!(
+            child::candidates_gpu(&caps, &denied_cells()).is_empty(),
+            "off"
+        );
+        // SAFETY: as above.
         unsafe { set("ZERO_COPY", "1") };
         assert_eq!(
             child::candidates_gpu(&caps, &denied_cells()),
@@ -6480,6 +6651,14 @@ mod tests {
         let proven = probe_gpu(&names);
         eprintln!("proven on the NVIDIA device: {proven:?}");
         assert_eq!(proven, names, "both NVENC forms take GPU frames");
+        // FR-132 P2, AC4 on the hardware: with the switch unset, the child
+        // proves a listed form as it does with the switch on, and an unlisted
+        // one opens on CPU frames (`default_off`), so nothing proves it.
+        // SAFETY: as above.
+        unsafe { tunnel_core::env::test_env::clear("ZERO_COPY") };
+        crate::capture::with_default_cells(&["hevc_nvenc"], || {
+            assert_eq!(probe_gpu(&names), vec!["hevc_nvenc".to_string()]);
+        });
     }
 
     /// FR-77 P3c — the merge adds `yuv444` to exactly the named cells, and

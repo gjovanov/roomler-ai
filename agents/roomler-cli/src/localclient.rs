@@ -46,7 +46,7 @@ pub async fn status(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
         print_status(&status);
-        print_other_daemon_hint(OVERLAY_IS_THE_ROOT_HALFS).await;
+        print_other_daemon_hint(crate::other_daemon::Hint::Status).await;
     }
     Ok(())
 }
@@ -62,35 +62,35 @@ pub async fn status(json: bool) -> Result<()> {
 /// Only printed in human mode: `--json` output is parsed, and a stray line
 /// would be a breaking change for anything consuming it.
 ///
-/// `what` says what the per-user half's answer leaves out, per command: the
-/// overlay for `status` / `peers` / `why`, the root half's configuration for
-/// `config ls` / `config set` (#2871).
-async fn print_other_daemon_hint(what: &str) {
-    if let Some(other) = localapi::other_daemon_socket().await {
-        eprintln!();
-        eprintln!(
-            "note: a second roomler daemon is running on this host ({}).",
-            other.display()
-        );
-        eprintln!("      This is the per-user half; {what}");
-        eprintln!("      Use `sudo roomler …` to ask that one instead.");
+/// `hint` says what the answer leaves out, per command (#2871 added `config`);
+/// the words, and a one-row Mac's (#3898), are `crate::other_daemon`'s.
+async fn print_other_daemon_hint(hint: crate::other_daemon::Hint) {
+    let other = localapi::other_daemon_socket().await;
+    let one_row = root_runs_one_row(other.as_deref()).await;
+    for line in crate::other_daemon::note(hint, other.as_deref(), one_row) {
+        eprintln!("{line}");
     }
 }
 
-/// The hint's second line for the network commands.
-const OVERLAY_IS_THE_ROOT_HALFS: &str = "the overlay runs in the privileged one.";
-
-/// #2871 — the hint's second line for `config ls` / `config set`. On a
-/// supervised Mac (FR-43) the per-user half the unprivileged CLI reaches has a
-/// configuration of its own, and the device-owned gates that matter to an
-/// administrator — the overlay, Roomler SSH, remote commands — are read from
-/// the ROOT half's `/etc/roomler/config.toml`. Before this line the command
-/// listed, and changed, the per-user half's file with no word that another
-/// existed; the Mac in #2871 showed `ssh_enabled = false` here while the root
-/// half served SSH.
-const CONFIG_IS_THE_PER_USER_HALFS: &str = "this is ITS configuration. The root daemon's keys \
-     (the overlay, SSH, exec) live in its own file: `sudo roomler config ls` / `sudo roomler \
-     config set <key> <value>`.";
+/// #3898 — does this Mac's root daemon run one row (FR-43 P3a)? Its own word
+/// (`gui_worker.one_row`) in the status it serves this account on the person
+/// socket; the screen worker that answered has the device's status, not that.
+/// `None` with no second daemon, off macOS, and when the root daemon refuses,
+/// predates the field or takes 300 ms: the note then keeps its words.
+async fn root_runs_one_row(other: Option<&std::path::Path>) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    if let (Some(_), Some(path)) = (other, localapi::own_person_socket_path()) {
+        let ask = async {
+            let mut root = localapi::connect_unix_served_by_root(path).await.ok()?;
+            root.status().await.ok()
+        };
+        let status = tokio::time::timeout(std::time::Duration::from_millis(300), ask).await;
+        return status.ok().flatten()?.gui_worker.map(|w| w.one_row);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = other;
+    None
+}
 
 /// `roomler logs` — surface the S2 `TailLog` verb on the CLI.
 ///
@@ -288,13 +288,19 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
         println!("{}", peers_json(&named, display_name)?);
         return Ok(());
     }
-    print_peers(&named, display_name, now_ms());
+    let now = now_ms();
+    print_peers(&named, display_name, now);
+    // #4367: rows kept through a control-socket outage are said to be, after
+    // the table, so the rows stay what older readers parse.
+    for line in control_down_lines(named.iter().map(|n| n.peer), now) {
+        println!("{line}");
+    }
     // An org with no rows is only worth explaining when nothing was asked
     // for by name — a filter narrows the screen to what was named.
     if names.is_empty() {
         print_dark_orgs(&orgs, &peers);
     }
-    print_other_daemon_hint(OVERLAY_IS_THE_ROOT_HALFS).await;
+    print_other_daemon_hint(crate::other_daemon::Hint::Network).await;
     Ok(())
 }
 
@@ -558,7 +564,7 @@ fn peers_of_org(peers: Vec<PeerInfo>, org: &str) -> Vec<PeerInfo> {
 /// A [`localapi::DirectoryError`] as the one line an operator acts on.
 fn explain_directory_error(e: localapi::DirectoryError) -> anyhow::Error {
     match e.code() {
-        "daemon_unreachable" => anyhow!("roomler daemon not running (is the service started?)"),
+        "daemon_unreachable" => daemon_not_running(),
         "unsupported_daemon" => anyhow!(
             "the roomler daemon on this machine predates `roomler devices` — update it \
              (`roomler peers` lists what its mesh carries)"
@@ -648,7 +654,7 @@ pub async fn why(peer: &str, json: bool) -> Result<()> {
         return Ok(());
     }
     print_why(p);
-    print_other_daemon_hint(OVERLAY_IS_THE_ROOT_HALFS).await;
+    print_other_daemon_hint(crate::other_daemon::Hint::Network).await;
     Ok(())
 }
 
@@ -1581,7 +1587,7 @@ pub async fn config_ls(json: bool) -> Result<()> {
              `sudo roomler config set <key> <value>`"
         );
     }
-    print_other_daemon_hint(CONFIG_IS_THE_PER_USER_HALFS).await;
+    print_other_daemon_hint(crate::other_daemon::Hint::Config).await;
     Ok(())
 }
 
@@ -1618,7 +1624,7 @@ pub async fn config_set(key: &str, value: Option<&str>) -> Result<()> {
         println!("{note}");
     }
     // #2871 — and WHICH daemon's file just changed, when this host runs two.
-    print_other_daemon_hint(CONFIG_IS_THE_PER_USER_HALFS).await;
+    print_other_daemon_hint(crate::other_daemon::Hint::Config).await;
     Ok(())
 }
 
@@ -2176,11 +2182,24 @@ fn print_password_next_steps(state: &localapi::ExternalPasswordState) {
 /// #3736 — when this account had no per-user socket to try at all (no private
 /// runtime directory: cron, `su`, a shell without a login session), the line
 /// says so, since a per-user daemon could not be reached from here either.
+/// #3937 — root's line names the socket it tried ([`daemon_not_running`]).
 pub(crate) fn daemon_err(e: io::Error) -> anyhow::Error {
     if e.kind() == io::ErrorKind::NotFound {
-        not_running(localapi::no_per_user_socket_note())
+        daemon_not_running()
     } else {
         anyhow!("talking to the roomler daemon: {e}")
+    }
+}
+
+/// #3937 — the one "not running" line. [`daemon_err`] and the device list's
+/// `daemon_unreachable` both say it, so their words cannot drift apart.
+/// Root's names the socket it tried, the system daemon's, and whom a
+/// per-user daemon answers (`localapi::not_running_words`); every other
+/// account's, and every line on Windows, is [`not_running`]'s, as it was.
+fn daemon_not_running() -> anyhow::Error {
+    match localapi::not_running_words() {
+        Some(words) => anyhow!("{words}"),
+        None => not_running(localapi::no_per_user_socket_note()),
     }
 }
 
@@ -2489,6 +2508,53 @@ pub(crate) fn power_line(p: &localapi::PowerStatus, macos: bool) -> String {
     format!("policy {}{source} — {state}{lid}", p.policy)
 }
 
+/// #3781 — `roomler status`'s `tray` lines for
+/// [`NodeStatus::companion_too_old`]: the tray beside this Windows daemon is
+/// too old to connect to it, Roomler replaces it by itself and when, the one
+/// command that retries now and the one that says why it failed. Those are
+/// the service's when the machine-wide service refreshes the tray, and this
+/// daemon's own when it does that itself. #3814: with the switch set where
+/// the refresh runs, that the tray is replaced only at a start.
+fn tray_lines(c: &localapi::CompanionTooOld) -> Vec<String> {
+    let first = match &c.installed {
+        Some(v) => format!(
+            "OUT OF DATE: {v} cannot connect to this daemon, which needs {} or later",
+            c.minimum
+        ),
+        None => format!(
+            "version UNKNOWN (no version marker): one older than {} cannot connect to this \
+             daemon",
+            c.minimum
+        ),
+    };
+    let (retry, why) = if c.by_service {
+        (
+            "Restart-Service Roomler (as an administrator)",
+            "roomler logs --source service --grep \"desktop companion\"",
+        )
+    } else {
+        (
+            "restart roomlerd",
+            "roomler logs --grep \"desktop companion\"",
+        )
+    };
+    // #3814 — `ROOMLERD_COMPANION_SYNC=0` turns the retry off. The refresh at
+    // a start stays, so a restart still retries now.
+    let replaced = if c.retry_off {
+        "Roomler replaces it only at a start: its automatic retry is off \
+         (ROOMLERD_COMPANION_SYNC=0)"
+    } else {
+        "Roomler replaces it by itself, retrying every few minutes for an hour after a start, \
+         then every 4 h"
+    };
+    vec![
+        first,
+        replaced.to_string(),
+        format!("To retry now: {retry}"),
+        format!("Why it failed: {why}"),
+    ]
+}
+
 /// #3387 — `roomler status`'s line for [`NodeStatus::waiting_for_machine_enrollment`].
 const WAITING_FOR_MACHINE_ENROLLMENT: &str = "no machine enrollment yet: the Roomler service \
      runs this person's own enrollment as them, so the lock and sign-in screens cannot be \
@@ -2508,6 +2574,15 @@ fn print_status(s: &NodeStatus) {
             "  last update {}",
             last_install_line(li, &s.version, unix_now())
         );
+    }
+    // #3781 — a Windows tray too old to connect to this daemon. Printed only
+    // when the daemon reports one, so every other device's output is
+    // byte-stable.
+    if let Some(c) = &s.companion_too_old {
+        for (i, line) in tray_lines(c).iter().enumerate() {
+            let label = if i == 0 { "tray" } else { "" };
+            println!("  {label:<11} {line}");
+        }
     }
     println!("  mode        {mode}");
     // #3387 — only from the person's own worker that a machine-wide service
@@ -2580,35 +2655,24 @@ fn print_status(s: &NodeStatus) {
         println!("  host fw     {line}");
     }
     // S2 — MagicDNS status (only when the tenant has a magic domain and the
-    // overlay published it). "resolver down" / "OS steer failed" are the two
-    // states worth an operator's eye.
+    // overlay published it). #1363: the words are `DnsStatus::health`'s, the
+    // same the companion prints, and `active` means the OS was MEASURED to
+    // reach this node's resolver. The reason goes on the line below.
     if let Some(dns) = &s.dns {
-        // FR-97 P3h — a steer the host's own resolver never asks is not
-        // "active", so it is named, and why on the line below.
-        let bypassed = dns
-            .os_steer_bypassed
-            .as_deref()
-            .filter(|_| dns.resolver_bound && dns.os_steer_active);
-        let health = if !dns.resolver_bound {
-            "resolver DOWN"
-        } else if !dns.os_steer_active {
-            "resolver up, OS steer FAILED"
-        } else if bypassed.is_some() {
-            "steered but BYPASSED"
-        } else {
-            "active"
-        };
+        let health = dns.health(now_ms());
         let aaaa = if dns.answer_aaaa {
             "AAAA on"
         } else {
             "AAAA off"
         };
         println!(
-            "  magicdns    {} ({health}, {aaaa}, upstream {})",
-            dns.magic_domain, dns.upstream
+            "  magicdns    {} ({}, {aaaa}, upstream {})",
+            dns.magic_domain,
+            health.headline(),
+            dns.upstream
         );
-        if let Some(why) = bypassed {
-            println!("              ⚠️ {why}: this host's own lookups never reach the steer");
+        if let Some(why) = health.detail() {
+            println!("              ⚠️ {why}");
         }
     }
 
@@ -2893,6 +2957,19 @@ fn credential_expiry(expires_at: i64, now_unix: i64) -> String {
     }
 }
 
+/// FR-155 P3-2 — an enrollment's `credentials` as `roomler status` says it:
+/// the word `Status` carries, which P3-1's `--revert` refusal names. A word
+/// this build does not know (a newer daemon's) is `?`.
+fn credentials_word(state: tunnel_core::localapi::Credentials) -> &'static str {
+    use tunnel_core::localapi::Credentials;
+    match state {
+        Credentials::Current => "current",
+        Credentials::RekeyPending => "rekey_pending",
+        Credentials::RekeyRefused => "rekey_refused",
+        Credentials::Unknown => "?",
+    }
+}
+
 /// FR-67 P3 — the `last update` line of `roomler status`: one sentence per
 /// word of [`tunnel_core::localapi::LastInstallStatus`], the verdict first and
 /// in capitals when it wants a look.
@@ -3004,6 +3081,7 @@ mod last_install_tests {
             installer_exit_code: Some(0),
             note: Some("new binary at /usr/bin/roomlerd reports roomlerd 0.4.172".into()),
             path: Some("/root/.local/share/roomler/logs/last-install.json".into()),
+            daemon: None,
         }
     }
 
@@ -3144,10 +3222,12 @@ fn exit_node_state(ex: &tunnel_core::localapi::ExitNodeStatus) -> String {
              nothing else on this host uses it"
         );
     }
-    let v6 = if ex.v6_active {
-        "v6 on"
-    } else {
-        "v6 fail-closed"
+    // #3562 — a fail-closed v6 says why when the daemon knows: the exit
+    // serves IPv4 only, or this host cannot exempt its server over v6.
+    let v6 = match (ex.v6_active, ex.v6_withheld_reason.as_deref()) {
+        (true, _) => "v6 on".to_string(),
+        (false, Some(why)) => format!("v6 fail-closed: {why}"),
+        (false, None) => "v6 fail-closed".to_string(),
     };
     let dns = if ex.dns_steered {
         "DNS steered"
@@ -3232,6 +3312,11 @@ fn print_orgs(
                 credential_expiry(exp, unix_now())
             );
         }
+        // FR-155 P3-2 — where the re-key root's daemon carries stands, in
+        // the words `Status` carries. Printed only when the daemon reports it.
+        if let Some(state) = o.credentials {
+            println!("                   credentials {}", credentials_word(state));
+        }
     }
     // The line that closes the gap this FR is about: enabled + connected +
     // no mesh looks exactly like healthy, and the operator has to be told.
@@ -3272,6 +3357,15 @@ fn dark_orgs<'a>(
 /// and cut at 34 like the `devices` table; otherwise it is the mesh name in
 /// its fixed cell — byte for byte the table it has always been.
 fn print_peers(named: &[NamedPeer<'_>], display: bool, now_ms: u64) {
+    for line in peers_table(named, display, now_ms) {
+        println!("{line}");
+    }
+}
+
+/// The lines [`print_peers`] prints, pure so a test reads them: the header,
+/// then `(no peers)` or the rows, grouped by org with a blank line between
+/// groups.
+fn peers_table(named: &[NamedPeer<'_>], display: bool, now_ms: u64) -> Vec<String> {
     let labels: Vec<String> = named.iter().map(|n| peer_label(n, display)).collect();
     let name_w = if display {
         labels
@@ -3283,13 +3377,13 @@ fn print_peers(named: &[NamedPeer<'_>], display: bool, now_ms: u64) {
     } else {
         PEER_NAME_W
     };
-    println!(
+    let mut out = vec![format!(
         "  {:<name_w$} {:<16} {:<26} {:<15} {:>7} LAST SEEN",
         "NAME", "OVERLAY IP", "OVERLAY IP6", "CONN", "RTT"
-    );
+    )];
     if named.is_empty() {
-        println!("(no peers)");
-        return;
+        out.push("(no peers)".to_string());
+        return out;
     }
     let rows: Vec<(&NamedPeer<'_>, &str)> = named
         .iter()
@@ -3299,15 +3393,64 @@ fn print_peers(named: &[NamedPeer<'_>], display: bool, now_ms: u64) {
     for (i, (org, group)) in grouped.into_iter().enumerate() {
         if let Some(org) = org {
             if i > 0 {
-                println!();
+                out.push(String::new());
             }
-            println!("  ── org: {org} ──");
+            out.push(format!("  ── org: {org} ──"));
         }
         for (n, label) in group {
             let cell = fit_label(label, name_w, display);
-            println!("{}", fmt_peer_row_as(n.peer, &cell, name_w, now_ms));
+            out.push(fmt_peer_row_as(n.peer, &cell, name_w, now_ms));
         }
     }
+    out
+}
+
+/// #4367 — the note under the `peers` table for the orgs whose peers are
+/// listed while this device's control socket for that org is down. The daemon
+/// then keeps listing the peers its mesh still holds, each marked
+/// `control_down`: CONN, RTT and LAST SEEN are the data plane's and live, the
+/// ●/○ is the server's last word from before the loss. The rows stay byte for
+/// byte what they always were (older readers parse them), so the mark is said
+/// here, once per org, after the table, as the overlay-off note is.
+///
+/// Empty when no listed peer is marked: a connected daemon, and a daemon older
+/// than the mark, which listed no peer at all while its socket was down.
+fn control_down_lines<'a>(
+    peers: impl IntoIterator<Item = &'a PeerInfo>,
+    now_ms: u64,
+) -> Vec<String> {
+    // Each org once, in the order its first marked peer is listed.
+    let mut down: Vec<(&'a str, Option<u64>)> = Vec::new();
+    for p in peers {
+        let Some(mark) = p.control_down else {
+            continue;
+        };
+        if !down.iter().any(|(org, _)| *org == p.org) {
+            down.push((p.org.as_str(), mark.since_ms));
+        }
+    }
+    if down.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![String::new()];
+    for (org, since) in down {
+        let who = if org.is_empty() {
+            String::new()
+        } else {
+            format!("org {org}: ")
+        };
+        let lost = since.map_or_else(String::new, |ms| {
+            format!(" (lost {})", fmt_last_seen(Some(ms), now_ms))
+        });
+        out.push(format!(
+            "  {who}control plane unreachable{lost}: peers listed from what this device's mesh still holds."
+        ));
+    }
+    out.push(
+        "  CONN, RTT and LAST SEEN are live; ●/○ is the server's last word from before the loss."
+            .to_string(),
+    );
+    out
 }
 
 /// FR-84 D5b — the `devices` table, one row per listed device, then the page
@@ -3628,6 +3771,22 @@ mod tests {
         );
     }
 
+    /// #3937 — the two sites that tell a person no daemon answered say one
+    /// line, whichever account runs this: a connect that found no endpoint,
+    /// and the device list's `daemon_unreachable`, which once said it
+    /// without the note.
+    #[test]
+    fn every_not_running_site_says_the_same_line() {
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "x");
+        let connect = daemon_err(missing()).to_string();
+        let devices = explain_directory_error(localapi::DirectoryError::Io(missing())).to_string();
+        assert_eq!(connect, devices);
+        assert!(
+            connect.starts_with("roomler daemon not running"),
+            "{connect}"
+        );
+    }
+
     fn tier_row(tier: &str, eligible: bool, available: Option<bool>) -> TierWhy {
         TierWhy {
             tier: tier.into(),
@@ -3811,6 +3970,7 @@ mod tests {
             why: None,
             probes: Vec::new(),
             debug: None,
+            control_down: None,
         }
     }
 
@@ -3857,7 +4017,24 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: overlay_mode.into(),
             token_expires_at: None,
+            credentials: None,
         }
+    }
+
+    /// FR-155 P3-2 — `roomler status` says each enrollment's `credentials` in
+    /// the words `Status` carries, which `--revert`'s refusal names.
+    #[test]
+    fn credentials_are_said_in_the_words_status_carries() {
+        use tunnel_core::localapi::Credentials;
+        for state in [
+            Credentials::Current,
+            Credentials::RekeyPending,
+            Credentials::RekeyRefused,
+        ] {
+            let wire = serde_json::to_value(state).unwrap();
+            assert_eq!(wire.as_str(), Some(credentials_word(state)), "{state:?}");
+        }
+        assert_eq!(credentials_word(Credentials::Unknown), "?");
     }
 
     /// FR-49 — an org with no mesh and an org with no peers must not render
@@ -3874,6 +4051,7 @@ mod tests {
             active: true,
             withheld_reason: None,
             v6_active: true,
+            v6_withheld_reason: None,
             dns_steered: false,
             socks5_port: None,
         };
@@ -3896,6 +4074,34 @@ mod tests {
         assert_eq!(
             exit_node_state(&withheld),
             "withheld — exit node has no live carrier yet"
+        );
+    }
+
+    /// #3562 — a client whose exit serves IPv4 only says why its IPv6 is
+    /// fail-closed; a daemon from before #3562 sends no reason, and its line
+    /// reads as before.
+    #[test]
+    fn a_fail_closed_v6_says_why() {
+        let v4_only = tunnel_core::localapi::ExitNodeStatus {
+            selector: "exit".into(),
+            active: true,
+            withheld_reason: None,
+            v6_active: false,
+            v6_withheld_reason: Some("the exit serves IPv4 only".into()),
+            dns_steered: false,
+            socks5_port: None,
+        };
+        assert_eq!(
+            exit_node_state(&v4_only),
+            "active, v6 fail-closed: the exit serves IPv4 only, DNS NOT steered"
+        );
+        let older = tunnel_core::localapi::ExitNodeStatus {
+            v6_withheld_reason: None,
+            ..v4_only
+        };
+        assert_eq!(
+            exit_node_state(&older),
+            "active, v6 fail-closed, DNS NOT steered"
         );
     }
 
@@ -4005,13 +4211,13 @@ mod tests {
         // each group holding only its own rows.
         let multi = vec![
             peer("p1", "primary"),
-            peer("j1", "jovanov"),
+            peer("j1", "contoso"),
             peer("p2", "primary"),
         ];
         let g = group_peers_by_org(&multi);
         assert_eq!(
             g.iter().map(|(o, _)| o.unwrap()).collect::<Vec<_>>(),
-            vec!["primary", "jovanov"]
+            vec!["primary", "contoso"]
         );
         assert_eq!(g[0].1.len(), 2);
         assert_eq!(g[1].1.len(), 1);
@@ -4188,6 +4394,7 @@ mod tests {
             why: None,
             probes: Vec::new(),
             debug: None,
+            control_down: None,
         };
         let row = fmt_peer_row(&online, now);
         assert!(row.starts_with('●'));
@@ -4219,6 +4426,7 @@ mod tests {
             why: None,
             probes: Vec::new(),
             debug: None,
+            control_down: None,
         };
         let row = fmt_peer_row(&offline, now);
         assert!(row.starts_with('○'));
@@ -4250,6 +4458,7 @@ mod tests {
             why: None,
             probes: Vec::new(),
             debug: None,
+            control_down: None,
         };
         let row = fmt_peer_row(&p, now);
         assert!(row.contains("0123456789ab…"), "row was: {row}");
@@ -4284,6 +4493,7 @@ mod tests {
             why: None,
             probes: Vec::new(),
             debug: None,
+            control_down: None,
         };
         assert!(fmt_peer_row(&p, now).contains("stalled"));
         p.connection = ConnectionType::Relay;
@@ -4710,6 +4920,77 @@ mod devices_tests {
         assert!(power_line(&p, true).starts_with("policy on-ac, on battery — free to sleep"));
     }
 
+    /// #3781 — `roomler status` on a device whose tray is too old to connect
+    /// says so, says that Roomler retries by itself and when, and gives the
+    /// one command that retries now and the one that says why it failed: the
+    /// service's, or this daemon's own when it refreshes the tray itself. A
+    /// tray of unknown version says that, not a version it does not know.
+    #[test]
+    fn the_tray_lines_say_it_cannot_connect_and_what_to_do() {
+        let mut c = localapi::CompanionTooOld {
+            installed: Some("0.4.212".into()),
+            minimum: "0.4.216".into(),
+            by_service: true,
+            retry_off: false,
+        };
+        assert_eq!(
+            tray_lines(&c),
+            [
+                "OUT OF DATE: 0.4.212 cannot connect to this daemon, which needs 0.4.216 or later",
+                "Roomler replaces it by itself, retrying every few minutes for an hour after a \
+                 start, then every 4 h",
+                "To retry now: Restart-Service Roomler (as an administrator)",
+                "Why it failed: roomler logs --source service --grep \"desktop companion\"",
+            ]
+        );
+
+        c.by_service = false;
+        let own = tray_lines(&c);
+        assert_eq!(own[2], "To retry now: restart roomlerd");
+        assert_eq!(
+            own[3],
+            "Why it failed: roomler logs --grep \"desktop companion\""
+        );
+
+        c.installed = None;
+        assert_eq!(
+            tray_lines(&c)[0],
+            "version UNKNOWN (no version marker): one older than 0.4.216 cannot connect to this \
+             daemon"
+        );
+    }
+
+    /// #3814 — with `ROOMLERD_COMPANION_SYNC=0` set where the refresh runs,
+    /// the second line says the retry is off and names the switch. The
+    /// refresh at a start stays on, so the other three lines do not change.
+    #[test]
+    fn the_tray_lines_say_when_the_retry_is_off() {
+        let mut c = localapi::CompanionTooOld {
+            installed: Some("0.4.212".into()),
+            minimum: "0.4.216".into(),
+            by_service: true,
+            retry_off: false,
+        };
+        let retried = tray_lines(&c);
+        c.retry_off = true;
+        let off = tray_lines(&c);
+        assert_eq!(
+            off[1],
+            "Roomler replaces it only at a start: its automatic retry is off \
+             (ROOMLERD_COMPANION_SYNC=0)"
+        );
+        assert!(!off[1].contains("retrying"), "{}", off[1]);
+        assert_eq!(
+            [&off[0], &off[2], &off[3]],
+            [&retried[0], &retried[2], &retried[3]]
+        );
+
+        c.by_service = false;
+        let own = tray_lines(&c);
+        assert_eq!(own[1], off[1]);
+        assert_eq!(own[2], "To retry now: restart roomlerd");
+    }
+
     /// FR-55 AC6 — `config set power_policy` on a Mac prints the daemon's own
     /// ⚠️ sentence about clamshell sleep, and nothing on any other OS or for
     /// any other key.
@@ -4898,5 +5179,132 @@ mod display_name_tests {
         assert!(with[1]["display_name"].is_null());
         assert_eq!(with[0]["name"], "laptop", "the mesh name stays alongside");
         assert_eq!(with.as_array().unwrap().len(), 2);
+    }
+}
+
+/// #4367 — a peer list kept through a control-socket outage, as `peers`
+/// prints it, and an older daemon's answer, which carries no mark.
+#[cfg(test)]
+mod control_down_tests {
+    use super::*;
+    use tunnel_core::localapi::ControlDown;
+
+    const NOW: u64 = 1_764_000_000_000;
+
+    /// A peer as the daemon sends it, its carrier measured 3 s ago.
+    fn peer(node: &str, name: &str, org: &str, lost_at: Option<u64>) -> PeerInfo {
+        let mut p: PeerInfo = serde_json::from_str(
+            r#"{"node_id":"x","name":"x","online":true,"connection":"direct","overlay_ip":"100.64.0.5","rtt_ms":12}"#,
+        )
+        .unwrap();
+        p.node_id = node.into();
+        p.name = name.into();
+        p.org = org.into();
+        p.last_seen_ms = Some(NOW - 3_000);
+        p.control_down = lost_at.map(|ms| ControlDown { since_ms: Some(ms) });
+        p
+    }
+
+    fn named(peers: &[PeerInfo]) -> Vec<NamedPeer<'_>> {
+        peers
+            .iter()
+            .map(|p| NamedPeer {
+                peer: p,
+                display_name: None,
+            })
+            .collect()
+    }
+
+    /// The kept rows print exactly as the same rows unmarked; the note after
+    /// them names each org whose socket is down once, with when it was lost;
+    /// `--json` carries the mark as the wire does.
+    #[test]
+    fn a_kept_list_prints_its_rows_unchanged_and_says_so_once_per_org() {
+        let lost = NOW - 12 * 60_000;
+        let kept = [
+            peer("n1", "laptop", "", Some(lost)),
+            peer("n2", "build-box", "", Some(lost)),
+        ];
+        let live = [
+            peer("n1", "laptop", "", None),
+            peer("n2", "build-box", "", None),
+        ];
+        assert_eq!(
+            peers_table(&named(&kept), false, NOW),
+            peers_table(&named(&live), false, NOW),
+            "the mark changes no row"
+        );
+        assert_eq!(
+            control_down_lines(&kept, NOW),
+            vec![
+                String::new(),
+                "  control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.".to_string(),
+                "  CONN, RTT and LAST SEEN are live; ●/○ is the server's last word from before the loss.".to_string(),
+            ]
+        );
+        assert!(
+            control_down_lines(&live, NOW).is_empty(),
+            "a live list has no note"
+        );
+
+        // Two orgs, only the second one's socket down: the note names it alone.
+        let mixed = [
+            peer("n1", "laptop", "primary", None),
+            peer("n3", "lab-a", "acme", Some(NOW - 3 * 60_000)),
+            peer("n4", "lab-b", "acme", Some(NOW - 3 * 60_000)),
+        ];
+        let lines = control_down_lines(&mixed, NOW);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "  org acme: control plane unreachable (lost 3m ago): peers listed from what this device's mesh still holds."
+        );
+
+        // `--json` is the wire: each kept peer carries its mark.
+        let json: serde_json::Value =
+            serde_json::from_str(&peers_json(&named(&kept), false).unwrap()).unwrap();
+        assert_eq!(json[0]["control_down"]["since_ms"], lost);
+        assert_eq!(json[1]["control_down"]["since_ms"], lost);
+        assert!(
+            !peers_json(&named(&live), false)
+                .unwrap()
+                .contains("control_down"),
+            "an unmarked peer's JSON is what it was"
+        );
+    }
+
+    /// An older daemon's answer has no mark: the table is the one `peers`
+    /// always printed (the header, then each row as `fmt_peer_row` pins it,
+    /// or `(no peers)`, which is what such a daemon sends while its control
+    /// socket is down), and no note follows it.
+    #[test]
+    fn an_older_daemons_answer_prints_the_table_it_always_did() {
+        let header = format!(
+            "  NAME{}OVERLAY IP{}OVERLAY IP6{}CONN{}RTT LAST SEEN",
+            " ".repeat(17),
+            " ".repeat(7),
+            " ".repeat(16),
+            " ".repeat(16)
+        );
+        let older: Vec<PeerInfo> = serde_json::from_str(
+            r#"[{"node_id":"n1","name":"laptop","online":true,"connection":"direct","overlay_ip":"100.64.0.5","rtt_ms":12,"last_seen_ms":1763999997000},
+                {"node_id":"n2","name":"nas","online":false,"connection":"offline","overlay_ip":"100.64.0.6"}]"#,
+        )
+        .unwrap();
+        assert!(older.iter().all(|p| p.control_down.is_none()));
+        assert_eq!(
+            peers_table(&named(&older), false, NOW),
+            vec![
+                header.clone(),
+                fmt_peer_row(&older[0], NOW),
+                fmt_peer_row(&older[1], NOW)
+            ]
+        );
+        assert!(control_down_lines(&older, NOW).is_empty());
+        assert_eq!(
+            peers_table(&[], false, NOW),
+            vec![header, "(no peers)".to_string()],
+            "an older daemon's answer while its socket is down"
+        );
     }
 }

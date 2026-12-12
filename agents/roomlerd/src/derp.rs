@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::relay_probe::DerpTicketSlot;
 use crate::ws_connect::{Credential, Dial};
-use tunnel_core::transport::derp::DerpMux;
+use tunnel_core::transport::derp::{DerpDrops, DerpMux};
 
 /// Hard upper bound on a single `/derp` connect attempt (mirrors the control
 /// WS's `WS_CONNECT_TIMEOUT`): a hung TLS handshake must not stall the backoff.
@@ -215,6 +215,48 @@ impl SndbufCap {
     }
 }
 
+/// FR-148 D52 — the keepalive tick's drop line for one `/derp` socket: every
+/// drop its mux counts ([`DerpDrops`]), as lifetime counts and as the moves
+/// since the line before. [`DropLine::due`] is the change gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DropLine {
+    now: DerpDrops,
+    last: DerpDrops,
+}
+
+impl DropLine {
+    /// The line to write when ANY of the four counts moved since the `last`
+    /// one reported, and `None` while none did: a carrier that drops nothing
+    /// stays silent. The counts only rise (the mux's, for its life), so a
+    /// difference is a move.
+    fn due(now: DerpDrops, last: DerpDrops) -> Option<Self> {
+        (now != last).then_some(Self { now, last })
+    }
+
+    /// The line, at INFO, at most once a tick. It replaces FR-18's shed line
+    /// (`shed stale carrier frames`) and keeps that line's two fields with
+    /// their meaning: `dropped_stale` is the stale count, and `since_last`
+    /// is its move. Each other cause writes its count and its move as
+    /// `dropped_<cause>` and `<cause>_since_last`, so one line tells which
+    /// drop moved: the writer's stale shed or the full queue on the way out,
+    /// a full consumer or a missing route on the way in.
+    fn log(&self, relay: &str) {
+        let (now, last) = (self.now, self.last);
+        info!(
+            %relay,
+            dropped_stale = now.stale,
+            since_last = now.stale.saturating_sub(last.stale),
+            dropped_full = now.full,
+            full_since_last = now.full.saturating_sub(last.full),
+            dropped_backpressure = now.backpressure,
+            backpressure_since_last = now.backpressure.saturating_sub(last.backpressure),
+            dropped_unrouted = now.unrouted,
+            unrouted_since_last = now.unrouted.saturating_sub(last.unrouted),
+            "overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"
+        );
+    }
+}
+
 /// Derive the `/derp` WSS URL from the control `ws_url` (`wss://host/ws`).
 fn derp_url_from_ws(ws_url: &str) -> String {
     match ws_url.strip_suffix("/ws") {
@@ -289,6 +331,7 @@ pub fn spawn(
         weak,
         outbound_rx,
         crate::ws_connect::FlatRedial::from_config(),
+        DERP_LADDER_PROVEN_AFTER,
     ));
 }
 
@@ -337,6 +380,7 @@ pub fn spawn_regional(
         outbound_rx,
         // FR-28 — no pod rolls under a regional relay: its ladder stays as it is.
         crate::ws_connect::FlatRedial::off(),
+        DERP_LADDER_PROVEN_AFTER,
     ));
 }
 
@@ -347,14 +391,16 @@ async fn run(
     mux: Weak<DerpMux>,
     mut outbound_rx: mpsc::Receiver<tunnel_core::transport::derp::OutboundFrame>,
     mut flat_redial: crate::ws_connect::FlatRedial,
+    proven_after: Duration,
 ) {
     // FR-18 — resolved once: the queue-age bound is a deployment knob, not a
     // per-frame decision, and re-reading the env per frame would be the hot
     // path of the whole carrier.
     let max_queue_age = tunnel_core::transport::derp::queue_max_age();
-    // FR-18 — last value reported, so the keepalive log is change-gated
-    // rather than a line every 25 s on a carrier that shed nothing.
-    let mut last_reported_stale: u64 = 0;
+    // FR-18, FR-148 D52 — the counts last reported, so the keepalive line is
+    // change-gated rather than a line every 25 s on a carrier that dropped
+    // nothing. Held across reconnects, as the mux's counts are.
+    let mut last_reported = DerpDrops::default();
     let mut backoff = Duration::from_secs(1);
     loop {
         // The mux is gone (runtime torn down) ⇒ stop reconnecting.
@@ -379,8 +425,8 @@ async fn run(
         // #2187 — the relay's address comes from `ctl_dns`, as the control WS's does.
         // #3656 — the credential in a header, with the one-time query fallback.
         match crate::ws_connect::dial(&dial, DERP_CONNECT_TIMEOUT).await {
-            Ok(Ok((ws, _))) => {
-                backoff = Duration::from_secs(1);
+            Ok(Ok((ws, _))) => 'session: {
+                // #4802 — the accept leaves the ladder where it stood; the end decides.
                 let connected_at = std::time::Instant::now();
                 // FR-18 — bound the KERNEL's send buffer too. Shedding stale
                 // frames above is pointless if a frame we did choose to send
@@ -401,8 +447,10 @@ async fn run(
                     if let Some(m) = mux.upgrade() {
                         m.mark_down();
                     }
-                    tokio::time::sleep(backoff).await;
-                    continue;
+                    // #4802 — it never registered: the ladder climbs, below.
+                    backoff =
+                        ladder_after_session(backoff, false, connected_at.elapsed(), proven_after);
+                    break 'session;
                 }
                 if let Some(m) = mux.upgrade() {
                     m.mark_up();
@@ -466,23 +514,19 @@ async fn run(
                                 }
                                 break;
                             }
-                            // FR-18 — report the shed count on the keepalive
-                            // tick, change-gated so a healthy carrier stays
-                            // silent. Without a reader the counter proves
-                            // nothing in the field, and "the carrier shed
-                            // stale load" has to be distinguishable from "the
-                            // carrier stalled" — they look identical from the
-                            // pump's side and want opposite responses.
+                            // FR-18, FR-148 D52 — report the mux's drops on
+                            // the keepalive tick, change-gated so a healthy
+                            // carrier stays silent. Without a reader a counter
+                            // proves nothing in the field: "the carrier shed
+                            // stale load" has to be told from "the carrier
+                            // stalled" (they look identical from the pump's
+                            // side and want opposite responses), and a T3 on
+                            // the mesh relay from a drop here, or from none.
                             if let Some(m) = mux.upgrade() {
-                                let shed = m.stale_drops();
-                                if shed != last_reported_stale {
-                                    info!(
-                                        %relay,
-                                        dropped_stale = shed,
-                                        since_last = shed - last_reported_stale,
-                                        "overlay derp: shed stale carrier frames (queue age bound)"
-                                    );
-                                    last_reported_stale = shed;
+                                let now = m.drops();
+                                if let Some(line) = DropLine::due(now, last_reported) {
+                                    line.log(&relay);
+                                    last_reported = now;
                                 }
                             }
                             if tx.send(Message::Ping(Vec::new().into())).await.is_err() {
@@ -552,11 +596,20 @@ async fn run(
                 if let Some(m) = mux.upgrade() {
                     m.mark_down();
                 }
-                warn!(%relay, "overlay derp: /derp WS closed; reconnecting");
+                // #4802 — only a session that lived the bar restarts the
+                // ladder. The line names its life and the wait it leaves.
+                let lived = connected_at.elapsed();
+                backoff = ladder_after_session(backoff, true, lived, proven_after);
+                warn!(
+                    %relay,
+                    lived_ms = lived.as_millis() as u64,
+                    wait_ms = backoff.as_millis() as u64,
+                    "overlay derp: /derp WS closed; reconnecting"
+                );
                 // FR-28 — only a socket that lived earns the next outage its
-                // flat redials. This loop's own ladder restarts on any accept,
-                // as it always has (see the top of this arm).
-                flat_redial.connection_ended(connected_at.elapsed());
+                // flat redials, on #2221's 30 s bar; the ladder's own bar is
+                // the relay's shorter one, above.
+                flat_redial.connection_ended(lived);
             }
             Ok(Err(e)) => {
                 warn!(%relay, %e, "overlay derp: /derp connect failed");
@@ -577,6 +630,37 @@ async fn run(
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
+    }
+}
+
+/// #4802 — how long a `/derp` session has to live, counted from its accepted
+/// upgrade, for its end to restart the reconnect ladder: the ladder's own
+/// ceiling, [`DERP_BACKOFF_MAX`]. A session that reached it buys back one 1 s
+/// wait for 10 s or more of session, about the dial rate the climbed ladder
+/// allows anyway. The control socket's 30 s
+/// ([`crate::signaling::LADDER_PROVEN_AFTER`]) would climb on a path whose
+/// middlebox ends sockets between 10 and 30 s old, and this socket is the
+/// floor of exactly the hosts with no other carrier (FR-28).
+const DERP_LADDER_PROVEN_AFTER: Duration = DERP_BACKOFF_MAX;
+
+/// #4802 — the step the wait after an accepted `/derp` session takes; the
+/// loop then doubles it, as after a failed dial. A session that registered
+/// and then lived `proven_after`, counted from its accepted upgrade, proves
+/// the path, so the next dial comes 1 s after it. One that ended sooner, or
+/// whose registration frame could not be sent however long the send took,
+/// keeps the step the ladder stood on: over a run of such sessions the loop
+/// dials about once per [`DERP_BACKOFF_MAX`]. #2221's rule for the control
+/// socket (`signaling::ladder_after_drop`), with this socket's own bar.
+fn ladder_after_session(
+    backoff: Duration,
+    registered: bool,
+    lived: Duration,
+    proven_after: Duration,
+) -> Duration {
+    if registered && lived >= proven_after {
+        Duration::from_secs(1)
+    } else {
+        backoff
     }
 }
 
@@ -735,6 +819,7 @@ mod tests {
             Arc::downgrade(mux),
             outbound_rx,
             crate::ws_connect::FlatRedial::off(),
+            DERP_LADDER_PROVEN_AFTER,
         ))
     }
 
@@ -850,6 +935,7 @@ mod tests {
             Arc::downgrade(&mux),
             outbound_rx,
             flat,
+            DERP_LADDER_PROVEN_AFTER,
         ));
         (task, mux)
     }
@@ -1026,6 +1112,152 @@ mod tests {
         );
     }
 
+    /// #4802 — [`dialing_with`] with FR-28's switch off, at the cell's own
+    /// `bar`, and what the loop logs captured as the daemon's log file writes it.
+    fn dialing_logged(
+        base: &str,
+        bar: Duration,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<DerpMux>,
+        roomler_log_capture::Captured,
+    ) {
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
+            .with_target(false)
+            .without_time()
+            .finish();
+        let (mux, outbound_rx) = DerpMux::new([10u8; 32]);
+        let slot = crate::token_slot::TokenSlot::new("live");
+        let task = tokio::spawn(roomler_log_capture::with_default_async(
+            subscriber,
+            run(
+                "central".to_string(),
+                central_url_per_attempt(base, slot, "t1"),
+                mux.registration_frame(),
+                Arc::downgrade(&mux),
+                outbound_rx,
+                crate::ws_connect::FlatRedial::off(),
+                bar,
+            ),
+        ));
+        (task, mux, log)
+    }
+
+    /// The number a logged line writes as `name=N`.
+    fn number_in(line: &str, name: &str) -> u64 {
+        fields_of(line)
+            .into_iter()
+            .find_map(|f| f.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {line:?}"))
+    }
+
+    /// #4802 — a front that accepts every upgrade and ends the session at once.
+    /// Each such session keeps the step the ladder stood on, so the waits climb
+    /// as after failed dials: 1, 2 and 4 s here, toward the 10 s ceiling. The
+    /// bar is the real one, and these sessions live milliseconds.
+    #[tokio::test]
+    async fn sessions_that_end_at_once_climb_the_relay_ladder() {
+        let (base, dials) = scripted_front(|_| Answer::Accept(Duration::ZERO)).await;
+        let (task, _mux) = dialing_with(&base, crate::ws_connect::FlatRedial::off());
+        until_dialled(&dials, 4).await;
+        task.abort();
+        // A gap holds the wait and the dial after it, so it is never shorter
+        // than the wait. Each is the step, far from the 1 s a restart gives.
+        for (n, want) in (0..).zip([1000u64, 2000, 4000]) {
+            let gap = gap_after(&dials, n).as_millis() as u64;
+            assert!(
+                gap + 150 >= want && gap <= want + 1500,
+                "the wait after session {n} took {gap} ms; the ladder says {want} ms"
+            );
+        }
+    }
+
+    /// #4802 — a session that lived the bar is followed by a 1 s wait, however
+    /// far the ladder had climbed, and the ladder climbs again from there. The
+    /// closed line names each session's life and the wait the loop then took.
+    /// The bar is the cell's own, 1.5 s, so this does not wait out 10 s.
+    #[tokio::test]
+    async fn a_session_that_lived_the_bar_restarts_the_relay_ladder() {
+        let quick = Duration::from_millis(100);
+        let lived = Duration::from_millis(2500);
+        let bar = Duration::from_millis(1500);
+        let (base, dials) =
+            scripted_front(move |n| Answer::Accept(if n == 2 { lived } else { quick })).await;
+        let (task, _mux, log) = dialing_logged(&base, bar);
+        until_dialled(&dials, 5).await;
+        task.abort();
+        // Two quick sessions climb the ladder (1 s, then 2 s), the one that
+        // lived restarts it (1 s, not 4), and the quick one after it climbs
+        // again (2 s, not 8). A gap holds the session and the wait after it.
+        let ms = |d: Duration| d.as_millis() as u64;
+        let sessions = [quick, quick, lived, quick];
+        let waits = [1000u64, 2000, 1000, 2000];
+        for (n, (session, wait)) in (0..).zip(sessions.into_iter().zip(waits)) {
+            let least = ms(session) + wait;
+            let gap = ms(gap_after(&dials, n));
+            assert!(
+                gap + 150 >= least && gap <= least + 1500,
+                "session {n} and the wait after it took {gap} ms; the ladder says {least} ms"
+            );
+        }
+        let text = log.text();
+        let closed: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("overlay derp: /derp WS closed; reconnecting"))
+            .collect();
+        assert!(closed.len() >= 4, "{text}");
+        let lived_the_bar = [false, false, true, false];
+        for ((line, wait), long) in closed.iter().zip(waits).zip(lived_the_bar) {
+            assert_eq!(number_in(line, "wait_ms"), wait, "{line}");
+            assert_eq!(number_in(line, "lived_ms") >= ms(bar), long, "{line}");
+        }
+    }
+
+    /// #4802 — the decision the loop takes when an accepted session ends, as
+    /// `signaling`'s #2221 cell reads the control socket's: a session that
+    /// registered and lived the bar restarts the ladder at 1 s, and one that
+    /// ended sooner keeps the step it stood on, at the ceiling too.
+    #[test]
+    fn only_a_session_that_lived_the_bar_restarts_the_relay_ladder() {
+        let bar = DERP_LADDER_PROVEN_AFTER;
+        let climbed = Duration::from_secs(8);
+        assert_eq!(
+            ladder_after_session(climbed, true, bar, bar),
+            Duration::from_secs(1),
+            "a session that lived the bar restarts the ladder at 1 s"
+        );
+        assert_eq!(
+            ladder_after_session(climbed, true, bar - Duration::from_millis(1), bar),
+            climbed,
+            "one that ended sooner keeps the step it stood on"
+        );
+        assert_eq!(
+            ladder_after_session(DERP_BACKOFF_MAX, true, Duration::ZERO, bar),
+            DERP_BACKOFF_MAX,
+            "and the ceiling holds"
+        );
+    }
+
+    /// #4802 — a registration frame that could not be sent ends a session that
+    /// never reached the bar, however long the send took: the ladder keeps its
+    /// step, and the loop doubles it as after a failed dial. This is the
+    /// decision the loop takes on that arm. No loopback front makes the send
+    /// fail on every OS CI runs: the reset would have to land after the
+    /// upgrade's answer is read and before the frame is written, a race.
+    #[test]
+    fn a_registration_that_could_not_be_sent_climbs_the_relay_ladder() {
+        let bar = DERP_LADDER_PROVEN_AFTER;
+        let climbed = Duration::from_secs(4);
+        for took in [Duration::ZERO, bar, bar + Duration::from_secs(1)] {
+            assert_eq!(
+                ladder_after_session(climbed, false, took, bar),
+                climbed,
+                "a send that failed after {took:?}"
+            );
+        }
+    }
+
     /// FR-18 AC4 — a cap is judged by what the kernel reports after the set,
     /// in the request's units. Linux reports twice the size in force, and
     /// clamps at `net.core.wmem_max` with no error (212992 before Linux 6.18).
@@ -1166,30 +1398,13 @@ mod tests {
 
     /// What `f` logs, as the daemon's log file writes it.
     fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is
-        // taken once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
             .without_time()
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     /// FR-18 AC4 — the line a field read greps for names the request, what the
@@ -1221,5 +1436,95 @@ mod tests {
         ] {
             assert!(line.contains(want), "{want:?} is not in {line:?}");
         }
+    }
+
+    /// The `k=v` fields of a logged line, in the order it wrote them.
+    fn fields_of(line: &str) -> Vec<&str> {
+        line.split_whitespace()
+            .filter(|t| t.contains('='))
+            .collect()
+    }
+
+    /// Counts a socket's mux held when its line before was written.
+    const HELD: DerpDrops = DerpDrops {
+        stale: 40,
+        full: 7,
+        backpressure: 3,
+        unrouted: 2,
+    };
+
+    /// FR-148 D52 — no line while no count moved: a carrier that drops
+    /// nothing stays silent, tick after tick, at zero or at any count.
+    #[test]
+    fn no_drop_line_while_no_count_moved() {
+        assert_eq!(
+            DropLine::due(DerpDrops::default(), DerpDrops::default()),
+            None
+        );
+        assert_eq!(DropLine::due(HELD, HELD), None);
+    }
+
+    /// FR-148 D52 — one line when ANY of the four counts moved, carrying all
+    /// four lifetime counts and each one's move since the line before.
+    #[test]
+    fn a_drop_line_when_any_count_moved_carries_all_four() {
+        let moved = [
+            DerpDrops { stale: 41, ..HELD },
+            DerpDrops { full: 9, ..HELD },
+            DerpDrops {
+                backpressure: 4,
+                ..HELD
+            },
+            DerpDrops {
+                unrouted: 5,
+                ..HELD
+            },
+        ];
+        for now in moved {
+            let line = DropLine::due(now, HELD)
+                .unwrap_or_else(|| panic!("{now:?} moved from {HELD:?}, and no line is due"));
+            let text = logged(|| line.log("central"));
+            assert!(
+                text.contains("INFO")
+                    && text.contains(
+                        "overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"
+                    ),
+                "{text:?}"
+            );
+            let want = [
+                "relay=central".to_string(),
+                format!("dropped_stale={}", now.stale),
+                format!("since_last={}", now.stale - HELD.stale),
+                format!("dropped_full={}", now.full),
+                format!("full_since_last={}", now.full - HELD.full),
+                format!("dropped_backpressure={}", now.backpressure),
+                format!(
+                    "backpressure_since_last={}",
+                    now.backpressure - HELD.backpressure
+                ),
+                format!("dropped_unrouted={}", now.unrouted),
+                format!("unrouted_since_last={}", now.unrouted - HELD.unrouted),
+            ];
+            assert_eq!(fields_of(&text), want, "{text:?}");
+        }
+    }
+
+    /// FR-148 D52 — the line replaces FR-18's shed line and keeps its two
+    /// fields: `dropped_stale` is the stale count and `since_last` that
+    /// count's move, whatever else moved with it.
+    #[test]
+    fn the_drop_line_keeps_the_shed_lines_dropped_stale_and_since_last() {
+        let now = DerpDrops {
+            stale: 41,
+            full: 19,
+            ..HELD
+        };
+        let line = DropLine::due(now, HELD).expect("the stale count moved");
+        let text = logged(|| line.log("central"));
+        let fields = fields_of(&text);
+        assert!(
+            fields.contains(&"dropped_stale=41") && fields.contains(&"since_last=1"),
+            "{fields:?}"
+        );
     }
 }

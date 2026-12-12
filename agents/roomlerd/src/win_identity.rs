@@ -14,10 +14,10 @@
 //! `worker_role` does.
 //!
 //! The profile comes from the session user's TOKEN, never from their name:
-//! `system_context::user_profile::active_user_profile_root` builds
-//! `C:\Users\<name>`, which is wrong for a redirected profile and — worse,
-//! for a security rule — names ANOTHER account's folder when a local and a
-//! domain account share a name (`C:\Users\alice` vs `C:\Users\alice.CORP`).
+//! `C:\Users\<name>` is wrong for a redirected profile and — worse, for a
+//! security rule — names ANOTHER account's folder when a local and a domain
+//! account share a name (`C:\Users\alice` vs `C:\Users\alice.CORP`). The
+//! install clean-up finds a profile by SID too (FR-145, `user_profile.rs`).
 
 #![cfg(target_os = "windows")]
 
@@ -112,6 +112,30 @@ pub fn process_is_elevated() -> bool {
     // SAFETY: the handle OpenProcessToken gave us, closed once.
     unsafe { CloseHandle(token) };
     ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// #3746 — whether this process runs elevated from a split token
+/// (`TokenElevationTypeFull`): the elevated half of an administrator whose
+/// other processes run with the filtered half. `Some(false)` for every other
+/// token: a filtered one, LocalSystem, or a token with no linked half (UAC
+/// off, the built-in Administrator). `None` when the token could not be read.
+/// The one-time folder move leaves its data merge to the account's own
+/// unelevated daemon when this is not `Some(false)`
+/// (`appdirs::DataMerge::from_split_elevation`).
+pub fn own_token_is_elevated_from_split() -> Option<bool> {
+    use windows_sys::Win32::Security::TokenElevationTypeFull;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own process's pseudo-handle; the token is closed below.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return None;
+    }
+    // SAFETY: a live token opened with TOKEN_QUERY, closed once below.
+    let kind = unsafe { crate::win_service::supervisor::token_elevation_type(token) };
+    // SAFETY: the handle OpenProcessToken gave us, closed once.
+    unsafe { CloseHandle(token) };
+    kind.ok().map(|kind| kind == TokenElevationTypeFull)
 }
 
 /// Whether `token`'s user is LocalSystem; `None` when the token would not say.

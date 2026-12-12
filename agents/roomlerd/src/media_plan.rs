@@ -47,6 +47,30 @@ use webrtc::data_channel::RTCDataChannel;
 const MAX_LADDER: usize = 24;
 /// The most characters of a backend's error text, in `why` and `detail`.
 const MAX_WHY: usize = 160;
+/// FR-135 R17 PR 2 — the most form moves ([`capture_step`]) one session's
+/// ladder carries: the SYSTEM arm's readback (PR 2) and its route across
+/// adapters (PR 3) together. A form refused at every retry moves twice a
+/// minute, and must not fill the ladder the session's other steps need; the
+/// capture's own line still names every refusal.
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )
+))]
+const MAX_CAPTURE_STEPS: usize = 4;
+/// FR-135 R4b — the most capture rungs ([`capture_rung`]) one session's ladder
+/// carries, a stop's `-> none` among them. A cap of their own, so readback
+/// moves never starve a rung's arrow, and a stage that flaps cannot fill the
+/// ladder either; past it the arm still moves, and the window's
+/// `capture_rungs` still counts every rung.
+const MAX_CAPTURE_RUNGS: usize = 4;
+/// FR-135 R17 PR 2 — the `kind` of an arrow the capture wrote, a form move's or
+/// (R4b) a rung's. A viewer leaves such arrows out of the cells it names.
+const CAPTURE_KIND: &str = "capture";
 /// Between tries while the control channel is not open: it usually opens after
 /// the pump starts, and on a relay well after.
 const RETRY: Duration = Duration::from_millis(500);
@@ -63,6 +87,15 @@ pub struct Step {
     pub to: String,
     pub why: String,
     pub at_ms: u64,
+    /// FR-135 R17 — `capture` on an arrow the capture wrote ([`capture_step`],
+    /// and R4b's [`capture_rung`]), which names no cell. Absent on every other
+    /// arrow, so their wire is as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// FR-135 R4b — a capture arrow that is a rung, not a form move: each
+    /// writer counts against its own cap. Never on the wire.
+    #[serde(skip)]
+    rung: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,8 +129,8 @@ pub struct Capture {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stopped {
-    /// `no_encoder` or `encoder_fault`. A viewer shows an unknown word as it
-    /// came, as it does an unknown FR-80 code.
+    /// `no_encoder`, `encoder_fault` or (FR-135 R4b) `no_capture`. A viewer
+    /// shows an unknown word as it came, as it does an unknown FR-80 code.
     pub why: &'static str,
     /// The backend's own words.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -137,6 +170,13 @@ pub struct Plan {
     /// `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// FR-135 R17 — the `gpu-cross` proof's state in this session: before a child,
+    /// `waiting:<step>:<why>` (`desktop`, `pair` or `child`); then `running`, `proven`,
+    /// `refused:<form>:<why>`, `could_not_try:<step>:<why>` (`pair` with no child),
+    /// `killed` or `stopped`; or `cached:<...>`, a verdict read instead. Absent when
+    /// the session asked for no proof (`encode::gpu_cross::trigger`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_cross: Option<String>,
 }
 
 /// What a backend's error text may put on a page: one line, bounded.
@@ -172,6 +212,7 @@ impl Plan {
             stopped: None,
             legacy: Vec::new(),
             refused: Vec::new(),
+            gpu_cross: None,
         }
     }
 
@@ -193,6 +234,8 @@ impl Plan {
                 to: to.to_string(),
                 why: bounded(why),
                 at_ms,
+                kind: None,
+                rung: false,
             });
         }
     }
@@ -239,15 +282,15 @@ impl Plan {
     }
 
     /// `form` is `gpu` or `cpu`. The arrow is a fall, or a climb back: a form
-    /// the session never had any other way (`switch_off`, `no_gpu_cell`) is
-    /// where it stands, not a step down from anywhere.
+    /// the session never had any other way (`switch_off`, `default_off`,
+    /// `no_gpu_cell`) is where it stands, not a step down from anywhere.
     fn input_form(&mut self, gpu: bool, reason: &'static str, at_ms: u64) {
         let was = self.input.as_ref().map(|i| i.form);
         let form = if gpu { "gpu" } else { "cpu" };
         match (was, gpu) {
             (Some("cpu"), true) => self.step("cpu", "gpu", "reopened", at_ms),
             (Some("gpu"), false) => self.step("gpu", "cpu", reason, at_ms),
-            (None, false) if !matches!(reason, "switch_off" | "no_gpu_cell") => {
+            (None, false) if !matches!(reason, "switch_off" | "default_off" | "no_gpu_cell") => {
                 self.step("gpu", "cpu", reason, at_ms)
             }
             _ => {}
@@ -286,6 +329,51 @@ impl Plan {
         });
     }
 
+    /// FR-135 R17 PR 2 (§6.9) — the capture moved its frames from one form to
+    /// another: an arrow marked `capture`, while the session has written fewer
+    /// than [`MAX_CAPTURE_STEPS`] of them.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )
+    ))]
+    fn capture_step(&mut self, from: &'static str, to: &'static str, why: &str, at_ms: u64) {
+        self.capture_arrow(false, MAX_CAPTURE_STEPS, from, to, why, at_ms);
+    }
+
+    /// The one writer of an arrow marked `capture`: a form move's (R17 PR 2) or
+    /// a rung's (R4b), each against the cap of its own writer, and none once
+    /// the ladder is full.
+    fn capture_arrow(
+        &mut self,
+        rung: bool,
+        cap: usize,
+        from: &str,
+        to: &str,
+        why: &str,
+        at_ms: u64,
+    ) {
+        let written = self
+            .ladder
+            .iter()
+            .filter(|s| s.kind == Some(CAPTURE_KIND) && s.rung == rung)
+            .count();
+        if written < cap && self.ladder.len() < MAX_LADDER {
+            self.ladder.push(Step {
+                from: from.to_string(),
+                to: to.to_string(),
+                why: bounded(why),
+                at_ms,
+                kind: Some(CAPTURE_KIND),
+                rung,
+            });
+        }
+    }
+
     fn encoder_fault(&mut self, error: &str, at_ms: u64) {
         let from = self.cell.take().unwrap_or_default();
         self.step(&from, "none", error, at_ms);
@@ -294,6 +382,24 @@ impl Plan {
         self.stopped = Some(Stopped {
             why: "encoder_fault",
             detail: bounded(error),
+        });
+    }
+
+    /// FR-135 R4b (§6.9) — the capture moved from one backend to another, or
+    /// to `none`: an arrow marked `capture`, while the session has written
+    /// fewer than [`MAX_CAPTURE_RUNGS`] rungs, and the arm it moved to either
+    /// way, because the arm is where the capture stands now.
+    fn capture_rung(&mut self, from: &'static str, to: &'static str, why: &str, at_ms: u64) {
+        self.capture_arrow(true, MAX_CAPTURE_RUNGS, from, to, why, at_ms);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.arm = to;
+        }
+    }
+
+    fn no_capture(&mut self, detail: &str) {
+        self.stopped = Some(Stopped {
+            why: "no_capture",
+            detail: bounded(detail),
         });
     }
 }
@@ -443,6 +549,64 @@ pub(crate) fn fps_answer(session_id: ObjectId, granted: u32, refused: Option<(u3
     with(session_id, |p, at| p.fps_answer(granted, refused, at));
 }
 
+/// FR-135 R17 — the `gpu-cross` proof's state, from the trigger's thread.
+/// Bounded as an error's text is, since a refusal quotes a driver.
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn gpu_cross(session_id: ObjectId, state: &str) {
+    let state = bounded(state);
+    with(session_id, |p, _| p.gpu_cross = Some(state));
+}
+
+/// FR-135 R17 PR 2 (§6.9) — the capture moved its frames from one form to
+/// another during the session: an arrow marked `capture`. Its two writers here
+/// are the SYSTEM-context DXGI arm's CPU readback
+/// (`system_context::copy_readback`), `from` and `to` `map` or `copy_readback`
+/// and `why` `gpu_cross:proven`, `retry`, the step refused, or
+/// `gpu_cross:<why not>`; and its route across adapters (R17 PR 3,
+/// `system_context::cross_adapter`), between `cross_adapter` and the arm's CPU
+/// form, with `why` `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or
+/// `gpu_cross:<why not>`. Bounded per session ([`MAX_CAPTURE_STEPS`]), both
+/// writers together, and as an error's text is.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn capture_step(session_id: ObjectId, from: &'static str, to: &'static str, why: &str) {
+    with(session_id, |p, at| p.capture_step(from, to, why, at));
+}
+
+/// The ladder `f` leaves in a plan registered for `session_id` with no
+/// emitter: for the tests of a writer's callers, which are the arm's.
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn test_ladder(session_id: ObjectId, f: impl FnOnce()) -> Vec<Step> {
+    let plan = Arc::new(SessionPlan {
+        started: Instant::now(),
+        plan: Mutex::new(Plan::new(None, "h264")),
+        changed: tokio::sync::Notify::new(),
+    });
+    registry().insert(session_id, plan.clone());
+    f();
+    registry().remove(&session_id);
+    let ladder = plan.plan.lock().unwrap_or_else(|e| e.into_inner());
+    ladder.ladder.clone()
+}
+
 /// Nothing opened, and the pump is exiting.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn no_encoder(session_id: ObjectId, error: &str, failed: &[(String, String)]) {
@@ -453,6 +617,23 @@ pub(crate) fn no_encoder(session_id: ObjectId, error: &str, failed: &[(String, S
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn encoder_fault(session_id: ObjectId, error: &str) {
     with(session_id, |p, at| p.encoder_fault(error, at));
+}
+
+/// FR-135 R4b (§6.9) — a capture rung: the stage reopened its capture onto
+/// another backend, or onto none. Called from the stage's thread. Its arrow is
+/// marked `capture` as a form move's is ([`capture_step`]), with a cap of its
+/// own ([`MAX_CAPTURE_RUNGS`]), and the plan's arm moves to `to`.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn capture_rung(session_id: ObjectId, from: &'static str, to: &'static str, why: &str) {
+    with(session_id, |p, at| p.capture_rung(from, to, why, at));
+}
+
+/// FR-135 R4b — the capture stage stopped for `reason`, and the pump is
+/// exiting: `no_capture`, with the FR-80 code and the backend's words.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn capture_stopped(session_id: ObjectId, reason: &crate::capture::CaptureUnavailable) {
+    let detail = format!("{}: {}", reason.code.wire(), reason.detail);
+    with(session_id, |p, _| p.no_capture(&detail));
 }
 
 thread_local! {
@@ -643,6 +824,32 @@ mod tests {
         assert!(p.input.is_none());
     }
 
+    /// FR-135 R4b (§6.9) — a capture rung is one arrow, marked `capture` as a
+    /// form move's is, and the plan's capture is the one it moved to; a form
+    /// move after it moves no arm. A stage that found no capture stops the plan
+    /// with its own word, which the viewer shows as it came.
+    #[test]
+    fn a_capture_rung_is_one_arrow_and_no_capture_stops_the_plan() {
+        let mut p = plan();
+        p.encoder_opened("h264_qsv", false, None, cap(), &[], 1);
+        let steps = p.ladder.len();
+        p.capture_rung("dxgi", "scrap", "the duplication was lost", 500);
+        assert_eq!(p.ladder.len(), steps + 1);
+        let last = p.ladder.last().unwrap();
+        assert_eq!((last.from.as_str(), last.to.as_str()), ("dxgi", "scrap"));
+        assert_eq!(last.why, "the duplication was lost");
+        assert_eq!(last.kind, Some("capture"));
+        assert_eq!(p.capture.as_ref().unwrap().arm, "scrap");
+        p.capture_step("map", "copy_readback", "gpu_cross:proven", 600);
+        assert_eq!(p.ladder.len(), steps + 2);
+        assert_eq!(p.capture.as_ref().unwrap().arm, "scrap", "a form is no arm");
+        p.capture_rung("scrap", "none", "no display", 900);
+        p.no_capture("no_display: no display");
+        let stopped = p.stopped.as_ref().unwrap();
+        assert_eq!(stopped.why, "no_capture");
+        assert_eq!(stopped.detail, "no_display: no display");
+    }
+
     /// A later open succeeds: the old reason must not stay on the page.
     #[test]
     fn an_encoder_that_opens_clears_a_stop() {
@@ -666,10 +873,12 @@ mod tests {
     }
 
     /// §7.5: GPU form to CPU form with its reason. A session that never had a
-    /// GPU form to lose has no arrow: `switch_off` is the fleet's default.
+    /// GPU form to lose has no arrow: `switch_off` is an `off` host's,
+    /// `default_off` (FR-132 P2) a host's that left the switch unset, and
+    /// `no_gpu_cell` a cell's with no GPU form at all.
     #[test]
     fn a_fall_to_the_cpu_form_is_an_arrow_and_where_it_stands_is_not() {
-        for reason in ["switch_off", "no_gpu_cell"] {
+        for reason in ["switch_off", "default_off", "no_gpu_cell"] {
             let mut p = plan();
             p.input_form(false, reason, 1);
             assert!(p.ladder.is_empty(), "{reason}");
@@ -774,6 +983,102 @@ mod tests {
         assert!(d.starts_with("line one line two "));
     }
 
+    /// FR-135 R17 PR 2, red first: a readback refused at every retry, ten
+    /// rounds, writes four capture arrows, and leaves the rest of the ladder to
+    /// the session's other steps.
+    #[test]
+    fn a_readback_refused_at_every_retry_writes_four_ladder_entries() {
+        let mut p = plan();
+        p.capture_step("copy_readback", "map", "fence_late", 0);
+        for round in 1..10u64 {
+            p.capture_step("map", "copy_readback", "retry", round * 60_000);
+            p.capture_step("copy_readback", "map", "fence_late", round * 60_000);
+        }
+        assert_eq!(MAX_CAPTURE_STEPS, 4);
+        assert_eq!(p.ladder.len(), 4, "{:?}", p.ladder);
+        assert_eq!(
+            (p.ladder[0].from.as_str(), p.ladder[0].to.as_str()),
+            ("copy_readback", "map")
+        );
+        assert_eq!(p.ladder[1].why, "retry");
+        assert!(p.ladder.iter().all(|s| s.kind == Some("capture")));
+        p.step("hevc_nvenc:yuv420", "h264_nvenc:yuv420", "rebuild", 600_001);
+        assert_eq!(p.ladder.len(), 5, "the cap is the capture's alone");
+    }
+
+    /// FR-135 R17 PR 2, red first: a capture arrow says `"kind":"capture"` on
+    /// the wire, so a viewer can leave it out of the cells it names, and every
+    /// other arrow says nothing new. FR-135 R4b: a rung's arrow says the same,
+    /// and which writer wrote it never reaches the wire.
+    #[test]
+    fn a_capture_arrow_is_marked_and_an_encoder_arrow_is_as_before() {
+        let mut p = plan();
+        p.step("hevc_nvenc:yuv420", "h264_nvenc:yuv420", "rebuild", 1);
+        p.capture_step("map", "copy_readback", "gpu_cross:proven", 2);
+        p.capture_rung("dxgi-direct", "gdi", "in place", 3);
+        let json = serde_json::to_value(&p).unwrap();
+        let ladder = json["ladder"].as_array().unwrap();
+        assert_eq!(
+            serde_json::to_string(&ladder[0]).unwrap(),
+            r#"{"from":"hevc_nvenc:yuv420","to":"h264_nvenc:yuv420","why":"rebuild","at_ms":1}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ladder[1]).unwrap(),
+            r#"{"from":"map","to":"copy_readback","why":"gpu_cross:proven","at_ms":2,"kind":"capture"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ladder[2]).unwrap(),
+            r#"{"from":"dxgi-direct","to":"gdi","why":"in place","at_ms":3,"kind":"capture"}"#
+        );
+    }
+
+    /// FR-135 R4b with R17 PR 2, red first: each writer of capture arrows has a
+    /// cap of its own. A readback refused at every retry spends its four and no
+    /// rung's, rungs that flap spend theirs, and neither fills the ladder: an
+    /// encoder's step still lands. The arm follows every rung, past the cap too,
+    /// and never names a form.
+    #[test]
+    fn readback_moves_never_starve_a_rung_and_neither_writer_fills_the_ladder() {
+        let mut p = plan();
+        p.encoder_opened("h264_qsv", false, None, cap(), &[], 1);
+        for round in 0..10u64 {
+            p.capture_step("map", "copy_readback", "retry", round * 60_000);
+            p.capture_step("copy_readback", "map", "fence_late", round * 60_000);
+        }
+        assert_eq!(p.ladder.len(), MAX_CAPTURE_STEPS);
+        assert_eq!(p.capture.as_ref().unwrap().arm, "dxgi", "a form is no arm");
+        p.capture_rung("dxgi", "scrap", "the duplication was lost", 600_000);
+        assert_eq!(
+            p.ladder.len(),
+            MAX_CAPTURE_STEPS + 1,
+            "the moves took no rung's"
+        );
+        assert_eq!(p.capture.as_ref().unwrap().arm, "scrap");
+        // Ten more rungs flap between the two; the last lands on `scrap`.
+        for flap in 1..=10u64 {
+            let (from, to) = if flap % 2 == 1 {
+                ("scrap", "dxgi")
+            } else {
+                ("dxgi", "scrap")
+            };
+            p.capture_rung(from, to, "the duplication was lost", 600_000 + flap);
+        }
+        let rungs: Vec<&Step> = p.ladder.iter().filter(|s| s.rung).collect();
+        assert_eq!(MAX_CAPTURE_RUNGS, 4);
+        assert_eq!(rungs.len(), MAX_CAPTURE_RUNGS, "{:?}", p.ladder);
+        assert!(rungs.iter().all(|s| s.kind == Some("capture")));
+        assert_eq!(rungs[3].to, "dxgi", "the ladder keeps the first four rungs");
+        assert_eq!(
+            p.capture.as_ref().unwrap().arm,
+            "scrap",
+            "the arm is the last rung's"
+        );
+        assert_eq!(p.ladder.len(), MAX_CAPTURE_STEPS + MAX_CAPTURE_RUNGS);
+        p.step("h264_qsv:yuv420", "h264_nvenc:yuv420", "rebuild", 700_000);
+        assert_eq!(p.ladder.len(), MAX_CAPTURE_STEPS + MAX_CAPTURE_RUNGS + 1);
+        assert!(p.ladder.len() < MAX_LADDER);
+    }
+
     /// A session that keeps rebuilding must not grow a control message.
     #[test]
     fn the_ladder_is_bounded() {
@@ -828,7 +1133,31 @@ mod tests {
         let id = ObjectId::new();
         fps_answer(id, 60, None);
         no_encoder(id, "x", &[]);
+        gpu_cross(id, "running");
         assert!(registry().get(&id).is_none());
+    }
+
+    /// FR-135 R17: the `gpu-cross` state is one more field, absent until the
+    /// trigger writes it, bounded, and a change only when it changes.
+    #[test]
+    fn the_gpu_cross_state_is_a_field_of_its_own() {
+        let s = SessionPlan {
+            started: Instant::now(),
+            plan: Mutex::new(plan()),
+            changed: tokio::sync::Notify::new(),
+        };
+        assert!(!s.snapshot().1.unwrap().contains("gpu_cross"));
+        s.update(|p, _| p.gpu_cross = Some("running".into()));
+        let (epoch, payload) = s.snapshot();
+        assert_eq!(epoch, 2);
+        let v: serde_json::Value = serde_json::from_str(&payload.unwrap()).unwrap();
+        assert_eq!(v["gpu_cross"], "running");
+        s.update(|p, _| p.gpu_cross = Some("running".into()));
+        assert_eq!(s.snapshot().0, 2, "the same state again is no change");
+        s.update(|p, _| p.gpu_cross = Some(bounded(&"x".repeat(500))));
+        let (_, payload) = s.snapshot();
+        let v: serde_json::Value = serde_json::from_str(&payload.unwrap()).unwrap();
+        assert_eq!(v["gpu_cross"].as_str().unwrap().len(), MAX_WHY);
     }
 
     /// The trail: what failed on this thread during the open, and only that.

@@ -39,6 +39,9 @@ pub mod launch;
 /// role's machine enrollment is written by an administrator's process, the
 /// elevated wizard or the step that ran the installer.
 pub mod machine_write;
+/// FR-141 P2 — a new Mac made ONE device row from one token, and whether
+/// that form is open on this Mac for this server.
+pub mod one_row_form;
 pub mod orchestrator_agent;
 pub mod orchestrator_tunnel;
 /// FR-129 B1 — the Linux and macOS daemon pipeline: the embedded
@@ -51,6 +54,13 @@ pub mod package_step;
 /// token live here, in this process, and never reach the webview.
 pub mod pairing;
 pub mod proxy;
+/// FR-141 P3 (D2-A) — a Mac that is one row already gets no install and no
+/// pairing: the root daemon says so over its person socket.
+pub mod reinstall_guard;
+/// #4815 — the gate on how the wizard builds an HTTP client: by the one
+/// builder, which takes a bound.
+#[cfg(test)]
+mod request_gate;
 pub mod role;
 /// FR-129 B1 (F3) — the running root daemon's own word on which device it is
 /// (Linux: its person socket), asked before a system-scope enroll.
@@ -166,6 +176,73 @@ mod front_tests {
         assert!(js.contains("invoke(\"cmd_relaunch_elevated\""));
     }
 
+    /// FR-141 P3 — a Mac that is one row already: the Welcome page shows the
+    /// stop Rust worded, and Continue stays off for every card but the tunnel
+    /// client's.
+    #[test]
+    fn a_one_row_mac_goes_no_further_than_the_note() {
+        let html = include_str!("front/index.html");
+        assert!(
+            html.contains("<p id=\"one-row-note\" class=\"warning\" hidden></p>"),
+            "the note, hidden until Rust sends a stop"
+        );
+        let js = include_str!("front/app.js");
+        for line in [
+            "const oneRowStop = oneRowStopOf(a);",
+            "oneRowNote.hidden = oneRowStop === null;",
+            "oneRowNote.textContent = oneRowStop ?? \"\";",
+            "const oneRowHolds = oneRowStop !== null && state.role !== null && state.role !== \"tunnel-client\";",
+            "state.role !== null && (warning === null || state.roleAck) && !needsElevation && !oneRowHolds;",
+            "return typeof said === \"string\" && said !== \"\" ? said : null;",
+        ] {
+            assert!(js.contains(line), "app.js lacks {line:?}");
+        }
+    }
+
+    /// FR-141 P2 — a Mac where the one-row form is open: the card and the
+    /// box say ONE device, the paste takes one token (root's, rule 3), the
+    /// pairing's own answer and the form the page showed go to Rust, and
+    /// Done names one device. Where the form is closed, the note under the
+    /// card names this Mac's own road. No one-row text says two devices, a
+    /// second one or a half (rule 5).
+    #[test]
+    fn a_one_row_mac_asks_for_one_token_and_says_one_device() {
+        let html = include_str!("front/index.html");
+        assert!(
+            html.contains("<p class=\"muted\" id=\"role-note-daemon-user\" hidden></p>"),
+            "the closed form's note, under the Mac card"
+        );
+        let js = include_str!("front/app.js");
+        for line in [
+            "return state.os === \"macos\" && !!f && f.server === state.server && f.oneRowOpen === true;",
+            "return wantsRootHalf() && oneRowOpen();",
+            "oneRow && c.descOneRow ? c.descOneRow : c.desc;",
+            "const closedNote = oneRowStop === null ? oneRowClosedNote() : null;",
+            "const rootHalf = wantsRootHalf() && !oneRowForm();",
+            "p.oneRow = view.oneRow === true;",
+            "const oneRow = rootHalf && (paired ? state.pair.oneRow === true : oneRowForm());",
+            "rootToken: !paired && rootHalf && !oneRow ? state.rootToken : null,",
+            "oneRow: !paired && rootHalf ? oneRow : null,",
+            "if (done.oneRow === true) {",
+        ] {
+            assert!(js.contains(line), "app.js lacks {line:?}");
+        }
+        for marker in [
+            "descOneRow: \"",
+            "joins as one device. Untick it",
+            "This Mac joins as one device, “",
+            "This Mac joined as one device",
+        ] {
+            let line = js
+                .lines()
+                .find(|l| l.contains(marker))
+                .unwrap_or_else(|| panic!("app.js lacks {marker:?}"));
+            for word in ["two devices", "second", "half"] {
+                assert!(!line.contains(word), "{line:?} says {word:?}");
+            }
+        }
+    }
+
     /// #3247 item 11 — `install.ps1 -Uninstall` removes the service and leaves
     /// its hardened folder, so a limited wizard showed "Daemon: no existing
     /// install detected." and, under it, "This device already has the
@@ -261,6 +338,45 @@ mod front_tests {
                     "app.js still says \"nothing to copy\": {literal:?}"
                 ));
             }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #3714 — each ticked box under Advanced options says what it does.
+    /// Auto-approve only drops this machine's own extra prompt: the
+    /// organization's consent policy still decides, the people it does not let
+    /// in are asked at the screen, and a notice with Disconnect shows while
+    /// someone views. The subnets box only suggests routes to the tunnel mesh,
+    /// which an administrator approves, so it sits with the tunnel's routes.
+    #[test]
+    fn the_advanced_boxes_say_what_they_do() {
+        let html = include_str!("front/index.html");
+        let from = html
+            .find("<details id=\"advanced-wrap\"")
+            .expect("the Advanced section");
+        let to = from + html[from..].find("</details>").expect("its end");
+        let advanced = one_line(&visible_text(&html[from..to]));
+        let mut wrong = Vec::new();
+        for said in [
+            "Trust the organization's consent policy (no extra prompt on this machine)",
+            "Everyone else is asked at this screen",
+            "a notice with Disconnect while someone is viewing",
+            "Suggest this machine's local networks as tunnel routes",
+            "until an administrator approves a route",
+        ] {
+            if !advanced.contains(said) {
+                wrong.push(format!("the Advanced section does not say {said:?}"));
+            }
+        }
+        if advanced.contains("Auto-approve") {
+            wrong.push("the Advanced section still says \"Auto-approve\"".into());
+        }
+        // The subnets box sits beside the tunnel field it adds to, after the
+        // overlay's routes, so it does not read as an overlay setting.
+        let at = |text: &str| advanced.find(text).unwrap_or(usize::MAX);
+        let subnets = at("Suggest this machine's local networks");
+        if !(at("Overlay subnet routes") < subnets && subnets < at("Tunnel subnet routes")) {
+            wrong.push("the subnets box is not beside \"Tunnel subnet routes\"".into());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

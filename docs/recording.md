@@ -68,14 +68,20 @@ flowchart LR
 | Writer | `recording/mp4.rs` `FragmentedWriter` | Fragmented while recording, so a crash loses at most one fragment (~2 s). See §2. |
 | Finalize | `recording/mp4.rs` `finalize` | A remux to a progressive, `moov`-first file that QuickTime, Movies & TV and editors open. Payloads are copied, never re-encoded. |
 
-⚠️ **Measured: on a software-only host, a session beside a recording costs it ticks.** On a 4-vCPU guest with
-no GPU (release 0.4.199, FR-85's field log), a 1080p30 recording over a small moving region dropped 0.72 % of its
-ticks alone, and about 3.1 % while a session's software VP9-444 encoder ran beside it. The frames stayed native and
-the file kept time, because a missed tick is the previous frame lasting longer. The sidecar's `late_ticks` is that
-count, and AC1 bounds it at 0.5 %. With 8 vCPUs (2026-11-04) the moving region alone dropped 0.32 %, inside the
-bound, and 1.62 % with the session beside it: more CPU halves the cost, and the session's encoder still breaks it.
-AC1's bound is held to hosts with a hardware encoder (decided 2026-11-05). Giving the recorder the CPU first on a
-host with no GPU is [#3492](https://github.com/gjovanov/roomler-ai/issues/3492).
+⚠️ **Measured: on a software-only host, a recording beside a session can lose ticks; on 8 vCPUs it did so only
+early on.** On a 4-vCPU guest with no GPU (release 0.4.199, FR-85's field log), a 1080p30 recording over a small
+moving region dropped 0.72 % of its ticks alone, and about 3.1 % while a session's software VP9-444 encoder ran beside
+it. The frames stayed native and the file kept time, because a missed tick is the previous frame lasting longer. The
+sidecar's `late_ticks` is that count, and AC1 bounds it at 0.5 %. With 8 vCPUs (2026-11-04) the moving region alone
+dropped 0.32 %, and then 1.62 % with the session beside it. On release 0.4.227 (2026-11-19, 8 vCPUs, a relay-capped
+session beside the recording) the first two cells after the guest booted read 0.69 % (9 minutes in) and 0.78 %
+(22 minutes in, with every recorder thread raised to nice −10). Every cell from 35 minutes on read 0.01–0.03 %,
+including a repeat of the first cell with nothing changed (0.011 %, 87 minutes in). With a session beside the
+recording, the recorder, the session's encoder and Xorg together used about one core of the eight
+([the cells](https://github.com/gjovanov/roomler-ai/issues/3492#issuecomment-7013382966)). So on 8 vCPUs the
+session's encoder does not starve the recorder, and what cost the early ticks is not known.
+[#3492](https://github.com/gjovanov/roomler-ai/issues/3492), which would have given the recorder the CPU first, was
+closed as not reproduced in steady state. AC1's bound is held to hosts with a hardware encoder (decided 2026-11-05).
 
 ⚠️ **Measured: on a Mac, the recorder's own disk check cost a tick every 5 s.** On a MacBook (Apple M5 Pro,
 release 0.4.200, FR-85's field log), a 3024×1964 recording on `h264_videotoolbox` read 0.63 % late ticks with a
@@ -83,10 +89,11 @@ relay-capped session on `hevc_videotoolbox` beside it, and 0.64 % with none: the
 The late ticks fell exactly one every 5.02 s. Every 5 s the paced loop asked `folder::available_space` how much room
 was left. That was a full `sysinfo` disk refresh, which on macOS queries every volume and walks IOKit for each one,
 and the loop's next tick waited for it. **Since FR-85 P7 the check is off the loop.**
-[`recorder.rs:141`](../agents/roomlerd/src/recording/recorder.rs#L141) `watch_free_space` asks it on a blocking
+[`recorder.rs:144`](../agents/roomlerd/src/recording/recorder.rs#L144) `watch_free_space` asks it on a blocking
 thread every `disk_check_every` (5 s) and raises a flag. The loop only reads that flag and stops `disk_low` as
-before. [`folder.rs:300`](../agents/roomlerd/src/recording/folder.rs#L300) refreshes storage only, so the IOKit
-walks are gone too. A check that takes 120 ms, asked every 250 ms, cost a 3-second recording 25 late ticks inside
+before. P7 also had the probe refresh storage only, so the IOKit walks went too, and since #3355
+[`folder.rs:375`](../agents/roomlerd/src/recording/folder.rs#L375) reads no disk list at all: it asks the
+folder's own volume (§5). A check that takes 120 ms, asked every 250 ms, cost a 3-second recording 25 late ticks inside
 the loop, and costs it none now (`tests/recorder.rs`). On release 0.4.201, which carries P7, the same MacBook
 recorded 10:29 beside a relay-capped session with 0 late ticks of 18,871, and 2:33 with no session with 0 of 4,598.
 
@@ -284,6 +291,12 @@ but the recorder skipped would only be a courtesy.
 | Fallback | `%USERPROFILE%\Roomler Recordings` | same rule | same rule |
 | Last resort | the recorder's data dir (`%LOCALAPPDATA%\…\recordings`, never roaming) | `~/Library/Application Support/…/recordings` | `~/.local/share/roomler/recordings` |
 
+On Linux `~`, the XDG videos folder and the data folder are the account's own
+(`appdirs::own_folders`, #3866): a person's come from `HOME`, the XDG variables
+and their `user-dirs.dirs`; a root command's home is `/root`, whatever `HOME` it
+was given, with root's own folders and `user-dirs.dirs` beneath it
+([`folder.rs:215`](../agents/roomlerd/src/recording/folder.rs#L215) `default_choice`).
+
 **The write rule** — which identity writes where, and the fallback:
 
 ```mermaid
@@ -381,6 +394,28 @@ Guards: the recorder refuses to start with under 2 GiB free, stops cleanly
 under 1 GiB, and stops at the maximum length. A display that changes size ends
 the file cleanly (`display_changed`) instead of scaling mid-recording.
 
+**The free space is the folder's own** (#3355). Each reader asks the recorder's
+probe (`RecordOptions::free_space`) about its own folder:
+
+| Reader | Asks about | Below | Then |
+|---|---|---|---|
+| the start gate ([`recorder.rs:417`](../agents/roomlerd/src/recording/recorder.rs#L417)) | the staging folder | 2 GiB | refused `disk_low` |
+| the continue gate, every 5 s from a blocking thread ([`recorder.rs:144`](../agents/roomlerd/src/recording/recorder.rs#L144)) | the staging folder | 1 GiB | stopped `disk_low` |
+| the stop path's remux ([`recorder.rs:858`](../agents/roomlerd/src/recording/recorder.rs#L858)) | the folder the copy goes to | the copy's size | the fragmented file is kept |
+
+The reconciler's remux and the editor's export ask `folder::available_space`
+itself, about the folder the copy goes to. That probe asks the operating system
+about the folder: `statfs` on a Mac, whose `statvfs` counts blocks in 32 bits,
+`statvfs` on other Unix, and `GetDiskFreeSpaceExW` on Windows
+([`free_space.rs:38`](../agents/roomlerd/src/free_space.rs#L38), `:54`, `:70`).
+So a folder on a tmpfs, an NFS or SMB mount or a mapped drive reads that
+volume's room. It used to match the folder against `sysinfo`'s mount list, which
+leaves those mounts out, and such a folder read the room of `/`, or nothing on
+Windows. "Can't tell" is the answer only when the query fails, for example
+because the folder is gone, and it stops nothing. A folder whose file system has
+stopped answering, such as a hard NFS mount whose server is gone, can block the
+query, as it blocks the recording's own writes there.
+
 **Crash recovery.** A recorder that died (a crash, `kill -9`, the Windows
 installer's Restart Manager during an update) leaves its partial in the staging
 dir. Every `roomlerd record` runs `recorder::reconcile_partials` over its own
@@ -402,28 +437,46 @@ error as "nothing recoverable", so it deleted the partial: a finished recording
 lost, every fragment of it (measured 2026-11-02 on Windows, 0.4.197; every
 release had it, on every OS). `mp4::finalize` now removes that temp and creates
 its own with `create_new`: the caller holds the partial's lock, so nothing else
-writes that name, and a link planted there is not written through.
+writes that name, and a link planted there is not written through. Since #3355
+the temp goes at the remux's first step
+([`mp4.rs:1037`](../agents/roomlerd/src/recording/mp4.rs#L1037)), before the
+partial is read, so it goes beside a partial that cannot be read too. A folder
+at that name is not a file: it stays, and the remux fails.
 `reconcile_partials` removes a partial only on `mp4::NothingRecoverable`: no
-`moov`, or no complete fragment. Read on release 0.4.198 (2026-11-03): a
+`moov`, or no complete fragment. A first fragment header (`moof`) that is
+corrupt or zeroed is the second case. One that does not decode ends the read
+([`mp4.rs:926-931`](../agents/roomlerd/src/recording/mp4.rs#L926-L931)), and a
+zeroed one reads as a box to the end of the file, so no fragment is complete
+([`mp4.rs:1039`](../agents/roomlerd/src/recording/mp4.rs#L1039)) and that
+partial is removed. Read on release 0.4.198 (2026-11-03): a
 Windows recorder terminated with its temp written and no final file came back
 whole at the next start, all 14,772 frames, marked `interrupted`.
 
-Every other failure, such as a full disk or a corrupt fragment, follows the stop
+Every other failure, such as a full disk or a fragment that cannot be indexed
+(a media box with no fragment header before it), follows the stop
 path's rule: the fragmented file goes under its final name, marked `interrupted`,
 the whole error chain goes to the log, and the `recovered` event names it. That
 is one attempt per partial. Read on release 0.4.198 with a folder holding the
 temp's name: `Access is denied` in the log, the partial under its final name with
 its 31 fragments, listed, and Windows' Media Player plays it. Listing, deleting and downloading never read a
 recording's contents, so this file takes them like any other. The sidecar's
-duration, frames and bytes come from its fragments. The editor reads progressive
+duration and frames come from its fragments, and its bytes from the file's size
+(`mp4::fragmented_summary`,
+[`mp4.rs:1165`](../agents/roomlerd/src/recording/mp4.rs#L1165)). A kept file
+that cannot be indexed has zero frames and a zero duration in its sidecar: only
+its size is real. The editor reads progressive
 files only and finds no video in it, as in the stop path's fragmented file. A
 partial stays for the next start only if that rename fails too, because the
-folder is gone or another program holds the file.
+folder is gone or another program holds the file. A partial whose final name is
+already taken is not remuxed or renamed at all: it stays in staging, at that
+start and at every later one
+([`recorder.rs:1100`](../agents/roomlerd/src/recording/recorder.rs#L1100)).
 
 A remux that cannot fit is not started. `mp4::finalize` compares the copy's exact
-size with `folder::available_space` first, because running the volume to zero to
-find out would stop whatever else writes there, the next recording included.
-Where the room cannot be told, the remux goes ahead.
+size with the room in the folder the copy goes to first
+([`mp4.rs:1096`](../agents/roomlerd/src/recording/mp4.rs#L1096)), because running
+the volume to zero to find out would stop whatever else writes there, the next
+recording included. Where the room cannot be told, the remux goes ahead.
 
 ⚠️ **A partial is finalized only if its `.partial.lock` can be taken**
 (`recorder::PartialLock`). The recorder takes that OS file lock before it
@@ -436,9 +489,8 @@ unrecoverable**. `a_live_partial_is_left_alone_by_the_reconciler` is red with
 the lock disabled.
 
 A recorder's own WGC capture can end it during the remux. `docs/remote-control.md`
-§5.1 has that fault, which was over a moving screen, and its fix. A recording of a
-few seconds exits before the capture thread leaves its apartment, so it never gets
-that far.
+§5.1 has that fault, which was over a moving screen, and its fix. A short recording
+can exit before its capture thread leaves the apartment.
 
 ## 6. Recording through the daemon — the local verbs (P2a)
 
@@ -483,10 +535,13 @@ sequenceDiagram
 - ⚠️ **The console-user gate is the listener's, not the handler's**
   (`serve_connection_as`, `crates/localapi/src/lib.rs`). The pipe ACL admits
   every Interactive User, RDP sessions included, which is right for reading
-  status and wrong for recording: a guest in an RDP session must not be able
-  to record the console user's desktop. Windows: the client's session
-  (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) must be the active
-  console session. Unix: the peer's uid must be the daemon's, or root. An
+  status and wrong for recording: another signed-in account must not be able
+  to record the desktop the daemon shows. Windows: the client's session
+  (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) must be the session
+  whose screen the daemon shows: its own, which for a machine-wide install's
+  worker is the console session, or the console session for a daemon in
+  session 0 (`screen_session`, `desktop-companion.md` §12.4). Unix: the peer's
+  uid must be the daemon's, or root. An
   unidentified peer fails the check. The same gate covers `ConfigSet` of any
   `record_*` key.
 - ⚠️ **On a Linux system install the person comes in on their own socket**
@@ -562,7 +617,9 @@ flowchart TD
     S -->|"SYSTEM"| C{"someone signed in<br/>at the console?"}
     C -->|yes| U["ConsoleUser:<br/>that person's own token"]
     C -->|"no: the console shows<br/>its sign-in screen"| LS["refused: login_screen<br/>(decision 6)"]
-    S -->|"root (Linux)"| L{"someone signed in at the<br/>active graphical session?<br/>(a person, not the greeter)"}
+    S -->|"root (Linux)"| K{"did the console lookup<br/>answer in time?<br/>(3 s at most, #3830)"}
+    K -->|"no: logind did not answer"| NK["refused: not confirmed<br/>(Refusal::NotKnownYet,<br/>never 'nobody')"]
+    K -->|yes| L{"someone signed in at the<br/>active graphical session?<br/>(a person, not the greeter)"}
     L -->|yes| SU["SessionUser: their uid, gid<br/>and groups, in their session"]
     L -->|no| V{"its own virtual desktop,<br/>or the synthetic source?"}
     V -->|yes| N["nobody: a REMOTE recording<br/>records unattended (P1f);<br/>a local one is refused"]
@@ -624,9 +681,10 @@ into the daemon's log: a service has no stderr of its own to share.
   refuses `no_frame`, which is how P2e found every start failing on that
   desktop, local and remote. A Wayland session stays out of this: its display
   would be Xwayland's, and capture refuses that empty root. The answer is
-  reused for 5 s, since the
-  Recordings view polls every second while a recording runs; the unattended
-  guards ask fresh.
+  reused for 5 s, since the Recordings view polls every second while a
+  recording runs; the unattended guards ask fresh. The walk never runs on the
+  daemon's async runtime, and an answer that does not come in time is never
+  "nobody" ("Who is at the screen, without holding up the daemon", below).
 - ⚠️ **A login screen is not "nobody" (decision 6, `Refusal::LoginScreen`).**
   It shows account names, a person may be standing at it, and nothing on it
   can say that a recording runs. So a SYSTEM or root daemon at its login
@@ -695,6 +753,75 @@ into the daemon's log: a service has no stderr of its own to share.
   person and as root, `pointer: in_frame`, with GNOME's own sharing indicator
   up. On **KDE Wayland** it opens its own ScreenCast portal session, so the
   portal may ask the person first (P0's restore-token question, not read).
+
+### Who is at the screen, without holding up the daemon (#3830)
+
+On a Linux system install, "who is signed in" is several `loginctl` processes,
+and logind answers each one over D-Bus with a 25 s timeout. A stopped or hung
+logind used to stall the daemon's whole async runtime through this lookup. It
+ran on a runtime worker and held a lock while it waited. The heartbeat's
+`record_caps()` then queued behind that lock on the worker that drove the
+timers and the sockets. The daemon logged `runtime canary: a 10 ms timer woke
+late`, and every remote-control session dropped. The lookup is now built so
+that cannot happen:
+
+```mermaid
+flowchart LR
+    T["the tray's record_status,<br/>the heartbeat's record_caps()"] -->|"shown: never waits"| M["the last answer<br/>(stamped with when its<br/>lookup began)"]
+    D["a local start, the folder,<br/>a listing, a delete"] -->|"decided: at most 5 s old,<br/>else wait 3 s at most"| F
+    P["P1f: a remote start's checks,<br/>the watch over an<br/>unattended recording"] -->|"fresh: wait 3 s at most"| F["the one lookup in flight<br/>(thread console-lookup)"]
+    M -.->|"older than 5 s:<br/>start one, wait for nothing"| F
+    F -->|"loginctl walks"| L["logind"]
+    F -->|"the lookup's own thread<br/>stores its answer"| M
+```
+
+- **It runs on a thread of its own, one lookup at a time**, never on an async
+  worker. The recording code uses `one_in_flight::Remembered`
+  (`one_in_flight.rs:290`), over #3796's `OneInFlight` (`launch::unix::CONSOLE`,
+  `recording/launch.rs:1563`). However many callers ask while a lookup hangs,
+  only that one lookup's thread waits.
+- **No lock is held across `loginctl`.** The lookup's own thread stores its
+  answer, stamped with when the lookup began, so a lookup that hung answers
+  for the moment it asked. The answer still lands when nobody waits for it
+  any more.
+- **Each caller reads it one of three ways**, by what it does with the
+  answer:
+
+| Read | Who | Waits | With no answer in time |
+|---|---|---|---|
+| **Shown** (`launch::decide_now`, `recording/launch.rs:328`) | the state the tray and the Recordings view poll (`record_status`); what the device advertises (the hello and the heartbeat's `record_caps()`); the remote precheck | never. It takes the last answer, however old, and starts a lookup when that answer is older than 5 s | the last answer stands. Before the first one, the state reads `available: false` with the words below. The device still advertises `available`, a capability, as at a login screen, so the viewer's Record control does not come and go with logind |
+| **Decided** (`launch::decide`, `recording/launch.rs:339`) | a local start; the folder (`record --where`); a listing and a delete done as the person | an answer at most 5 s old, else the lookup's, 3 s at most | refused with `Refusal::NotKnownYet`: "Could not tell who is signed in at this computer's screen. Try again." The files and the person socket use the same sentence for the same cause |
+| **Fresh** (`launch::decide_fresh`, `recording/launch.rs:364`, P1f) | a remote start's decision; the check before the host is asked; the launch re-check; the watch over an UNATTENDED recording | only a lookup that began after the question, 3 s at most | not confirmed, never "nobody". A start is refused, `unavailable` on the wire with the words. An unattended recording stops `session_changed`, as it does when someone signs in |
+
+- ⚠️ **A timeout is never "nobody".** `Seat::NotKnownYet`
+  (`recording/launch.rs:1492`) is an answer of its own. The decision table
+  reads it before the login screen and before "nobody"
+  (`recording/launch.rs:219`), and `shows_a_screen` counts it as a screen
+  someone may be at, whatever the recorder could reach
+  (`recording/launch.rs:1549`). `Seat::Unknown`, a `loginctl` that cannot run
+  at all, is unchanged. The wait is `CONSOLE_LOOKUP_WAIT`
+  (`recording/launch.rs:1468`).
+- **An attended recording is never asked.** The watch over a remote recording
+  asks who is signed in only while the recording is unattended: `follow`
+  (`recording/remote.rs:2142`), and `grace_watch` for a detached recording
+  (`recording/remote.rs:430`). A local recording has no watch at all. So a
+  person's own recording, or a recording of their screen with the banner up,
+  runs on through a hung logind. logind cannot switch sessions while it hangs.
+- **The launch is off the runtime too.** Launching the recorder as the person
+  finds their session with the same `loginctl` walk
+  (`launch::unix::spawn_session_user`) and their account through NSS
+  (`exec::drop_to_std`). So `launch::spawn` runs on a blocking thread, for a
+  start (`recording/manager.rs:705`) and for `record --where`
+  (`recording/manager.rs:1039`). No timeout surrounds it: a recorder spawned
+  after its caller had given up would run with nothing holding it. #3855 — the
+  account itself is looked up 1.5 s at most, through the one lookup in flight
+  for that account that exec and SSH ask too (`docs/roomler-ssh.md`, "The
+  blocking callers"), and so is the person's uid when the daemon acts as them
+  (`Account::by_uid`). No answer in time refuses the launch with the try-again
+  words (`could not launch the recorder: …`), never a launch as anyone else.
+- The answer is primed when the recorder's supervisor is built
+  (`RecordingManager::new`, `recording/manager.rs:176`), so the first status
+  after a daemon start already has one.
 
 ## 7. roomler-desktop — the Recordings view and the tray (P2b)
 
@@ -1029,7 +1156,7 @@ sequenceDiagram
 |---|---|
 | `not_granted` | the session's grant lacks RECORD |
 | `disabled_on_device` | the owner's switch is off, read at the moment of asking and again after the prompt |
-| `unavailable` | there is nobody to record as (the kill switch; a macOS root daemon, which has no screen), or the session was handed to a macOS GUI worker by a daemon older than P1e-mac, which sent no record context |
+| `unavailable` | there is nobody to record as (the kill switch; a macOS root daemon, which has no screen); who is signed in could not be told in time (#3830: logind did not answer, `detail` says so, and a retry asks again); or the session was handed to a macOS GUI worker by a daemon older than P1e-mac, which sent no record context |
 | `login_screen` | the device is at its login screen (decision 6): Windows' sign-in screen, a Linux greeter or root's own desktop. Refused before the host is asked; `detail` says it. The device still advertises `available`, and records once someone signs in |
 | `audio_unsupported` | computer audio was asked for and this device cannot record it at all (a build without `audio`; a Mac before FR-97 P2a), whatever the owner set — named ahead of the owner's gate, since no setting fixes it, with the words in `detail` (#1760, §9). Additive on the wire: a viewer older than the code shows it as itself |
 | `audio_not_allowed` | computer audio was asked for and the owner has not allowed it |
@@ -1159,7 +1286,12 @@ a banner:
 ⚠️ All three ask the system who is signed in FRESH. Linux caches that answer
 for 5 s for the status polls, and a cached "nobody" read twice within
 milliseconds is one observation: review found the launch re-check a no-op on
-the cache, before the check was made fresh.
+the cache, before the check was made fresh. Since #3830 each one waits 3 s at
+most for its answer, off the async runtime, and an answer not had in that time
+is NOT CONFIRMED, never the cached one. The start is refused `unavailable`,
+and an unattended recording already running stops `session_changed`, as it
+does when someone signs in (§6, "Who is at the screen, without holding up the
+daemon").
 
 ⚠️ **A login screen is never unattended (decision 6).** A display manager's
 greeter, root's own desktop, and Windows' sign-in screen all show a screen a
@@ -1295,9 +1427,10 @@ sequenceDiagram
   restarted.
 - **A re-offer on the same session** (its old peer replaced; the session
   goes on) comes only from a server that forwards a second offer. The hub
-  forwards one per session (`admit_offer`), and a peer the agent builds from
-  a second offer gets the default grant, without RECORD, and no record
-  context, so nothing on it can pick a recording up (#3468, from review).
+  forwards one per session (`admit_offer`). A peer the agent builds from a
+  second offer is built from the session's own setup, the one its request
+  left (#4690), so it carries RECORD and a record context exactly when the
+  session does (#3468, from review).
   The handler is ready for a replacement that carries the recording: it is
   picked up like any other, but the banner is left alone, because "the old
   banner" is this one. Only for such a replacement does the loop say so
@@ -1330,10 +1463,11 @@ sequenceDiagram
   so a start launching there still hears its session's end, or its peer's
   replacement. An end something else asked for first (the controller's Stop,
   the host's Disconnect) stands: the start stops nothing more.
-- ⚠️⚠️ **Today every channel end during the launch is the session's end**
-  (#3468, from review). The loop says `peer_replaced` only when the new peer
-  carries RECORD and a record context (`signaling::reoffer_carries_record`),
-  and a second offer, the only re-offer there is, carries neither. #3451 had
+- ⚠️⚠️ **A channel end during the launch is the session's end, but for a
+  re-offer whose new peer carries the recording** (#3468, from review). The
+  loop says `peer_replaced` only when the new peer carries RECORD and a record
+  context (`signaling::reoffer_carries_record`), both read from the session's
+  setup, which a re-offer is built from (#4690). #3451 had
   it said for any re-offer: a recording launching under the old peer then
   waited in the grace, the host's Disconnect reached only the old, ended
   handler, and the controller's next session picked it up. The early exits of
@@ -1383,10 +1517,10 @@ sequenceDiagram
 
 | Piece | Where | What it guarantees |
 |---|---|---|
-| The record context crosses | `delegate.rs:431` (`SessionParams::record`), `signaling.rs:4352` (sent AFTER the consent mode is resolved), `signaling.rs:3271` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`peer.rs:1108`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before |
-| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:1555` (`effective_record`), `signaling.rs:2719` (the heartbeat, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
-| An OFF is live | `remote.rs:591` (`subscribe_gates`), `delegate_worker.rs:594-611` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
-| The worker's account of a recording | `delegate.rs:1468` (noted where the grant crosses), `delegate.rs:2071` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:728`). The server bounds it again to a live session of this agent |
+| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:5506` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3998` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:6075`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1383`) |
+| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:9105` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
+| An OFF is live | `remote.rs:601` (`subscribe_gates`), `delegate_worker.rs:625-644` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
+| The worker's account of a recording | `delegate.rs:1962` (noted where the grant crosses), `delegate.rs:2952` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:805`). The server bounds it again to a live session of this agent |
 
 - **Whose gates:** the worker's, which are the person's own config: the
   worker runs without `--config`, so it reads the user's. The companion's
@@ -1408,7 +1542,7 @@ sequenceDiagram
   for the new console user and stops the old worker's process group, recorder
   included. The partial is finalized as `interrupted` the next time that
   person records (the recorder reconciles its staging folder as it starts,
-  `child.rs:423-431`); a recording never follows a user switch.
+  `child.rs:424-432`); a recording never follows a user switch.
 - **Both audio sources on a supervised Mac.** Computer audio since FR-97 P2a
   (ScreenCaptureKit, in the worker's session: the worker advertises
   `remote-audio` while the owner allows it, as any host does). The microphone
@@ -1550,9 +1684,9 @@ signals that session and never terminates the channel.
 A recording that a person keeps somewhere synced is theirs to sync. That is why
 the default folder stays out of OneDrive (§4).
 
-The conference module's call recordings are a different feature with its own
-storage. `crates/tests/src/recording_tests.rs` tests those, and
-`remote_recording_tests.rs` tests this one.
+The conference module's call recordings are a different thing: rows only, since
+nothing records a call (#4163). `crates/tests/src/recording_tests.rs` tests
+those rows, and `remote_recording_tests.rs` tests this feature.
 
 ### The microphone is the person's
 
@@ -1583,7 +1717,7 @@ down:
 | Path | Arrives as | Its own gates | Why the local gate lets it in |
 |---|---|---|---|
 | An RC session holding `INPUT` | The person's own desktop: roomler-desktop or a terminal, worked with the host's mouse and keyboard | The host's consent to `INPUT` | The Recordings view is the person's own process |
-| `roomler exec` | Root on Linux, SYSTEM in the console session on a SystemContext host, the person on an attended Windows install | `EXEC_DEVICE` (`ADMINISTRATOR` only) and the owner's `exec_enabled` | `peer_is_console_user`: uid 0, or the console session. An anchored service, SYSTEM in session 0, does not pass |
+| `roomler exec` | Root on Linux, SYSTEM in the console session on a SystemContext host, the person on an attended Windows install | `EXEC_DEVICE` (`ADMINISTRATOR` only) and the owner's `exec_enabled` | `peer_is_console_user`: uid 0, or the session whose screen the daemon shows, here the console session. An anchored service, SYSTEM in session 0, does not pass |
 | `roomler ssh` in `console_user` mode | The console session on Windows. On Linux it drops to the person at the screen | `SSH_DEVICE` (`ADMINISTRATOR` only) and the owner's `ssh_enabled` | The console session on Windows. On a Linux system install, that person's socket (P2e). `daemon` mode is the exec row on Linux |
 
 The fourth, an agent session, left master when FR-90 was parked (FR-137).
@@ -1798,7 +1932,7 @@ the music in the preview.
 | `tests/recorder.rs`, the disk check (P7) | a free-space check that takes 120 ms, asked every 250 ms, costs a 3-second recording no late tick (6 allowed for a noisy runner); red with the check inside the paced loop, 25 late ticks | "Test the recorder (FR-85)", `--test recorder` |
 | `recording::pointer` unit tests (P1d) | the pointer lands where the source says and nowhere else; a translucent pixel blends (premultiplied "over"), a transparent one changes nothing, a malformed one saturates; moving it leaves no trail (byte-equal to drawing it once at the new place); hiding it gives the frame back byte for byte; clipped at every edge and never wrapped, wholly outside draws nothing; row padding respected; an unchanged pointer re-uses the same frame; **the frame the encoder still holds is never written** (red when the canvas is written without `make_mut`); a new capture is not patched with the old one's pixels (red when `replace` keeps them), and gets the pointer even when it did not move; a frame that is not BGRA passes untouched; a scaled frame takes the position through the ratio; one poll per frame | "Test the recorder (FR-85)" (`--lib recording::`) |
 | `capture::pointer` unit tests (P1d) | Windows' straight alpha premultiplied, XFixes' words read as B, G, R, A; a short or absurd image refused, never read past; the hotspot and the display's origin both taken off, a monitor left of the primary included. Windows only: a recording's WGC session draws the pointer, the live one only under `ROOMLERD_WGC_CURSOR=1` | every unfiltered `--lib` run ("Test agent under vp9-444"); the WGC cell in "Windows recorder identity (FR-85)", which also compiles and lints the Windows capture code (WGC, DXGI, the cursor tracker) that no other lane builds. Since #3352 a lint there fails that step: the job runs its steps in bash, which stops at the first failing command, where pwsh had let the tests that follow decide the step |
-| `capture::pointer::x11_tests` (P1d) | against a real X server: the pointer warped to a known place reads back there less its hotspot, and less a monitor's origin; it follows a second warp; an unchanged shape is not rebuilt | `ci.yml` "The recorder's pointer on X11 (FR-85 P1d)", under Xvfb. `ROOMLERD_TEST_X11=1` makes a missing server a failure, never a skip |
+| `capture::pointer::x11_tests` (P1d) | against a real X server: the pointer warped to a known place reads back there less its hotspot, and less a monitor's origin; it follows a second warp; an unchanged shape is not rebuilt | `ci.yml` "The recorder's pointer (FR-85 P1d) and keep busy (FR-92 P3) on X11", under Xvfb, its `x11-real:` line grepped. It moves the pointer, so it runs only under `ROOMLERD_TEST_X11=1` (#3813), which also makes a missing server a failure, never a skip |
 | `tests/recorder.rs`, the pointer (P1d) | a "backend" that cannot draw the pointer hands the recorder a source: a 32×32 white square at A for the first half of the recording, at B after, and the screen goes **still** well before it moves. Decoded back, the first frame has it at A and nowhere else, it reaches B over the still screen, no frame has both (no trail), and once at B it stays there; the sidecar says `drawn`. The plain counter recording's sidecar says `none`. Red with the layer bypassed, and with the covered pixels never put back. ⚠️ Over a CHANGING screen the put-back cell stayed green (every tick brought a fresh capture that hid the trail), which is why the screen goes still | "Test the recorder (FR-85)", `--test recorder` |
 | `recording::edit` unit tests (P5a) | the keep / cut / 4× / keep list maps every output frame to exactly the frame the oracle expects; keeping everything is the identity (the control); an hour at 1.5× lands on the frame integer arithmetic says, no drift; what follows the last segment is kept and a long list is clipped; a bad list is refused by name (version, no segments, not from 0, a gap, an empty segment, nothing kept); speeds are 1.25–16 in quarter steps (NaN, infinity, 1×, 17× refused); the file reads as written | "Test the recorder (FR-85)" (`--lib recording::`) |
 | `tests/export.rs` (P5a) | a recording whose every frame paints its own index, exported keep 0–2 s · cut 2–4 s · 4× 4–8 s · keep 8–10 s, decodes to exactly `0..59, 120, 124 … 236, 240..299` (150 frames, 5 s, moov first, the recording byte-identical); the same comparison against the unedited source fails (the oracle discriminates); keeping everything reproduces the recording frame for frame; a cancelled export and one that keeps nothing leave no file and nothing staged; the real `roomlerd media probe` / `export` process (a cut plus 2× shows frames 30, 32 … 58, the `done` event says `audio: none`, the recording being silent), and a list naming `../elsewhere.mp4` is refused `bad_edit_list`. Red, each on its own cell: the map ignoring speed, the frame choice off by one, the cancel check removed, the name check removed | same step, `--test export` |
@@ -1823,6 +1957,8 @@ the music in the preview.
 | `tests/control_dc_record.rs`, download (P3b-2) | the controller lists its recording, downloads it whole (bytes equal to the file, `sha256` equal to the file's) and resumed from the middle (only the rest sent, the same whole-file `sha256`); `bad_name`, `bad_offset` and `not_found` said by name; both transfers reported `downloaded` with their bytes; a second controller of the same device lists nothing and gets `not_found` for the name | same step, `--test control_dc_record` |
 | `tests/control_dc_record.rs`, unattended (P1f); `tests/recorder.rs`; `recording::launch::unix` | a service with nobody signed in refuses a LOCAL start, then records a remote session with NO indicator surface at all (companion down, session unlisted), says `unattended: true`, and writes into the daemon's own folder (0700 on unix), never the person's `record_dir`. When someone signs in, it stops `session_changed` (red without the watch: it ran on, bannerless), and the controller still lists and downloads it. A fresh ask for who is signed in sees a sign-in the 5 s cache would hide (red when `fresh` is ignored). The identity is decided once: a remote start decided unattended is refused when someone is signed in by the time the recorder launches (red without the check) | "Test the recorder (FR-85)" (`--test control_dc_record`, `--test recorder`) |
 | `tests/control_dc_record.rs`, a login screen (decision 6); `recording::launch` | a device at its login screen still advertises `available` and `remote`, refuses a local start, and refuses a remote one `login_screen` with the words, reported as a refusal, before the host is asked (no prompt stands), and with nothing at all to show a banner still `login_screen`, never an unattended recording, no file anywhere. An unattended recording stops `session_changed` when a login screen comes up, and at that login screen the controller still lists and downloads it. The decision table: SYSTEM or root at a login screen is `LoginScreen`, someone signed in wins over it, an identity that is not the service's never asks. The Linux seat (from review): any ACTIVE graphical session counts, whoever's, read from `loginctl`'s own output (a greeter, a Wayland greeter; not a text console, not an inactive desktop); a `loginctl` that cannot be asked is `Unknown`, never `Empty`; the whole `shows_a_screen` table (a greeter refuses whatever the recorder could reach; an empty or unknown seat refuses with a `DISPLAY` or DRM; the host's own virtual desktop and the synthetic source never refuse). A login screen found at the launch re-check is `StartError::Unavailable(LoginScreen)`, `login_screen` on the wire. Red, each on its own: the login screen read as nobody (it records unattended), the early refusal removed (the prompt stands), the code folded into `unavailable`, the capability tied to who is signed in (nothing advertised), the watch stopping only for a sign-in (it runs on), the unattended folder listed only while unattended recording is possible (the file leaves the list), the reach ignored, the second walk skipped | "Test the recorder (FR-85)" (`--test control_dc_record`, `--test recorder`, `--lib recording::`) |
+| `recording::remote` console-lookup tests and `recording::launch` (#3830), Linux | the `loginctl` walk is stood in (`launch::unix::StandIn`), and the manager decides as a root daemon. With the lookup held: on a two-worker runtime, the status, the caps, a listing, a local start and the fresh check ask again and again while a 10 ms timer still wakes within 500 ms, and one lookup is in flight; the status and the caps answer within 500 ms from a worker, the caps still `available`; after a cached "nobody", the fresh check and the launch re-check answer `NotKnownYet` within their wait, never the cached answer. With a lookup that answers, a person, a greeter and an empty seat decide as before. The table: not told in time refuses `NotKnownYet` ahead of the login screen, with the files' sentence. Red at master on the first three (`a_console_lookup_that_never_answers_delays_no_timer`, `the_status_and_the_caps_answer_while_the_console_lookup_hangs`, `a_fresh_check_with_no_answer_in_time_is_not_confirmed`): the lock held across the lookup on a worker | "Test the recorder (FR-85)" (`--lib recording::`) |
+| `one_in_flight` `Remembered` unit tests (#3830), every OS | `now` never waits and starts one lookup, and an answer nobody waited for still lands; past its window the last answer stands while one refresh hangs; `current` takes its window and past it waits for a lookup; `fresh` never takes the stored answer; a hung lookup holds no async worker (a 10 ms timer on a two-worker runtime) | every `--lib` lane (`one_in_flight::`) |
 | `crates/remote_control` | `no_record_key_is_server_pushable_via_desired_config`; `remote_recording_does_not_imply_remote_audio` (equality, an old agent's hello advertises nothing, a newer word is ignored, the wire words are pinned); `a_recorder_being_available_is_not_permission_to_record` (P3c-2); `rc:recording.activity` owned by `remote`. "What the server holds" (§10): `a_recording_activity_row_holds_no_content` and `a_recording_activity_frame_carries_the_claim_and_nothing_else`. Red, each on its own: a field added to the row, an array under an existing key, a field added to the frame | same |
 | `delegate::params_tests` (P1e-mac) | `the_mac_relay_carries_no_sound_choice`: a `microphone` or `audio` written into the frame that hands a session to a Mac's worker is dropped. Red with a `microphone` field added to `DelegatedRecord` | every unfiltered `--lib` run |
 | `tests/control_dc_record.rs`, the banner first (P3d) | `a_slow_banner_still_records_and_comes_first`: a companion whose first read comes 1.5 s late still records, the viewer told `announcing`, and not until a poll after that read. `a_companion_that_never_reads_is_refused`: `no_indicator_surface`, "did not answer", the mark taken down, no recorder. Red with the wait gone, with no turn after the first read, and with a silent companion let through | "Test the recorder (FR-85)" |
@@ -1845,5 +1981,5 @@ the music in the preview.
 | `agents/roomler-desktop` editor unit tests (P5c) | the event prefix is the recorder's; the probe's answer skips log lines and keeps a refusal; an export folded from the engine's events; a run that ends without an answer is `engine_failed` with its exit (red without the fallback) and a refusal the engine said is kept as said; the stderr tail reads everything and keeps the end; an edit list round-trips under roomlerd's name with no temporary file left; it names its own recording and nothing else, and needs one (red without the check); a directory at a recording's name is not one | `ci.yml` "Test the desktop companion (roomler-desktop)" |
 
 ⚠️ `agents/roomlerd/tests/*.rs` runs only when a step **names** it. Every other
-roomlerd test step is `--lib`, which is why `tests/file_dc.rs` has never run in
-CI.
+roomlerd test step is `--lib`, which is why `tests/file_dc.rs` ran in no lane
+until #4598 gave it a step of its own in the recorder job.

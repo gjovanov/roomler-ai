@@ -256,6 +256,13 @@ pub struct AgentPeer {
     /// connected, and the overlay that draws the curtain). Set once by
     /// [`Self::set_privacy_ctx`] before the offer is answered.
     privacy_ctx: Arc<std::sync::OnceLock<crate::privacy::PrivacyCtx>>,
+    /// FR-148 P1 — what the pair memory's key needs from this session's viewer:
+    /// the controlling user ([`Self::set_pair_user`]) and its server-reflexive
+    /// candidates, as they are trickled. The FFmpeg pump finds it by session.
+    pair_facts: Arc<crate::media_pair_memory::PairFacts>,
+    /// FR-148 P4b-3 — the viewer's `video-deadline` and the key frame gate,
+    /// which the pumps find by session while this holds it.
+    _deadline_session: Arc<crate::media_deadline::Session>,
     /// Fires when this session ends: [`Self::close`] or the drop, whichever
     /// comes first. The DataChannel handlers that hold something past their
     /// channel (the cursor poller, the clipboard watch, an upload's open
@@ -284,9 +291,11 @@ pub struct AgentPeer {
     _sleep_notice: crate::sleep_notice::Registration,
     /// FR-102 P9c — the carrier this session rides, recorded once after the
     /// peer reached `Connected` ([`crate::session_carrier::observe`]) and
-    /// carried on every `rc:session.stats` from then on. Set once; a later
-    /// path change is not recorded.
-    carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>>,
+    /// carried on every `rc:session.stats` from then on. A later path change
+    /// is not recorded. FR-148 AC33: the record is reconciled with the
+    /// viewer's newest report of its own leg (`rc:decodestat`'s `relay`), and
+    /// the viewer is told it on its control channel (`rc:carrier`).
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
     /// FR-43 P2b-2 — THE seam: the sender this peer was constructed with.
     /// Everything about this session leaves through it — the peer's own ICE
     /// and `Terminate`, and (FR-102 P9d) every `rc:session.stats` the
@@ -428,6 +437,10 @@ impl AgentPeer {
         // decided once by the signalling loop from `rc_media_legacy` and
         // `rc_media_canary` (`RemoteConfigServices::media_paths`).
         media_paths: crate::media_paths::MediaPaths,
+        // #4611 — where this session's peer gathers its host candidates. The
+        // daemon passes its loop's `OrgCtx` value, every interface; a test
+        // passes `Gather::LoopbackOnly` (#4500, `crate::test_net::rc_engine`).
+        gather: tunnel_core::transport::webrtc_dc::Gather,
     ) -> Result<Self> {
         let mut engine = MediaEngine::default();
         engine
@@ -450,45 +463,46 @@ impl AgentPeer {
             webrtc::api::interceptor_registry::register_default_interceptors(registry, &mut engine)
                 .context("register default interceptors")?;
 
-        // Keep the OVERLAY interface out of ICE. The STUN query that rides
-        // that interface comes back reflected as the node's own overlay
-        // address, and webrtc-rs offers it as a perfectly ordinary
-        // `typ=srflx` candidate.
+        // The interface filter keeps the overlay's TUN out of ICE by NAME
+        // (`is_overlay_iface`), and it does so on Linux only, where the TUN
+        // is `roomler0`. webrtc-util 0.10.0 names every Windows interface
+        // `""`, so on Windows the `roomler` adapter passes like any other,
+        // and macOS names the TUN `utunN`, which no name rule can claim. Nor
+        // does the filter touch a server-reflexive or relay candidate: their
+        // sockets bind to the unspecified address, whatever the interfaces
+        // are called.
         //
-        // (This used to say the controller's browser is never on the mesh,
-        // so an overlay candidate could never pair. #1882 measured the
-        // opposite: an operator's browser runs on an overlay node, its
-        // wintun address is a host candidate, and a Mac — whose `utunN` this
-        // name rule cannot see — paired host↔host over the overlay. Whether
-        // a session may do that is now the device's call; see the IP filter
-        // below and `crate::rc_overlay`.)
+        // So on Windows and macOS a host candidate on the mesh is gathered.
+        // The vendored ICE ranks it by its type-preference slot (90, below
+        // server-reflexive: `OVERLAY_HOST_TYPE_PREFERENCE`) and, under the
+        // carrier rank with the mesh link not direct (FR-148 P4,
+        // `crate::rc_overlay`), last of all, as it does a server-reflexive
+        // candidate mapped onto the mesh. Whether a session may use the mesh
+        // at all is the device's call: the address filters below.
         //
-        // Field 2026-08-07 (winhost-a, Check Point profile blocking STUN on the
-        // physical NIC): the ONLY srflx it gathered was
-        // `typ=srflx address=100.64.0.28` — its own overlay IP. That masked
-        // the fact it had no public reflexive candidate at all, so every
-        // session negotiated, "started", and then died at a constant ~10.9 s
-        // when media never flowed (388 sessions in 24 h). winhost-b, same LAN
-        // and same Check Point build, offered a real `37.63.112.129` and
-        // worked. The filter does not FIX a host that cannot reach STUN — it
-        // stops that failure from disguising itself as a usable candidate.
+        // What the name rule cannot stop: #1882 measured a browser on an
+        // overlay node pairing host↔host with a Mac over the overlay, and on
+        // 2026-08-07 a Windows host whose physical NIC could not reach STUN
+        // offered one srflx, its own overlay address, which hid that it had
+        // no public one (each session died at ~10.9 s, media never flowing).
         //
-        // Filter by interface NAME, deliberately not by CIDR: the overlay
-        // lives in 100.64.0.0/10, which is real CGNAT space that some ISPs
-        // hand out to customers, so a CIDR rule would strip a legitimate host
-        // candidate from anyone behind carrier-grade NAT.
+        // NAME, deliberately not CIDR: the overlay lives in 100.64.0.0/10,
+        // which is real CGNAT space that some ISPs hand out to customers, so a
+        // CIDR rule would strip a legitimate host candidate from anyone behind
+        // carrier-grade NAT.
         let mut setting = webrtc::api::setting_engine::SettingEngine::default();
         setting.set_interface_filter(Box::new(|name: &str| !is_overlay_iface(name)));
         // #1882 — unless the device lets remote desktop use the overlay, keep
         // its ADDRESSES out of the host candidates too, whatever the interface
-        // is called: the overlay's own blocks and the derived-v6 ULA, never the
-        // whole CGNAT `/10` (the CGNAT caveat above still holds). Remote
-        // candidates and ICE servers get the same rule below and in
-        // `add_remote_candidate`.
+        // is called: the overlay's blocks as they stand when ICE asks (#3359)
+        // and the derived-v6 ULA, never the whole CGNAT `/10`. Remote
+        // candidates and ICE servers get the same rule below and in `add_remote_candidate`.
         if !rc_overlay.allow {
             let keep = rc_overlay.clone();
             setting.set_ip_filter(Box::new(move |ip| keep.keeps_local(ip)));
         }
+        // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
+        rc_overlay.rank_ice(&mut setting);
         // FR-101 P1 — GCM-only DTLS, with its switch back, and the SRTP/SRTCP
         // replay windows pinned at 64 (webrtc-srtp's session default too).
         let transport = crate::rc_transport::Policy::from_env();
@@ -501,7 +515,8 @@ impl AgentPeer {
         l0::apply(&mut setting);
         info!(
             session = %session_id,
-            overlay_blocks = rc_overlay.v4_nets.len(),
+            overlay_blocks = rc_overlay.overlay_blocks(),
+            overlay_blocks_carried = rc_overlay.v4_nets.len(),
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
             "rc ICE: overlay {}",
@@ -510,7 +525,7 @@ impl AgentPeer {
         let api = APIBuilder::new()
             .with_media_engine(engine)
             .with_interceptor_registry(registry)
-            .with_setting_engine(setting)
+            .with_setting_engine(crate::test_net::rc_engine(setting, gather)) // #4500, #4611
             .build();
 
         // rc.162: hostile-NAT hosts (WSL2 + wsl-vpnkit, other userspace-VPN
@@ -762,6 +777,7 @@ impl AgentPeer {
             let invalidate = invalidation_requested.clone();
             let sid = session_id;
             tokio::spawn(async move {
+                use crate::clock::gap_passed;
                 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
                 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
                 use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -777,9 +793,9 @@ impl AgentPeer {
                 // sensitive triggers thrashing on edge networks.
                 const NACK_BURST_THRESHOLD: u32 = 8;
                 const NACK_WINDOW: Duration = Duration::from_secs(1);
-                // Boot-safe seeds — see `crate::clock::instant_before`.
-                let mut last_keyframe = crate::clock::instant_before(MIN_KEYFRAME_GAP);
-                let mut last_invalidation = crate::clock::instant_before(MIN_INVALIDATION_GAP);
+                // `None`: never sent, so the first of each is due at once, at any uptime.
+                let mut last_keyframe: Option<std::time::Instant> = None;
+                let mut last_invalidation: Option<std::time::Instant> = None;
                 let mut nack_count_in_window: u32 = 0;
                 let mut nack_window_started = std::time::Instant::now();
                 loop {
@@ -826,8 +842,7 @@ impl AgentPeer {
                                     nack_count_in_window =
                                         nack_count_in_window.saturating_add(lost);
                                     if nack_count_in_window >= NACK_BURST_THRESHOLD
-                                        && now.duration_since(last_invalidation)
-                                            >= MIN_INVALIDATION_GAP
+                                        && gap_passed(last_invalidation, now, MIN_INVALIDATION_GAP)
                                     {
                                         info!(
                                             session = %sid,
@@ -836,7 +851,7 @@ impl AgentPeer {
                                         );
                                         invalidate
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        last_invalidation = now;
+                                        last_invalidation = Some(now);
                                         // Reset the window so a single
                                         // burst doesn't keep firing.
                                         nack_window_started = now;
@@ -846,10 +861,10 @@ impl AgentPeer {
                             }
                             if asks_keyframe {
                                 let now = std::time::Instant::now();
-                                if now.duration_since(last_keyframe) >= MIN_KEYFRAME_GAP {
+                                if gap_passed(last_keyframe, now, MIN_KEYFRAME_GAP) {
                                     info!(session = %sid, "PLI/FIR → forcing keyframe");
                                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    last_keyframe = now;
+                                    last_keyframe = Some(now);
                                 }
                                 // else: silently drop — we already sent
                                 // an IDR within the last 500ms.
@@ -883,6 +898,7 @@ impl AgentPeer {
         {
             let tx = outbound.clone();
             let tally = Arc::new(GatherTally::default());
+            let rank = rc_overlay.carrier_rank;
             pc.on_ice_candidate(Box::new(move |c: Option<RTCIceCandidate>| {
                 let tx = tx.clone();
                 let tally = tally.clone();
@@ -893,23 +909,10 @@ impl AgentPeer {
                         return;
                     };
                     tally.note(c.typ);
-                    info!(
-                        %session_id,
-                        typ = %c.typ,
-                        protocol = %c.protocol,
-                        address = %c.address,
-                        port = c.port,
-                        related = %format_args!("{}:{}", c.related_address, c.related_port),
-                        "ICE: gathered local candidate"
-                    );
-                    let json = match c.to_json() {
-                        Ok(j) => j,
-                        Err(e) => {
-                            warn!(%e, "failed to serialize ICE candidate");
-                            return;
-                        }
-                    };
-                    let Ok(candidate) = serde_json::to_value(&json) else {
+                    // The line, and its payload (FR-148 P4: under switch `1`
+                    // a ranked-last line ends with ` network-cost 999`).
+                    let Some(candidate) = crate::carrier_rank::gathered(session_id, &c, rank)
+                    else {
                         return;
                     };
                     let _ = tx
@@ -922,28 +925,32 @@ impl AgentPeer {
             }));
         }
 
-        // PC state → logs + fatal Terminate on Failed + cross-process
-        // peer-presence marker for the M3 A1 supervisor.
+        // PC state → logs + fatal Terminate on Failed + the peer-presence
+        // lock.
         //
         // RETIRED-NAME-ANCHOR(4): names the PRE-RENAME appdirs segment a host installed
         // before P4b still has; appdirs::app_segment resolves it, so it is an input.
-        // The marker file (`%PROGRAMDATA%\roomler-agent\
-        // peer-connected.lock`) is the supervisor's signal for
-        // "swap user-context worker for SystemContext worker
-        // because a controller is currently driving this host".
-        // See `system_context::peer_presence` for the contract.
-        // On `Connected` we touch the marker (and the periodic
-        // refresher task below keeps the mtime fresh); on
-        // `Disconnected` / `Closed` / `Failed` we remove it so the
-        // supervisor's next cycle reverts to the user-context arm.
-        // FR-102 P9c — the carrier slot, filled once after `Connected`.
-        let carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>> =
-            Arc::new(std::sync::OnceLock::new());
+        // The lock (`%PROGRAMDATA%\roomler-agent\peer-connected.lock`)
+        // shows, while it is fresh, that a controller is connected to this
+        // host's SystemContext worker; see `system_context::peer_presence`.
+        // FR-145 P3a — a worker running as SYSTEM writes it on `Connected`
+        // (the heartbeat task below keeps its mtime fresh) and removes it on
+        // `Disconnected` / `Closed` / `Failed`; a worker that is not writes
+        // nothing and starts no heartbeat.
+        // FR-102 P9c — the carrier slot, recorded once after `Connected`.
+        // FR-148 AC33: and reconciled with the viewer's report after that.
+        let carrier: Arc<crate::session_carrier::CarrierRecord> = Arc::default();
+        // FR-145 P3a — whether this worker writes the peer-presence lock, by
+        // its role, decided once for the session.
+        #[cfg(all(feature = "system-context", target_os = "windows"))]
+        let writes_lock =
+            crate::system_context::peer_presence::writes_the_lock(is_system_context_worker());
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
             let pc_for_carrier = Arc::downgrade(&pc);
             let carrier_ready_tx = carrier_ready_tx.clone();
+            let control_for_carrier = control_dc.clone();
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(session = %session_id, state = ?s, "PC state change");
                 let tx = tx.clone();
@@ -958,10 +965,18 @@ impl AgentPeer {
                     // A clone per spawn; the observation itself still holds only
                     // a WEAK peer handle.
                     let carrier_ready_tx = carrier_ready_tx.clone();
+                    let control = control_for_carrier.clone();
                     tokio::spawn(async move {
                         let Some(pc) = weak.upgrade() else { return };
-                        let observed = crate::session_carrier::observe(&pc, session_id).await;
-                        let _ = slot.set(observed);
+                        crate::session_carrier::observe(&pc, session_id, &slot).await;
+                        // FR-148 AC33 — and tell the viewer, when its control
+                        // channel is open. One that opens later reads the record
+                        // at its open (the `"control"` arm), so a record that
+                        // finds no channel here is never lost.
+                        let control = control.lock().await.clone();
+                        if let Some(dc) = control {
+                            send_carrier(&slot, &dc).await;
+                        }
                         // Best-effort: a full/closed channel just means this one
                         // session waits for the next 30 s tick, the pre-P9d
                         // behaviour. `unknown` signals too — recorded beats
@@ -972,21 +987,18 @@ impl AgentPeer {
                 Box::pin(async move {
                     #[cfg(all(feature = "system-context", target_os = "windows"))]
                     {
-                        match s {
-                            RTCPeerConnectionState::Connected => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_connected() {
-                                    tracing::warn!(%e, "peer_presence::signal_connected failed — supervisor cannot swap to SystemContext worker");
-                                }
-                            }
+                        // FR-145 P3a — the lock follows the peer's state: written on
+                        // `Connected`, removed once the peer is gone, and left alone by
+                        // a worker that does not write it (`writes_lock`).
+                        use crate::system_context::peer_presence::{self, PeerState};
+                        let state = match s {
+                            RTCPeerConnectionState::Connected => PeerState::Connected,
                             RTCPeerConnectionState::Disconnected
                             | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Failed => {
-                                if let Err(e) = crate::system_context::peer_presence::signal_disconnected() {
-                                    tracing::debug!(%e, "peer_presence::signal_disconnected — already gone or unreachable");
-                                }
-                            }
-                            _ => {}
-                        }
+                            | RTCPeerConnectionState::Failed => PeerState::Gone,
+                            _ => PeerState::Other,
+                        };
+                        peer_presence::on_peer_state(writes_lock, state);
                     }
                     if matches!(s, RTCPeerConnectionState::Failed) {
                         let _ = tx
@@ -1001,15 +1013,15 @@ impl AgentPeer {
             }));
         }
 
-        // M3 A1 peer-presence heartbeat. Refreshes the marker file's
-        // mtime every 5 s while the WebRTC peer is in `Connected`
-        // state; the supervisor's `is_signaled` returns false once
-        // the file's mtime is older than `PRESENCE_MAX_AGE` (15 s).
-        // This task is spawned once per session and exits when the
-        // peer connection drops or fails — its `Arc<RTCPeerConnection>`
-        // weak-clone won't keep the connection alive.
+        // M3 A1 peer-presence heartbeat. Refreshes the lock's mtime every
+        // 5 s while the WebRTC peer is in `Connected` state; the lock reads
+        // as stale once its mtime is older than `PRESENCE_MAX_AGE` (15 s).
+        // This task is spawned once per session, only by a worker that
+        // writes the lock, and exits when the peer connection drops or
+        // fails — its `Arc<RTCPeerConnection>` weak-clone won't keep the
+        // connection alive.
         #[cfg(all(feature = "system-context", target_os = "windows"))]
-        {
+        if writes_lock {
             let pc_for_heartbeat = std::sync::Arc::downgrade(&pc);
             tokio::spawn(async move {
                 use crate::system_context::peer_presence;
@@ -1020,9 +1032,9 @@ impl AgentPeer {
                 loop {
                     tick.tick().await;
                     let Some(pc) = pc_for_heartbeat.upgrade() else {
-                        // Peer connection dropped; remove the marker
-                        // so the supervisor doesn't see a stale
-                        // "connected" signal until PRESENCE_MAX_AGE
+                        // Peer connection dropped; remove the lock
+                        // so the status does not show a stale
+                        // "connected" until PRESENCE_MAX_AGE
                         // expires.
                         let _ = peer_presence::signal_disconnected();
                         return;
@@ -1032,7 +1044,7 @@ impl AgentPeer {
                             Ok(()) => {
                                 ticks = ticks.saturating_add(1);
                                 // Log the FIRST successful write loudly
-                                // so a "supervisor never sees marker"
+                                // so a "the status never shows the lock"
                                 // investigation can immediately rule
                                 // out "worker never wrote it". After
                                 // that, every 12th tick (~60 s) so
@@ -1054,7 +1066,7 @@ impl AgentPeer {
                                 tracing::warn!(
                                     %e,
                                     marker_path = %path,
-                                    "peer_presence heartbeat write failed — supervisor cannot swap to SystemContext worker"
+                                    "peer_presence heartbeat write failed — peer-presence-status will not show this session"
                                 );
                             }
                         }
@@ -1176,7 +1188,7 @@ impl AgentPeer {
         // every task that races the token. The guard makes that leak
         // impossible, not merely absent (found in review); disarmed at the end.
         let construction_guard = session_end.clone().drop_guard();
-        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(session_end.clone());
+        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(&session_end).await;
 
         // Route data channels by label. `input` goes to the OS injector;
         // `control` parses rc:* JSON (quality preference, etc.);
@@ -1191,8 +1203,13 @@ impl AgentPeer {
         let encoded_dims_for_dc = encoded_dims.clone();
         // rc.130 — the control DC handler forces an encoder keyframe on the
         // browser's `rc:keyframe` (sent when its decode queue backs up and it
-        // drops deltas to resync). Same atomic the media pumps already poll.
-        let keyframe_for_dc = keyframe_requested.clone();
+        // drops deltas to resync). Same atomic the media pumps already poll,
+        // through the session's gate, which FR-148 P4b-3's send tasks share;
+        // registered before the pump is spawned, which finds it by session.
+        let deadline_session =
+            crate::media_deadline::Session::register(session_id, keyframe_requested.clone());
+        let keyframe_for_dc = deadline_session.gate();
+        let deadline_for_callback = deadline_session.clone();
         let viewer_report_for_dc = viewer_report.clone();
         let priority_for_dc = priority.clone();
         // FR-132 P1 — a decode error the viewer reports sends one
@@ -1205,6 +1222,9 @@ impl AgentPeer {
         let stats_new_for_dc = media_paths.is_new(crate::media_paths::MediaPath::Stats);
         let video_bytes_dc_for_callback = video_bytes_dc.clone();
         let control_dc_for_callback = control_dc.clone();
+        // FR-148 AC33 — the carrier slot, for `rc:carrier` at the control
+        // channel's open and for the viewer's reports on it.
+        let carrier_for_callback = carrier.clone();
         let cursor_dc_for_callback = cursor_dc_stash.clone();
         let lock_state_rx_for_dc = lock_state_rx.clone();
         #[cfg(feature = "recording")]
@@ -1215,10 +1235,13 @@ impl AgentPeer {
         let privacy_ctx: Arc<std::sync::OnceLock<crate::privacy::PrivacyCtx>> =
             Arc::new(std::sync::OnceLock::new());
         let privacy_ctx_for_callback = privacy_ctx.clone();
+        // FR-148 P1 — registered before the pump is spawned, which finds it by
+        // the session's id.
+        let pair_facts = crate::media_pair_memory::PairFacts::register(session_id);
         let session_end_for_callback = session_end.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let label = dc.label().to_string();
-            info!(session = %session_id, %label, "data channel opened");
+            info!(session = %session_id, ?label, "data channel opened");
             let quality_for_dc = quality_for_dc.clone();
             let target_res_for_dc = target_res_for_dc.clone();
             let native_dims_for_dc = native_dims_for_dc.clone();
@@ -1228,7 +1251,9 @@ impl AgentPeer {
             let priority_for_dc = priority_for_dc.clone();
             let stats_now_for_dc = stats_now_for_dc.clone();
             let video_bytes_stash = video_bytes_dc_for_callback.clone();
+            let deadline_stash = deadline_for_callback.clone();
             let control_stash = control_dc_for_callback.clone();
+            let carrier_for_dc = carrier_for_callback.clone();
             let cursor_stash = cursor_dc_for_callback.clone();
             let lock_state_rx_for_input = lock_state_rx_for_dc.clone();
             #[cfg(feature = "recording")]
@@ -1270,6 +1295,18 @@ impl AgentPeer {
                         // `shared ×N` badge). Deliver both now.
                         crate::input::arbiter::global().control_ready(session_id);
                         crate::media_share::replay_video_info(session_id);
+                        // FR-148 AC33 — the session's carrier, once, now that
+                        // there is a channel for it: `null` while the record
+                        // is pending. After the stash above, so a record that
+                        // found no channel is read here; the record and each
+                        // change send it again (`send_carrier`).
+                        {
+                            let dc_init = dc.clone();
+                            let carrier = carrier_for_dc.clone();
+                            tokio::spawn(async move {
+                                send_carrier(&carrier, &dc_init).await;
+                            });
+                        }
                         // FR-92 — the current keep-busy state, once, now that
                         // there is a channel for it; later changes ride the
                         // session's emitter.
@@ -1302,10 +1339,12 @@ impl AgentPeer {
                             quality_for_dc,
                             target_res_for_dc,
                             keyframe_for_dc,
+                            deadline_stash.viewer_relay(),
                             viewer_report_for_dc,
                             priority_for_dc,
                             stats_now_for_dc,
                             stats_new_for_dc,
+                            carrier_for_dc,
                         )
                     }
                     "cursor" => {
@@ -1396,6 +1435,23 @@ impl AgentPeer {
                         crate::media_share::resync_follower(session_id);
                         attach_log_only(dc, session_id);
                     }
+                    // FR-148 P4b-3 (D55) — the deadline-limited video channel,
+                    // opened beside `video-bytes` on a framed session (P4b-2).
+                    // By equality, like every arm here. The send tasks find it
+                    // through `media_deadline` and pick it per carrier class,
+                    // at a key frame. Logged with its negotiated shape, as
+                    // `video-bytes` is, and its stream, which the mark names.
+                    "video-deadline" => {
+                        info!(
+                            session = %session_id,
+                            ordered = dc.ordered(),
+                            max_retransmits = ?dc.max_retransmits(),
+                            stream_id = dc.id(),
+                            "video-deadline DC stashed (FR-148 P4b-3)"
+                        );
+                        deadline_stash.stash(dc.clone()).await;
+                        attach_log_only(dc, session_id);
+                    }
                     _ => attach_log_only(dc, session_id),
                 }
             })
@@ -1421,17 +1477,23 @@ impl AgentPeer {
                     // on subsequent transitions, but the operator's UI
                     // needs to know if the host is *already* locked at
                     // session start.
+                    // FR-164 D1 — the chip is `Observed::chip`: what holds
+                    // a User worker; under SystemContext the console's lock
+                    // alone (a UAC prompt is no lock, and the viewer sees it).
                     let mut prev = *rx.borrow();
-                    emit_host_locked(&stash, prev == lock_state::LockState::Locked).await;
+                    emit_host_locked(&stash, prev.chip()).await;
                     while rx.changed().await.is_ok() {
                         let current = *rx.borrow();
                         if current != prev {
-                            emit_host_locked(&stash, current == lock_state::LockState::Locked)
-                                .await;
+                            if current.chip() != prev.chip() {
+                                emit_host_locked(&stash, current.chip()).await;
+                            }
                             // FR-108 P1b — a display-match request answered
                             // `locked` is decided again at the unlock (the
                             // worker could not switch the secure desktop).
-                            if prev == lock_state::LockState::Locked
+                            // FR-164 D1 — at the falling edge of what
+                            // presence refused it on, in both arms.
+                            if current.presence_released_since(prev)
                                 && let Ok(Some(answer)) = tokio::task::spawn_blocking(move || {
                                     crate::display_match::on_unlock(sid)
                                 })
@@ -1650,6 +1712,22 @@ impl AgentPeer {
             &media_paths,
         );
 
+        // FR-135 R17 (D19 = C) — the `gpu-cross` proof, in the SYSTEM worker,
+        // when this session's `cross_adapter` or `copy_readback` is on: on a
+        // thread of its own that this session never waits for, its state in the
+        // plan just started. The session's end ends the child.
+        #[cfg(all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        ))]
+        crate::system_context::gpu_cross::at_session_start(
+            session_id,
+            &media_paths,
+            session_end.clone(),
+        );
+
         // Start the capture→encode→track pump. The pump is self-regulating:
         // with no capture backend compiled in, open_default returns a Noop
         // that parks forever, producing no samples. Phase Y.3:
@@ -1685,6 +1763,9 @@ impl AgentPeer {
             no_video.clone(),
             carrier_ready_tx,
             media_paths,
+            // FR-148 P0 step 4b-8 — the session's end, for the open-time
+            // train's task, which the FFmpeg leader pump starts.
+            session_end.clone(),
         ));
 
         // FR-93 P5h — told when this computer goes to sleep.
@@ -1701,6 +1782,8 @@ impl AgentPeer {
             #[cfg(feature = "recording")]
             record_ctx,
             privacy_ctx,
+            pair_facts,
+            _deadline_session: deadline_session,
             session_end: {
                 construction_guard.disarm();
                 session_end
@@ -1733,7 +1816,15 @@ impl AgentPeer {
     /// would. A peer a unit test never connects has no nominated pair to read.
     #[cfg(test)]
     pub(crate) fn record_carrier_for_test(&self, carrier: crate::session_carrier::SessionCarrier) {
-        let _ = self.carrier.set(carrier);
+        self.carrier
+            .record(carrier, None, false, std::time::Instant::now());
+    }
+
+    /// Test seam — FR-148 AC33: the session's carrier slot itself, for a cell
+    /// that records a pair and feeds it the viewer's reports.
+    #[cfg(test)]
+    pub(crate) fn carrier_for_test(&self) -> &crate::session_carrier::CarrierRecord {
+        &self.carrier
     }
 
     /// FR-101 P4b-2 — what the idle limit needs from this session: the token
@@ -1760,6 +1851,13 @@ impl AgentPeer {
     /// every request as `unavailable`.
     pub fn set_privacy_ctx(&self, ctx: crate::privacy::PrivacyCtx) {
         let _ = self.privacy_ctx.set(ctx);
+    }
+
+    /// FR-148 P1 — the controlling user, for the pair memory's key. Call
+    /// before [`Self::handle_offer`]; a pump that opens without it keeps no
+    /// path memory (`no_user`).
+    pub fn set_pair_user(&self, user: bson::oid::ObjectId) {
+        self.pair_facts.set_user(user);
     }
 
     /// Wave 2 — a telemetry sample for `rc:session.stats`.
@@ -1797,7 +1895,8 @@ impl AgentPeer {
         out.shared_seconds = c.shared_seconds.load(Ordering::Relaxed);
         out.mixed_dial_seconds = c.mixed_dial_seconds.load(Ordering::Relaxed);
         // FR-102 P9c — the recorded carrier rides every sample once known.
-        out.carrier = self.carrier.get().copied();
+        // FR-148 AC33: as the viewer's newest report reconciled it.
+        out.carrier = self.carrier.get();
         // FR-132 P1 — the viewer's decode errors, once it counts them.
         out.decode_errors = c.decode_errors();
         // FR-132 P1d — and what the video ran on, once the pump has said.
@@ -1858,6 +1957,9 @@ impl AgentPeer {
             other => serde_json::from_value(other)
                 .map_err(|e| anyhow!("bad ICE candidate shape: {e}"))?,
         };
+        // FR-148 P1 — the viewer's server-reflexive addresses name its network
+        // in the pair memory's key.
+        self.pair_facts.note_candidate(&init.candidate);
         // #1882 — a candidate on a mesh address is an overlay pair waiting to
         // happen even though this side offered no overlay candidate: the
         // srflx and relay sockets are bound to `0.0.0.0`, so a check to it
@@ -2030,6 +2132,8 @@ async fn detect_constrained_transport(
     let ice = dtls.ice_transport();
     for _ in 0..30 {
         if let Some(pair) = ice.get_selected_candidate_pair().await {
+            // FR-148 P4 — a ranked-last pair waits up to 1.5 s for the move; never under `route`.
+            let (pair, opening) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
             let local = pair.local();
             let remote = pair.remote();
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
@@ -2040,21 +2144,7 @@ async fn detect_constrained_transport(
                 && !crate::encode::relay_addr_is_fast_local(&local.address))
                 || (remote.typ == RTCIceCandidateType::Relay
                     && !crate::encode::relay_addr_is_fast_local(&remote.address));
-            // Relay-escape — log the ADDRESSES, not just the types: a
-            // "direct" Srflx↔Prflx pair whose remote is the router's WAN IP
-            // is a NAT hairpin, while a 192.168.x remote is the true LAN
-            // path. Types alone couldn't tell them apart in the field.
-            info!(
-                %session_id,
-                relay,
-                local_typ = ?local.typ,
-                local_proto = ?local.protocol,
-                local_addr = %format!("{}:{}", local.address, local.port),
-                remote_typ = ?remote.typ,
-                remote_proto = ?remote.protocol,
-                remote_addr = %format!("{}:{}", remote.address, remote.port),
-                "per-session ICE path detected (adaptive bitrate)"
-            );
+            crate::carrier_rank::log_path(session_id, relay, local, remote, opening).await;
             return relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2078,92 +2168,13 @@ async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
     let ice = dtls.ice_transport();
     for _ in 0..30 {
         if let Some(pair) = ice.get_selected_candidate_pair().await {
+            // FR-148 P4 — the rest of the opening's wait, shared with detect.
+            let (pair, _) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
             return Some(pair.remote().address.clone());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
-}
-
-/// FR-79 V2 — the carrier under an overlay pair, as the memory key's second
-/// half. Asks the same LocalAPI the constrained-transport probe asks; a
-/// non-overlay remote (a TURN server's own address, say) is already its own
-/// key, and anything unknown or mid-churn returns `None`, which leaves the
-/// bare-address key this had before.
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-async fn overlay_carrier_tag(remote_addr: &str) -> Option<String> {
-    if !addr_is_overlay_range(remote_addr) {
-        return None;
-    }
-    let query = async {
-        let mut client = tunnel_core::localapi::connect().await.ok()?;
-        let peers = client.peers().await.ok()?;
-        peers.into_iter().find(|p| {
-            p.overlay_ip.as_deref() == Some(remote_addr)
-                || p.overlay_ip6.as_deref() == Some(remote_addr)
-        })
-    };
-    let peer = tokio::time::timeout(Duration::from_millis(400), query)
-        .await
-        .ok()??;
-    let connection = format!("{:?}", peer.connection).to_lowercase();
-    crate::encode::rate_memory::carrier_tag(
-        &connection,
-        peer.relay_kind.as_deref(),
-        peer.relay_transport.as_deref(),
-    )
-}
-
-/// FR-35 P2 — persists the session's stable rate for its peer when the pump
-/// ends, whichever way it ends. The pump stores the governor's current stable
-/// rate into `stable` once per viewer window; `0` = nothing worth keeping.
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-struct RateMemoryGuard {
-    path: Option<std::path::PathBuf>,
-    peer: Option<String>,
-    stable: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    /// FR-79 V4 — what the OPENER measured about this carrier, when its burst
-    /// queued enough for the estimator to say anything. Second-choice
-    /// evidence: the session belief above is the whole session's answer.
-    opener_measured: std::sync::Arc<std::sync::atomic::AtomicU32>,
-}
-
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-impl Drop for RateMemoryGuard {
-    fn drop(&mut self) {
-        let (Some(path), Some(peer)) = (self.path.as_ref(), self.peer.as_ref()) else {
-            return;
-        };
-        // FR-79 V4 — a session writes what it MEASURED about this carrier, or
-        // nothing at all. The belief the validity gate accepted is the
-        // session's own answer; the opener's measurement stands in for a
-        // session too short to have produced one. With neither, the entry
-        // keeps its value AND its age, because refreshing a timestamp on no
-        // evidence would keep a stale number alive past its TTL.
-        let evidence = [
-            self.stable.load(std::sync::atomic::Ordering::Relaxed),
-            self.opener_measured
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ]
-        .into_iter()
-        .find(|v| *v > 0);
-        let mut mem = crate::encode::rate_memory::RateMemory::load(path);
-        let kept = mem.record_session(peer, evidence, crate::encode::rate_memory::now_unix());
-        if kept == 0 {
-            return;
-        }
-        match mem.save(path) {
-            Ok(()) => info!(
-                peer,
-                evidence_bps = ?evidence,
-                kept_bps = kept,
-                "FR-79 V4 rate memory: the carrier's measured rate remembered for the pair"
-            ),
-            Err(e) => {
-                warn!(peer, %e, "FR-35 rate memory: could not persist (memory stays off for this pair)")
-            }
-        }
-    }
 }
 
 /// Relay-escape — mid-session re-read of the selected ICE pair. The DC
@@ -2381,7 +2392,7 @@ async fn media_pump(
     // FR-17 — the controller can parse the framed DataChannel wire format.
     chunk_framing: bool,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     // Adaptive bitrate — the peer connection, so the DC pumps can detect
     // THIS session's actual ICE path (relay vs direct) at runtime instead
@@ -2415,6 +2426,7 @@ async fn media_pump(
     // FR-135 §7.1 — which media paths this session runs (`stats` among them),
     // decided once at the session's open.
     media_paths: crate::media_paths::MediaPaths,
+    session_end: tokio_util::sync::CancellationToken,
 ) {
     // `stats_now` is consumed only by the two DC pumps; keep the other
     // builds warning-clean.
@@ -2434,13 +2446,11 @@ async fn media_pump(
     // the DC pumps own; the webrtc-track path has no chunks to frame.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
     let _ = chunk_framing;
-    // Tracks the lock-state value seen on the previous loop iteration
-    // so we can request an encoder keyframe on each transition. The
-    // browser decoder otherwise has to wait for the next periodic
-    // intra-refresh to actually render the overlay (or the resumed
-    // desktop on unlock), which on a live session can be 1-2 seconds
-    // of stale-then-suddenly-correct frames.
-    let mut was_locked_last_iter = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+    // The monitor's reading on the previous loop iteration, so each
+    // transition requests a keyframe: the browser decoder otherwise waits
+    // for the next intra-refresh to render the overlay (or the resumed
+    // desktop), 1-2 s of stale-then-suddenly-correct frames.
+    let mut last_seen = *lock_state_rx.borrow();
     // Phase A — pump-local resampler (cached taps + pooled intermediate).
     let mut resampler = crate::encode::resample::Resampler::new();
     // Phase B — the backend cap last handed to the capturer (change-gated).
@@ -2496,6 +2506,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2542,6 +2553,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2585,6 +2597,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2666,6 +2679,7 @@ async fn media_pump(
                         rc_sessions,
                         stats_now,
                         media_paths.clone(),
+                        session_end,
                     )
                     .await;
                 }
@@ -2716,12 +2730,12 @@ async fn media_pump(
     // on_data_channel callback unconditionally stashes any DC named
     // `video-bytes` for forward-compat with future agent builds.
     let _ = &video_bytes_dc;
-    // rc.87 — control_dc is only consumed by the DC video pumps
-    // (HEVC/VP9 FFmpeg paths) for the `rc:video-info` send. The legacy
-    // WebRTC-track pump below doesn't use it; silence unused on builds
-    // that fall through here (no ffmpeg-encoder feature, or webrtc
-    // transport).
-    let _ = &control_dc;
+    // rc.87 — control_dc is only consumed by the DC video pumps (for the
+    // `rc:video-info` send), and FR-148 P0's session_end by the FFmpeg ones
+    // (the open-time train). The WebRTC-track pump below uses neither;
+    // silence unused on builds that fall through here (no ffmpeg-encoder
+    // feature, or webrtc transport).
+    let _ = (&control_dc, &session_end);
     // Capture downscale policy mirrors the encoder preference. When the
     // HW encoder is in play (or will be, on Auto + Windows), we want
     // native-resolution frames; the HW path handles 4K fine and any
@@ -2750,8 +2764,8 @@ async fn media_pump(
     // `next_frame`'s contract and the guard below watches it, and its open waits
     // for a seat the capture before it is letting go of. Off is the kill switch
     // for the first release: the capture and its open run as they did. The DC
-    // pumps do not ask yet (FR-98 C7), and their open stays as it is until then:
-    // `capture::open_default_async`.
+    // pumps ask behind a switch of their own, the `capture_wait` media path
+    // (FR-135 R4a, `capture::pace::dc_capture_wait`).
     let pace_capture = capture::pace::rtp_capture_wait_enabled();
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let mut capturer = capture::open_async(
@@ -3114,31 +3128,20 @@ async fn media_pump(
         // browser decoder doesn't need to wait for the next intra-
         // refresh to render the overlay.
         //
-        // rc.26 — `sys_ctx_worker` short-circuits the overlay: under
-        // SystemContext the capture has already rebound to Winlogon
-        // and the real lock-screen pixels are in `frame`. Still pulse
-        // a keyframe on each transition so the new captured surface
-        // snaps into view.
-        let frame = if *lock_state_rx.borrow() == lock_state::LockState::Locked {
-            if !was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = true;
-            }
-            if sys_ctx_worker {
-                frame
-            } else {
-                lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-            }
+        // rc.26 — no overlay under SystemContext: the capture has already
+        // rebound to Winlogon and the real lock-screen pixels are in
+        // `frame`. FR-164 D1 — `holds` is the User worker's question (the
+        // console locked, or input not on its desktop); a keyframe pulses
+        // at an edge of either reading, in both arms, so the new captured
+        // surface (or the resumed desktop) snaps into view.
+        let seen = *lock_state_rx.borrow();
+        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        let frame = if seen.holds() {
+            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
         } else {
-            if was_locked_last_iter {
-                // Force a keyframe on the unlock transition too so
-                // the resumed real desktop snaps into view at full
-                // quality immediately.
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = false;
-            }
             frame
         };
 
@@ -3777,6 +3780,17 @@ pub(crate) fn video_bytes_is_keyframe(wire: &[u8]) -> bool {
     wire.get(4).is_some_and(|flags| flags & 0x01 != 0)
 }
 
+/// FR-148 P4b-6 — the discardable flag of a `video-bytes` record: bit 1 of the
+/// flags byte, on a frame no other frame predicts from, read back as
+/// [`video_bytes_is_keyframe`] reads bit 0. Bit 0 stays the key frame's, and a
+/// record with both is a key frame. A record too short to hold the flags byte
+/// reads false. `encode::layering::record_bytes` sets the bit on a frame libvpx
+/// made discardable (6d). `dead_code` as for [`video_bytes_is_keyframe`].
+#[allow(dead_code)]
+pub(crate) fn video_bytes_is_discardable(wire: &[u8]) -> bool {
+    wire.get(4).is_some_and(|flags| flags & 0x02 != 0)
+}
+
 /// P5 — VP9 chroma resolution shared by the session dispatcher (pipeline
 /// key) and the pump's encoder build: session pref → env → 4:4:4 default.
 #[cfg(feature = "vp9-444")]
@@ -3810,7 +3824,7 @@ async fn run_ffmpeg_dc_session(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     pc: Arc<RTCPeerConnection>,
@@ -3836,10 +3850,16 @@ async fn run_ffmpeg_dc_session(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    // FR-148 P0 step 4b-8 — the session's end, which the leader pump's
+    // open-time train takes in its `media_probe::Entry` (no global map, no
+    // task-local: the pumps thread their per-session properties).
+    session_end: tokio_util::sync::CancellationToken,
 ) {
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
+    // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
+    let mut entry = crate::media_probe::EntryKind::Open;
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
@@ -3859,16 +3879,33 @@ async fn run_ffmpeg_dc_session(
             sink,
             ffmpeg_target_fps(false),
         ) {
+            // FR-148 P0 step 4b-7 — a follower runs no train.
+            crate::media_probe::skip(
+                session_id,
+                crate::media_delivery::Pump::FfmpegDc,
+                entry,
+                crate::media_probe::Why::Follower,
+            );
             match guard.detached().await {
                 crate::media_share::DetachReason::PipelineClosed => {
                     info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
+                    entry = crate::media_probe::EntryKind::Redispatch;
                     continue;
                 }
                 crate::media_share::DetachReason::Spilled => {
                     info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
+                    entry = crate::media_probe::EntryKind::Spilled;
                 }
             }
         }
+        // FR-148 P0 step 4b-8 — the leader pump's entry: the session's end,
+        // how the session reached the pump, and its stats path.
+        let leader = crate::media_probe::Entry {
+            session_end,
+            session_id,
+            kind: entry,
+            stats_new: media_paths.is_new(crate::media_paths::MediaPath::Stats),
+        };
         return media_pump_ffmpeg_dc(
             codec,
             session_id,
@@ -3888,6 +3925,7 @@ async fn run_ffmpeg_dc_session(
             rc_sessions,
             stats_now,
             media_paths,
+            leader,
         )
         .await;
     }
@@ -3903,7 +3941,7 @@ async fn run_vp9_444_dc_session(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     chroma_pref: Option<String>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
@@ -3925,6 +3963,14 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
+    // join or pump it enters (D36): its one line, at its open.
+    crate::media_probe::skip(
+        session_id,
+        crate::media_delivery::Pump::Vp9444Dc,
+        crate::media_probe::EntryKind::Open,
+        crate::media_probe::Why::Vp9444,
+    );
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
@@ -4004,7 +4050,7 @@ async fn media_pump_vp9_444_dc(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     chroma_pref: Option<String>,
     // Badge-truth — the control DC, so this pump finally sends
@@ -4036,9 +4082,9 @@ async fn media_pump_vp9_444_dc(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
-    // See `media_pump`: tracks lock-state transitions so we can
-    // request a keyframe on the lock/unlock boundary.
-    let mut was_locked_last_iter = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+    // See `media_pump`: the monitor's last reading, so each transition
+    // requests a keyframe.
+    let mut last_seen = *lock_state_rx.borrow();
     // rc.26 — same gate as the legacy pump. Under SystemContext the
     // captured frame IS the real Winlogon screen; substituting an
     // overlay over it would hide the password prompt and block remote
@@ -4058,6 +4104,9 @@ async fn media_pump_vp9_444_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
+    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let _probe =
+        crate::media_probe::start_session(session_id, &pc, &control_dc, &mut delivery).await; // FR-148 P3-3
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
 
@@ -4084,9 +4133,17 @@ async fn media_pump_vp9_444_dc(
         target_fps,
         "VP9-444 DC pump starting"
     );
-    let mut capturer = capture::open_default_async(
+    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
+    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
+    // empty rests in the guard where this pump slept, and a reopen lets go of
+    // the old capture first. Off, the default until the canary has been read,
+    // everything below runs as it did.
+    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let mut capturer = capture::open_async(
         target_fps,
         downscale,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         media_waiting_hook(session_id, control_dc.clone()),
     )
     .await;
@@ -4110,6 +4167,8 @@ async fn media_pump_vp9_444_dc(
     let media_thread = crate::encode::media_thread_enabled();
     let mut encoder: Option<crate::encode::thread::EncoderHandle<Vp9Encoder>> = None;
     let mut encoder_dims: Option<(u32, u32)> = None;
+    // FR-148 D51 B4g — the time the capacity gate held frames back since the last encode.
+    let mut gate_clock = crate::encode::charge::GateClock::default();
     let mut last_capture_at = std::time::Instant::now();
     let mut last_good_frame: Option<std::sync::Arc<crate::capture::Frame>> = None;
     // FR-93 P3e — a capture waiting on its host (a display switched off).
@@ -4140,6 +4199,7 @@ async fn media_pump_vp9_444_dc(
     // than reading the process-wide env flag. The env flag still wins as an
     // explicit override (see `detect_constrained_transport`).
     let mut constrained_transport = detect_constrained_transport(&pc, session_id).await;
+    let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     // FR-74 P3 — the worst quality libvpx may pick on a DIRECT transport
     // (`rc_max_quantizer`; relay keeps the uncapped 63). Resolved once: the
     // env is process-stable. See `Vp9Encoder::set_max_quantizer` for why a
@@ -4157,7 +4217,7 @@ async fn media_pump_vp9_444_dc(
         DC_BUFFERED_HIGH_BYTES
     };
     if constrained_transport {
-        info!(%session_id, bitrate_cap, dc_buffered_high, "VP9-444 DC pump: constrained (relay-TCP) transport — clamping bitrate + tightening backpressure");
+        info!(%session_id, bitrate_cap, dc_buffered_high, "VP9-444 DC pump: constrained (relay) transport — clamping bitrate + tightening backpressure");
     }
     // Relay-escape — re-check the selected pair periodically (see the loop).
     let mut last_transport_check = std::time::Instant::now();
@@ -4185,6 +4245,8 @@ async fn media_pump_vp9_444_dc(
     let mut last_viewers: usize = 0;
 
     let mut frames_captured: u64 = 0;
+    // FR-135 R4a — with `frames_captured`, how often this pump asked its capture.
+    let mut frames_empty: u64 = 0;
     let mut frames_encoded: u64 = 0;
     // rc.166 freeze fix — these three are now owned by a dedicated DC send
     // task (spawned below, mirroring the FFmpeg pump rc.106 pattern) and
@@ -4336,7 +4398,7 @@ async fn media_pump_vp9_444_dc(
     // loop). A SINGLE consumer keeps the 16 KiB chunk order intact (the browser
     // reassembler needs it). Depth is intentionally shallow so we stay
     // low-latency — under sustained congestion the pump sheds load rather than
-    // building a stale backlog.
+    // building a stale backlog. Each frame carries its hand-off instant (FR-148).
     const VP9_SEND_QUEUE_DEPTH: usize = 2; // shallower than FFmpeg's 4 — VP9-444 frames are large; minimise input head-of-line delay
     let send_depth = if constrained_transport {
         VP9_SEND_QUEUE_DEPTH
@@ -4347,14 +4409,14 @@ async fn media_pump_vp9_444_dc(
         // Input rides a SEPARATE DC, so a deeper video queue adds no input lag.
         8
     };
-    let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(send_depth);
+    let (send_tx, mut send_rx) = mpsc::channel::<(std::time::Instant, Bytes)>(send_depth);
     // P8c — the rate governor owns this pump's AIMD (rc.171 — driven off
     // SEND-CHANNEL OCCUPANCY at the capacity gate, the real webrtc-rs
     // backpressure signal; `dc.buffered_amount()` stays low under SCTP flow
     // control even while saturated) and the rc.188 viewer-rate fps cap.
     // The encode-pressure/tier halves sit unused here (libvpx has its own
-    // cpu_used/quality levers). See `encode::governor` module docs — incl.
-    // the preserved rebuild divergence (`on_encoder_rebuilt_mirror_only`).
+    // cpu_used/quality levers). See `encode::governor` module docs; a rebuild
+    // re-applies the target through `on_encoder_rebuilt`, as the FFmpeg pump's (#3472).
     let mut governor = crate::encode::governor::RateGovernor::new(
         target_fps,
         send_depth,
@@ -4366,45 +4428,46 @@ async fn media_pump_vp9_444_dc(
         std::time::Instant::now(),
     );
     {
-        let video_bytes_dc = video_bytes_dc.clone();
+        let mut lane = lanes.lane(&video_bytes_dc, &pc, chunk_framing); // FR-148 P4b-3
         let frames_sent = frames_sent.clone();
         let bytes_written = bytes_written.clone();
         let send_errors = send_errors.clone();
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
+        let budget_bytes = delivery.pump_count(); // FR-148 D46
+        let send_wait = Arc::clone(delivery.send_wait()); // FR-148
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
             const SCTP_CHUNK_SIZE: usize = 16 * 1024;
             // FR-17 — see the ffmpeg pump: the sequence lives in the send
-            // task because that is what puts messages on the wire.
-            let mut frame_seq: u32 = 0;
+            // task's lane because that is what puts messages on the wire.
             // Measured-rate v2 — time each frame's chunked serialisation;
             // the sink keeps only genuinely blocked sends (≥10 ms of SCTP
             // flow control), so buffer headroom never biases the estimate
             // (`encode::goodput`).
             while let Some(first) = send_rx.recv().await {
                 let mut next = Some(first);
-                while let Some(wire) = next.take() {
-                    if let Some(dc) = video_bytes_dc.lock().await.clone() {
+                while let Some((enqueued_at, wire)) = next.take() {
+                    let mut unsent = budget_bytes.unsent(wire.len()); // FR-148 D46
+                    if let Some(out) = lane.route(&wire, enqueued_at).await {
                         let total = wire.len();
                         let ser_start = std::time::Instant::now();
                         let mut off = 0usize;
                         let mut ok = true;
                         let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
                         let mut chunk_idx: u16 = 0;
-                        frame_seq = frame_seq.wrapping_add(1);
                         while off < total {
                             let end = (off + SCTP_CHUNK_SIZE).min(total);
                             let res = if chunk_framing {
                                 let framed = chunk_framed(
-                                    frame_seq,
+                                    out.frame_seq,
                                     chunk_idx,
                                     chunk_count,
                                     &wire.slice(off..end),
                                 );
-                                dc.send(&bytes::Bytes::from(framed)).await
+                                out.dc.send(&bytes::Bytes::from(framed)).await
                             } else {
-                                dc.send(&wire.slice(off..end)).await
+                                out.dc.send(&wire.slice(off..end)).await
                             };
                             chunk_idx = chunk_idx.saturating_add(1);
                             if let Err(e) = res {
@@ -4413,9 +4476,10 @@ async fn media_pump_vp9_444_dc(
                                 ok = false;
                                 break;
                             }
+                            unsent.sent(end - off); // FR-148 D46
                             off = end;
                         }
-                        if ok {
+                        if lane.written(&out, ok) {
                             frames_sent.fetch_add(1, Relaxed);
                             bytes_written.fetch_add(total as u64, Relaxed);
                             goodput_sink.record_frame(
@@ -4423,6 +4487,7 @@ async fn media_pump_vp9_444_dc(
                                 ser_start.elapsed(),
                                 video_bytes_is_keyframe(&wire),
                             );
+                            send_wait.sent(enqueued_at, std::time::Instant::now()); // FR-148
                         }
                     }
                     next = send_rx.try_recv().ok();
@@ -4466,6 +4531,8 @@ async fn media_pump_vp9_444_dc(
         // construction); the ceiling is the lever that matters.
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
+            delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
+            lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
                 let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
                 if let Some(relay) = relay_now
@@ -4579,8 +4646,11 @@ async fn media_pump_vp9_444_dc(
             warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
             return;
         }
-        if send_tx.capacity() == 0 || pipeline.followers_congested() {
+        delivery.gate(&pc, &mut governor, session_id, constrained_transport, false); // FR-148 D46
+        if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {
             frames_skipped_backpressure += 1;
+            gate_clock.skipped(std::time::Instant::now()); // FR-148 D51 B4g
+            delivery.note_gate(send_tx.capacity() == 0, false); // FR-148 D46
             // Adaptive bitrate (rc.171) — a FULL send channel is the real DC
             // backpressure signal. Drive the multiplicative decrease HERE,
             // before the `continue`, so it runs DURING sustained congestion
@@ -4590,7 +4660,7 @@ async fn media_pump_vp9_444_dc(
             // frame that DOES get through is already smaller.
             // P5 — a congested follower gates production identically (the
             // shared stream paces to the slowest link; see media_share).
-            if let Some(applied) = governor.on_backpressure_skip(std::time::Instant::now())
+            if let Some(applied) = delivery.on_skip(false, |s| governor.on_gate_skip(s))
                 && let Some(enc) = encoder.as_mut()
             {
                 enc.set_bitrate(applied.bps).await;
@@ -4598,6 +4668,8 @@ async fn media_pump_vp9_444_dc(
             tokio::time::sleep(Duration::from_millis(2)).await;
             continue;
         }
+        gate_clock.passed(std::time::Instant::now()); // FR-148 D51 B4g
+        delivery.on_frame(&pc, &mut governor, encoder.as_ref()); // FR-148 D46, P4b-4
 
         // FR-112 P2 — cadence pacing, as the FFmpeg pump's (FR-1 P5): when the
         // software encoder cannot hold the target, take frames on an even grid
@@ -4620,6 +4692,7 @@ async fn media_pump_vp9_444_dc(
 
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
+        let capture_started = std::time::Instant::now();
         let next_frame = capturer.next_frame().await;
         // FR-135 R0 (N7) — when the pump took this pass's real frame.
         let mut frame_captured_at: Option<std::time::Instant> = None;
@@ -4632,6 +4705,7 @@ async fn media_pump_vp9_444_dc(
                 }
                 last_capture_at = std::time::Instant::now();
                 capture_wait.on_frame();
+                empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
                 pipeline.on_frame();
                 let arc = std::sync::Arc::new(f);
@@ -4644,6 +4718,7 @@ async fn media_pump_vp9_444_dc(
                 arc
             }
             Ok(None) => {
+                frames_empty += 1;
                 // FR-93 P3e — the display is off (P5f: this user's session is
                 // in the background): the controller is told, and no keepalive
                 // re-encodes the last frame (a decoded frame would clear the
@@ -4695,10 +4770,24 @@ async fn media_pump_vp9_444_dc(
                         }
                         f.clone()
                     } else {
+                        // FR-135 R4a — the capture waited for this empty, so
+                        // the pump adds no sleep of its own, here or below.
+                        if pace_capture {
+                            empty_guard
+                                .rest(capture_started.elapsed(), capturer.backend())
+                                .await;
+                            continue;
+                        }
                         tokio::time::sleep(frame_duration_floor).await;
                         continue;
                     }
                 } else {
+                    if pace_capture {
+                        empty_guard
+                            .rest(capture_started.elapsed(), capturer.backend())
+                            .await;
+                        continue;
+                    }
                     tokio::time::sleep(frame_duration_floor / 2).await;
                     continue;
                 }
@@ -4711,10 +4800,17 @@ async fn media_pump_vp9_444_dc(
                 }
                 // P3 — bounded backoff, same rationale as the track pump.
                 warn!(%session_id, %e, "VP9-444 capture error — rebuilding capturer");
+                // FR-135 R4a — let go first, as `media_pump` does: a paced open
+                // waits for a seat, and it would be waiting on the one this
+                // pump holds.
+                if pace_capture {
+                    drop(capturer);
+                }
                 tokio::time::sleep(reopen_backoff.delay()).await;
-                capturer = capture::open_default_async(
+                capturer = capture::open_async(
                     target_fps,
                     downscale,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
@@ -4822,24 +4918,15 @@ async fn media_pump_vp9_444_dc(
         // the legacy track pump — when the user-context worker
         // can't see the real desktop (input desktop on Winlogon),
         // substitute a static "Host is locked" overlay frame.
-        // rc.26 — short-circuit when sys_ctx_worker; see media_pump.
-        let frame = if *lock_state_rx.borrow() == lock_state::LockState::Locked {
-            if !was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = true;
-            }
-            if sys_ctx_worker {
-                frame
-            } else {
-                lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-            }
+        // rc.26, FR-164 D1 — none under SystemContext; see media_pump.
+        let seen = *lock_state_rx.borrow();
+        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        let frame = if seen.holds() {
+            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
         } else {
-            if was_locked_last_iter {
-                keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::session_telemetry::counters(session_id).note_keyframe();
-                was_locked_last_iter = false;
-            }
             frame
         };
 
@@ -4875,7 +4962,7 @@ async fn media_pump_vp9_444_dc(
             match Vp9Encoder::new_with_fps_chroma(w, h, target_fps, chroma) {
                 Ok(e) => {
                     let handle = crate::encode::thread::EncoderHandle::new(
-                        e,
+                        e.with_layering(lanes.layering()),
                         media_thread,
                         &session_id.to_hex()[18..],
                     );
@@ -4898,7 +4985,7 @@ async fn media_pump_vp9_444_dc(
                     // boot-time default bitrate until we push the
                     // resolution-derived quality target through.
                     last_applied_quality = 0xFF;
-                    governor.on_encoder_rebuilt_mirror_only();
+                    governor.on_encoder_rebuilt();
                     // rc.45 — encoder rebuild starts at base cpu-used
                     // (apply_screen_content_controls reads the env
                     // var). Reset our tracking so the next motion
@@ -4952,7 +5039,8 @@ async fn media_pump_vp9_444_dc(
         // P5 — any viewer of the shared stream can ask (own atomic, a
         // follower's atomic, or the pipeline's join/resync flag).
         let own_kf = keyframe_requested.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let shared_kf = pipeline.take_keyframe_requested();
+        let (shared_kf, followers) = pipeline.take_keyframe_requested_counted();
+        lanes.followed(followers > 0); // FR-148 P4b-6 step 6e: off before this pass's encode
         if own_kf || shared_kf {
             enc.request_keyframe().await;
             force_keyframe_this_iter = true;
@@ -5027,10 +5115,11 @@ async fn media_pump_vp9_444_dc(
         // Bounded sub-second, and NO forced keyframe on resume — a pause
         // loses no frames, so the delta chain survives it intact.
         if governor.draining(std::time::Instant::now()) {
+            gate_clock.paused(); // FR-148: under `on`, the pause is gated
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
-        if governor.should_skip_delta_frame(force_keyframe_this_iter) {
+        if governor.should_skip_frame(force_keyframe_this_iter, Some(&*enc)) {
             continue;
         }
 
@@ -5095,7 +5184,7 @@ async fn media_pump_vp9_444_dc(
                         quality = quality::label(q_now),
                         base_bps = base,
                         ceiling_bps = ceiling,
-                        target_bps = applied.bps,
+                        target_bps = applied.bps, why = %applied.why,
                         "VP9-444 set_bitrate (AIMD)"
                     );
                 }
@@ -5103,8 +5192,15 @@ async fn media_pump_vp9_444_dc(
             last_applied_quality = q_now;
         }
 
+        // FR-148 D51 B4g — where the budget acts, libvpx is charged this frame's gap
+        // less the time the gate held frames back, never less than the interval
+        // (`RateGovernor::charge_interval`), on the encode's own message. Else today's pts.
+        let gated = gate_clock.take();
+        let gate = governor
+            .charge_interval(target_fps)
+            .map(|interval| crate::encode::charge::Gate { gated, interval });
         let encode_start = std::time::Instant::now();
-        let packets = match enc.encode(&frame).await {
+        let packets = match enc.encode_charged(&frame, gate).await {
             Ok(p) => p,
             Err(e) => {
                 warn!(%session_id, %e, "VP9-444 encode error — pump exits");
@@ -5250,14 +5346,14 @@ async fn media_pump_vp9_444_dc(
             // — every subsequent delta also fails since the decoder
             // never advanced past the configured-but-unfed state.
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         };
         if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5269,22 +5365,24 @@ async fn media_pump_vp9_444_dc(
         // queue. On webrtc-rs this rarely fires (dc.send().await blocks first,
         // keeping buffered_amount low), but it's a cheap belt-and-suspenders
         // check that also preserves the shed-on-overflow behaviour.
+        // FR-148 D46 B3 — under `on`, on a relay, the budget's hold replaces it.
         let buffered = dc.buffered_amount().await as u64;
-        if buffered > dc_buffered_high {
+        if delivery.sheds(buffered > dc_buffered_high) {
             if let Some(applied) = governor.on_send_overflow(std::time::Instant::now()) {
                 enc.set_bitrate(applied.bps).await;
                 info!(
                     %session_id,
                     buffered,
-                    new_target = applied.bps,
+                    new_target = applied.bps, why = %applied.why,
                     "VP9-444 AIMD decrease (DC buffer over high watermark)"
                 );
             }
             // Skip this frame entirely + ask the controller for a keyframe on
             // resume so the decoder doesn't choke on a delta-after-gap.
             frames_skipped_backpressure += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            delivery.note_watermark(); // FR-148 D46
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5304,7 +5402,7 @@ async fn media_pump_vp9_444_dc(
             // browser maps this onto its own clock via the rc:clock probe.
             // Stamped at framing, so send-queue wait is inside the age.
             let ts_us = agent_epoch_us();
-            let wire = bytes::Bytes::from(frame_video_bytes(&p.data, p.is_keyframe, ts_us));
+            let wire = bytes::Bytes::from(crate::encode::layering::record_bytes(&p, ts_us));
             // P5 — fan out to the shared pipeline's followers first.
             pipeline.fan_out(
                 &wire,
@@ -5313,14 +5411,17 @@ async fn media_pump_vp9_444_dc(
                 encoded_dims_packed,
             );
             let wire_len = wire.len() as u64;
-            match send_tx.try_send(wire) {
+            delivery.on_media_write(&pc, session_id, crate::media_delivery::Pump::Vp9444Dc); // FR-148 O10
+            match send_tx.try_send((std::time::Instant::now(), wire)) {
                 Ok(()) => {
                     handed_bytes += wire_len;
+                    delivery.on_handed(wire_len); // FR-148 D46
                     // A key frame that actually entered the send queue
                     // answers any pending forced-keyframe request (the
                     // force-ignored fallback and the retry stand down).
                     if p.is_keyframe {
                         kf_gate.on_key_frame_queued();
+                        delivery.note_key_frame(); // FR-148 P3-3
                         // FR-135 R0 (N12) — and the viewer's ask it answers.
                         if let Some(w) = media_window.as_mut()
                             && let Some(waited) =
@@ -5332,8 +5433,9 @@ async fn media_pump_vp9_444_dc(
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     frames_skipped_backpressure += 1;
-                    keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::session_telemetry::counters(session_id).note_keyframe();
+                    delivery.note_full(); // FR-148 D46
+                    // FR-148 P4b-6 — a key frame only if this frame is referenced.
+                    crate::encode::layering::on_shed(&keyframe_requested, session_id, [&p]);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
@@ -5394,6 +5496,7 @@ async fn media_pump_vp9_444_dc(
             // None = no report this window.
             let avg_qp = (qp_n > 0).then(|| (qp_sum / qp_n) as u32);
             let max_qp = (qp_n > 0).then_some(qp_max);
+            let (send_wait_avg_ms, send_wait_max_ms) = delivery.send_wait().take().ms(); // FR-148
             info!(
                 %session_id,
                 target_fps,
@@ -5405,8 +5508,9 @@ async fn media_pump_vp9_444_dc(
                 settle_kf_suppressed,
                 avg_scale_ms,
                 avg_encode_ms,
+                send_wait_avg_ms, send_wait_max_ms,
                 paced_fps = ?governor.paced_software_fps(),
-                target_bps = governor.applied_bps(),
+                target_bps = governor.applied_bps(), target_moves = %governor.take_moves(),
                 avg_qp = ?avg_qp,
                 max_qp = ?max_qp,
                 // FR-15 — the viewer's own paint age + the learned path
@@ -5415,7 +5519,7 @@ async fn media_pump_vp9_444_dc(
                 viewer_age_floor_ms = ?governor.viewer_age().map(|(_, f)| f),
                 viewer_age_implausible = governor.viewer_age_implausible(),
                 // FR-70 M0 — the fused age split by plane (transit is an
-                // upper bound here: this pump keeps no send-wait figure).
+                // upper bound here: this pump hands it no send wait).
                 age_split = ?governor.viewer_age_split(None),
                 // FR-71 T1a — which plane was the limiter last window (the
                 // verdict FR-79's gate reads; `evidence_rejected` below says
@@ -5427,12 +5531,17 @@ async fn media_pump_vp9_444_dc(
                 evidence_rejected = ?governor.evidence_rejected(),
                 // FR-79 V3b (SHADOW) — the ONE belief beside the old composition:
                 // believed / demonstrated floor / pushed-back capacity, and the
-                // (deliveries, capacities) that produced them. Nothing reads these
-                // yet; they exist so the field can say whether the belief is sane
-                // before a loop acts on it.
+                // (deliveries, capacities) that produced them. Only V5b reads the
+                // belief, and only whether the floor rose; these exist so the field
+                // can say whether the belief is sane before a loop acts on it.
                 pipe_belief = ?governor.belief_bps(std::time::Instant::now()),
                 pipe_belief_n = ?governor.belief_counts(),
                 pipe_gap_stalls = governor.pipe_gap_stalls(),
+                // FR-79 V5b — see the FFmpeg pump's heartbeat.
+                pipe_measured = ?governor
+                    .measured_bps(std::time::Instant::now(), constrained_transport),
+                readings_refuted = governor.readings_refuted(),
+                link_unoffered = governor.link_unoffered(),
                 // FR-59 P1 — see the FFmpeg pump's heartbeat.
                 slow_link_floor_bps = ?governor.relieved_floor_bps(),
                 // FR-70 P1 — what stands in for a pipe measurement while
@@ -5456,8 +5565,22 @@ async fn media_pump_vp9_444_dc(
                 shadow_disagree_pct = ?governor.shadow_disagree_pct(),
                 shadow_pauses = governor.shadow_pauses(),
                 shadow_reason = governor.shadow_reason(),
+                // FR-135 R4a (#3275), appended: with `frames_captured`, how
+                // often the pump asked its capture, and whether this session
+                // waits in the capture (`capture_wait`) or sleeps here.
+                frames_empty,
+                capture_wait = pace_capture,
                 "VP9-444 DC pump heartbeat (≈1s window)"
             );
+            let pending = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed);
+            delivery.note_plan(crate::media_probe::session::Plan::of(
+                constrained_transport,
+                bitrate_cap,
+                false,
+                pending,
+                false,
+            )); // FR-148 P3-3
+            delivery.heartbeat(&pc, session_id, &mut governor, None); // FR-148 P0
             qp_sum = 0;
             qp_max = 0;
             qp_n = 0;
@@ -5693,6 +5816,36 @@ fn video_info_payload(
     )
 }
 
+/// FR-148 AC33 — `rc:carrier` payload: the carrier this session's record
+/// names, reconciled with the viewer's own leg
+/// ([`crate::session_carrier::CarrierRecord`]), in its wire and storage
+/// spelling, or `null` while the record is pending. A viewer that reads it
+/// names its relay or direct word from it; `rc:video-info`'s `transport`
+/// stays the pumps' constrained flag, which the clamps follow. Per peer, so
+/// each follower hears its own session's carrier, never its owner's.
+fn carrier_payload(carrier: Option<crate::session_carrier::SessionCarrier>) -> String {
+    match carrier {
+        Some(c) => format!(r#"{{"t":"rc:carrier","carrier":"{}"}}"#, c.as_str()),
+        None => r#"{"t":"rc:carrier","carrier":null}"#.to_owned(),
+    }
+}
+
+/// FR-148 AC33 — one `rc:carrier` on the session's control channel. The
+/// slot's order lock is held across the read and the write
+/// ([`crate::session_carrier::CarrierRecord::tell`]), so whichever of the
+/// three sends writes last read the newest value: the one at the channel's
+/// open, the one after the record, and the one after each change. None of
+/// them is on a pump's path.
+async fn send_carrier(carrier: &crate::session_carrier::CarrierRecord, dc: &RTCDataChannel) {
+    carrier
+        .tell(|code| async move {
+            if let Err(e) = dc.send_text(carrier_payload(code)).await {
+                debug!(error = %e, "rc:carrier: send failed");
+            }
+        })
+        .await;
+}
+
 /// FR-80 — `rc:media-unavailable`: this session will produce no pixels, and
 /// here is why. The sibling of [`video_info_payload`], and deliberately a
 /// separate message rather than a field on it: `rc:video-info` is built from
@@ -5753,6 +5906,7 @@ pub(crate) fn spawn_capture_unavailable_notice(
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     reason: crate::capture::CaptureUnavailable,
 ) {
+    crate::input::told_no_picture(session_id, &reason);
     const RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
     // #1738 — each send is bounded: one on a channel a network drop left
@@ -6156,10 +6310,35 @@ fn media_waiting_hook(
 fn shared_media_waiting_hook(
     session_id: bson::oid::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
-    pipeline: &crate::media_share::Pipeline,
+    pipeline: &impl crate::media_share::CaptureOpens,
 ) -> crate::capture::OnOpenWait {
+    shared_media_waiting_hook_as(session_id, control_dc, pipeline, media_waiting_enabled())
+}
+
+/// [`shared_media_waiting_hook`] with the notices' switch given.
+///
+/// #3918 — and the pipeline's capture is being opened again: what it reads is
+/// unknown until the new capturer publishes its arm
+/// (`media_share::Pipeline::capture_opens_again`). Sound here because every
+/// open of a registered pipeline's capturer is built with this hook, and the
+/// open takes the hook by value, a type that cannot be cloned
+/// (`capture::OnOpenWait`): no open runs on a hook built for another. An open
+/// of such a capturer built with the plain [`media_waiting_hook`], or a hook
+/// that became shareable, would bring a stale arm back. First, before the
+/// switch: the switch turns the notices off, not this.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+pub(crate) fn shared_media_waiting_hook_as(
+    session_id: bson::oid::ObjectId,
+    control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    pipeline: &impl crate::media_share::CaptureOpens,
+    notices: bool,
+) -> crate::capture::OnOpenWait {
+    pipeline.capture_opens_again();
     let own = media_waiting_hook(session_id, control_dc);
-    if !media_waiting_enabled() {
+    if !notices {
         return own;
     }
     let share = pipeline.wait_teller();
@@ -6279,7 +6458,7 @@ async fn end_stopped_at_screen(
     );
     if let Some(p) = pipeline {
         for f in &followers {
-            if !rc_sessions.disconnect(f) {
+            if !rc_sessions.disconnect(f, crate::rc_sessions::Via::ShareStop) {
                 warn!(%session_id, follower = %f, "capture stopped at the screen: a follower's session could not be ended");
             }
         }
@@ -6293,7 +6472,7 @@ async fn end_stopped_at_screen(
     let mut ended = false;
     loop {
         if !ended {
-            ended = rc_sessions.disconnect(&session_id);
+            ended = rc_sessions.disconnect(&session_id, crate::rc_sessions::Via::ShareStop);
             if !ended && asks.is_multiple_of(30) {
                 warn!(%session_id, asks, "capture stopped at the screen: the session's Disconnect could not be queued yet");
             }
@@ -6337,7 +6516,7 @@ async fn end_no_video(
     let mut asked = false;
     loop {
         if !asked {
-            asked = rc_sessions.disconnect(&session_id);
+            asked = rc_sessions.disconnect(&session_id, crate::rc_sessions::Via::NoVideo);
             if !asked && asks.is_multiple_of(30) {
                 warn!(%session_id, asks, "no encoder: the session's end could not be queued yet");
             }
@@ -6539,7 +6718,7 @@ async fn media_pump_ffmpeg_dc(
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     _quality_state: Arc<std::sync::atomic::AtomicU8>,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     // Phase B — the peer connection, so the pump can detect THIS session's
@@ -6572,6 +6751,7 @@ async fn media_pump_ffmpeg_dc(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    entry: crate::media_probe::Entry,
 ) {
     use crate::encode::VideoEncoder;
 
@@ -6581,6 +6761,7 @@ async fn media_pump_ffmpeg_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
+    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
 
@@ -6634,13 +6815,11 @@ async fn media_pump_ffmpeg_dc(
         );
     }
     // P8b stage 2 — the keyframe-force policy machine (lock edge, backstop
-    // retry, force-ignored rebuild fallback + rc.217 cooldown, rc.106
-    // resync scheduling). See `encode::kf_policy` module docs; this pump
+    // retry, force-ignored rebuild fallback + rc.217 cooldown, the FR-148
+    // P4b-6 6f chain rule after a shed). See `encode::kf_policy` module docs; this pump
     // stays the executor (it holds the encoder and writes the logs).
-    let mut kf_gate = crate::encode::kf_policy::KeyframeGate::new(matches!(
-        *lock_state_rx.borrow(),
-        lock_state::LockState::Locked
-    ));
+    let mut kf_gate =
+        crate::encode::kf_policy::KeyframeGate::new(lock_state_rx.borrow().readings());
 
     // Phase B — detect THIS session's ICE path (relay vs direct) up front so
     // the target fps + maxrate ceiling + send-queue depth all match the actual
@@ -6651,70 +6830,25 @@ async fn media_pump_ffmpeg_dc(
     // Relay-escape: `mut` — the loop re-checks the selected pair periodically
     // and follows a mid-session renomination (see the block at the loop top).
     let mut constrained = detect_constrained_transport(&pc, session_id).await;
+    let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
+    let probe =
+        crate::media_probe::start(entry, &pc, &control_dc, &mut delivery, constrained).await;
     let mut last_transport_check = std::time::Instant::now();
-    // FR-35 P2 — per-peer rate memory: the pair's remembered stable rate
-    // seeds the opening ceiling (85 % of it), so the opening keyframe is
-    // sized by what the pair proved, not by the fleet constant. Keyed by the
-    // nominated pair's remote address (the viewer host).
+    // FR-35 P2 / FR-148 P1 — the pair memories (`media_pair_memory`): today's
+    // seeds the opening as before, unless the switch is `on` and the path
+    // model's entry decides it (`plan`); both are written when the pump ends.
     let rate_hi_bps = crate::encode::relay_max_hi_bps();
-    let rate_peer_key = if constrained && rate_hi_bps > 0 {
-        // The pair may not be nominated yet at pump start (the 0.4.27 field
-        // run's first packet came 4 s in): no key then means no seed AND no
-        // write-back, i.e. the memory silently off for the session. Poll
-        // briefly; the pump has nothing to send before the DC opens anyway.
-        let mut key = None;
-        for _ in 0..20 {
-            key = nominated_remote_ip(&pc).await;
-            if key.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        if key.is_none() {
-            info!(
-                %session_id,
-                "FR-35 rate memory: no nominated pair within 4 s of pump start — memory off for this session"
-            );
-        }
-        // FR-79 V2 — the carrier is half the key: one overlay address can be
-        // carried by a direct path, a UDP relay or DERP over TLS on different
-        // days, with four times the capacity between the ends of that range.
-        match key {
-            Some(addr) => {
-                let tag = overlay_carrier_tag(&addr).await;
-                Some(crate::encode::rate_memory::memory_key(
-                    &addr,
-                    tag.as_deref(),
-                ))
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-    let rate_memory_path = crate::encode::rate_memory::default_path();
-    let rate_seed = match (&rate_peer_key, &rate_memory_path) {
-        (Some(peer), Some(path)) => crate::encode::rate_memory::RateMemory::load(path)
-            .seed_for(peer, crate::encode::rate_memory::now_unix()),
-        _ => None,
-    };
-    if let Some(seed) = rate_seed {
-        info!(
-            %session_id,
-            codec_label,
-            peer = rate_peer_key.as_deref().unwrap_or("-"),
-            seed_bps = seed,
-            hi_bps = rate_hi_bps,
-            "FR-35 rate memory: opening ceiling seeded from the pair's remembered stable rate"
-        );
-    }
-    let rate_memory_guard = RateMemoryGuard {
-        path: rate_memory_path,
-        peer: rate_peer_key,
-        stable: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-
-        opener_measured: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-    };
+    let mut pair_memory = crate::media_pair_memory::open(
+        &pc,
+        session_id,
+        codec_label,
+        delivery.mode(),
+        constrained,
+        rate_hi_bps,
+        || nominated_remote_ip(&pc),
+    )
+    .await;
+    let (rate_seed, seed_age) = (pair_memory.seed(), pair_memory.seed_age());
     // P3 — persisted-flip rebuild: a relay↔direct renomination that holds for
     // 2 consecutive rechecks (and outside the 60 s cooldown) rebuilds the
     // encoder AND reopens the capturer at the new profile fps — pre-P3 a
@@ -6842,9 +6976,18 @@ async fn media_pump_ffmpeg_dc(
         slow_link = slow_link_profile.is_some(),
         "FFmpeg DC pump starting"
     );
-    let mut capturer = capture::open_default_async(
+    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
+    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
+    // empty rests in the guard where this pump slept, and a reopen lets go of
+    // the old capture first. Off, the default until the canary has been read,
+    // everything below runs as it did. A session on GPU frames stays off: a
+    // capture that waits hands out none (`capture::pace::dc_capture_wait`).
+    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let mut capturer = capture::open_async(
         target_fps,
         downscale,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
@@ -6863,6 +7006,33 @@ async fn media_pump_ffmpeg_dc(
     // FR-93 P1 — and what its input will reach. After the capture opened: a
     // portal capture registers its input route as it opens.
     spawn_input_reach_notice(session_id, control_dc.clone());
+    // FR-135 R4b (#4769) — read once, as `pace_capture` is: on, the capture
+    // moves onto a stage of its own, which asks it at the cadence and reopens
+    // it (the old one dropped first), and this pump takes the newest frame.
+    // Off, the default, `stage` stays `None` and nothing below changes. A
+    // session R4a holds back (a Mac, GPU frames) never enters it.
+    let mut stage = None;
+    if capture::stage::dc_capture_stage(&media_paths, pace_capture)
+        && capturer.unavailable().is_none()
+    {
+        let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
+        (capturer, stage) = capture::stage::start(
+            capturer,
+            target_fps,
+            &session_id.to_hex()[18..],
+            Box::new(move |fps| {
+                Box::pin(capture::open_async(
+                    fps,
+                    downscale,
+                    capture::pace::dc_open(pace_capture, &paths, session_id),
+                    shared_media_waiting_hook(session_id, cdc.clone(), &opens),
+                ))
+            }),
+            Box::new(move |from, to, why| {
+                crate::media_plan::capture_rung(session_id, from, to, why)
+            }),
+        );
+    }
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.
     let mut reopen_backoff = capture::ReopenBackoff::new();
@@ -6909,11 +7079,8 @@ async fn media_pump_ffmpeg_dc(
     // dropped with the pump, so a session's end releases the GPU clock pin.
     let mut high_rate_pin: Option<crate::gpu_clock::HighRateGuard> = None;
     let mut dims_swaps: u32 = 0;
-    /// Frames the pump may skip after a capture-cap change before it treats
-    /// a dims mismatch as real: the backend applies a cap "from the next
-    /// frame", so one or two frames at the old dims are still in flight.
-    const STALE_FRAME_SKIPS: u32 = 3;
-    let mut stale_skips_left: u32 = 0;
+    // What a capture-cap change lets the pump drop (`encode::plan::StaleBudget`).
+    let mut stale_budget = crate::encode::plan::StaleBudget::SPENT;
     // rc.93 — single keepalive clock, mirroring `media_pump`. The rc.92
     // pacing clock + pump-side floor sleep were REMOVED: a floor on every
     // frame just halved fps and amplified idle Nones — that was the real
@@ -7175,20 +7342,16 @@ async fn media_pump_ffmpeg_dc(
     // against, resolved once like the line above (env/config are process-stable).
     let direct_lag_bound_ms = crate::encode::rate_profile::direct_queue_ms();
     // 2026-08-26 — queue-wait telemetry (P7 of the drag-latency design):
-    // enqueue→wire-complete per frame, accumulated by the send task and
-    // drained by the heartbeat. Sent frames only — a stale-dropped frame
-    // never rode the wire, and its wait would double-count the rebuild
-    // gap the epoch discard exists to erase.
-    let send_wait_us_sum = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let send_wait_us_max = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // enqueue→wire-complete per frame of the frames that reached the wire,
+    // recorded by the send task in the delivery sampler's send wait (FR-148,
+    // `media_inflight::SendWait`, which both pumps keep) and drained by the
+    // heartbeat.
     // FR-71 T1a — per-viewer-window deltas of the sender-side counters, so the
     // governor's shadow classifier sees THIS window's sends, skips and waits
     // rather than the heartbeat's or the session's totals.
     let mut win_sent_last: u64 = 0;
     let mut win_skips_last: u64 = 0;
-    let mut win_sw_sum_last: u64 = 0;
-    let mut win_sw_frames_last: u64 = 0;
-    let send_wait_frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut win_send_wait = crate::media_inflight::SendWaitSince::default();
     // FR-35 P3 — the opener as a burst probe: bytes sent and the longest
     // queue-wait seen while the opening grace is on. Their ratio is the
     // pipe's burst drain rate — the one number that sizes a crisp opener —
@@ -7204,19 +7367,18 @@ async fn media_pump_ffmpeg_dc(
     let send_stall_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // FR-74 P1b — the enqueue instant (µs since `head_wait_epoch`, +1 so 0
     // means "nothing at the head") of the frame the send task is writing
-    // RIGHT NOW. The completion-based waits above only learn about a frame
+    // RIGHT NOW. The completion-based send waits only learn about a frame
     // once it has left the wire, so on a stalled pipe they read stale-low
     // while the queue grows; this cell lets the gate see the live age of
     // the head frame instead. Cleared by the send task after each write.
     let send_head_enqueued_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let head_wait_epoch = std::time::Instant::now();
     // The gate's own view of the measured send wait: an EMA over the
-    // per-pass average of completed frames' waits (α = 0.3) — separate
-    // "last" cursors from the FR-71 window deltas so the two readers never
-    // race each other for the same counters.
+    // per-pass average of completed frames' waits (α = 0.3) — its own place
+    // in the send wait, apart from the FR-71 window's, so the two readers
+    // never race each other for the same counters.
     let mut direct_wait_ema_ms: f64 = 0.0;
-    let mut gate_sw_sum_last: u64 = 0;
-    let mut gate_sw_frames_last: u64 = 0;
+    let mut gate_send_wait = crate::media_inflight::SendWaitSince::default();
     // The direct byte gate's reference rate: the last policy ceiling (the
     // AIMD's applied target takes over once it exists). One-shot log the
     // first time the direct gate actually sheds, so a field read can tell
@@ -7286,13 +7448,13 @@ async fn media_pump_ffmpeg_dc(
     // emits continuous bitrate targets; `FfmpegEncoder::set_bitrate`
     // coarsens them to a ladder and applies in-place (NVENC reconfigure)
     // or as a debounced QSV/AMF rebuild whose first frame is an IDR.
-    let mut governor = crate::encode::governor::RateGovernor::new(
+    let mut governor = crate::encode::governor::RateGovernor::new_with(
         target_fps,
         ffmpeg_send_depth,
         crate::encode::governor::GovernorFlags::from_env(),
         // FR-35 — the constrained ceiling learns the pair (0 = off).
         rate_hi_bps,
-        rate_seed,
+        &pair_memory.plan(),
         std::time::Instant::now(),
     );
     if let Some(seed_bps) = governor.open_seed_bps() {
@@ -7304,6 +7466,9 @@ async fn media_pump_ffmpeg_dc(
              remembered rate, floor relief seeded from it, refine lift held while the profile is on"
         );
     }
+    // FR-148 P1 — the path model's entry, and its open line.
+    let dial = priority.load(std::sync::atomic::Ordering::Relaxed);
+    pair_memory.at_open(&mut governor, dial, slow_link_profile.is_some());
     // FR-70 M3a — the PLAN, in SHADOW (`encode::plan`). At the top of every
     // pass the pump computes the plan ONCE from the facts it has at that
     // instant and compares it, field by field, against the inline values it
@@ -7333,13 +7498,13 @@ async fn media_pump_ffmpeg_dc(
     // STATIC image — invisible). The governor's mirror advances at emit
     // time, so heartbeat `target_bps` shows the target while the encoder
     // briefly runs the old maxrate — an accepted, bounded skew.
-    let mut deferred_bps: Option<u32> = None;
-    // Seeded "a minute ago" so the first apply lands at once — through the
-    // boot-safe helper: `Instant::now() - 60 s` panics on a host up for less
-    // than a minute, and a session that starts that early is exactly what a
-    // viewer's auto-reconnect produces after a reboot (field 2026-09-02,
-    // CORPLAP-1: three dead sessions in the first minute after boot).
-    let mut last_motion_at = crate::clock::instant_before(Duration::from_secs(60));
+    let mut deferred_bps: Option<crate::encode::governor::AppliedBitrate> = None;
+    // `None` until a frame marks motion, so the first apply lands at once at
+    // any uptime. A seed "a minute ago" panicked as `Instant::now() - 60 s` on
+    // a host up for less than a minute, where a viewer's auto-reconnect starts
+    // sessions after a reboot (field 2026-09-02: three dead sessions), and its
+    // boot-safe form held the first apply for up to `DEFER_QUIET` there.
+    let mut last_motion_at: Option<std::time::Instant> = None;
     const DEFER_QUIET: Duration = Duration::from_millis(1200);
     // rc.445 — send-queue epoch: bumped on every encoder rebuild so the
     // send task discards frames from the OLD encoder still sitting in the
@@ -7369,18 +7534,16 @@ async fn media_pump_ffmpeg_dc(
         Option<crate::encode::plan::SwapSpawn>,
     )> = None;
     let mut swap_wanted: Option<u32> = None;
-    let mut last_swap_at = crate::clock::instant_before(Duration::from_secs(60));
+    let mut last_swap_at: Option<std::time::Instant> = None;
     const SWAP_MIN_INTERVAL: Duration = Duration::from_secs(3);
     {
-        let video_bytes_dc = video_bytes_dc.clone();
+        let mut lane = lanes.lane(&video_bytes_dc, &pc, chunk_framing); // FR-148 P4b-3
         let frames_sent = frames_sent.clone();
         let bytes_written = bytes_written.clone();
         let send_errors = send_errors.clone();
         let inflight_bytes = inflight_bytes.clone();
         let send_epoch = send_epoch.clone();
-        let send_wait_us_sum = send_wait_us_sum.clone();
-        let send_wait_us_max = send_wait_us_max.clone();
-        let send_wait_frames = send_wait_frames.clone();
+        let send_wait = Arc::clone(delivery.send_wait()); // FR-148
         let send_stall_us = send_stall_us.clone();
         let send_head_enqueued_us = send_head_enqueued_us.clone();
         let opener_wait_us_max = opener_wait_us_max.clone();
@@ -7388,14 +7551,14 @@ async fn media_pump_ffmpeg_dc(
         let in_opener_grace = in_opener_grace.clone();
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
+        let budget_bytes = delivery.pump_count(); // FR-148 D46
         tokio::spawn(async move {
             use std::sync::atomic::Ordering::Relaxed;
             const SCTP_CHUNK_SIZE: usize = 16 * 1024;
             // FR-17 — monotonic per-frame sequence for the framing prefix.
-            // Lives in the SEND TASK because that is what actually puts
-            // messages on the wire: a counter kept in the pump would drift
-            // from the wire the moment a frame is shed after encoding.
-            let mut frame_seq: u32 = 0;
+            // Lives in the SEND TASK (its lane, one space over both video
+            // channels: FR-148 P4b-3) because that is what puts messages on
+            // the wire: a pump's counter would drift from the wire.
             // Measured-rate v2 — time each frame's chunked serialisation
             // and report it; the sink keeps only genuinely blocked sends
             // (≥10 ms of SCTP flow control), so buffer headroom never
@@ -7409,15 +7572,16 @@ async fn media_pump_ffmpeg_dc(
                 let mut next = Some(first);
                 while let Some((epoch, enqueued_at, wire)) = next.take() {
                     let total = wire.len();
+                    let mut unsent = budget_bytes.unsent(total); // FR-148 D46
                     // rc.445 — a frame from a PREVIOUS encoder epoch is stale
                     // motion the rebuild obsoleted; drop it so the fresh IDR
                     // behind it ships immediately (still settles the ledger).
                     let stale = epoch < send_epoch.load(Relaxed);
-                    // Fetch the DC fresh each frame — the same handle the pump's
-                    // open-check uses. None means it closed under us (the pump's
-                    // open-guard re-requests a keyframe on its side); the frame
-                    // is dropped but must still leave the in-flight ledger below.
-                    if !stale && let Some(dc) = video_bytes_dc.lock().await.clone() {
+                    // The lane fetches the DC fresh each frame — the handle the
+                    // pump's open-check uses. None means it closed under us (the
+                    // pump's open-guard re-requests a keyframe), or the lane
+                    // dropped it; it must still leave the in-flight ledger below.
+                    if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
                         let ser_start = std::time::Instant::now();
                         // FR-74 P1b — publish the head frame's enqueue instant
                         // so the pump's gate can age it while it is on the wire.
@@ -7436,7 +7600,6 @@ async fn media_pump_ffmpeg_dc(
                         // satisfy.
                         let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
                         let mut chunk_idx: u16 = 0;
-                        frame_seq = frame_seq.wrapping_add(1);
                         while off < total {
                             let end = (off + SCTP_CHUNK_SIZE).min(total);
                             // `wire.slice` is zero-copy (shares the Bytes
@@ -7445,14 +7608,14 @@ async fn media_pump_ffmpeg_dc(
                             // when the controller negotiated it.
                             let res = if chunk_framing {
                                 let framed = chunk_framed(
-                                    frame_seq,
+                                    out.frame_seq,
                                     chunk_idx,
                                     chunk_count,
                                     &wire.slice(off..end),
                                 );
-                                dc.send(&bytes::Bytes::from(framed)).await
+                                out.dc.send(&bytes::Bytes::from(framed)).await
                             } else {
-                                dc.send(&wire.slice(off..end)).await
+                                out.dc.send(&wire.slice(off..end)).await
                             };
                             chunk_idx = chunk_idx.saturating_add(1);
                             if let Err(e) = res {
@@ -7464,9 +7627,10 @@ async fn media_pump_ffmpeg_dc(
                                 ok = false;
                                 break;
                             }
+                            unsent.sent(end - off); // FR-148 D46
                             off = end;
                         }
-                        if ok {
+                        if lane.written(&out, ok) {
                             frames_sent.fetch_add(1, Relaxed);
                             bytes_written.fetch_add(total as u64, Relaxed);
                             // Only a frame that reached the wire measures the
@@ -7479,11 +7643,8 @@ async fn media_pump_ffmpeg_dc(
                             );
                             // P7 — queue-wait: enqueue→wire-complete. This is
                             // the transport-added latency the viewer feels;
-                            // the heartbeat drains it per window.
-                            let waited_us = enqueued_at.elapsed().as_micros() as u64;
-                            send_wait_us_sum.fetch_add(waited_us, Relaxed);
-                            send_wait_us_max.fetch_max(waited_us, Relaxed);
-                            send_wait_frames.fetch_add(1, Relaxed);
+                            // the pump's send wait keeps it (FR-148).
+                            let waited_us = send_wait.sent(enqueued_at, std::time::Instant::now());
                             send_stall_us.fetch_max(waited_us, Relaxed);
                             // FR-35 P3 — the opening burst as a probe.
                             if in_opener_grace.load(Relaxed) {
@@ -7606,10 +7767,8 @@ async fn media_pump_ffmpeg_dc(
             let open_ms = started.elapsed().as_millis() as u64;
             match handle.await {
                 Ok(Ok(rebuilt)) => {
-                    // FR-70 M3a — the rate the replacement was opened at. The
-                    // shadow judges it and its dims at the controller's next
-                    // tick, as it does an inline open — unless the plan moved
-                    // while it opened, which makes it a stale adoption.
+                    // FR-70 M3a.5 — the shadow judges its dims at the adoption
+                    // and this rate at its first frame's tick (`encode::plan`).
                     let built_rate = rebuilt.maxrate_bps() as u32;
                     let built_fps = rebuilt.fps();
                     if let Some(enc) = encoder.as_mut() {
@@ -7634,7 +7793,7 @@ async fn media_pump_ffmpeg_dc(
                                 }
                                 state.running_at(target_fps);
                             }
-                            log_plan_stale_swap(
+                            log_plan_adoption(
                                 &session_id,
                                 codec_label,
                                 plan_shadow.note_dims_swap_adopted(built_rate, dims, spawned),
@@ -7702,10 +7861,10 @@ async fn media_pump_ffmpeg_dc(
                 // 2026-08-27 relay regression that gated swaps off here. The
                 // open already ran off-thread, so holding costs only memory —
                 // and the current encoder keeps producing meanwhile.
-                && (!constrained || last_motion_at.elapsed() >= DEFER_QUIET)
+                && (!constrained || crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET))
             {
                 let (handle, spawned) = pending_swap.take().unwrap();
-                last_swap_at = std::time::Instant::now();
+                last_swap_at = Some(std::time::Instant::now());
                 match handle.await {
                     Ok(Ok(rebuilt)) => {
                         let maxrate = rebuilt.maxrate_bps();
@@ -7723,13 +7882,9 @@ async fn media_pump_ffmpeg_dc(
                                 // Stale pre-swap frames yield to the fresh
                                 // IDR, exactly like the sync rebuild path.
                                 send_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                // FR-70 M3a — judged at the controller's next
-                                // tick, as an inline open is: re-rated there
-                                // although the plan held is a divergence. A
-                                // plan that moved while it opened (a QSV open
-                                // can outlast two AIMD halvings) makes it a
-                                // stale adoption instead — counted apart, not
-                                // judged.
+                                // FR-70 M3a — its rate is judged at its first
+                                // frame's tick unless the plan moved while it
+                                // opened (a stale adoption, counted apart).
                                 log_plan_stale_swap(
                                     &session_id,
                                     codec_label,
@@ -7770,7 +7925,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_wanted = None;
             } else if pending_swap.is_none()
                 && let Some(bps) = swap_wanted
-                && last_swap_at.elapsed() >= SWAP_MIN_INTERVAL
+                && crate::clock::gap_passed_now(last_swap_at, SWAP_MIN_INTERVAL)
             {
                 swap_wanted = None;
                 let spec = match encoder.as_mut() {
@@ -7801,6 +7956,8 @@ async fn media_pump_ffmpeg_dc(
         // matter). Also refresh the browser stats badge on every flip.
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
+            delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
+            lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
                 // FR-65 — a stats read, not a free predicate: it walks the
                 // stats graph under locks the ICE agent and SCTP association
@@ -7843,16 +8000,31 @@ async fn media_pump_ffmpeg_dc(
                             // reopen as `recapture`, the drop (a thread join)
                             // as `close`.
                             let t = watch.start();
-                            capturer = capture::open_default_async(
-                                target_fps,
-                                downscale,
-                                shared_media_waiting_hook(
-                                    session_id,
-                                    control_dc.clone(),
-                                    &pipeline,
-                                ),
-                            )
-                            .await;
+                            // FR-135 R4b — a staged capture is reopened on its
+                            // stage's thread, the old one dropped first; here
+                            // `recapture` times the ask alone.
+                            if let Some(s) = stage.as_ref() {
+                                s.reopen_at(target_fps);
+                            } else {
+                                // FR-135 R4a — on the waiting path the old capture
+                                // goes first: a paced open waits for a seat, and it
+                                // would wait on the one held here. Inside the
+                                // timer, where the assignment below dropped it.
+                                if pace_capture {
+                                    drop(capturer);
+                                }
+                                capturer = capture::open_async(
+                                    target_fps,
+                                    downscale,
+                                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                                    shared_media_waiting_hook(
+                                        session_id,
+                                        control_dc.clone(),
+                                        &pipeline,
+                                    ),
+                                )
+                                .await;
+                            }
                             PassWatch::stop(t, &mut recapture_us);
                             let t = watch.start();
                             encoder = None;
@@ -7936,6 +8108,9 @@ async fn media_pump_ffmpeg_dc(
                     }
                     _ => None,
                 };
+                // FR-135 R4b — a staged reopen can land before the publish: the
+                // count of the capture's opens, read before the arm, goes too.
+                let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());
                 let payload = video_info_payload(
                     codec.wire_codec(),
                     enc_name,
@@ -7976,7 +8151,11 @@ async fn media_pump_ffmpeg_dc(
                     video_info_sent = true;
                     // P5 — followers' badges mirror the owner's (their
                     // stats chips describe the SAME shared stream).
-                    pipeline.publish_video_info(payload);
+                    if let Some(epoch) = opens_epoch {
+                        pipeline.publish_staged_video_info(payload, epoch);
+                    } else {
+                        pipeline.publish_video_info(payload);
+                    }
                 }
             }
         }
@@ -8113,17 +8292,8 @@ async fn media_pump_ffmpeg_dc(
         let (hard_budget, measured_wait_ms) = if constrained {
             (queue_budget, 0.0)
         } else {
-            {
-                let sum_now = send_wait_us_sum.load(std::sync::atomic::Ordering::Relaxed);
-                let frames_now = send_wait_frames.load(std::sync::atomic::Ordering::Relaxed);
-                let frames = frames_now.saturating_sub(gate_sw_frames_last);
-                if frames > 0 {
-                    let avg_ms =
-                        sum_now.saturating_sub(gate_sw_sum_last) as f64 / frames as f64 / 1000.0;
-                    direct_wait_ema_ms = 0.7 * direct_wait_ema_ms + 0.3 * avg_ms;
-                }
-                gate_sw_sum_last = sum_now;
-                gate_sw_frames_last = frames_now;
+            if let Some(avg_ms) = gate_send_wait.avg_ms(delivery.send_wait()) {
+                direct_wait_ema_ms = 0.7 * direct_wait_ema_ms + 0.3 * avg_ms;
             }
             let head = send_head_enqueued_us.load(std::sync::atomic::Ordering::Relaxed);
             let head_wait_ms = if head == 0 {
@@ -8188,7 +8358,8 @@ async fn media_pump_ffmpeg_dc(
         // produced on 2026-09-04 (662 ms and 782 ms passes with both at zero),
         // and it is why this whole block is timed rather than just its sleep.
         let gate_start = watch.start();
-        if send_tx.capacity() == 0 || pipeline.followers_congested() || byte_gate {
+        delivery.gate(&pc, &mut governor, session_id, constrained, byte_gate); // FR-148 D46
+        if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {
             if byte_gate && !constrained && !direct_gate_logged {
                 direct_gate_logged = true;
                 info!(
@@ -8202,10 +8373,16 @@ async fn media_pump_ffmpeg_dc(
                 );
             }
             frames_skipped_backpressure += 1;
+            delivery.note_gate(send_tx.capacity() == 0, byte_gate); // FR-148 D46
             // FR-119 P2b-2 — a frame not taken for the link is no evidence
             // about this host's rate.
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
+            }
+            // FR-135 R4b — nor read back by a stage: it asks nothing until the
+            // gate opens (`Stage::pace` below), and keeps its newest frame.
+            if let Some(s) = stage.as_ref() {
+                s.hold();
             }
             // Phase B — a FULL send channel is the real DC backpressure signal.
             // Drive the multiplicative decrease HERE, before the `continue`, so
@@ -8244,12 +8421,10 @@ async fn media_pump_ffmpeg_dc(
             }
             // FR-35 P3 — inside the opener grace the skips are the opening
             // burst draining, not congestion: skip the frame, keep the AIMD.
-            let bp_applied = if constrained && !opener_grace_done {
-                grace_bp_skips += 1;
-                None
-            } else {
-                governor.on_backpressure_skip(std::time::Instant::now())
-            };
+            // FR-148 D46 B3, D51 B4a-1 — nor, under `on`, is the budget's own hold.
+            let in_grace = constrained && !opener_grace_done;
+            grace_bp_skips += u32::from(in_grace);
+            let bp_applied = delivery.on_skip(in_grace, |s| governor.on_gate_skip(s));
             if let Some(applied) = bp_applied
                 && let Some(enc) = encoder.as_mut()
             {
@@ -8268,7 +8443,7 @@ async fn media_pump_ffmpeg_dc(
                     deferred_bps = None;
                     swap_wanted = Some(applied.bps);
                 } else {
-                    deferred_bps = Some(applied.bps);
+                    deferred_bps = Some(applied);
                 }
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -8278,6 +8453,7 @@ async fn media_pump_ffmpeg_dc(
         // Not congested: the gate cost only its own predicate, but record it so
         // the accounting is complete on every pass, not only on the skips.
         PassWatch::stop(gate_start, &mut gate_us);
+        delivery.on_frame(&pc, &mut governor, encoder.as_ref()); // FR-148 D46, P4b-4
 
         // P5 (FR-1) — cadence pacing: when the HW encoder can't hold
         // target_fps, consume frames on an even grid at the sustainable
@@ -8293,6 +8469,10 @@ async fn media_pump_ffmpeg_dc(
             codec_label,
             plan_shadow.check_fps(governor.paced_fps().unwrap_or(target_fps)),
         );
+        // FR-135 R4b — a stage's cadence follows this pace, and a hold ends.
+        if let Some(s) = stage.as_ref() {
+            s.pace(governor.paced_fps());
+        }
         if let Some(paced) = governor.paced_fps() {
             let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
             let now = std::time::Instant::now();
@@ -8311,6 +8491,10 @@ async fn media_pump_ffmpeg_dc(
             pace_due = Some(std::time::Instant::now() + interval);
         } else {
             pace_due = None;
+        }
+        // FR-135 R4b — the stage asks just before this pump's next take.
+        if let Some(s) = stage.as_ref() {
+            s.due(pace_due);
         }
 
         // Capture one frame; on transient failure, reuse the last
@@ -8346,6 +8530,7 @@ async fn media_pump_ffmpeg_dc(
                 last_capture_at = std::time::Instant::now();
                 frame_captured_at = Some(last_capture_at);
                 capture_wait.on_frame();
+                empty_guard.on_frame();
                 // #3423 — and a viewer that joins from now on hears no stale notice.
                 pipeline.on_frame();
                 frames_captured += 1;
@@ -8355,6 +8540,23 @@ async fn media_pump_ffmpeg_dc(
                 }
                 // Motion continues — the settle gate counts the episode.
                 settle_kf.note_real_frame();
+                // FR-135 R4b — a staged frame stands for every capture since
+                // the pump's last: its age starts at its own capture (N7), and
+                // the area leg below runs once per capture, at its capture
+                // instant, on the stage's count (§6.2: damage is judged on the
+                // stage), so a slow encode reads the motion a fast one does.
+                if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
+                    (frame_captured_at, area_judged, frame_significant) =
+                        took.judge(&mut idle_refine, |flip, area_pm| {
+                            info!(
+                                %session_id,
+                                codec_label,
+                                ?flip,
+                                area_pm,
+                                "idle refine: motion burst (damage area) — restoring resolution cap"
+                            );
+                        });
+                }
                 // P8a — AREA significance leg, judged at CAPTURE time on
                 // the pre-downscale frame (native coordinate space; also
                 // upstream of the viewer-rate divisor skip, so tracked
@@ -8365,7 +8567,7 @@ async fn media_pump_ffmpeg_dc(
                 // the cap; smaller damage — typing, popups, windowed
                 // terminal scrolls, PiP video — stays at native ("sharp
                 // all the time"; the encoder's maxrate + AIMD own load).
-                if let Some(area_pm) = arc
+                else if let Some(area_pm) = arc
                     .damage
                     .area_permille(arc.width as u64 * arc.height as u64)
                 {
@@ -8523,6 +8725,18 @@ async fn media_pump_ffmpeg_dc(
                     }
                     f.clone()
                 } else {
+                    // FR-135 R4a — the capture waited for this empty, so the
+                    // pump adds no sleep of its own. FR-65 — still `poll`: what
+                    // is timed is the floor an empty that came straight back
+                    // owes (a pull backend whose next ask was already due).
+                    if pace_capture {
+                        let t = watch.start();
+                        empty_guard
+                            .rest(capture_start.elapsed(), capturer.backend())
+                            .await;
+                        PassWatch::stop(t, &mut poll_us);
+                        continue;
+                    }
                     // rc.99 — pace empty polls with a short sleep before
                     // retrying. rc.93 removed the top-of-loop floor (correctly
                     // — it capped the Some-rate) AND made this `continue`
@@ -8560,13 +8774,36 @@ async fn media_pump_ffmpeg_dc(
                 if capture::stopped_at_screen(&e) {
                     match end_stopped_at_screen(session_id, &rc_sessions, Some(&pipeline)).await {}
                 }
+                // FR-135 R4b — a staged capture is reopened by its stage, so
+                // what reaches here is the stage's `Stopped`: the viewers are
+                // told why (FR-80), the plan says so, and the pump ends (§6.9).
+                if stage.is_some() {
+                    let reason = capture::stage::stopped_reason(&e);
+                    tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: the capture stage stopped — ending the pump");
+                    spawn_capture_unavailable_notice(
+                        session_id,
+                        control_dc.clone(),
+                        reason.clone(),
+                    );
+                    pipeline.tell_unavailable(&reason);
+                    crate::media_plan::capture_stopped(session_id, &reason);
+                    return;
+                }
                 tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: capture error — rebuilding capturer");
                 // FR-65 — the backoff and the reopen together: `recapture`.
                 let t = watch.start();
+                // FR-135 R4a — let go first, as `media_pump` does: a paced open
+                // waits for a seat, and it would be waiting on the one this
+                // pump holds. Inside the timer, where the assignment below
+                // dropped it.
+                if pace_capture {
+                    drop(capturer);
+                }
                 tokio::time::sleep(reopen_backoff.delay()).await;
-                capturer = capture::open_default_async(
+                capturer = capture::open_async(
                     target_fps,
                     downscale,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
@@ -8786,19 +9023,15 @@ async fn media_pump_ffmpeg_dc(
             && pending_dims_open.is_none()
             && let Some(enc_dims) = encoder_dims
         {
-            let plan_dims = crate::encode::resample::target_dims(frame.native_dims(), plan_target);
-            let dims_move = plan_target != built && plan_dims != enc_dims;
+            let dims_move =
+                crate::encode::plan::dims_move(frame.native_dims(), plan_target, built, enc_dims);
             let fps_move = want_fps != encoder_fps
                 && fps_retry_at.is_none_or(|t| std::time::Instant::now() >= t);
-            let (to_dims, to_target) = if dims_move {
-                (plan_dims, plan_target)
-            } else {
-                (enc_dims, built)
-            };
+            let (to_dims, to_target) = dims_move.unwrap_or((enc_dims, built));
             // A dims move carries the wanted rate only when a frame-rate move
             // is due as well; otherwise the live encoder's, as before.
             let to_fps = if fps_move { want_fps } else { encoder_fps };
-            if (dims_move || fps_move)
+            if (dims_move.is_some() || fps_move)
                 && let Some(enc) = encoder.as_mut()
             {
                 // FR-70 M3a.2 — open the replacement at the ceiling of the
@@ -8841,14 +9074,14 @@ async fn media_pump_ffmpeg_dc(
                 let bps = crate::encode::policy::replacement_open_bps(
                     target_ceiling,
                     governor.applied_bps(),
-                    governor.open_seed_bps(),
+                    governor.open_at_bps(),
                 );
                 // FR-65 — a round trip to the encoder thread: `enc_cmd`.
                 let t = watch.start();
                 let spec = enc.rebuild_spec_at(to_dims.0, to_dims.1, to_fps, bps).await;
                 PassWatch::stop(t, &mut enc_cmd_us);
                 if let Some(spec) = spec {
-                    if dims_move {
+                    if dims_move.is_some() {
                         info!(
                             %session_id,
                             codec_label,
@@ -8885,10 +9118,8 @@ async fn media_pump_ffmpeg_dc(
         // While a replacement opens, the capturer's cap and the resampler
         // stay on the dims the live encoder was built for; the plan's
         // target takes over at the swap.
-        let effective_target = match (&pending_dims_open, built_target) {
-            (Some(_), Some(pinned)) => pinned,
-            _ => plan_target,
-        };
+        let pinned = pending_dims_open.as_ref().and(built_target);
+        let effective_target = pinned.unwrap_or(plan_target);
         // Phase B — hand the effective box to the capture backend so a
         // GPU-capable one can scale BEFORE the readback (applies from the
         // next frame; the CPU resample below stays the fallback + truth).
@@ -8903,7 +9134,7 @@ async fn media_pump_ffmpeg_dc(
         if backend_cap != last_output_cap {
             last_output_cap = backend_cap;
             capturer.set_output_cap(backend_cap);
-            stale_skips_left = STALE_FRAME_SKIPS;
+            stale_budget = crate::encode::plan::StaleBudget::FULL;
         }
         // Quiet-tick eligibility (same terms as the keepalive arm, from the
         // SAME plan — see the post-encode site). Computed here where the
@@ -8936,16 +9167,38 @@ async fn media_pump_ffmpeg_dc(
             // FR-70 P1 — the badge carries the cap and its reason; refresh it.
             video_info_sent = false;
         }
+        // FR-70 M3a.4: serve the frame, drop it, or open an encoder for it,
+        // decided before the resample. An open is at the PLAN's geometry and
+        // target, never the pin's: built at the pin, a frame the backend left
+        // uncapped opened at native while the plan capped it, and a keepalive
+        // of a frame scaled under an old cap opened at the old size (the AC10
+        // week's two shapes, `encode::plan::frame_step`).
+        let step = crate::encode::plan::frame_step(
+            &crate::encode::plan::FrameFacts {
+                dims: (frame.width, frame.height),
+                native: frame.native_dims(),
+                scalable: frame.pixel_format == crate::capture::PixelFormat::Bgra,
+                keepalive: !is_real_frame,
+                plan_target,
+                pinned,
+                encoder: encoder_dims,
+            },
+            &mut stale_budget,
+        );
+        let Some(frame_target) = step.target() else {
+            // FR-119 P2b-2 — the pump's own drop, not the host's.
+            if let Some(state) = fps_state.as_mut() {
+                state.pause();
+            }
+            continue;
+        };
         // P7 — snapshot the native dims before the downscale shadows `frame`;
         // the CQ bias at the rebuild site is keyed on encode-vs-native area.
         let (native_w, native_h) = frame.native_dims();
         let pre_scale_dims = (frame.width, frame.height);
         let scale_start = std::time::Instant::now();
-        let frame = crate::encode::resample::apply_target_resolution(
-            &mut resampler,
-            frame,
-            effective_target,
-        );
+        let frame =
+            crate::encode::resample::apply_target_resolution(&mut resampler, frame, frame_target);
         scale_us += scale_start.elapsed().as_micros() as u64;
         // Phase A metric fix — average over REAL resamples only (see the
         // vp9 twin): pass-through frames used to dilute avg_scale_ms far
@@ -9008,66 +9261,40 @@ async fn media_pump_ffmpeg_dc(
         // Feed the direct byte gate's fallback reference (constrained uses the
         // fixed relay budget instead, so the split value here is harmless).
         last_ceiling_bps = ceiling;
-        let need_rebuild = match encoder_dims {
-            Some((ew, eh)) => ew != w || eh != h,
-            None => true,
-        };
-        // FR-70 M2 — a frame whose dims are not the live encoder's while a
-        // cap change is still propagating (a frame or two in flight at the
-        // old dims after a swap, an adoption, or any cap move) is STALE:
-        // skip it, never rebuild for it. Bounded by `stale_skips_left`
-        // (reset at every cap change), so a backend that rounds the box
-        // differently from the plan self-heals through the inline open
-        // below instead of starving the encoder. The make-before-break
-        // itself was decided from the plan above; what reaches the inline
-        // open here is the first encoder of the session, a backend that
-        // cannot rebuild off the frame path, or a host whose native dims
-        // changed under a live session.
-        if need_rebuild && encoder_dims.is_some() && stale_skips_left > 0 {
-            stale_skips_left -= 1;
-            // FR-119 P2b-2 — the pump's own drop, not the host's.
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
-            continue;
-        }
         // FR-70 M3a.3 — set when this pass's inline open already ticked the
         // controller, so the pass's own tick below is skipped: one tick a pass.
         let mut ticked_before_open = false;
-        if need_rebuild {
+        if let crate::encode::plan::FrameStep::Open(_) = step {
             let cq_bias = rate.cq_bias;
-            // FR-70 M3a.3 (the field's B1, AC10 cases #10 and #23) — a
-            // persisted transport flip dropped the encoder, and the controller
-            // has not ticked under the new transport yet: `applied_bps` is the
-            // OLD profile's target. An open at it was re-rated on the very next
-            // tick, under the new ceiling — a second open on QSV/AMF, a few ms
-            // after the first. So the controller ticks HERE, first, with the
-            // pass's own arguments, and the encoder opens at what it decides.
-            // A target held for the dropped encoder is superseded by the open.
-            if std::mem::take(&mut flip_rebuild_pending) {
-                let _ = governor.pre_encode_tick(
-                    ceiling,
-                    aimd_floor,
-                    constrained,
-                    send_tx.capacity(),
-                    std::time::Instant::now(),
-                );
-                ticked_before_open = true;
+            // FR-70 M3a.4: a rebuild ticks the controller FIRST, with the
+            // pass's own arguments under this open's ceiling, and opens at what
+            // it hands out: opened before the tick, a rung the tick crossed
+            // re-rated the new encoder at once, a second open on QSV/AMF. M3a.3
+            // did this for a persisted flip only (the field's B1, AC10 cases #10
+            // and #23). A target held for the old encoder is superseded by the
+            // open. FR-59 P8: the session's FIRST open has no controller yet and
+            // lands at the remembered rate under the ceiling.
+            let open = crate::encode::plan::open_rate(
+                governor.applied_bps(),
+                governor.open_at_bps(),
+                ceiling,
+                std::mem::take(&mut flip_rebuild_pending),
+                || {
+                    let _ = governor.pre_encode_tick(
+                        ceiling,
+                        aimd_floor,
+                        constrained,
+                        send_tx.capacity(),
+                        std::time::Instant::now(),
+                    );
+                    governor.applied_bps()
+                },
+            );
+            ticked_before_open = open.ticked;
+            if open.ticked {
                 deferred_bps = None;
             }
-            // Open at the AIMD's current target when it sits below the
-            // ceiling — a fresh encoder at the full ceiling would be
-            // rebuilt AGAIN one frame later by the governor's forced
-            // reapply (two QSV rebuilds back-to-back at a rung flip).
-            let open_rate = match governor.applied_bps() {
-                // FR-59 P8 — a remembered-slow pair's FIRST open lands at
-                // the remembered rate: the governor's first tick applies it
-                // one frame later, and an encoder opened at the ceiling
-                // would be rebuilt right there (a second blocking QSV open
-                // before the first frame).
-                0 => governor.open_seed_bps().map_or(ceiling, |s| ceiling.min(s)),
-                applied => ceiling.min(applied),
-            };
+            let open_rate = open.bps;
             // FR-65 — the open is BLOCKING (0.62-0.73 s measured on Iris Xe at
             // session start, 2026-09-03) and this pump runs under
             // `tokio::spawn`, i.e. on a SHARED runtime worker. `roomlerd` is one
@@ -9210,19 +9437,20 @@ async fn media_pump_ffmpeg_dc(
                     if let Some(state) = fps_state.as_mut() {
                         state.running_at(target_fps);
                     }
-                    // FR-70 M3a — the loop decided this rate and these dims by
-                    // itself; the shadow judges both against the controller's
-                    // next target and the plan after its tick below.
-                    plan_shadow.note_built(open_rate, (w, h));
-                    // FR-70 M2 — this encoder was built for the target that
-                    // produced this frame's dims (the pinned one if a swap
-                    // was in flight, the plan's otherwise); the pin and the
-                    // capture cap follow it from here. An inline open also
-                    // supersedes any replacement still opening in the
-                    // background (the target moved again, or nothing was
-                    // live): dropping the handle detaches that task and its
-                    // result is never adopted.
-                    built_target = Some(effective_target);
+                    // FR-70 M3a.5 — dims judged now, the rate at the first
+                    // frame's tick (`encode::plan::Shadow::note_built`).
+                    log_plan_divergences(
+                        &session_id,
+                        codec_label,
+                        plan_shadow.note_built(open, (w, h)),
+                    );
+                    // FR-70 M2: this encoder was built for the plan's target
+                    // (M3a.4: never the pin's); the capture cap follows it
+                    // from here. An inline open also supersedes any
+                    // replacement still opening in the background: dropping
+                    // the handle detaches that task and its result is never
+                    // adopted.
+                    built_target = Some(frame_target);
                     pending_dims_open = None;
                     // Phase B — a fresh encoder starts at the full `ceiling`
                     // maxrate; force the AIMD to re-apply its current (possibly
@@ -9247,19 +9475,20 @@ async fn media_pump_ffmpeg_dc(
         // (The capture backend's cap — Phase B — is handed over right after
         // the make-before-break pin, above the resample; see there.)
 
-        // A keyframe requested THIS iteration must never be dropped by the
-        // decode-pressure frame-skip below (the browser needs the IDR to
-        // resync). Tracked here, consumed by the skip gate.
+        // A keyframe requested THIS iteration, like a fresh encoder's first
+        // frame, is never dropped by the decode-pressure frame-skip below (the
+        // browser needs the IDR to resync). Tracked here, read by the skip gate.
         let mut force_keyframe_this_iter = false;
 
         // Lock-state transitions force a keyframe so the browser sees
         // a clean refresh when the operator's lock overlay paints or
         // clears. (Gate semantics: the edge is consumed even when no
         // encoder exists this iteration — pre-extraction behaviour.)
-        let is_locked_now = matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked);
+        // FR-164 D1 — an edge of either of the monitor's readings.
+        let readings = lock_state_rx.borrow().readings();
         // FR-65 — each keyframe request below is a round trip to the encoder
         // thread (FR-70 M1): `enc_cmd`.
-        if kf_gate.lock_edge(is_locked_now)
+        if kf_gate.lock_edge(readings)
             && let Some(enc) = encoder.as_mut()
         {
             let t = watch.start();
@@ -9351,23 +9580,18 @@ async fn media_pump_ffmpeg_dc(
         // FR-71 T1a — hand the governor this PASS's sender-side facts, every
         // pass, before it folds the viewer's report; it adds the passes up into
         // the window (FR-119 P2b-8), so the plane verdict reads both sides of
-        // the same window. Deltas against the running counters (the heartbeat
-        // swaps some of them, so it reads the totals, not swaps).
+        // the same window. Deltas against the running counters; the send wait's
+        // average from this reader's own place in it (FR-148). A heartbeat takes
+        // the send wait whole under that place, so the pass across one reads a
+        // saturated delta, as it did before; its longest is the heartbeat's so far.
         {
             let sent_now = frames_sent.load(std::sync::atomic::Ordering::Relaxed);
-            let sw_sum_now = send_wait_us_sum.load(std::sync::atomic::Ordering::Relaxed);
-            let sw_frames_now = send_wait_frames.load(std::sync::atomic::Ordering::Relaxed);
-            let sw_frames = sw_frames_now.saturating_sub(win_sw_frames_last);
-            let sw_avg_ms = (sw_frames > 0).then(|| {
-                sw_sum_now.saturating_sub(win_sw_sum_last) as f64 / sw_frames as f64 / 1000.0
-            });
+            let sw_avg_ms = win_send_wait.avg_ms(delivery.send_wait());
             governor.note_window_sender(crate::encode::governor::WindowSenderStats {
                 inflight_bytes: inflight_bytes.load(std::sync::atomic::Ordering::Relaxed),
                 budget_bytes: queue_budget,
                 gate_skips: frames_skipped_backpressure.saturating_sub(win_skips_last) as u32,
-                send_wait_max_ms: send_wait_us_max.load(std::sync::atomic::Ordering::Relaxed)
-                    as f64
-                    / 1000.0,
+                send_wait_max_ms: delivery.send_wait().max_ms(),
                 send_wait_avg_ms: sw_avg_ms,
                 frames_sent: sent_now.saturating_sub(win_sent_last) as u32,
                 // FR-79 — the gate's first condition: was the agent's own loop
@@ -9386,8 +9610,6 @@ async fn media_pump_ffmpeg_dc(
             win_stalls_last = watch.stalls_total();
             win_sent_last = sent_now;
             win_skips_last = frames_skipped_backpressure;
-            win_sw_sum_last = sw_sum_now;
-            win_sw_frames_last = sw_frames_now;
         }
         let viewer_window = governor.tick_viewer_window(
             std::time::Instant::now(),
@@ -9430,28 +9652,7 @@ async fn media_pump_ffmpeg_dc(
                     "FR-35 ceiling learner: the pair carried the ceiling — stepping it up"
                 );
             }
-            // FR-35 P3b — the memory wants the rate the pipe actually CARRIED,
-            // not just the learner's above-nominal ceiling. On a short/frozen
-            // session the learner never rises, so `stable_bps()` is None; fall
-            // back to the AIMD's live applied rate so a session whose seed was
-            // too hot (the grace was cut short, the AIMD then cut) records the
-            // converged rate as a decrease and the pair stops re-seeding hot.
-            // FR-70 P1 — between the learner's stable rate and the applied-
-            // rate fallback sits what the session actually KNOWS about the
-            // pipe: a live measurement, or the prior as it has decayed. The
-            // applied rate at the last window is wherever the last decrease
-            // left it, which on a lumpy relay drifts the memory DOWN across
-            // sessions (200 kbps was an attractor, not a stale day).
-            rate_memory_guard.stable.store(
-                governor
-                    .stable_bps()
-                    .or_else(|| governor.pipe_bps(std::time::Instant::now(), constrained))
-                    // FR-79 V4 — evidence only: the applied rate used to stand in
-                    // here when nothing measured, which is the memory learning
-                    // from itself.
-                    .unwrap_or(0),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            pair_memory.window(&governor, constrained);
         }
         if let Some(vw) = viewer_window
             && (vw.changed
@@ -9494,7 +9695,7 @@ async fn media_pump_ffmpeg_dc(
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
-        if governor.should_skip_delta_frame(force_keyframe_this_iter) {
+        if governor.should_skip_frame(force_keyframe_this_iter, encoder.as_ref()) {
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
             }
@@ -9542,9 +9743,7 @@ async fn media_pump_ffmpeg_dc(
             // 2026-09-08 — every opener there had a 0 ms worst wait).
             let target = measured.unwrap_or(0).min(rate_hi_bps.max(1));
             if constrained {
-                rate_memory_guard
-                    .opener_measured
-                    .store(target, std::sync::atomic::Ordering::Relaxed);
+                let skipped = crate::media_probe::opener_measured(&probe, &pair_memory, target);
                 info!(
                     %session_id,
                     codec_label,
@@ -9555,6 +9754,7 @@ async fn media_pump_ffmpeg_dc(
                     growth_target_bps = target,
                     grace_soft_stalls,
                     grace_bp_skips,
+                    opener_skipped = skipped.map(tracing::field::display),
                     "FR-35 opener grace over — the opening burst sized the pair memory's next step"
                 );
             }
@@ -9584,8 +9784,8 @@ async fn media_pump_ffmpeg_dc(
         // link down under congestion / back up on recovery. `set_bitrate`
         // coarsens the target to a ladder before reconfiguring, so applying it
         // every frame is cheap (a no-op unless the coarse bucket moved).
-        // FR-70 M3a.3 — skipped when the inline open above already ticked (a
-        // persisted flip's rebuild): the encoder was built at that target.
+        // FR-70 M3a.3: skipped when the inline open above already ticked
+        // (M3a.4: every rebuild): the encoder was built at that target.
         let tick = if ticked_before_open {
             None
         } else {
@@ -9624,7 +9824,7 @@ async fn media_pump_ffmpeg_dc(
                 && enc.reconfig_forces_idr()
                 && applied.bps > enc.current_maxrate_bps();
             if held_increase {
-                deferred_bps = Some(applied.bps);
+                deferred_bps = Some(applied);
             } else if enc.supports_dynamic_bitrate() {
                 deferred_bps = None;
                 if constrained && relay_idr_thrift {
@@ -9640,7 +9840,7 @@ async fn media_pump_ffmpeg_dc(
                 // rebuilt the encoder at that stale rate seconds later, and the
                 // next tick re-rated it: two opens for nothing.
                 deferred_bps = None;
-            } else if last_motion_at.elapsed() >= DEFER_QUIET {
+            } else if crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET) {
                 // FR-10 follow-up (field 2026-08-28): the spacing below
                 // guarded only the DEFERRED flush, so this arm — "the
                 // scene is quiet, apply now" — rebuilt on EVERY rung the
@@ -9678,23 +9878,23 @@ async fn media_pump_ffmpeg_dc(
                         timed_apply!(enc.set_bitrate(applied.bps).await);
                     }
                 } else {
-                    deferred_bps = Some(applied.bps);
+                    deferred_bps = Some(applied);
                 }
             } else {
-                deferred_bps = Some(applied.bps);
+                deferred_bps = Some(applied);
             }
             if applied.changed {
                 info!(
                     %session_id,
                     codec_label,
                     ceiling_bps = ceiling,
-                    target_bps = applied.bps,
+                    target_bps = applied.bps, why = %applied.why,
                     deferred = deferred_bps.is_some(),
                     "FFmpeg DC pump set_bitrate (AIMD)"
                 );
             }
-        } else if let Some(bps) = deferred_bps
-            && last_motion_at.elapsed() >= DEFER_QUIET
+        } else if let Some(held) = deferred_bps
+            && crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET)
         {
             // FR-10 — relay IDR thrift: each flush is a re-open whose first
             // frame is an IDR — a single ~300 KB frame ≈ 1.2-1.5 s of a
@@ -9707,7 +9907,7 @@ async fn media_pump_ffmpeg_dc(
                 relay_idr_thrift,
                 last_deferred_apply_at.map(|t| t.elapsed()),
                 enc.current_maxrate_bps(),
-                bps,
+                held.bps,
             );
             if allow {
                 // Quiet flush: the held QSV/AMF target applies now, while the
@@ -9725,11 +9925,11 @@ async fn media_pump_ffmpeg_dc(
                     // inside the window is dead air. The quiet-gated adoption
                     // still bumps `send_epoch` and still ships the IDR on a
                     // static scene; only the freeze goes away.
-                    swap_wanted = Some(bps);
+                    swap_wanted = Some(held.bps);
                     info!(
                         %session_id,
                         codec_label,
-                        target_bps = bps,
+                        target_bps = held.bps, why = %held.why,
                         "FFmpeg DC pump: deferred bitrate scheduled (background rebuild)"
                     );
                 } else {
@@ -9738,28 +9938,21 @@ async fn media_pump_ffmpeg_dc(
                     if !enc.supports_dynamic_bitrate() {
                         send_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    timed_apply!(enc.set_bitrate(bps).await);
+                    timed_apply!(enc.set_bitrate(held.bps).await);
                     info!(
                         %session_id,
                         codec_label,
-                        target_bps = bps,
+                        target_bps = held.bps, why = %held.why,
                         "FFmpeg DC pump: deferred bitrate applied at quiet"
                     );
                 }
             }
         }
-        // FR-70 M3a — the controller has ticked: its target becomes the plan's
-        // `bitrate_bps` (an epoch move, not a divergence), and an encoder the
-        // loop built since the last tick — the inline open above, or a
-        // replacement adopted at the loop top while the plan held — is judged
-        // against it: was it built at the plan's rate and the plan's dims? A
-        // `bitrate` divergence here is an encoder the controller re-rates on
-        // its very next tick. A replacement adopted after the plan moved while
-        // it opened is a stale adoption, counted apart and not judged. M3a.3:
-        // so is a replacement this very tick re-rated within the ceiling the
-        // loop planned the frame at (the controller's own move, one tick after
-        // the adoption), and an inline open built from geometry inputs that
-        // moved since the plan's snapshot is a lag on its dims.
+        // FR-70 M3a — the controller has ticked on a pass that encodes: its
+        // target becomes the plan's `bitrate_bps`, and the rate of an encoder
+        // whose first frame this is gets judged against it; a move since that
+        // rate was decided, within the ceiling, is a stale tick (M3a.5,
+        // `encode::plan::Shadow::after_tick`).
         log_plan_divergences(
             &session_id,
             codec_label,
@@ -9869,7 +10062,7 @@ async fn media_pump_ffmpeg_dc(
         if is_real_frame
             && packets.iter().map(|p| p.data.len()).sum::<usize>() >= DEFER_MOTION_MIN_BYTES
         {
-            last_motion_at = std::time::Instant::now();
+            last_motion_at = Some(std::time::Instant::now());
         }
         // P8 Phase 5 — fold the encoder's QP reports into the window.
         for pkt in &packets {
@@ -9952,7 +10145,7 @@ async fn media_pump_ffmpeg_dc(
         // equivalents); we set max_b_frames=0 so this is rare but
         // possible at GOP boundaries.
         // FR-65 — `dc_lock`: the send task holds this mutex for a frame's
-        // whole chunked send (its `if let` scrutinee keeps the guard alive
+        // whole chunked send (its lane's `Routed` keeps the guard alive
         // through the body), so this waits out the previous frame's send.
         let t = watch.start();
         let dc_lock_from = std::time::Instant::now();
@@ -10000,7 +10193,7 @@ async fn media_pump_ffmpeg_dc(
         // chunk-sending inline. `try_send` NEVER blocks the capture/encode
         // loop: if the task is behind (the link can't drain a big motion/IDR
         // frame fast enough) the bounded channel fills and we shed THIS frame,
-        // scheduling a resync keyframe for when the queue drains. The send
+        // and the chain rule withholds what follows until a key frame. The send
         // task owns the 16 KiB chunking + the flow-controlled `dc.send().await`
         // (still ≤ 16 KiB per message — the webrtc-data 65535-byte read-buffer
         // cap that rc.85 fixed). A single consumer preserves chunk order for
@@ -10026,7 +10219,22 @@ async fn media_pump_ffmpeg_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
+            // FR-148 P4b-6 6f — the chain rule (`kf_policy`): after a shed, the
+            // owner's queue gets no frame until a key frame.
+            let chain = kf_gate.chain_rule(pkt.is_keyframe, std::time::Instant::now());
+            if chain.ask {
+                enc.request_keyframe().await;
+                if let Some(w) = media_window.as_mut() {
+                    w.on_force(crate::media_window::IdrCause::Resync);
+                }
+            }
+            if !chain.hand_off {
+                // Withheld: it never reaches the lane, so it consumes no
+                // `frame_seq`, and the viewer sees no gap.
+                continue;
+            }
             let wire_len = wire.len();
+            delivery.on_media_write(&pc, session_id, crate::media_delivery::Pump::FfmpegDc); // FR-148 O10
             match send_tx.try_send((
                 send_epoch.load(std::sync::atomic::Ordering::Relaxed),
                 std::time::Instant::now(),
@@ -10037,11 +10245,13 @@ async fn media_pump_ffmpeg_dc(
                     // released by the send task once the frame leaves.
                     inflight_bytes.fetch_add(wire_len, std::sync::atomic::Ordering::Relaxed);
                     handed_bytes += wire_len as u64;
+                    delivery.on_handed(wire_len as u64); // FR-148 D46
                     // A key frame that actually entered the send queue
                     // answers any pending forced-keyframe request (the
                     // force-ignored fallback and the retry stand down).
                     if pkt.is_keyframe {
                         kf_gate.on_key_frame_queued();
+                        delivery.note_key_frame(); // FR-148 P3-3
                         // FR-135 R0 (N12) — and the viewer's ask it answers.
                         if let Some(w) = media_window.as_mut()
                             && let Some(waited) =
@@ -10050,19 +10260,18 @@ async fn media_pump_ffmpeg_dc(
                             w.on_key_queued(waited);
                         }
                     }
-                    if kf_gate.take_resync() {
-                        // First frame through after a drop burst — make the
-                        // NEXT one a keyframe so the browser resyncs the
-                        // deltas it missed during congestion.
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    frames_dropped_backpressure += 1;
+                    delivery.note_full(); // FR-148 D46
+                    // FR-148 P4b-6 6f — the shed breaks the chain, and the key
+                    // frame is asked here, at the shed.
+                    if kf_gate.on_shed(std::time::Instant::now()) {
                         enc.request_keyframe().await;
                         if let Some(w) = media_window.as_mut() {
                             w.on_force(crate::media_window::IdrCause::Resync);
                         }
                     }
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    frames_dropped_backpressure += 1;
-                    kf_gate.note_resync_needed();
                     // Phase B — a full channel at try_send (a big IDR / motion
                     // frame the link can't drain) is a secondary congestion
                     // signal; note it to the AIMD (rate-limited MD internally).
@@ -10080,7 +10289,7 @@ async fn media_pump_ffmpeg_dc(
                             deferred_bps = None;
                             swap_wanted = Some(applied.bps);
                         } else {
-                            deferred_bps = Some(applied.bps);
+                            deferred_bps = Some(applied);
                         }
                     }
                 }
@@ -10138,15 +10347,8 @@ async fn media_pump_ffmpeg_dc(
             // for frames that reached the wire. THE drag-latency number the
             // byte gate exists to bound; read avg against max — a fat max
             // with a small avg is one IDR's transit, both fat is a standing
-            // queue.
-            let sw_frames = send_wait_frames.swap(0, std::sync::atomic::Ordering::Relaxed);
-            let send_wait_avg_ms = send_wait_us_sum
-                .swap(0, std::sync::atomic::Ordering::Relaxed)
-                .checked_div(sw_frames)
-                .map(|us| us as f64 / 1000.0)
-                .unwrap_or(0.0);
-            let send_wait_max_ms =
-                send_wait_us_max.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            // queue. FR-148: the delivery sampler's send wait, taken whole.
+            let (send_wait_avg_ms, send_wait_max_ms) = delivery.send_wait().take().ms();
             // FR-17 - read the LIVE channel, not a cached flag: the
             // handle can be replaced mid-session, and a stale copy
             // would mislabel exactly the window someone is measuring.
@@ -10226,6 +10428,19 @@ async fn media_pump_ffmpeg_dc(
                     rate_stats.input.reason,
                 );
             }
+            // FR-135 R4b (§6.9) — the stage's capture rungs, into the window.
+            if let Some(s) = stage.as_ref()
+                && let Some(w) = media_window.as_mut()
+            {
+                w.on_capture_rungs(s.take_rungs());
+            }
+            // FR-135 R4b — a reopen landed on the stage: `rc:video-info` again,
+            // with the new capture's arm (#3918).
+            if let Some(s) = stage.as_ref()
+                && s.take_reopens() > 0
+            {
+                video_info_sent = false;
+            }
             // FR-135 R0 — the window, taken whole. `None` with `stats` on the
             // session's old path, and every field it feeds below reads `None`.
             let media = media_window
@@ -10278,7 +10493,7 @@ async fn media_pump_ffmpeg_dc(
                 codec_label,
                 target_fps,
                 constrained,
-                target_bps = governor.applied_bps(),
+                target_bps = governor.applied_bps(), target_moves = %governor.take_moves(),
                 width = w,
                 height = h,
                 encoder = enc.name(),
@@ -10335,12 +10550,21 @@ async fn media_pump_ffmpeg_dc(
                 evidence_rejected = ?governor.evidence_rejected(),
                 // FR-79 V3b (SHADOW) — the ONE belief beside the old composition:
                 // believed / demonstrated floor / pushed-back capacity, and the
-                // (deliveries, capacities) that produced them. Nothing reads these
-                // yet; they exist so the field can say whether the belief is sane
-                // before a loop acts on it.
+                // (deliveries, capacities) that produced them. Only V5b reads the
+                // belief, and only whether the floor rose; these exist so the field
+                // can say whether the belief is sane before a loop acts on it.
                 pipe_belief = ?governor.belief_bps(std::time::Instant::now()),
                 pipe_belief_n = ?governor.belief_counts(),
                 pipe_gap_stalls = governor.pipe_gap_stalls(),
+                // FR-79 V5b — what a stall is judged against: a live reading, never
+                // the prior's stand-in. None = no claim to contradict, so a stall
+                // cuts nothing. `readings_refuted` counts the deliveries that took
+                // out what stood below them; `goodput_bps` reads None after one.
+                // `link_unoffered` counts congested windows the sender was not
+                // feeding: a link loop gone quiet with this climbing is the rule.
+                pipe_measured = ?governor.measured_bps(std::time::Instant::now(), constrained),
+                readings_refuted = governor.readings_refuted(),
+                link_unoffered = governor.link_unoffered(),
                 // FR-59 P1 — the floor actually in force once the measured
                 // pipe has been shown to sit under the nominal legibility
                 // minimum. None = the flat floor stands, which on a slow
@@ -10459,8 +10683,31 @@ async fn media_pump_ffmpeg_dc(
                 viewer_freezes = ?viewer.and_then(|v| v.report.freezes),
                 viewer_painted = ?viewer.and_then(|v| v.report.painted),
                 viewer_decoder_hw = ?viewer.and_then(|v| v.report.decoder_hw),
+                // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
+                // `frames_dropped_backpressure` is; `capture_wait` and `capture_stage` stay last.
+                chain_withheld = kf_gate.chain_withheld(),
+                // FR-135 R4a (#3275), appended: whether this session waits in
+                // the capture (`capture_wait`) or sleeps here on an empty. With
+                // it, `frames_captured` + `frames_empty` is the asks a read
+                // compares between the two.
+                capture_wait = pace_capture,
+                // FR-135 R4b (#4769), appended: whether this session's capture
+                // runs on a stage (`capture_stage`). With it, `frames_captured`
+                // counts the frames the pump took, and the stage's own window
+                // line counts the captures.
+                capture_stage = stage.is_some(),
                 "FFmpeg DC pump heartbeat (≈2s window)"
             );
+            let pending = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed)
+                || flip_rebuild_pending;
+            delivery.note_plan(crate::media_probe::session::Plan::of(
+                constrained,
+                last_ceiling_bps,
+                slow_link_profile.is_some(),
+                pending,
+                flip_tracker.pending(),
+            )); // FR-148 P3-3
+            delivery.heartbeat(&pc, session_id, &mut governor, seed_age); // FR-148 P0
             // Stopped BEFORE the snapshot below, so the rebase carries it.
             PassWatch::stop(hb_t, &mut heartbeat_us);
             // FR-65 — the pass now open was marked against counters this block
@@ -10542,11 +10789,24 @@ fn log_plan_stale_swap(
     );
 }
 
-/// FR-70 M3a.3 — log the session's FIRST stale tick: a replacement adopted
-/// while the plan held, whose rate the controller moved on its very next tick
-/// within the ceiling the loop planned the frame at (`spawned_bps` is the
-/// plan's rate at the adoption). Not a divergence; the heartbeat's
-/// `plan_stale_ticks` carries the count.
+/// FR-70 M3a.5 — a dims replacement's adoption: its stale line, or the first
+/// divergence of one built at dims the plan that held does not hold.
+#[cfg(feature = "ffmpeg-encoder")]
+fn log_plan_adoption(
+    session_id: &bson::oid::ObjectId,
+    codec_label: &str,
+    adoption: crate::encode::plan::Adoption,
+) {
+    log_plan_stale_swap(session_id, codec_label, adoption.stale);
+    log_plan_divergences(session_id, codec_label, adoption.diverged);
+}
+
+/// FR-70 M3a.3 — log the session's FIRST stale tick: an encoder whose rate
+/// the controller moved, on the first tick of a pass that encodes, from the
+/// rung its rate was decided under, within the ceiling the loop planned the
+/// frame at (`spawned_bps` is that rung; M3a.5: an inline open that consulted
+/// the controller too, `kind` `open-first-tick`). Not a divergence; the
+/// heartbeat's `plan_stale_ticks` carries the count.
 #[cfg(feature = "ffmpeg-encoder")]
 fn log_plan_stale_tick(
     session_id: &bson::oid::ObjectId,
@@ -10563,7 +10823,7 @@ fn log_plan_stale_tick(
         built_bps = s.built_bps,
         adopted_plan_bps = s.spawned_bps,
         now_bps = s.now_bps,
-        "FR-70 M3a.3: the controller re-rated a replacement on its first tick after the adoption, within the ceiling (the plan's own move a tick on; first time this session)"
+        "FR-70 M3a.3: the controller re-rated an encoder on the tick of its first frame, within the ceiling, after its rate was decided (the plan's own move; first time this session)"
     );
 }
 
@@ -10657,7 +10917,7 @@ fn ffmpeg_target_fps(constrained: bool) -> u32 {
 /// flood of warnings if the controller sends an unknown event type.
 fn attach_input_handler(
     dc: Arc<RTCDataChannel>,
-    lock_state_rx: tokio::sync::watch::Receiver<lock_state::LockState>,
+    lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     // P6 — events route through the process-global InputArbiter keyed by
     // session (single fenced injection worker replaces the pre-P6
     // injector-per-session).
@@ -10714,7 +10974,7 @@ fn attach_input_handler(
             let parsed: input::InputMsg = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
-                    debug!(%e, "input: parse failed");
+                    debug!(e = ?e.to_string(), "input: parse failed");
                     return;
                 }
             };
@@ -10734,10 +10994,11 @@ fn attach_input_handler(
             // remotely" path documented in
             // `docs/remote-control.md (§19 appendix)`
             // Change C ("refine the suppression policy under
-            // SystemContext").
-            if !sys_ctx_worker
-                && matches!(*lock_state_rx.borrow(), lock_state::LockState::Locked)
-            {
+            // SystemContext"). FR-164 D1 — `holds`: a User worker's
+            // question (the console locked, or input not on its
+            // desktop), never true under SystemContext.
+            let seen = *lock_state_rx.borrow();
+            if seen.holds() {
                 let n = suppressed_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .wrapping_add(1);
@@ -10750,6 +11011,7 @@ fn attach_input_handler(
                 // reports hard to confirm from the log.
                 if n == 1 {
                     info!(
+                        source = %seen.hold_source(),
                         "input: lock_state=Locked — suppressing input (first event); see `lock_state: transition observed` for the observed desktop name"
                     );
                 } else if n.is_multiple_of(60) {
@@ -10872,7 +11134,8 @@ fn layout_json(snap: &crate::input::layout::LayoutSnapshot) -> String {
 }
 
 /// FR-132 P1 (§3b) — one `rc:decode-error` from the viewer, read for the
-/// device's log. The stage that failed is `configure`, `decode` or `pipe` and
+/// device's log. The stage that failed is `configure`, `decode` or `pipe` (or,
+/// FR-148 P4b-6, `restart`: a decoder the viewer restarted in place) and
 /// the decode path `webcodecs`, `vp9-444` or `hevc`, each matched by EQUALITY
 /// (a wire spelling is a compatibility surface, never a prefix); anything else
 /// reads `other`. The codec and the decoder's message are cut short and their
@@ -10902,11 +11165,25 @@ pub(crate) fn viewer_decode_error(val: &serde_json::Value) -> ViewerDecodeError 
             .collect()
     };
     ViewerDecodeError {
-        stage: word("stage", &["configure", "decode", "pipe"]),
+        stage: word("stage", &["configure", "decode", "pipe", "restart"]),
         path: word("path", &["webcodecs", "vp9-444", "hevc"]),
         codec: text("codec", 64),
         error: text("error", 160),
     }
+}
+
+/// FR-148 P4b-6 (R-5) — the device log's text for one `rc:decode-error`
+/// (`e`, read from `val`). Its prefix, `control: rc:decode-error`, stays byte
+/// for byte, since the lab's reads key on it. Its tail names the stage that
+/// failed, as [`viewer_decode_error`] read it, or `none` when the message
+/// names no stage (no key, or `null`). Until P4b-6 the tail said the viewer
+/// falls back to `<video>`, which its restart in place makes false.
+pub(crate) fn decode_error_message(val: &serde_json::Value, e: &ViewerDecodeError) -> String {
+    let stage = match val.get("stage") {
+        None | Some(serde_json::Value::Null) => "none",
+        Some(_) => e.stage,
+    };
+    format!("control: rc:decode-error — the viewer's decoder failed; stage={stage}")
 }
 
 /// FR-132 P1 — does this `rc:decodestat` say its viewer counts decode errors
@@ -10947,7 +11224,12 @@ fn attach_control_handler(
     session_id: bson::oid::ObjectId,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    keyframe_requested: Arc<std::sync::atomic::AtomicBool>,
+    // rc.130 — the session's key frame gate (FR-148 P4b-3: the send tasks'
+    // lanes tell it of each frame), over the atomic the media pumps poll.
+    keyframe_gate: Arc<crate::media_deadline::KeyframeGate>,
+    // FR-148 P4b-3b (D58) — the session's slot for `rc:decodestat`'s `relay`,
+    // which the pumps' class line reads, and (P4b-6) the viewer's `lanes`.
+    viewer_relay: Arc<crate::media_deadline::ViewerRelayReport>,
     // rc.188 — written on every `rc:decodestat` (packed decoded fps + a
     // struggling bit via `viewer_rate::pack_report`); the DC video pumps swap+
     // decode it to drive the viewer-rate fps cap.
@@ -10960,6 +11242,10 @@ fn attach_control_handler(
     // FR-135 §7.1 — `stats` is on this session's new path: keep the viewer's
     // media numbers from `rc:decodestat` (`note_viewer_decodestat`).
     stats_new: bool,
+    // FR-148 AC33 — the session's carrier, which keeps `rc:decodestat`'s
+    // `relay` under every `video_deadline` value and reconciles the record
+    // with it; a change goes back on this channel as `rc:carrier`.
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
 ) {
     // A handle the on_message closure sends replies through (e.g.
     // rc:logs-fetch.reply) over the same DC. #1740 — WEAK: the closure is
@@ -10967,12 +11253,6 @@ fn attach_control_handler(
     // itself, and a session's control channel (with everything its handlers
     // hold) was never freed.
     let dc_for_reply = Arc::downgrade(&dc);
-    // rc.130 — min-gap clamp for browser-requested keyframes (rc:keyframe).
-    // The atomic itself coalesces (the pump forces at most one IDR per encode
-    // regardless of how often it's set) and the browser debounces, but this
-    // bounds a misbehaving/old controller to one forced IDR per gap so a
-    // resync storm can't pile the LARGEST frames onto a congested link.
-    let last_kf_request = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     // rc.191 — display-match cleanup: restore the host's original display
     // mode when the session's control channel closes (normal disconnect,
     // browser tab gone, watchdog pc.close() — all funnel here). The
@@ -11002,12 +11282,13 @@ fn attach_control_handler(
     dc.on_message(Box::new(move |msg| {
         let quality_state = quality_state.clone();
         let target_resolution = target_resolution.clone();
-        let keyframe_requested = keyframe_requested.clone();
+        let keyframe_gate = keyframe_gate.clone();
+        let viewer_relay = viewer_relay.clone();
         let viewer_report = viewer_report.clone();
         let priority = priority.clone();
-        let last_kf_request = last_kf_request.clone();
         let dc_for_reply = dc_for_reply.clone();
         let stats_now = stats_now.clone();
+        let carrier = carrier.clone();
         Box::pin(async move {
             // Trust-but-verify: a malformed message must never crash
             // the data-channel callback (it'd kill the channel for
@@ -11023,7 +11304,7 @@ fn attach_control_handler(
             let val: serde_json::Value = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
-                    debug!(%session_id, %e, "control: malformed JSON, dropped");
+                    debug!(%session_id, e = ?e.to_string(), "control: malformed JSON, dropped");
                     return;
                 }
             };
@@ -11219,7 +11500,7 @@ fn attach_control_handler(
                     // agent's current rolling log file so the
                     // operator can see what's actually happening on
                     // the host without RDPing in. Single round-trip
-                    // for sub-32-KB payloads (rc.23-compatible);
+                    // for a reply that fits one frame (rc.23-compatible);
                     // chunked stream for larger ones because a
                     // single SCTP message can't exceed the
                     // negotiated `max_message_size` (65536 default)
@@ -11266,7 +11547,7 @@ fn attach_control_handler(
                         let text = match serde_json::to_string(&env) {
                             Ok(s) => s,
                             Err(e) => {
-                                debug!(%session_id, %e, "control: rc:logs-fetch.reply serialise failed");
+                                warn!(%session_id, %e, "control: rc:logs-fetch.reply serialise failed");
                                 continue;
                             }
                         };
@@ -11274,7 +11555,7 @@ fn attach_control_handler(
                             break;
                         };
                         if let Err(e) = dc.send_text(text).await {
-                            debug!(%session_id, %e, "control: rc:logs-fetch.reply send failed");
+                            warn!(%session_id, %e, "control: rc:logs-fetch.reply send failed");
                             // Stop sending the rest of the stream —
                             // browser will get a partial response and
                             // can retry. Better than spamming dead
@@ -11361,6 +11642,23 @@ fn attach_control_handler(
                     // kept for the heartbeat and the session's reading. Record
                     // only: nothing above reads it.
                     note_viewer_decodestat(session_id, &val, stats_new);
+                    // FR-148 P4b-3b (D58) — `relay`: what carries the viewer's
+                    // own relay. The newest overwrites, an absent key clears.
+                    viewer_relay.note(&val);
+                    // FR-148 AC33 — and the carrier's own copy of it, kept under
+                    // every `video_deadline` value (the lane's keeps nothing
+                    // under `off`). A change of the session's carrier writes the
+                    // reconciled line; then one `rc:session.stats` (FR-102 P9d's
+                    // road), and `rc:carrier` back on this channel.
+                    if carrier.note(
+                        session_id,
+                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
+                    ) {
+                        let _ = stats_now.try_send(session_id);
+                        if let Some(dc) = dc_for_reply.upgrade() {
+                            send_carrier(&carrier, &dc).await;
+                        }
+                    }
                 }
                 "rc:display-match" => {
                     // rc.191 — viewer asked the host to switch its display to
@@ -11446,39 +11744,40 @@ fn attach_control_handler(
                 }
                 "rc:keyframe" => {
                     // Browser's decode queue backed up → it dropped deltas and
-                    // needs a fresh IDR to resync. Force one (min-gap clamped).
+                    // needs a fresh IDR to resync. Ask the session's gate for
+                    // one (`media_deadline::KeyframeGate`): it passes once
+                    // 500 ms have passed since the gate's last grant
+                    // (`media_deadline::MIN_KF_GAP`). Under
+                    // `ROOMLERD_VIDEO_DEADLINE=on`, while the session's lane puts
+                    // discardable frames on `video-deadline` (P4b-6), P4b-4's
+                    // cost rule spaces it instead (`media_deadline::kf_gap`),
+                    // and an ask the rule refuses is owed: the lane's first
+                    // frame after the rule's gap opens forces it, and a key
+                    // frame written first answers it.
                     // rc.217 — 200 ms → 500 ms: with the #166 worker retrying
                     // at ~4 req/s while gated AND runtime forces now actually
                     // producing IDRs (qsv forced_idr), the old gap allowed up
                     // to 5 big IDRs/s onto a struggling viewer — feeding the
                     // very backlog the resync was meant to clear. 2 IDRs/s is
-                    // plenty for resync and halves the burst load.
-                    const MIN_KF_GAP: Duration = Duration::from_millis(500);
-                    let now = std::time::Instant::now();
-                    let mut guard = last_kf_request.lock().unwrap();
-                    let allow = guard
-                        .map(|t| now.duration_since(t) >= MIN_KF_GAP)
-                        .unwrap_or(true);
-                    // FR-135 R0 (N12) — every ask, and whether the gap dropped
-                    // it: R1's slow recoveries pointed here with no counter.
-                    crate::session_telemetry::counters(session_id).note_keyframe_ask(allow);
-                    if allow {
-                        *guard = Some(now);
-                        drop(guard);
-                        keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                        crate::session_telemetry::counters(session_id).note_keyframe();
+                    // plenty for resync and halves the burst load. The gap is
+                    // the session's gate's, which FR-148 P4b-3's send tasks
+                    // tell of each frame.
+                    // FR-135 R0 (N12) — the gate counts every ask, and whether
+                    // the gap dropped it: R1's slow recoveries pointed here
+                    // with no counter.
+                    if keyframe_gate.ask(session_id) {
                         debug!(%session_id, "control: rc:keyframe — forcing IDR (browser decode-backlog resync)");
                     }
                 }
                 "rc:decode-error" => {
-                    // FR-132 P1 (§3b) — the viewer's decoder failed, and the
-                    // viewer falls back to `<video>` (it sends this BEFORE it
-                    // does). Counted per session for `rc:session.stats`
-                    // (`decode_errors`), the measure a zero-copy canary week
-                    // reads (FR-132 §3d). The first few are logged with their
-                    // stage and sent at once, so a session someone leaves
-                    // right after still reports them; past those a flood is
-                    // counted, never logged or sent early.
+                    // FR-132 P1 (§3b) — the viewer's decoder failed. Counted
+                    // per session for `rc:session.stats` (`decode_errors`),
+                    // the measure a zero-copy canary week reads (FR-132 §3d).
+                    // The first few are logged with their stage and sent at
+                    // once, so a session someone leaves right after still
+                    // reports them; past those a flood is counted, never
+                    // logged or sent early. FR-148 P4b-6 — the line's tail
+                    // names the stage, its prefix unchanged.
                     const LOGGED: u32 = 8;
                     let e = viewer_decode_error(&val);
                     let n = crate::session_telemetry::counters(session_id).note_decode_error();
@@ -11490,7 +11789,8 @@ fn attach_control_handler(
                             path = e.path,
                             codec = %e.codec,
                             error = %e.error,
-                            "control: rc:decode-error — the viewer's decoder failed; it falls back to <video>"
+                            "{}",
+                            decode_error_message(&val, &e)
                         );
                         // Best-effort, as the carrier's is: a full or closed
                         // channel leaves the count to the next 30 s tick.
@@ -11566,13 +11866,21 @@ fn attach_control_handler(
     }));
 }
 
-/// `cursor` data-channel handler. Spawns a pumper task that polls
-/// the OS cursor at 30 Hz and sends `cursor:pos` / `cursor:shape` /
-/// `cursor:hide` JSON messages over the DC. Exits when the DC closes
-/// (the `send_text` call returns an error). The tracker caches shape
-/// bitmaps by HCURSOR handle so repeated polls at the same shape only
-/// send position updates — on a static cursor the bitmap pays for
-/// itself once per shape change (arrow → I-beam → hand → etc.).
+/// `cursor` data-channel handler. Spawns a pumper task that polls the
+/// pointer every [`crate::capture::cursor::DEFAULT_POLL`] (unless
+/// `ROOMLERD_CURSOR_POLL_MS` says otherwise) and sends what changed (#4679):
+/// `cursor:shape` when the pointer changes to another image, `cursor:pos`
+/// when the viewer's copy would change and once a second while it stays the
+/// same, and one `cursor:hide` when the pointer goes
+/// ([`crate::capture::cursor::PosGate`]). It ends with the session, when the
+/// channel closes, or when a `cursor:pos` send fails, and then logs one INFO
+/// line with what it sent.
+///
+/// #4849 — on a SYSTEM-context worker each poll runs on a thread that
+/// rebinds to the input desktop first, so the lock screen's and UAC's
+/// pointer reaches the viewer
+/// ([`crate::system_context::cursor_follow`]); every other worker polls
+/// in this task, as before.
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -11589,15 +11897,23 @@ fn attach_cursor_handler(
     // left in ([`AgentPeer::session_end`]).
     session_end: tokio_util::sync::CancellationToken,
 ) -> JoinHandle<()> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64;
+    // #4207: the `cursor:shape` message, its bitmap scaled to fit one
+    // data-channel message, is built in `capture::cursor::shape_message`.
+    use crate::capture::cursor::PosSend;
+
+    // #4849 — where this session's pointer is read, decided once a session
+    // from the worker's role: a thread that follows the input desktop on a
+    // SYSTEM-context worker, this task anywhere else.
+    #[cfg(all(target_os = "windows", feature = "system-context"))]
+    let mut source = crate::system_context::cursor_follow::PointerSource::for_session();
 
     tokio::spawn(async move {
         // Wait for the DC to be open before starting the pump — a
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
+        #[cfg(not(all(target_os = "windows", feature = "system-context")))]
         let mut tracker = crate::capture::cursor::CursorTracker::new();
-        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (120 Hz) after the field-test host
+        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (125 Hz) after the field-test host
         // field test 2026-05-17 surfaced sluggish cursor tracking even
         // when the controller's local pointermove was timely.
         // Operator perceives "where the cursor is" via:
@@ -11607,11 +11923,11 @@ fn attach_cursor_handler(
         //       polled position (this poller's cadence).
         // The browser hides (a) once (b) reports a shape, so the
         // poller's cadence dominates "feels-responsive" once the
-        // first cursor shape arrives. 120 Hz matches RustDesk and is
-        // cheap: each tick is one GetCursorInfo + JSON encode + DC
-        // send_text, well under 1 ms even on weak hosts. Idle frames
-        // dedupe via the tracker's per-shape cache so we don't burn
-        // DC bandwidth on a static cursor.
+        // first cursor shape arrives. 125 Hz, about RustDesk's 120 Hz, is
+        // cheap: each tick is one GetCursorInfo, well under 1 ms even on
+        // weak hosts. A tick sends only what changed (the tracker sends a
+        // bitmap when the image changes, `PosGate` the position, #4679),
+        // so a still pointer costs one `cursor:pos` a second.
         // FR-98 C4 — the period is a knob for the field A/B
         // (`ROOMLERD_CURSOR_POLL_MS`), read once per session; 8 ms unless set.
         let poll = crate::capture::cursor::poll_interval(node_env("CURSOR_POLL_MS").as_deref());
@@ -11623,12 +11939,17 @@ fn attach_cursor_handler(
         }
         let mut ticker = tokio::time::interval(poll);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Emit cursor:hide once when the cursor disappears so the
-        // browser can clear its overlay; don't keep re-emitting.
-        let mut last_hidden = false;
-        loop {
+        // #4679 — what the viewer's copy of the pointer is, and so what a
+        // poll sends: a change, the same `cursor:pos` a second on, or one
+        // `cursor:hide` when the pointer goes.
+        let mut gate = crate::capture::cursor::PosGate::default();
+        // What the channel carried, for the INFO line when the pump ends.
+        let started = std::time::Instant::now();
+        let (mut polls, mut pos_sent, mut pos_restated) = (0u64, 0u64, 0u64);
+        let (mut shapes_sent, mut shape_send_failed, mut hides_sent) = (0u64, 0u64, 0u64);
+        let why = loop {
             tokio::select! {
-                _ = session_end.cancelled() => return,
+                _ = session_end.cancelled() => break "session_end",
                 _ = ticker.tick() => {}
             }
             // ⚠️ `Closing` too, not only `Closed`: a channel the device
@@ -11639,7 +11960,7 @@ fn attach_cursor_handler(
             // session, for the life of the daemon.
             let state = dc.ready_state();
             if channel_gone(state) {
-                return;
+                break "channel_gone";
             }
             // Attached before the channel opens (`on_data_channel` fires
             // first): a send now would fail and end the poller for good, so
@@ -11647,66 +11968,110 @@ fn attach_cursor_handler(
             if state == webrtc::data_channel::data_channel_state::RTCDataChannelState::Connecting {
                 continue;
             }
-            match tracker.poll() {
+            polls += 1;
+            // #4849 — a following source's poll is an ask to its thread, so
+            // the session's end is heard while the answer is awaited.
+            #[cfg(all(target_os = "windows", feature = "system-context"))]
+            let tick = tokio::select! {
+                _ = session_end.cancelled() => break "session_end",
+                tick = source.poll() => tick,
+            };
+            #[cfg(not(all(target_os = "windows", feature = "system-context")))]
+            let tick = tracker.poll();
+            let pointer = match tick {
                 Some(tick) => {
-                    last_hidden = false;
                     if let Some(shape) = &tick.shape {
-                        let b64 = BASE64.encode(&shape.bgra);
-                        let msg = serde_json::json!({
-                            "t": "cursor:shape",
-                            "id": tick.shape_id,
-                            "w": shape.width,
-                            "h": shape.height,
-                            "hx": shape.hotspot_x,
-                            "hy": shape.hotspot_y,
-                            "bgra": b64,
-                            // Optional CSS `cursor` keyword for stock
-                            // system cursors ("text", "default", …);
-                            // null for app-custom cursors. Lets the
-                            // browser render the viewer's native OS
-                            // cursor instead of this bitmap. Additive —
-                            // old browsers ignore it.
-                            "css": shape.css,
-                        });
-                        if let Ok(s) = serde_json::to_string(&msg) {
-                            let _ = dc.send_text(s).await;
+                        // #4207: `shape_message` scales a bitmap down until the
+                        // message fits what a peer takes in one message
+                        // (`capture::cursor::SHAPE_MESSAGE_BUDGET`). A shape is
+                        // sent when the pointer changes to it, so a failed send
+                        // warns once for that change, and the pump goes on: a
+                        // refused message is not a closed channel (a closed one
+                        // ends the pump at the `cursor:pos` send below).
+                        let s = crate::capture::cursor::shape_message(tick.shape_id, shape);
+                        let bytes = s.len();
+                        if let Err(e) = dc.send_text(s).await {
+                            shape_send_failed += 1;
+                            warn!(
+                                %session_id,
+                                shape_id = tick.shape_id,
+                                w = shape.width,
+                                h = shape.height,
+                                bytes,
+                                error = %e,
+                                "cursor:shape send failed; the viewer keeps its previous pointer"
+                            );
+                        } else {
+                            shapes_sent += 1;
                         }
                     }
-                    // Express the native-pixel cursor position in the
-                    // encoded frame's pixel space so the browser overlay
-                    // (which divides by the decoded `mediaIntrinsicW/H`)
-                    // lands correctly when the controller downscales.
-                    // No-op (scale 1.0) at native resolution. The shape
-                    // hotspot is bitmap-local and stays unscaled — the
-                    // browser subtracts it after this multiply.
-                    let (sx, sy) = cursor_scale_from_dims(
-                        capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
-                        encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                    let msg = serde_json::json!({
-                        "t": "cursor:pos",
-                        "id": tick.shape_id,
-                        "x": (tick.x as f32 * sx).round() as i32,
-                        "y": (tick.y as f32 * sy).round() as i32,
-                    });
-                    if let Ok(s) = serde_json::to_string(&msg)
-                        && dc.send_text(s).await.is_err()
-                    {
+                    Some((tick.shape_id, tick.x, tick.y))
+                }
+                None => None,
+            };
+            // Express the native-pixel cursor position in the
+            // encoded frame's pixel space so the browser overlay
+            // (which divides by the decoded `mediaIntrinsicW/H`)
+            // lands correctly when the controller downscales.
+            // No-op (scale 1.0) at native resolution. The shape
+            // hotspot is bitmap-local and stays unscaled — the
+            // browser subtracts it after this multiply. The gate
+            // compares the scaled place, as it is sent (#4679).
+            let scale = cursor_scale_from_dims(
+                capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
+                encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            match gate.poll(pointer, scale, std::time::Instant::now()) {
+                Some(PosSend::Changed(s)) => {
+                    if dc.send_text(s).await.is_err() {
                         debug!(%session_id, "cursor DC closed — stopping pump");
-                        return;
+                        break "pos_send_failed";
                     }
+                    pos_sent += 1;
                 }
-                None => {
-                    if !last_hidden {
-                        last_hidden = true;
-                        let msg = serde_json::json!({ "t": "cursor:hide" });
-                        if let Ok(s) = serde_json::to_string(&msg) {
-                            let _ = dc.send_text(s).await;
-                        }
+                Some(PosSend::Restated(s)) => {
+                    if dc.send_text(s).await.is_err() {
+                        debug!(%session_id, "cursor DC closed — stopping pump");
+                        break "pos_send_failed";
                     }
+                    pos_restated += 1;
                 }
+                // Once when the pointer goes, the send's result ignored as
+                // before: a closed channel ends the pump at its state check.
+                Some(PosSend::Hide(s)) => {
+                    let _ = dc.send_text(s).await;
+                    hides_sent += 1;
+                }
+                None => {}
             }
-        }
+        };
+        // #4849 — a following source's thread is gone (joined, or said to be
+        // late) before the line is written. Elsewhere: no follow, zeros.
+        #[cfg(all(target_os = "windows", feature = "system-context"))]
+        let crate::system_context::cursor_follow::FollowEnd {
+            desktop_follow,
+            desktop_switches,
+            rebind_failed,
+        } = source.end().await;
+        #[cfg(not(all(target_os = "windows", feature = "system-context")))]
+        let (desktop_follow, desktop_switches, rebind_failed) = (false, 0u64, 0u64);
+        // #4679 — one line a session: the device's side of the channel's rate.
+        // Field reads parse it by name: new fields go at the end (#4849).
+        info!(
+            %session_id,
+            ran_ms = started.elapsed().as_millis() as u64,
+            polls,
+            pos_sent,
+            pos_restated,
+            shapes_sent,
+            shape_send_failed,
+            hides_sent,
+            why,
+            desktop_follow,
+            desktop_switches,
+            rebind_failed,
+            "cursor poller: ended (#4679)"
+        );
     })
 }
 
@@ -11983,7 +12348,7 @@ fn cursor_scale_from_dims(native_dims: u64, encoded_dims: u64) -> (f32, f32) {
 fn attach_log_only(dc: Arc<RTCDataChannel>, session_id: bson::oid::ObjectId) {
     let label = dc.label().to_string();
     dc.on_message(Box::new(move |msg| {
-        debug!(%session_id, %label, bytes = msg.data.len(), "DC msg (unhandled)");
+        debug!(%session_id, ?label, bytes = msg.data.len(), "DC msg (unhandled)");
         // FR-101 P4b-2 — a view-only session's input channel lands here: what
         // it sends is never injected, but the person sending it is present,
         // and the idle limit must not end their session under them.
@@ -12070,6 +12435,18 @@ fn attach_clipboard_handler(
         warn!(%session_id, "clipboard: init failed — DC will no-op");
         return;
     };
+    attach_clipboard(dc, session_id, cb, session_end);
+}
+
+/// #3733 — [`attach_clipboard_handler`] past its two gates, moved here as it
+/// was: the channel's handlers on `cb`. A test hands it a clipboard of its own.
+#[cfg(feature = "clipboard")]
+fn attach_clipboard(
+    dc: Arc<RTCDataChannel>,
+    session_id: bson::oid::ObjectId,
+    cb: crate::clipboard::Clipboard,
+    session_end: &tokio_util::sync::CancellationToken,
+) {
     // rc.44 — per-session reassembler for `clipboard:write-chunk`
     // envelopes. Shared across all on_message callbacks via the Arc.
     // Browser-side chunker is bounded at 14 KB per envelope; this
@@ -12155,7 +12532,7 @@ fn attach_clipboard_handler(
                     rx.frame(&msg.data)
                 };
                 if let Err(reason) = res {
-                    debug!(%session_id, %reason, "clipboard: dropped binary frame");
+                    debug!(%session_id, ?reason, "clipboard: dropped binary frame");
                 }
                 return;
             }
@@ -12167,7 +12544,7 @@ fn attach_clipboard_handler(
             let parsed = match parsed {
                 Ok(p) => p,
                 Err(e) => {
-                    debug!(%session_id, %e, "clipboard: unparseable JSON");
+                    debug!(%session_id, e = ?e.to_string(), "clipboard: unparseable JSON");
                     return;
                 }
             };
@@ -12220,13 +12597,13 @@ fn attach_clipboard_handler(
                     };
                     match outcome {
                         crate::clipboard::WriteChunkOutcome::Pending => {
-                            debug!(%session_id, id=%id, seq, bytes=chunk_bytes, "clipboard: chunk accepted, awaiting more");
+                            debug!(%session_id, id=?id, seq, bytes=chunk_bytes, "clipboard: chunk accepted, awaiting more");
                         }
                         crate::clipboard::WriteChunkOutcome::Complete(full_text) => {
                             let bytes = full_text.len();
                             match cb.write(full_text).await {
                                 Ok(()) => {
-                                    info!(%session_id, id=%id, bytes, chunks=seq + 1, "clipboard: wrote chunked payload to host");
+                                    info!(%session_id, id=?id, bytes, chunks=seq + 1, "clipboard: wrote chunked payload to host");
                                     tally_clipboard(session_id, TransferDirection::ToHost, bytes);
                                     // v2 ack, keyed by the chunk id the
                                     // browser already assigns. Old UIs
@@ -12241,7 +12618,7 @@ fn attach_clipboard_handler(
                                     }
                                 }
                                 Err(e) => {
-                                    warn!(%session_id, id=%id, %e, "clipboard: chunked write failed");
+                                    warn!(%session_id, id=?id, %e, "clipboard: chunked write failed");
                                     let reply = serde_json::json!({
                                         "t": "clipboard:error",
                                         "message": format!("{e}"),
@@ -12254,7 +12631,7 @@ fn attach_clipboard_handler(
                             }
                         }
                         crate::clipboard::WriteChunkOutcome::Rejected(reason) => {
-                            warn!(%session_id, id=%id, %reason, "clipboard: chunk rejected");
+                            warn!(%session_id, id=?id, ?reason, "clipboard: chunk rejected");
                             let reply = serde_json::json!({
                                 "t": "clipboard:error",
                                 "message": reason,
@@ -12543,10 +12920,10 @@ fn attach_clipboard_handler(
                     };
                     match res {
                         Ok(()) => {
-                            debug!(%session_id, %id, w, h, bytes, "clipboard: image write begin")
+                            debug!(%session_id, ?id, w, h, bytes, "clipboard: image write begin")
                         }
                         Err(reason) => {
-                            warn!(%session_id, %id, %reason, "clipboard: image begin rejected");
+                            warn!(%session_id, ?id, ?reason, "clipboard: image begin rejected");
                             let reply = serde_json::json!({
                                 "t": "clipboard:error",
                                 "message": reason,
@@ -12569,10 +12946,10 @@ fn attach_clipboard_handler(
                     };
                     match res {
                         Ok(()) => {
-                            debug!(%session_id, %id, html_bytes, text_bytes, "clipboard: html write begin")
+                            debug!(%session_id, ?id, html_bytes, text_bytes, "clipboard: html write begin")
                         }
                         Err(reason) => {
-                            warn!(%session_id, %id, %reason, "clipboard: html begin rejected");
+                            warn!(%session_id, ?id, ?reason, "clipboard: html begin rejected");
                             let reply = serde_json::json!({
                                 "t": "clipboard:error",
                                 "message": reason,
@@ -12596,10 +12973,10 @@ fn attach_clipboard_handler(
                     };
                     match res {
                         Ok(()) => {
-                            debug!(%session_id, %id, rtf_bytes, html_bytes, text_bytes, "clipboard: native write begin")
+                            debug!(%session_id, ?id, rtf_bytes, html_bytes, text_bytes, "clipboard: native write begin")
                         }
                         Err(reason) => {
-                            warn!(%session_id, %id, %reason, "clipboard: native begin rejected");
+                            warn!(%session_id, ?id, ?reason, "clipboard: native begin rejected");
                             let reply = serde_json::json!({
                                 "t": "clipboard:error",
                                 "message": reason,
@@ -12680,11 +13057,11 @@ async fn finish_rich_write(
             "id": id,
             "bytes": bytes,
         }),
-        Err(message) => {
-            warn!(%session_id, id, %message, "clipboard: rich write failed");
+        Err(reason) => {
+            warn!(%session_id, id, ?reason, "clipboard: rich write failed");
             serde_json::json!({
                 "t": "clipboard:error",
-                "message": message,
+                "message": reason,
                 "id": id,
             })
         }
@@ -12950,10 +13327,21 @@ async fn send_clipboard_image(
 /// no worker serves this session. It says what to do: once someone is signed
 /// in, the next session is the worker's; a Mac with two rows serves its
 /// screen and files on the person's own row. The viewer shows it on the
-/// transfer, or in the drawer.
+/// transfer, or in the drawer. #4566 — on two rows: a one-row Mac's root
+/// daemon says [`FILES_ON_A_ONE_ROW_MAC`].
 pub(crate) const FILES_IN_THE_PERSONS_SESSION: &str = "File transfer on this Mac needs someone \
      signed in at its screen and runs in their session, not in this one. Reconnect once someone \
-     is signed in, or connect to the Mac's user-session agent.";
+     is signed in, or connect to the Mac's user-session roomlerd.";
+
+/// #4566 — the same reason on a one-row Mac, whose root daemon is the Mac's
+/// only row (`consent_relay::one_row`), so there is no user-session roomlerd
+/// to send the viewer to. File transfer there runs in the screen worker of
+/// the person signed in at the screen, and a channel that opens in the root
+/// daemon belongs to a session no screen worker served. Worded as the
+/// no-picture sentence is (`capture::mac_no_display_hint`).
+pub(crate) const FILES_ON_A_ONE_ROW_MAC: &str = "File transfer on this Mac runs as the person \
+     signed in at its screen, in their screen worker, and none served this session. Reconnect \
+     once someone is signed in at the Mac.";
 
 /// #3757 — whether the process that holds a session's peer serves the
 /// session's `files` channel ([`files_channel`]).
@@ -12983,17 +13371,30 @@ pub(crate) enum FilesChannel {
 /// never hands its own to the daemon; a new offer is decided again where it
 /// lands. Every other process serves the channel as before. Pure, so the
 /// rule is a test on every OS.
-pub(crate) fn files_channel(on_macos: bool, root: bool) -> FilesChannel {
+///
+/// #4566 — `one_row`: this is a one-row Mac's root daemon
+/// (`consent_relay::one_row`). It declines as a two-row Mac's does, and only
+/// its reason differs: [`FILES_ON_A_ONE_ROW_MAC`], which names no other row.
+pub(crate) fn files_channel(on_macos: bool, root: bool, one_row: bool) -> FilesChannel {
     if on_macos && root {
-        FilesChannel::Declined(FILES_IN_THE_PERSONS_SESSION)
+        FilesChannel::Declined(if one_row {
+            FILES_ON_A_ONE_ROW_MAC
+        } else {
+            FILES_IN_THE_PERSONS_SESSION
+        })
     } else {
         FilesChannel::Served
     }
 }
 
-/// [`files_channel`] for this process, by its own effective uid.
+/// [`files_channel`] for this process, by its own effective uid, and whether
+/// it is a one-row Mac's root daemon.
 pub(crate) fn files_channel_here() -> FilesChannel {
-    files_channel(cfg!(target_os = "macos"), effective_uid_is_root())
+    files_channel(
+        cfg!(target_os = "macos"),
+        effective_uid_is_root(),
+        crate::consent_relay::one_row(),
+    )
 }
 
 /// #3757 — whether this process's file access runs as root: its effective
@@ -13059,7 +13460,7 @@ pub(crate) fn attach_files_declined(
                 return; // a chunk for a transfer that was never accepted
             }
             if let Some(reply) = declined_reply(&msg.data, why) {
-                let _ = dc.send_text(reply).await;
+                let _ = send_files_frame(&dc, reply).await;
             }
         })
     }));
@@ -13072,7 +13473,7 @@ pub(crate) fn attach_files_declined(
 /// settles on its `req_id`), `files:error` for anything else (a transfer's
 /// waiter settles on its `id`). A frame that does not parse is answered with
 /// no id, as the FILES-denied channel answers it. Pure.
-fn declined_reply(frame: &[u8], why: &str) -> Option<String> {
+fn declined_reply(frame: &[u8], why: &str) -> Option<crate::files::FilesFrame> {
     let parsed = std::str::from_utf8(frame)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
@@ -13090,30 +13491,21 @@ fn declined_reply(frame: &[u8], why: &str) -> Option<String> {
         .and_then(|t| t.as_str())
         == Some("files:dir");
     let reply = if listing {
-        serde_json::to_string(&crate::files::FilesOutgoing::DirError {
+        crate::files::FilesOutgoing::DirError {
             req_id: &field("req_id"),
             message: why,
-        })
+        }
+        .frame()
     } else {
-        serde_json::to_string(&crate::files::FilesOutgoing::Error {
+        crate::files::FilesOutgoing::Error {
             id: &field("id"),
             message: why,
-        })
+        }
+        .frame()
     };
     reply.ok()
 }
 
-/// Wire the `files` DC to a per-session file-transfer handler. Strings
-/// carry control frames (`files:begin`/`files:end` + agent replies);
-/// binary frames are chunk payloads appended to the current in-flight
-/// transfer. The handler enforces one active transfer at a time and
-/// replies with `files:accepted` / `files:progress` / `files:complete`
-/// / `files:error` over the same channel.
-///
-/// Public so `crates/tests/src/file_dc_tests.rs` can attach the same
-/// dispatcher to a loopback DC and lock the wire format end-to-end.
-/// The dispatcher itself stays private (free fns below) — only the
-/// wiring entry point is needed across crates.
 /// Multi-user P3 — the FILES-denied handler: every control frame gets an
 /// explicit `files:error` (addressed by the frame's own `id` when present, so
 /// the browser's per-transfer waiter rejects instead of timing out) and
@@ -13154,6 +13546,18 @@ pub fn attach_files_denied(
     on_session_end(&dc, session_end, || async {});
 }
 
+/// Wire the `files` DC to a per-session file-transfer handler. Strings
+/// carry control frames (`files:begin`/`files:end` + agent replies);
+/// binary frames are chunk payloads appended to the current in-flight
+/// transfer. The handler enforces one active transfer at a time and
+/// replies with `files:accepted` / `files:progress` / `files:complete`
+/// / `files:error` over the same channel. #3785 — a refused begin is its
+/// upload's only answer: the chunks and the end behind it get none.
+///
+/// Public so `agents/roomlerd/tests/file_dc.rs` can attach the same
+/// dispatcher to a loopback DC and lock the wire format end-to-end.
+/// The dispatcher itself stays private (free fns below) — only the
+/// wiring entry point is needed across crates.
 pub fn attach_files_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -13167,20 +13571,25 @@ pub fn attach_files_handler(
     dc.on_close(Box::new(move || {
         let h = handler_for_close.clone();
         Box::pin(async move {
-            h.abort().await;
+            // #3682 — and a listing still running drops its answer.
+            h.channel_closed().await;
         })
     }));
     let handler_for_end = handler.clone();
+    // #4082 — where an upload's end places its file, off the read loop. Its
+    // sender lives in the message callback below, and goes with it.
+    let placements = spawn_placement_lane(&dc, handler.listings_closed(), session_id);
     dc.on_message(Box::new(move |msg| {
         let dc = dc_for_handler.clone();
         let handler = handler.clone();
+        let placements = placements.clone();
         Box::pin(async move {
             // FR-101 P4b-2 — every message the controller sends here (an
             // upload's chunks, a request to browse or download) is activity
             // for the session's idle limit.
             crate::session_telemetry::counters(session_id).note_transfer();
             if msg.is_string {
-                handle_files_control(dc, handler, session_id, &msg.data).await;
+                handle_files_control(dc, handler, session_id, &placements, &msg.data).await;
             } else {
                 handle_files_chunk(dc, handler, session_id, &msg.data).await;
             }
@@ -13234,10 +13643,104 @@ fn on_session_end<F, Fut>(
     });
 }
 
+/// #4082 — a files channel's placement lane: the uploads whose end its read
+/// loop took out of the slot ([`crate::files::FilesHandler::begin_end`]),
+/// each placed in a task of its own ([`crate::files::Ending::place`]), one
+/// at a time, in the order their ends arrived. A begin read while an end
+/// places is taken at once, and its own end waits here for the earlier
+/// placement (D2-A), so their answers keep their order. Each is answered by
+/// [`answer_upload_end`].
+///
+/// ⚠️ The lane holds no channel and no handler: the channel only weakly, its
+/// end by `over` (the channel's close or the session's end). Its sender lives
+/// in the channel's message callback, which [`on_session_end`] lets go, and
+/// the lane ends once the placements queued by then are done. A placement is
+/// never stopped part way: its file lands whole, as when the read loop ran
+/// it, and only its answer is dropped.
+fn spawn_placement_lane(
+    dc: &Arc<RTCDataChannel>,
+    over: tokio_util::sync::CancellationToken,
+    session_id: bson::oid::ObjectId,
+) -> mpsc::UnboundedSender<crate::files::Ending> {
+    let (lane, mut endings) = mpsc::unbounded_channel::<crate::files::Ending>();
+    let dc = Arc::downgrade(dc);
+    tokio::spawn(async move {
+        while let Some(ending) = endings.recv().await {
+            let id = ending.id().to_string();
+            // A task of its own: a panic there is this upload's error, and
+            // the lane goes on to the next.
+            let placed = tokio::spawn(ending.place())
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("placing the file stopped: {e}")));
+            answer_upload_end(&dc, &over, session_id, &id, placed).await;
+        }
+    });
+    lane
+}
+
+/// #4082 — an upload's one answer, from its placement lane: `files:complete`,
+/// or the end's `files:error`, in the words the read loop sent them. Logged,
+/// and the file noted for the session's audit while it keeps its counters
+/// (FR-101 P3; none are made for a session that is over). Sent only while the
+/// channel lives, never after its close or its session's end, and the send
+/// races that end ([`or_stopped`]).
+async fn answer_upload_end(
+    dc: &std::sync::Weak<RTCDataChannel>,
+    over: &tokio_util::sync::CancellationToken,
+    session_id: bson::oid::ObjectId,
+    id: &str,
+    placed: anyhow::Result<(std::path::PathBuf, u64)>,
+) {
+    match &placed {
+        Ok((path, bytes)) => {
+            info!(%session_id, %id, bytes, path = ?path, "files: complete");
+            // FR-101 P3 — the audit gets the name's hash, never the name.
+            if let Some(counters) = crate::session_telemetry::peek(session_id) {
+                counters.note_file(
+                    TransferDirection::ToHost,
+                    &path
+                        .file_name()
+                        .map(|n| n.to_string_lossy())
+                        .unwrap_or_default(),
+                    *bytes,
+                );
+            }
+        }
+        Err(e) => warn!(%session_id, ?id, e = ?e.to_string(), "files: end failed"),
+    }
+    let dc = dc
+        .upgrade()
+        .filter(|dc| !over.is_cancelled() && !channel_gone(dc.ready_state()));
+    let Some(dc) = dc else {
+        debug!(%session_id, %id, "files: the end's answer is not sent: its channel closed, or its session ended");
+        return;
+    };
+    match placed {
+        Ok((path, bytes)) => {
+            let path_str = path.to_string_lossy();
+            let complete = crate::files::FilesOutgoing::Complete {
+                id,
+                path: &path_str,
+                bytes,
+            };
+            let _ = or_stopped(over, send_files_json(&dc, &complete)).await;
+        }
+        Err(e) => {
+            let message = format!("{e}");
+            let error = crate::files::FilesOutgoing::Error {
+                id,
+                message: &message,
+            };
+            let _ = or_stopped(over, send_files_json(&dc, &error)).await;
+        }
+    }
+}
+
 async fn handle_files_control(
     dc: Arc<RTCDataChannel>,
     handler: crate::files::FilesHandler,
     session_id: bson::oid::ObjectId,
+    placements: &mpsc::UnboundedSender<crate::files::Ending>,
     data: &[u8],
 ) {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -13297,28 +13800,39 @@ async fn handle_files_control(
                 }
             }
         }
-        crate::files::FilesIncoming::End { id } => match handler.end(&id).await {
-            Ok((path, bytes)) => {
-                info!(%session_id, %id, bytes, path = ?path, "files: complete");
-                // FR-101 P3 — the audit gets the name's hash, never the name.
-                crate::session_telemetry::counters(session_id).note_file(
-                    TransferDirection::ToHost,
-                    &path
-                        .file_name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default(),
-                    bytes,
-                );
-                let path_str = path.to_string_lossy();
-                send_files_json(
-                    &dc,
-                    &crate::files::FilesOutgoing::Complete {
-                        id: &id,
-                        path: &path_str,
-                        bytes,
-                    },
-                )
-                .await;
+        // #3785 — the end of an upload whose begin this channel refused: the
+        // begin's `files:error` was that upload's answer and the viewer has
+        // settled it, so the end gets none, as its chunks got none.
+        crate::files::FilesIncoming::End { id } if handler.refused_at_begin(&id) => {
+            debug!(%session_id, ?id, "files: the end of an upload whose begin was refused is dropped");
+        }
+        // #4082 — another end of an upload whose end is placing it now: that
+        // end answers it, once, and its staging is left to it.
+        crate::files::FilesIncoming::End { id } if crate::files::upload_ending(&id) => {
+            debug!(%session_id, ?id, "files: another end of an upload being placed is dropped");
+        }
+        // #4082 — the upload leaves the channel's slot here, at once, and its
+        // file is placed in the channel's placement lane, which answers it
+        // ([`spawn_placement_lane`]). This loop never waits for a placement,
+        // which can copy a large file for minutes, so whatever comes behind
+        // the end is read at once: a listing, a download's cancel, the next
+        // upload's begin.
+        crate::files::FilesIncoming::End { id } => match handler.begin_end(&id).await {
+            Ok(ending) => {
+                if placements.send(ending).is_err() {
+                    // Never while this callback lives, which holds the lane's
+                    // sender. The upload's staging stays for a resume, as an
+                    // abort leaves it.
+                    warn!(%session_id, ?id, "files: end failed — the placement lane is gone");
+                    send_files_json(
+                        &dc,
+                        &crate::files::FilesOutgoing::Error {
+                            id: &id,
+                            message: "the upload's end could not be placed; resume it",
+                        },
+                    )
+                    .await;
+                }
             }
             Err(e) => {
                 warn!(%session_id, ?id, e = ?e.to_string(), "files: end failed");
@@ -13366,12 +13880,16 @@ async fn handle_files_control(
             // upload only when its resume loop gives up, which since
             // rc.23's endless retry it never does.
             let out_cancelled = handler.cancel_outgoing(&id).await;
+            // #4082 (D1-A) — an upload whose end is placing it is left to
+            // that end: it is not stopped, and its staging is not removed
+            // (`cancel_incoming`). This line says so.
+            let ending = crate::files::upload_ending(&id);
             // #3688 — an upload's id is one plain name
             // (`files::transfer_id`): any other is refused, and the viewer
             // told, as at files:begin and files:resume.
             match handler.cancel_incoming(&id).await {
                 Ok(in_cancelled) => info!(
-                    %session_id, %id, out_cancelled, in_cancelled,
+                    %session_id, %id, out_cancelled, in_cancelled, ending,
                     "files: cancel requested"
                 ),
                 Err(e) => {
@@ -13388,7 +13906,11 @@ async fn handle_files_control(
                 }
             }
         }
-        crate::files::FilesIncoming::Dir { req_id, path } => {
+        crate::files::FilesIncoming::Dir {
+            req_id,
+            path,
+            paged,
+        } => {
             if !crate::files::is_remote_browse_enabled() {
                 info!(%session_id, ?req_id, path = ?path, "files: dir refused — remote browse disabled");
                 send_files_json(
@@ -13401,39 +13923,9 @@ async fn handle_files_control(
                 .await;
                 return;
             }
-            match crate::files::list_dir(&path).await {
-                Ok(listing) => {
-                    info!(
-                        %session_id, ?req_id,
-                        path = ?listing.path,
-                        entries = listing.entries.len(),
-                        "files: dir listed"
-                    );
-                    let parent_owned = listing.parent.clone();
-                    send_files_json(
-                        &dc,
-                        &crate::files::FilesOutgoing::DirList {
-                            req_id: &req_id,
-                            path: &listing.path,
-                            parent: parent_owned.as_deref(),
-                            entries: &listing.entries,
-                        },
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    warn!(%session_id, ?req_id, path = ?path, e = ?e.to_string(), "files: dir failed");
-                    let msg = format!("{e}");
-                    send_files_json(
-                        &dc,
-                        &crate::files::FilesOutgoing::DirError {
-                            req_id: &req_id,
-                            message: &msg,
-                        },
-                    )
-                    .await;
-                }
-            }
+            // #3682 (D1-B) — never awaited here: this loop reads the
+            // channel's next message only once this one is handled.
+            spawn_dir_listing(dc.clone(), handler, session_id, req_id, path, paged);
         }
         crate::files::FilesIncoming::Resume {
             id,
@@ -13474,6 +13966,110 @@ async fn handle_files_control(
                     .await;
                 }
             }
+        }
+    }
+}
+
+/// #3682 (D1-B) — a folder listing, in a task of its own. The files channel's
+/// read loop hands `files:dir` here and goes on reading, so a cancel or a
+/// chunk sent behind a listing that waits on a share is read at once. The
+/// listing is bounded as a whole and takes the channel's lane, one step at a
+/// time ([`crate::files::FilesHandler::list_dir`]). Its answer carries the
+/// request's `req_id`, which the viewer matches, so a later listing's answer
+/// may come first.
+fn spawn_dir_listing(
+    dc: Arc<RTCDataChannel>,
+    handler: crate::files::FilesHandler,
+    session_id: bson::oid::ObjectId,
+    req_id: String,
+    path: String,
+    paged: bool,
+) {
+    tokio::spawn(answer_dir_listing(
+        dc, handler, session_id, req_id, path, paged,
+    ));
+}
+
+/// [`spawn_dir_listing`]'s task, answering on `dc`. Once the channel closes
+/// or the session ends it stops and drops its answer, and it never sends on a
+/// channel that has closed. The answer's send races that end too
+/// ([`or_stopped`], #1730): after a network drop a send can park for good on
+/// a channel that still reads open, and the task kept the channel and the
+/// handler for as long as the agent ran.
+async fn answer_dir_listing<S: DownloadSink>(
+    dc: S,
+    handler: crate::files::FilesHandler,
+    session_id: bson::oid::ObjectId,
+    req_id: String,
+    path: String,
+    paged: bool,
+) {
+    let closed = handler.listings_closed();
+    let listed = tokio::select! {
+        () = closed.cancelled() => return,
+        listed = handler.list_dir(&path) => listed,
+    };
+    if closed.is_cancelled() || dc.gone() {
+        return;
+    }
+    match listed {
+        Ok(listing) => {
+            let (frames, bytes) =
+                crate::files::dir_pages::answer_measured(&req_id, &listing, paged);
+            let pages = frames.iter().filter(|f| f.kind == "files:dir-list").count();
+            info!(
+                %session_id, ?req_id,
+                path = ?listing.path,
+                entries = listing.entries.len(),
+                capped = listing.capped,
+                bytes,
+                pages,
+                "files: dir listed"
+            );
+            send_listing_frames(&dc, &closed, frames).await;
+        }
+        Err(e) => {
+            warn!(%session_id, ?req_id, path = ?path, e = ?e.to_string(), "files: dir failed");
+            let message = format!("{e}");
+            let msg = crate::files::FilesOutgoing::DirError {
+                req_id: &req_id,
+                message: &message,
+            };
+            let _ = or_stopped(&closed, dc.send_json(&msg)).await;
+        }
+    }
+}
+
+/// #4121 — a listing's frames ([`crate::files::dir_pages`]), in order. Each
+/// waits while the channel's buffer is over the download pumps' high-water
+/// mark (a listing in pages never fills it alone, but it shares the channel
+/// with them), and the frames stop at the channel's end, the session's, or
+/// the first send that fails, which [`send_files_frame`] logs.
+async fn send_listing_frames<S: DownloadSink>(
+    dc: &S,
+    closed: &tokio_util::sync::CancellationToken,
+    frames: Vec<crate::files::FilesFrame>,
+) {
+    const BACKPRESSURE_HIGH: usize = 4 * 1024 * 1024;
+    for frame in frames {
+        // ⚠️ After a drop the buffer never drains (only a SACK lowers it):
+        // the channel's state ends the wait too.
+        loop {
+            match or_stopped(closed, dc.buffered()).await {
+                Ok(buffered) if buffered > BACKPRESSURE_HIGH => {}
+                Ok(_) => break,
+                Err(_) => return,
+            }
+            if or_stopped(closed, tokio::time::sleep(Duration::from_millis(20)))
+                .await
+                .is_err()
+                || dc.gone()
+            {
+                return;
+            }
+        }
+        if dc.gone() || !matches!(or_stopped(closed, dc.send_frame(frame)).await, Ok(Ok(()))) {
+            return;
         }
     }
 }
@@ -13802,6 +14398,12 @@ async fn pump_outgoing_file<S: DownloadSink>(
     let stop = &offer.cancel;
 
     let mut file = or_stopped(stop, handler.open_outgoing(&offer.id)).await??;
+    #[cfg(test)]
+    or_stopped(
+        stop,
+        crate::files::drawer_edges::seams::sending_waits(&offer.id),
+    )
+    .await?;
     let mut buf = vec![0u8; CHUNK];
     let mut total: u64 = 0;
     let mut last_progress: u64 = 0;
@@ -13885,9 +14487,32 @@ async fn handle_files_chunk(
 }
 
 async fn send_files_json(dc: &Arc<RTCDataChannel>, msg: &crate::files::FilesOutgoing<'_>) {
-    if let Ok(s) = serde_json::to_string(msg) {
-        let _ = dc.send_text(s).await;
+    if let Ok(frame) = msg.frame() {
+        let _ = send_files_frame(dc, frame).await;
     }
+}
+
+/// #4121 — every answer on the files channel goes out here, a listing's
+/// pages among them, and the send's result comes back. A send that fails is
+/// a WARN naming the frame's kind, size, id and the error, never its text:
+/// a listing names a person's files. One line an answer at most: a stop
+/// (`or_stopped`) drops the send rather than failing it, the senders stop at
+/// the channel's end, and no listing frame is over the stack's limit.
+async fn send_files_frame(
+    dc: &RTCDataChannel,
+    frame: crate::files::FilesFrame,
+) -> anyhow::Result<()> {
+    let crate::files::FilesFrame { kind, id, text } = frame;
+    let bytes = text.len();
+    let sent = dc
+        .send_text(text)
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from);
+    if let Err(e) = &sent {
+        warn!(kind, bytes, id = ?id, e = %e, "files: answer not sent");
+    }
+    sent
 }
 
 /// #1730 — what a download pump needs of its data channel: the channel
@@ -13903,6 +14528,12 @@ trait DownloadSink: Send + Sync {
         &self,
         msg: &crate::files::FilesOutgoing<'_>,
     ) -> impl std::future::Future<Output = ()> + Send;
+    /// #4121 — one frame, as serialized, and whether it went: a listing's
+    /// pages stop at the first that did not.
+    fn send_frame(
+        &self,
+        frame: crate::files::FilesFrame,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
     /// Closed, or begun to ([`channel_gone`]).
     fn gone(&self) -> bool;
 }
@@ -13919,6 +14550,9 @@ impl DownloadSink for Arc<RTCDataChannel> {
     }
     async fn send_json(&self, msg: &crate::files::FilesOutgoing<'_>) {
         send_files_json(self, msg).await
+    }
+    async fn send_frame(&self, frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+        send_files_frame(self, frame).await
     }
     fn gone(&self) -> bool {
         channel_gone(self.ready_state())
@@ -15339,6 +15973,113 @@ mod tests {
         );
     }
 
+    /// FR-148 P4b-6 (R-5) — the `rc:decode-error` arm's log line names the
+    /// viewer's stage at its tail, by the parse's equality (`restart` among
+    /// the stages: P4b-6's restart in place reports with it), `other` for a
+    /// value it does not know and `none` when the message names none. Its
+    /// prefix stays `control: rc:decode-error`, byte for byte, which a field
+    /// read keys on, and it no longer says the viewer falls back to
+    /// `<video>`. The arm logs that text, the first few a session.
+    #[test]
+    fn rc_decode_error_s_log_names_the_stage_and_keeps_its_prefix() {
+        use super::{decode_error_message, viewer_decode_error};
+        use serde_json::json;
+        let line = |val: &serde_json::Value| decode_error_message(val, &viewer_decode_error(val));
+        for (stage, word) in [
+            (json!("decode"), "decode"),
+            (json!("configure"), "configure"),
+            (json!("pipe"), "pipe"),
+            (json!("restart"), "restart"),
+            (json!("Decode"), "other"),
+            (json!(""), "other"),
+            (json!(7), "other"),
+            (json!(null), "none"),
+        ] {
+            let val = json!({ "t": "rc:decode-error", "stage": stage, "path": "webcodecs" });
+            assert_eq!(
+                line(&val),
+                format!("control: rc:decode-error — the viewer's decoder failed; stage={word}"),
+                "{stage}"
+            );
+        }
+        let bare = line(&json!({ "t": "rc:decode-error" }));
+        assert!(bare.starts_with("control: rc:decode-error "), "{bare}");
+        assert!(bare.ends_with("; stage=none"), "{bare}");
+        assert!(!bare.contains("<video>"), "{bare}");
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let arm = &src[src.find("\"rc:decode-error\" => {").unwrap()..];
+        let arm = &arm[..arm.find("\"rc:apps.list\"").unwrap()];
+        assert_eq!(
+            arm.matches("decode_error_message(&val, &e)").count(),
+            1,
+            "{arm}"
+        );
+        assert!(!arm.contains("falls back to <video>\""), "{arm}");
+        assert!(
+            arm.contains("\"control: rc:decode-error (past the logged few)\""),
+            "{arm}"
+        );
+    }
+
+    /// FR-148 P4b-6 step 6f — the FFmpeg pump runs the chain rule
+    /// (`encode::kf_policy::KeyframeGate::chain_rule`, whose cells are in
+    /// `kf_policy`). `media_pump_ffmpeg_dc` compiles only with
+    /// `ffmpeg-encoder`, so its wiring is proved on its text, as the
+    /// `rc:decode-error` arm's is above. In its hand-off loop the followers'
+    /// fan-out comes first, then the rule, and only then the send task's
+    /// hand-off (`on_media_write`, `try_send`), with the withheld packet's
+    /// `continue` between the rule and the hand-off. The `Full` arm reports the
+    /// shed and asks there. Each ask is counted as `resync`, the heartbeat
+    /// carries `chain_withheld`, and 6c's one-frame-late resync is gone from the
+    /// pump and from the gate. The pump's head is built with `concat!`, since
+    /// the other pins on it count one in this file.
+    #[test]
+    fn the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let head = concat!("async fn ", "media_pump_ffmpeg_dc", "(");
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let pump = &src[src.find(head).unwrap()..];
+        let pump = &pump[..pump.find("\n}\n").unwrap()];
+        let at = |hay: &str, needle: &str| {
+            hay.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump's hand-off"))
+        };
+        let lp = &pump[at(pump, "for pkt in packets {")..];
+        let lp = &lp[..at(lp, "send_us += send_start.elapsed()")];
+        let fan_out = at(lp, "pipeline.fan_out(");
+        let rule = at(lp, "kf_gate.chain_rule(pkt.is_keyframe,");
+        let write = at(lp, "delivery.on_media_write(");
+        let send = at(lp, "send_tx.try_send(");
+        assert!(
+            fan_out < rule && rule < write && write < send,
+            "fan_out {fan_out}, the rule {rule}, on_media_write {write}, try_send {send}"
+        );
+        let withheld = &lp[rule..write];
+        assert!(withheld.contains("if chain.ask {"), "{withheld}");
+        assert!(withheld.contains("if !chain.hand_off {"), "{withheld}");
+        assert!(withheld.contains("continue;"), "{withheld}");
+        let full =
+            &lp[at(lp, "TrySendError::Full(_)) => {")..at(lp, "TrySendError::Closed(_)) => {")];
+        assert!(full.contains("kf_gate.on_shed("), "{full}");
+        assert_eq!(
+            lp.matches("enc.request_keyframe().await;").count(),
+            2,
+            "{lp}"
+        );
+        assert_eq!(lp.matches("IdrCause::Resync").count(), 2, "{lp}");
+        assert!(
+            pump.contains("chain_withheld = kf_gate.chain_withheld(),"),
+            "the heartbeat's field"
+        );
+        for old in ["take_resync", "note_resync_needed"] {
+            assert!(!pump.contains(old), "{old} is still in the pump");
+        }
+        let gate = include_str!("encode/kf_policy.rs");
+        for old in ["fn take_resync", "fn note_resync_needed", "resync_pending:"] {
+            assert!(!gate.contains(old), "{old} is still in kf_policy");
+        }
+    }
+
     /// FR-132 P1 — only a viewer that says so counts: `de: 1` (what
     /// `decodeStatWireMessage` sends) or `true`; absent or anything else is an
     /// older viewer, whose session's decode errors read as not counted.
@@ -15575,6 +16316,66 @@ mod tests {
             assert_eq!(arm_of(Some(arm)), format!("{head}{tail}"));
         }
         assert_eq!(arm_of(None), format!("{head}}}"));
+    }
+
+    /// FR-148 AC33 — lock the `rc:carrier` wire shape, which the viewer's
+    /// `parseControlInbound` reads: one key beside `t`, a carrier code in its
+    /// wire and storage spelling, or `null` while the record is pending.
+    #[test]
+    fn the_carrier_message_shape() {
+        use crate::session_carrier::SessionCarrier;
+        assert_eq!(
+            super::carrier_payload(None),
+            r#"{"t":"rc:carrier","carrier":null}"#
+        );
+        assert_eq!(
+            super::carrier_payload(Some(SessionCarrier::TurnLocal)),
+            r#"{"t":"rc:carrier","carrier":"turn_local"}"#
+        );
+        for c in SessionCarrier::ALL {
+            let payload = super::carrier_payload(Some(c));
+            let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+            assert_eq!(v["t"], "rc:carrier", "{payload}");
+            assert_eq!(v["carrier"], c.as_str(), "{payload}");
+            assert_eq!(v.as_object().map(|o| o.len()), Some(2), "{payload}");
+        }
+    }
+
+    /// FR-148 AC33 — the carrier keeps the viewer's report under every
+    /// `video_deadline` value. A lane slot no pump has told to keep (as
+    /// under `off`) keeps nothing, while the carrier's own copy, fed beside
+    /// it as the `rc:decodestat` arm feeds both, reconciles the record.
+    #[test]
+    fn the_carrier_keeps_the_report_under_off() {
+        use crate::media_deadline::{ViewerRelay, ViewerRelayReport};
+        use crate::session_carrier::{
+            CandidateKind, CarrierRecord, PairView, RemoteRelay, SessionCarrier,
+        };
+        let lane = ViewerRelayReport::default();
+        let carrier = CarrierRecord::default();
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        carrier.record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let val = serde_json::json!({ "t": "rc:decodestat", "fps": 30, "relay": "udp" });
+        lane.note(&val);
+        let changed = carrier.note(bson::oid::ObjectId::new(), ViewerRelay::of_decodestat(&val));
+        assert_eq!(
+            lane.newest(),
+            None,
+            "a lane told to keep nothing keeps nothing"
+        );
+        assert!(changed, "the carrier kept the report and reconciled");
+        assert_eq!(carrier.get(), Some(SessionCarrier::Turn));
     }
 
     /// FR-119 P1 — the frame-rate answer rides `rc:video-info` as trailing
@@ -16103,7 +16904,7 @@ mod tests {
 mod video_bytes_wire_tests {
     use super::{
         CHUNK_HEADER_BYTES, agent_epoch_us, chunk_framed, clock_echo_json, frame_video_bytes,
-        video_bytes_is_keyframe,
+        video_bytes_is_discardable, video_bytes_is_keyframe,
     };
 
     /// Lock the exact byte layout that `rc-vp9-444-worker.ts`'s
@@ -16213,6 +17014,38 @@ mod video_bytes_wire_tests {
         assert!(!video_bytes_is_keyframe(&[0, 0, 0]));
     }
 
+    /// FR-148 P4b-6 — bit 1 of the flags byte marks a discardable frame, one
+    /// no later frame predicts from, and bit 0 stays the key frame: each
+    /// reader reads its own bit only, over every value of the two, and a
+    /// record too short to hold the flags byte reads false for both.
+    /// `frame_video_bytes` never sets bit 1: `encode::layering::record_bytes`
+    /// does, on a frame libvpx made discardable (P4b-6 6d).
+    #[test]
+    fn the_discardable_bit_and_the_key_frame_bit_read_apart() {
+        for (flags, key, discardable) in [
+            (0x00, false, false),
+            (0x01, true, false),
+            (0x02, false, true),
+            (0x03, true, true),
+        ] {
+            let mut wire = frame_video_bytes(b"frame", false, 9);
+            wire[4] = flags;
+            assert_eq!(video_bytes_is_keyframe(&wire), key, "{flags:#04x}");
+            assert_eq!(
+                video_bytes_is_discardable(&wire),
+                discardable,
+                "{flags:#04x}"
+            );
+        }
+        assert!(video_bytes_is_discardable(&[0, 0, 0, 0, 0x02]));
+        for short in [&[][..], &[0x03][..], &[0x03, 0x03, 0x03, 0x03][..]] {
+            assert!(!video_bytes_is_keyframe(short), "{short:?}");
+            assert!(!video_bytes_is_discardable(short), "{short:?}");
+        }
+        assert_eq!(frame_video_bytes(b"idr", true, 7)[4], 0x01);
+        assert_eq!(frame_video_bytes(b"p", false, 7)[4], 0x00);
+    }
+
     #[test]
     fn empty_payload_still_emits_full_13_byte_header() {
         // Edge case: libvpx can emit zero-byte show=0 hidden frames.
@@ -16301,7 +17134,7 @@ mod session_end_tests {
     /// closed, and then held at `Closing` for good, which is exactly where a
     /// channel the device closed itself is often left.
     async fn lone_channel(label: &str) -> (Arc<RTCPeerConnection>, Arc<RTCDataChannel>) {
-        let api = APIBuilder::new().build();
+        let api = crate::test_net::api(); // #4500
         let pc = Arc::new(
             api.new_peer_connection(RTCConfiguration::default())
                 .await
@@ -16339,7 +17172,7 @@ mod session_end_tests {
     /// Where the tracker reports no pointer, the poller sends nothing after
     /// its one `cursor:hide`, so no failed send ends it: only the state or
     /// the session can. Red with the check reading only `Closed`: the
-    /// channel sits at `Closing` and the poller runs on at 120 Hz. (It waits
+    /// channel sits at `Closing` and the poller runs on at 125 Hz. (It waits
     /// through `Connecting` without sending, so this holds where the tracker
     /// does report a pointer too; red on Windows `mf-encoder` without that
     /// wait: its first send ends the poller before anything is closed.)
@@ -16464,6 +17297,113 @@ mod session_end_tests {
     }
 }
 
+/// #4849 — the real cursor poller over a real channel, its pointer read on a
+/// thread that follows the input desktop, the thread's ports faked
+/// (`system_context::cursor_follow::fakes`): what the viewer hears, and
+/// that the thread ends with the poller, whatever ends it.
+#[cfg(all(test, target_os = "windows", feature = "system-context"))]
+mod cursor_follow_tests {
+    use super::files_channel_tests::Pair;
+    use super::*;
+    use crate::system_context::cursor_follow::fakes::{FakePorts, Seen, pointer};
+    use crate::system_context::cursor_follow::{END_WITHIN, PointerSource, test_hook};
+    use crate::system_context::desktop_rebind::DesktopChange;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    /// The poller, attached as `on_data_channel` attaches it, with a
+    /// following source on fake ports that answer `rebinds` in turn and read
+    /// a pointer at (10, 20), image 7. Returns the pair, the poller, the
+    /// device's end of the channel, and what the ports saw.
+    async fn following_poller(
+        rebinds: Vec<Result<DesktopChange, &'static str>>,
+    ) -> (Pair, JoinHandle<()>, Arc<RTCDataChannel>, Seen) {
+        let (seen, ports) = FakePorts::factory(rebinds, Some(pointer()));
+        test_hook::place(PointerSource::open(true, ports));
+        let slot = Arc::new(Mutex::new(None));
+        let attached = slot.clone();
+        let pair = Pair::open_with("cursor", move |dc, session_end| {
+            let dims = Arc::new(AtomicU64::new(0));
+            let poller = attach_cursor_handler(
+                dc.clone(),
+                bson::oid::ObjectId::new(),
+                dims.clone(),
+                dims,
+                session_end.clone(),
+            );
+            *attached.lock().unwrap() = Some((poller, dc));
+        })
+        .await;
+        let (poller, device) = slot.lock().unwrap().take().expect("the poller");
+        (pair, poller, device, seen)
+    }
+
+    fn shown() -> serde_json::Value {
+        json!({"t": "cursor:pos", "id": 7, "x": 10, "y": 20})
+    }
+
+    /// The viewer gets the pointer the thread reads, and the session's end
+    /// ends the thread before the poller's line: the ports are gone by the
+    /// time the poller is. Red when the thread does not stop.
+    #[tokio::test]
+    async fn a_following_poller_shows_the_pointer_and_its_thread_ends_with_the_session() {
+        let (mut pair, poller, _device, seen) = following_poller(vec![]).await;
+        assert_eq!(pair.heard(1).await, [shown()]);
+        assert!(!poller.is_finished(), "the poller ended on its own");
+        let started = std::time::Instant::now();
+        pair.end_session();
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller outlived its session")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its session");
+        assert!(started.elapsed() < END_WITHIN, "{:?}", started.elapsed());
+        pair.close().await;
+    }
+
+    /// The channel going ends the poller and its thread, the session still
+    /// live. Red when the thread does not stop.
+    #[tokio::test]
+    async fn a_following_pollers_thread_ends_when_its_channel_goes() {
+        let (mut pair, poller, device, seen) = following_poller(vec![]).await;
+        assert_eq!(pair.heard(1).await, [shown()]);
+        device.close().await.expect("close");
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller ran on after its channel went")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its channel");
+        pair.close().await;
+    }
+
+    /// Two failed rebinds read as no pointer: the viewer hears one
+    /// `cursor:hide`, as before #4849 on the secure desktop, and the next
+    /// rebind that succeeds (here onto `Winlogon`) shows the pointer again.
+    /// Red when a failed rebind ends the thread: the pointer stays hidden.
+    #[tokio::test]
+    async fn a_failed_rebind_hides_the_pointer_once_and_the_poller_shows_it_again() {
+        let (mut pair, poller, _device, seen) = following_poller(vec![
+            Ok(DesktopChange::Unchanged),
+            Err("no input desktop"),
+            Err("no input desktop"),
+            Ok(DesktopChange::Switched("Winlogon".into())),
+        ])
+        .await;
+        assert_eq!(
+            pair.heard(3).await,
+            [shown(), json!({"t": "cursor:hide"}), shown()]
+        );
+        pair.end_session();
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller outlived its session")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its session");
+        pair.close().await;
+    }
+}
+
 /// #1730 — a download must end where it is PARKED when it is stopped, not
 /// at its next check. A dead channel is simulated by a sink whose send (or
 /// `buffered_amount`) never returns, the shape a network-dropped session had
@@ -16485,6 +17425,9 @@ mod download_stop_tests {
             std::future::pending().await
         }
         async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {}
+        async fn send_frame(&self, _frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn gone(&self) -> bool {
             false
         }
@@ -16504,6 +17447,9 @@ mod download_stop_tests {
             Ok(())
         }
         async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {}
+        async fn send_frame(&self, _frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn gone(&self) -> bool {
             false
         }
@@ -16522,6 +17468,9 @@ mod download_stop_tests {
             Ok(())
         }
         async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {}
+        async fn send_frame(&self, _frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn gone(&self) -> bool {
             false
         }
@@ -16677,6 +17626,10 @@ pub(crate) mod folder_download_as_the_person_tests {
             let json = serde_json::to_string(msg).expect("a message as JSON");
             self.said.lock().unwrap().push(json);
         }
+        async fn send_frame(&self, frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            self.said.lock().unwrap().push(frame.text);
+            Ok(())
+        }
         fn gone(&self) -> bool {
             false
         }
@@ -16791,7 +17744,7 @@ pub(crate) mod folder_download_as_the_person_tests {
 #[cfg(test)]
 mod stopped_at_screen_tests {
     use super::*;
-    use crate::rc_sessions::RcSessionRegistry;
+    use crate::rc_sessions::{RcSessionRegistry, Via};
     use bson::oid::ObjectId;
 
     fn listed(reg: &RcSessionRegistry, session: ObjectId, kill: crate::rc_sessions::KillSender) {
@@ -16821,7 +17774,7 @@ mod stopped_at_screen_tests {
             no_video.load(std::sync::atomic::Ordering::Relaxed),
             "the loop can name the end"
         );
-        assert_eq!(killed.try_recv().ok(), Some(sid), "the session's end");
+        assert_eq!(killed.try_recv().ok(), Some((sid, Via::NoVideo))); // the session's end
         assert!(killed.try_recv().is_err(), "asked once, not every second");
     }
 
@@ -16843,7 +17796,7 @@ mod stopped_at_screen_tests {
         assert!(killed.try_recv().is_err(), "nothing to end yet");
         listed(&reg, sid, kill);
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(killed.try_recv().ok(), Some(sid));
+        assert_eq!(killed.try_recv().ok(), Some((sid, Via::NoVideo)));
         assert!(!pump.is_finished(), "only the teardown ends the pump");
         pump.abort();
     }
@@ -16888,7 +17841,7 @@ mod stopped_at_screen_tests {
         );
         assert_eq!(
             killed.try_recv().ok(),
-            Some(sid),
+            Some((sid, Via::ShareStop)),
             "the session's Disconnect"
         );
         assert!(killed.try_recv().is_err(), "asked once, not every second");
@@ -16909,7 +17862,7 @@ mod stopped_at_screen_tests {
         assert!(killed.try_recv().is_err(), "nothing to end yet");
         listed(&reg, sid, kill);
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(killed.try_recv().ok(), Some(sid));
+        assert_eq!(killed.try_recv().ok(), Some((sid, Via::ShareStop)));
         pump.abort();
     }
 
@@ -16946,12 +17899,12 @@ mod stopped_at_screen_tests {
         tokio::select! {
             _ = end_stopped_at_screen(owner, &reg, Some(&pipeline)) => unreachable!("it never returns"),
             () = async {
-                assert_eq!(killed.recv().await, Some(follower), "the follower first");
+                assert_eq!(killed.recv().await, Some((follower, Via::ShareStop)), "the follower first");
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 assert!(killed.try_recv().is_err(), "the owner waits while its follower is still on");
                 // The follower's own teardown aborts its task, which drops its guard.
                 drop(guard);
-                assert_eq!(killed.recv().await, Some(owner), "then the owner");
+                assert_eq!(killed.recv().await, Some((owner, Via::ShareStop)), "then the owner");
             } => {}
         }
     }
@@ -16969,45 +17922,26 @@ pub(crate) mod files_log_tests {
     /// file writes it: no colour, one event a line. A `#[tokio::test]` polls
     /// its body, and the tasks it spawns, on its own thread.
     pub(crate) struct Logged {
-        buf: Arc<std::sync::Mutex<Vec<u8>>>,
-        _default: tracing::subscriber::DefaultGuard,
-        // Two dispatchers, never one: with one, a callsite's interest is
-        // taken once for every thread (`derp`'s `logged`).
-        _second: tracing::Dispatch,
+        log: roomler_log_capture::Captured,
+        _scope: roomler_log_capture::Scope,
     }
 
     impl Logged {
         pub(crate) fn start(level: tracing::Level) -> Self {
-            #[derive(Clone)]
-            struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Buf {
-                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(b);
-                    Ok(b.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let writer = Buf(buf.clone());
-            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
                 .without_time()
                 .with_target(false)
                 .with_max_level(level)
-                .with_writer(move || writer.clone())
                 .finish();
             Self {
-                buf,
-                _default: tracing::subscriber::set_default(subscriber),
-                _second: second,
+                log,
+                _scope: roomler_log_capture::set_default(subscriber),
             }
         }
 
         pub(crate) fn text(&self) -> String {
-            String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+            self.log.text()
         }
     }
 
@@ -17022,6 +17956,9 @@ pub(crate) mod files_log_tests {
             Ok(())
         }
         async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {}
+        async fn send_frame(&self, _frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
         fn gone(&self) -> bool {
             false
         }
@@ -17080,23 +18017,35 @@ mod files_channel_tests {
 
     /// The decision: a root process on a Mac holds the peer of a session no
     /// GUI worker serves, so it declines the channel with the reason. Red on
-    /// master, where every process served it.
+    /// master, where every process served it. #4566 — on one row too, with
+    /// its own reason (below).
     #[test]
     fn a_macs_root_daemon_declines_the_files_channel() {
-        assert_eq!(files_channel(true, true), FilesChannel::Declined(WHY));
+        assert_eq!(
+            files_channel(true, true, false),
+            FilesChannel::Declined(WHY)
+        );
+        assert!(matches!(
+            files_channel(true, true, true),
+            FilesChannel::Declined(_)
+        ));
     }
 
     /// Every other process serves the channel as before: a GUI worker (the
     /// one a delegated session's peer lives in) and a per-user install run as
     /// the person, and Linux and Windows keep their own rules (#3688, #3669).
+    /// #4566 — on one row or two: off macOS, and in a process that is not
+    /// root, the one-row input changes nothing.
     #[test]
     fn every_other_process_serves_it_as_before() {
-        for (on_macos, root) in [(true, false), (false, true), (false, false)] {
-            assert_eq!(
-                files_channel(on_macos, root),
-                FilesChannel::Served,
-                "on macOS: {on_macos}, root: {root}"
-            );
+        for one_row in [false, true] {
+            for (on_macos, root) in [(true, false), (false, true), (false, false)] {
+                assert_eq!(
+                    files_channel(on_macos, root, one_row),
+                    FilesChannel::Served,
+                    "on macOS: {on_macos}, root: {root}, one row: {one_row}"
+                );
+            }
         }
     }
 
@@ -17108,15 +18057,84 @@ mod files_channel_tests {
         for words in [
             "needs someone signed in at its screen",
             "Reconnect once someone is signed in",
-            "user-session agent",
+            "user-session roomlerd",
         ] {
             assert!(WHY.contains(words), "{words:?} is not in {WHY:?}");
         }
     }
 
+    /// #4566 — a one-row Mac's root daemon is that Mac's only row: there is
+    /// no user-session roomlerd, and no other row, to send the viewer to. Its
+    /// reason names none. It says that file transfer runs as the person signed
+    /// in at the screen, that no screen worker served this session, and when a
+    /// reconnect helps, as the no-picture sentence does
+    /// (`capture::mac_no_display_hint`). Red on master, whose reason sent the
+    /// viewer to the Mac's user-session roomlerd.
+    #[test]
+    fn a_one_row_macs_declined_files_channel_names_no_row() {
+        let FilesChannel::Declined(why) = files_channel(true, true, true) else {
+            panic!("a one-row Mac's root daemon declines the channel");
+        };
+        for row in [
+            "user-session roomlerd",
+            "person's own row",
+            "-daemon row",
+            "user-session",
+        ] {
+            assert!(!why.contains(row), "{row:?} is in {why:?}");
+        }
+        assert!(!why.to_lowercase().contains("connect to"), "{why:?}");
+        for words in [
+            "runs as the person signed in at its screen",
+            "screen worker",
+            "none served this session",
+            "Reconnect once someone is signed in at the Mac.",
+        ] {
+            assert!(why.contains(words), "{words:?} is not in {why:?}");
+        }
+    }
+
+    /// #4566 — a two-row Mac's root daemon keeps its reason, byte for byte:
+    /// there the person's own row serves the screen and files.
+    #[test]
+    fn a_two_row_macs_declined_files_channel_keeps_its_reason() {
+        assert_eq!(
+            files_channel(true, true, false),
+            FilesChannel::Declined(
+                "File transfer on this Mac needs someone signed in at its screen and runs in \
+                 their session, not in this one. Reconnect once someone is signed in, or \
+                 connect to the Mac's user-session roomlerd."
+            )
+        );
+    }
+
+    /// #4566 — each reason reaches the viewer whole. It goes out through serde
+    /// (`files::FilesOutgoing::frame`), not spliced into a JSON literal by
+    /// hand, so it needs no escaping rule of its own: a listing's answer and a
+    /// transfer's carry it byte for byte, on one row or two.
+    #[test]
+    fn every_reason_reaches_the_viewer_whole() {
+        for one_row in [false, true] {
+            let FilesChannel::Declined(why) = files_channel(true, true, one_row) else {
+                panic!("a Mac's root daemon declines the channel (one row: {one_row})");
+            };
+            for frame in [
+                json!({"t": "files:dir", "req_id": "ls-1", "path": "/"}),
+                json!({"t": "files:get", "id": "dl-1", "path": "/etc/hosts"}),
+            ] {
+                let reply = declined_reply(frame.to_string().as_bytes(), why)
+                    .expect("a declined frame is answered");
+                let heard: Value = serde_json::from_str(&reply.text).expect("the answer is JSON");
+                assert_eq!(heard["message"], why, "one row: {one_row}, {frame}");
+            }
+        }
+    }
+
     /// This process's own facts: on a Mac its effective uid decides, and
     /// every other OS serves. The macOS job runs it as the runner's user
-    /// (served) and under sudo (declined).
+    /// (served) and under sudo (declined). A test process is never a one-row
+    /// Mac's root daemon (`DelegateHost::set_one_row` registers no host under
+    /// test), so its reason is the two-row one.
     #[test]
     fn this_process_follows_its_own_effective_uid() {
         let expected = if cfg!(target_os = "macos") && euid_is_root() {
@@ -17142,7 +18160,7 @@ mod files_channel_tests {
     /// The declined channel's answer to one control frame, as JSON.
     fn reply_to(frame: &[u8]) -> Value {
         let reply = declined_reply(frame, WHY).expect("a declined frame is answered");
-        serde_json::from_str(&reply).expect("the answer is JSON")
+        serde_json::from_str(&reply.text).expect("the answer is JSON")
     }
 
     /// A listing's answer is the drawer's: `files:dir-error` on its `req_id`.
@@ -17190,21 +18208,41 @@ mod files_channel_tests {
 
     /// A viewer's `files` channel to a device end routed by [`attach_files`],
     /// both in this process. Every candidate travels in the SDP (no trickle),
-    /// as `media_share`'s `viewer_channel` does.
-    struct Pair {
+    /// as `media_share`'s `viewer_channel` does. #3785's tests use it too
+    /// (`refused_upload_tests`).
+    pub(super) struct Pair {
         /// The viewer's peer, then the device's.
         pcs: [Arc<RTCPeerConnection>; 2],
-        viewer: Arc<RTCDataChannel>,
+        pub(super) viewer: Arc<RTCDataChannel>,
         heard: mpsc::UnboundedReceiver<String>,
         session_end: CancellationToken,
     }
 
     impl Pair {
-        async fn open(permissions: Permissions, served: FilesChannel) -> Self {
+        pub(super) async fn open(permissions: Permissions, served: FilesChannel) -> Self {
+            // The production router, as `AgentPeer`'s `on_data_channel` calls it.
+            Self::open_with("files", |device, session_end| {
+                attach_files(
+                    device,
+                    bson::oid::ObjectId::new(),
+                    permissions,
+                    served,
+                    session_end,
+                )
+            })
+            .await
+        }
+
+        /// #3733 — a channel named `label`, whose device end `attach` takes
+        /// with the session's end, before the channel opens.
+        pub(super) async fn open_with(
+            label: &str,
+            attach: impl FnOnce(Arc<RTCDataChannel>, &CancellationToken),
+        ) -> Self {
             let pc = || async {
                 Arc::new(
-                    APIBuilder::new()
-                        .build()
+                    // #4500 — loopback only.
+                    crate::test_net::api()
                         .new_peer_connection(RTCConfiguration::default())
                         .await
                         .expect("a peer connection"),
@@ -17212,9 +18250,9 @@ mod files_channel_tests {
             };
             let (viewer_pc, device_pc) = (pc().await, pc().await);
             let viewer = viewer_pc
-                .create_data_channel("files", None)
+                .create_data_channel(label, None)
                 .await
-                .expect("a files channel");
+                .expect("a data channel");
             let (heard_tx, heard) = mpsc::unbounded_channel();
             viewer.on_message(Box::new(move |msg| {
                 let heard_tx = heard_tx.clone();
@@ -17260,22 +18298,15 @@ mod files_channel_tests {
                 .expect("the answer");
             let device = tokio::time::timeout(Duration::from_secs(30), dc_rx)
                 .await
-                .expect("the files channel never reached the device")
+                .expect("the channel never reached the device")
                 .expect("the channel's sender");
-            // The production router, as `AgentPeer`'s `on_data_channel` calls it.
             let session_end = CancellationToken::new();
-            attach_files(
-                device,
-                bson::oid::ObjectId::new(),
-                permissions,
-                served,
-                &session_end,
-            );
+            attach(device, &session_end);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while viewer.ready_state() != RTCDataChannelState::Open {
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "the viewer's files channel never opened"
+                    "the viewer's {label} channel never opened"
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -17287,7 +18318,7 @@ mod files_channel_tests {
             }
         }
 
-        async fn ask(&self, frame: &Value) {
+        pub(super) async fn ask(&self, frame: &Value) {
             self.viewer
                 .send_text(frame.to_string())
                 .await
@@ -17295,7 +18326,7 @@ mod files_channel_tests {
         }
 
         /// The next `n` frames the viewer heard, fewer if they stop coming.
-        async fn heard(&mut self, n: usize) -> Vec<Value> {
+        pub(super) async fn heard(&mut self, n: usize) -> Vec<Value> {
             let mut got = Vec::new();
             while got.len() < n {
                 match tokio::time::timeout(Duration::from_secs(20), self.heard.recv()).await {
@@ -17304,6 +18335,14 @@ mod files_channel_tests {
                 }
             }
             got
+        }
+
+        /// #4121 — the next frame the viewer hears within `wait`, as sent.
+        pub(super) async fn next_within(&mut self, wait: Duration) -> Option<String> {
+            tokio::time::timeout(wait, self.heard.recv())
+                .await
+                .ok()
+                .flatten()
         }
 
         /// Anything more the viewer hears within `wait`.
@@ -17315,9 +18354,15 @@ mod files_channel_tests {
             got
         }
 
+        /// #4082 — the session ends, and the peers stay up until
+        /// [`Self::close`].
+        pub(super) fn end_session(&self) {
+            self.session_end.cancel();
+        }
+
         /// The session ends, and both peers are closed: a peer that is only
         /// dropped frees nothing (its sockets belong to its ICE agent's tasks).
-        async fn close(self) {
+        pub(super) async fn close(self) {
             self.session_end.cancel();
             for pc in self.pcs {
                 let _ = pc.close().await;
@@ -17339,7 +18384,7 @@ mod files_channel_tests {
         let file = file.to_string_lossy().into_owned();
         let mut pair = Pair::open(
             Permissions::default() | Permissions::FILES,
-            files_channel(true, true),
+            files_channel(true, true, false),
         )
         .await;
         pair.ask(&json!({"t": "files:dir", "req_id": "ls-1", "path": folder}))
@@ -17436,7 +18481,7 @@ mod files_channel_tests {
     /// its words, whoever serves it: the grant is asked first, as before.
     #[tokio::test]
     async fn a_session_without_files_keeps_the_not_granted_channel() {
-        let mut pair = Pair::open(Permissions::default(), files_channel(true, true)).await;
+        let mut pair = Pair::open(Permissions::default(), files_channel(true, true, false)).await;
         pair.ask(&json!({"t": "files:begin", "id": "up-9", "name": "a.txt", "size": 3}))
             .await;
         let answered = pair.heard(1).await;
@@ -17470,5 +18515,1576 @@ mod files_channel_tests {
             }
             assert_eq!(files_channel_here(), FilesChannel::Declined(WHY));
         }
+    }
+}
+
+/// #3785 — what the viewer hears of an upload whose `files:begin` the device
+/// refused, over a real channel through the production router
+/// ([`attach_files`]): the refusal, and nothing more of it. The viewer sends
+/// an upload's chunks and its end right behind its begin, without waiting for
+/// `files:accepted`, so a small file is wholly on the wire before the refusal.
+///
+/// Not inside `files_channel_tests`: the macOS job runs that module again
+/// under sudo, and an upload here writes into a temp folder, which a root
+/// writer outside the person's profile does not (FR-84 D4).
+#[cfg(test)]
+mod refused_upload_tests {
+    use super::files_channel_tests::Pair;
+    use super::*;
+    use roomler_ai_remote_control::permissions::Permissions;
+    use serde_json::{Value, json};
+
+    /// One byte over the 2 GiB cap: a begin refused on every OS, before
+    /// anything on the host is touched. The field's refusals (nobody signed in
+    /// to a Windows service's session, #3048; a seat0 lookup out of time on a
+    /// Linux system install, #3711) are answered from the same place, which a
+    /// test process cannot reach: it is neither LocalSystem nor root.
+    const OVER_THE_CAP: u64 = 2 * 1024 * 1024 * 1024 + 1;
+
+    /// The cap's refusal of upload `id`, as the viewer hears it.
+    fn over_the_cap(id: &str) -> Value {
+        json!({
+            "t": "files:error",
+            "id": id,
+            "message": format!("transfer size {OVER_THE_CAP} exceeds the 2147483648 B cap"),
+        })
+    }
+
+    async fn served() -> Pair {
+        Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await
+    }
+
+    /// The frames the viewer hears before the answer to `probe`: an end for an
+    /// upload this channel never began, which is always answered. One channel,
+    /// in order, so by then every frame sent before the probe has had its
+    /// answer, if it gets one, but an upload's end that was taken: its answer
+    /// comes from the channel's placement lane once the file is placed, and
+    /// can come after the probe's (#4082).
+    async fn heard_before(pair: &mut Pair, probe: &str) -> Vec<Value> {
+        pair.ask(&json!({"t": "files:end", "id": probe})).await;
+        let mut before = Vec::new();
+        loop {
+            let Some(frame) = pair.heard(1).await.pop() else {
+                panic!("{probe} was never answered; heard before it: {before:?}");
+            };
+            if frame["id"] == probe {
+                return before;
+            }
+            before.push(frame);
+        }
+    }
+
+    /// The issue: a refused small upload's begin, its one chunk and its end,
+    /// sent back to back as the viewer sends them, are answered with exactly
+    /// one `files:error`, the begin's reason. Red on master, which answered
+    /// the chunk ("no active transfer") and the end ("no active transfer to
+    /// end") with one more each.
+    #[tokio::test]
+    async fn a_refused_small_upload_is_answered_once() {
+        let mut pair = served().await;
+        pair.ask(&json!({"t": "files:begin", "id": "up-1", "name": "a.txt", "size": OVER_THE_CAP}))
+            .await;
+        pair.viewer
+            .send(&Bytes::from_static(b"abc"))
+            .await
+            .expect("the chunk went out");
+        pair.ask(&json!({"t": "files:end", "id": "up-1"})).await;
+        let heard = heard_before(&mut pair, "never-begun").await;
+        pair.close().await;
+
+        let errors = heard.iter().filter(|f| f["t"] == "files:error").count();
+        assert_eq!(
+            errors, 1,
+            "the files:error frames of one refused upload: {heard:?}"
+        );
+        assert_eq!(heard, vec![over_the_cap("up-1")]);
+    }
+
+    /// A `files:error` for upload `id`, saying `message`.
+    fn error(id: &str, message: &str) -> Value {
+        json!({"t": "files:error", "id": id, "message": message})
+    }
+
+    /// The control: a chunk and an end for an upload this channel never began
+    /// are still answered, each with its own `files:error` as before, and so
+    /// is an end for one never begun after a refused upload.
+    #[tokio::test]
+    async fn an_upload_never_begun_is_still_answered() {
+        let mut pair = served().await;
+        pair.viewer
+            .send(&Bytes::from_static(b"abc"))
+            .await
+            .expect("the chunk went out");
+        pair.ask(&json!({"t": "files:end", "id": "up-2"})).await;
+        pair.ask(&json!({"t": "files:begin", "id": "up-1", "name": "a.txt", "size": OVER_THE_CAP}))
+            .await;
+        pair.ask(&json!({"t": "files:end", "id": "up-1"})).await;
+        pair.ask(&json!({"t": "files:end", "id": "up-3"})).await;
+        let heard = heard_before(&mut pair, "never-begun").await;
+        pair.close().await;
+
+        assert_eq!(
+            heard,
+            vec![
+                error("", "no active transfer"),
+                error("up-2", "no active transfer to end"),
+                over_the_cap("up-1"),
+                error("up-3", "no active transfer to end"),
+            ]
+        );
+    }
+
+    /// A retry: a begin with an id this channel refused runs as a fresh
+    /// begin. Accepted, its chunk lands and its end completes it, and the file
+    /// holds that chunk alone, not the one dropped behind the refusal.
+    #[tokio::test]
+    async fn a_retry_with_a_refused_id_runs_as_a_fresh_begin() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let folder = temp.path().to_string_lossy().into_owned();
+        // Its own id: an accepted begin registers its partial process-wide.
+        let id = format!("up-retry-{}", std::process::id());
+        let mut pair = served().await;
+        pair.ask(&json!({"t": "files:begin", "id": id, "name": "a.txt", "size": OVER_THE_CAP, "dest_path": folder}))
+            .await;
+        pair.viewer
+            .send(&Bytes::from_static(b"abc"))
+            .await
+            .expect("the chunk went out");
+        pair.ask(&json!({"t": "files:end", "id": id})).await;
+        pair.ask(
+            &json!({"t": "files:begin", "id": id, "name": "a.txt", "size": 3, "dest_path": folder}),
+        )
+        .await;
+        pair.viewer
+            .send(&Bytes::from_static(b"xyz"))
+            .await
+            .expect("the chunk went out");
+        pair.ask(&json!({"t": "files:end", "id": id})).await;
+        let mut heard = heard_before(&mut pair, "never-begun").await;
+        // #4082 — the taken end is answered by the placement lane, and may be
+        // heard after the probe's answer.
+        if !heard.iter().any(|f| f["t"] == "files:complete") {
+            heard.extend(pair.heard(1).await);
+        }
+        pair.close().await;
+
+        let kinds: Vec<&str> = heard.iter().filter_map(|f| f["t"].as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["files:error", "files:accepted", "files:complete"],
+            "{heard:?}"
+        );
+        assert_eq!(heard[0], over_the_cap(&id));
+        assert_eq!(heard[2]["id"], id.as_str(), "{heard:?}");
+        assert_eq!(heard[2]["bytes"], 3, "{heard:?}");
+        let placed = std::path::Path::new(heard[2]["path"].as_str().expect("the file's path"));
+        assert_eq!(std::fs::read(placed).expect("the file landed"), b"xyz");
+        assert_eq!(
+            placed.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            std::fs::canonicalize(temp.path()).ok(),
+            "it landed in the folder asked for"
+        );
+    }
+}
+
+/// #3733 — on every data channel, text a viewer sent (an id, a channel's name,
+/// a frame's type), and a reason or an error built from it, is logged with
+/// Debug escaping: a line break in it never starts a log line of its own.
+/// [`files_log_tests`] is the files channel's. Each test sends over a real
+/// channel, in this process, to the production handler. At the end of the
+/// file, so no line above moves.
+#[cfg(test)]
+mod wire_text_log_tests {
+    use super::files_channel_tests::Pair;
+    use super::files_log_tests::Logged;
+    use super::*;
+    #[cfg(feature = "clipboard")]
+    use serde_json::Value;
+    use serde_json::json;
+
+    /// What the viewer's text says after its line break: no log line may start
+    /// with it.
+    const SECOND: &str = "SECOND LINE";
+
+    /// The log lines that start with [`SECOND`], and each `(what, escaped)`
+    /// whose line, the first that says `what`, does not hold `escaped`: every
+    /// line a line break from the viewer broke.
+    fn broken<'a>(text: &'a str, expected: &[(&'a str, &str)]) -> Vec<&'a str> {
+        let started = text.lines().filter(|line| line.starts_with(SECOND));
+        let unescaped = expected
+            .iter()
+            .filter(|(what, escaped)| {
+                let line = text.lines().find(|line| line.contains(what));
+                !line.is_some_and(|line| line.contains(escaped))
+            })
+            .map(|(what, _)| *what);
+        started.chain(unescaped).collect()
+    }
+
+    /// The clipboard channel, with a host clipboard that takes what it is
+    /// given: a chunked write (one chunk, one out of order, one written, one
+    /// the host refuses), an image, an HTML and a native write begun and
+    /// refused, a binary frame past its image's length, a native write ended
+    /// short, and a frame whose type holds the line break. Each of their log
+    /// lines holds the id, the reason or the error escaped, and the viewer
+    /// hears every answer as before, with its ids as it sent them.
+    #[cfg(feature = "clipboard")]
+    #[tokio::test]
+    async fn a_viewers_clipboard_ids_never_start_a_log_line_of_their_own() {
+        const REFUSED: &str = "the host refuses this text";
+        let log = Logged::start(tracing::Level::DEBUG);
+        let mut pair = Pair::open_with("clipboard", |dc, session_end| {
+            let cb = crate::clipboard::Clipboard::for_tests(REFUSED);
+            attach_clipboard(dc, bson::oid::ObjectId::new(), cb, session_end)
+        })
+        .await;
+        let chunk = "c1\nSECOND LINE from a chunk id";
+        let written = "c2\nSECOND LINE from a written id";
+        let refused = "c3\nSECOND LINE from a refused id";
+        let image = "i1\nSECOND LINE from an image id";
+        let refused_image = "i2\nSECOND LINE from a refused image id";
+        let html = "h1\nSECOND LINE from an html id";
+        let refused_html = "h2\nSECOND LINE from a refused html id";
+        let native = "n1\nSECOND LINE from a native id";
+        let refused_native = "n2\nSECOND LINE from a refused native id";
+        for frame in [
+            json!({"t": "clipboard:write-chunk", "id": chunk, "seq": 0, "text": "ab", "last": false}),
+            json!({"t": "clipboard:write-chunk", "id": chunk, "seq": 7, "text": "cd", "last": false}),
+            json!({"t": "clipboard:write-chunk", "id": written, "seq": 0, "text": "fits", "last": true}),
+            json!({"t": "clipboard:write-chunk", "id": refused, "seq": 0, "text": REFUSED, "last": true}),
+            json!({"t": "clipboard:img-begin", "id": image, "w": 1, "h": 1, "bytes": 4, "format": "png"}),
+        ] {
+            pair.ask(&frame).await;
+        }
+        pair.viewer
+            .send(&Bytes::from_static(b"12345"))
+            .await
+            .expect("the frame went out");
+        for frame in [
+            json!({"t": "clipboard:img-begin", "id": refused_image, "w": 1, "h": 1, "bytes": 4, "format": "gif"}),
+            json!({"t": "clipboard:html-begin", "id": html, "html_bytes": 2, "text_bytes": 0}),
+            json!({"t": "clipboard:html-begin", "id": refused_html, "html_bytes": 0, "text_bytes": 0}),
+            json!({"t": "clipboard:native-begin", "id": native, "rtf_bytes": 2, "html_bytes": 0, "text_bytes": 0}),
+            json!({"t": "clipboard:native-end", "id": native}),
+            json!({"t": "clipboard:x\nSECOND LINE from a type"}),
+            json!({"t": "clipboard:native-begin", "id": refused_native, "rtf_bytes": 0, "html_bytes": 0, "text_bytes": 0}),
+        ] {
+            pair.ask(&frame).await;
+        }
+        // The channel answers in order, so the last answer comes after every
+        // line above is logged.
+        let heard = pair.heard(7).await;
+        pair.close().await;
+        let text = log.text();
+
+        let error = |id: &str, message: &str| -> Value {
+            json!({"t": "clipboard:error", "message": message, "id": id})
+        };
+        assert_eq!(
+            heard,
+            vec![
+                error(chunk, "clipboard chunk seq mismatch — expected 1, got 7"),
+                json!({"t": "clipboard:write-ack", "id": written, "bytes": 4}),
+                error(refused, "the test's clipboard refused it"),
+                error(
+                    refused_image,
+                    "unsupported clipboard image format \"gif\" (png only)"
+                ),
+                error(
+                    refused_html,
+                    &format!(
+                        "clipboard html payload 0 bytes outside the (0, {}] cap",
+                        crate::clipboard::CLIPBOARD_HTML_MAX_BYTES
+                    )
+                ),
+                error(
+                    native,
+                    "rich transfer n1\nSECOND LINE from a native id ended at 0 of 2 declared bytes"
+                ),
+                error(
+                    refused_native,
+                    &format!(
+                        "clipboard native payload 0 bytes outside the (0, {}] cap",
+                        crate::clipboard::CLIPBOARD_NATIVE_MAX_BYTES
+                    )
+                ),
+            ],
+            "what the viewer hears"
+        );
+        let broken = broken(
+            &text,
+            &[
+                (
+                    "clipboard: chunk accepted, awaiting more",
+                    r"c1\nSECOND LINE from a chunk id",
+                ),
+                (
+                    "clipboard: chunk rejected",
+                    r"c1\nSECOND LINE from a chunk id",
+                ),
+                (
+                    "clipboard: wrote chunked payload to host",
+                    r"c2\nSECOND LINE from a written id",
+                ),
+                (
+                    "clipboard: chunked write failed",
+                    r"c3\nSECOND LINE from a refused id",
+                ),
+                (
+                    "clipboard: image write begin",
+                    r"i1\nSECOND LINE from an image id",
+                ),
+                (
+                    "clipboard: dropped binary frame",
+                    r"i1\nSECOND LINE from an image id overflowed its declared length",
+                ),
+                (
+                    "clipboard: image begin rejected",
+                    r"i2\nSECOND LINE from a refused image id",
+                ),
+                (
+                    "clipboard: html write begin",
+                    r"h1\nSECOND LINE from an html id",
+                ),
+                (
+                    "clipboard: html begin rejected",
+                    r"h2\nSECOND LINE from a refused html id",
+                ),
+                (
+                    "clipboard: replacing dangling rich transfer",
+                    r"h1\nSECOND LINE from an html id",
+                ),
+                (
+                    "clipboard: native write begin",
+                    r"n1\nSECOND LINE from a native id",
+                ),
+                (
+                    "clipboard: rich write failed",
+                    r"n1\nSECOND LINE from a native id ended at 0 of 2 declared bytes",
+                ),
+                (
+                    "clipboard: unparseable JSON",
+                    r"clipboard:x\nSECOND LINE from a type",
+                ),
+                (
+                    "clipboard: native begin rejected",
+                    r"n2\nSECOND LINE from a refused native id",
+                ),
+            ],
+        );
+        assert!(
+            broken.is_empty(),
+            "lines a line break from the viewer broke: {broken:#?}\n{text}"
+        );
+    }
+
+    /// A channel the viewer named with a line break, given the handler every
+    /// channel of a name the device does not serve gets ([`attach_log_only`]):
+    /// the line that says a message came holds the name escaped.
+    #[tokio::test]
+    async fn a_channels_name_never_starts_a_log_line_of_its_own() {
+        const UNHANDLED: &str = "DC msg (unhandled)";
+        let log = Logged::start(tracing::Level::DEBUG);
+        let pair = Pair::open_with("odd\nSECOND LINE from a channel's name", |dc, _| {
+            attach_log_only(dc, bson::oid::ObjectId::new())
+        })
+        .await;
+        pair.ask(&json!({"t": "anything"})).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !log.text().contains(UNHANDLED) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pair.close().await;
+        let text = log.text();
+
+        let broken = broken(
+            &text,
+            &[(UNHANDLED, r"odd\nSECOND LINE from a channel's name")],
+        );
+        assert!(
+            broken.is_empty(),
+            "lines a line break from the viewer broke: {broken:#?}\n{text}"
+        );
+    }
+}
+
+/// #3682 (D1-B) — a folder listing never holds the files channel's read
+/// loop. It waited there for its folder, so while a share did not answer, no
+/// later message on the channel was read: not a download's cancel, not the
+/// next request. The listing's seam is the lib's (`files::drawer_edges`), so
+/// the loopback channel is too ([`files_channel_tests::Pair`]), not the one
+/// in `tests/file_dc.rs`.
+#[cfg(test)]
+mod dir_listing_tests {
+    use super::files_channel_tests::Pair;
+    use super::*;
+    use crate::files::dir_pages::{DIR_PAGE_BUDGET, FILES_FRAME_MAX};
+    use crate::files::drawer_edges::seams;
+    use roomler_ai_remote_control::permissions::Permissions;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+    use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+
+    /// Messages of other kinds, sent behind a listing whose folder's entries
+    /// do not come, are acted on at once: a cancel naming an id that is not
+    /// one plain name is refused, and a download of a file that is not there
+    /// fails, each answered while the listing still waits.
+    #[tokio::test]
+    async fn messages_behind_a_held_listing_are_acted_on_at_once() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let slow = temp.path().join("slow");
+        std::fs::create_dir(&slow).expect("a folder");
+        std::fs::write(slow.join("a.txt"), b"a").expect("a file in it");
+        let held = seams::hold_entries(&slow);
+        let mut pair = Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await;
+        let gone = temp.path().join("not-there.txt");
+        pair.ask(&json!({"t": "files:dir", "req_id": "held", "path": slow}))
+            .await;
+        let reached = held.reached_within(Duration::from_secs(5)).await;
+        let started = std::time::Instant::now();
+        pair.ask(&json!({"t": "files:cancel", "id": "not/one-name"}))
+            .await;
+        pair.ask(&json!({"t": "files:get", "id": "get-1", "path": gone}))
+            .await;
+        let behind = tokio::time::timeout(Duration::from_secs(1), pair.heard(2)).await;
+        let waited = started.elapsed();
+        // The share answers: the listing's thread goes free before anything
+        // is asserted.
+        held.release();
+        let listed = pair.heard(1).await;
+        pair.close().await;
+        assert!(reached, "the listing's entries were asked for");
+        let Ok(behind) = behind else {
+            panic!("nothing behind the listing was answered within 1 s");
+        };
+        let answered: Vec<(&str, &str)> = behind
+            .iter()
+            .map(|f| {
+                (
+                    f["t"].as_str().unwrap_or(""),
+                    f["id"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        for expected in [("files:error", "not/one-name"), ("files:error", "get-1")] {
+            assert!(
+                answered.contains(&expected),
+                "{expected:?} is not in {behind:?} ({waited:?})"
+            );
+        }
+        assert_eq!(
+            listed.first().and_then(|f| f["req_id"].as_str()),
+            Some("held"),
+            "the listing answered once its folder did: {listed:?}"
+        );
+    }
+
+    /// A channel whose peer vanished after the listing found it open: the
+    /// answer's send parks for good while the channel still reads open, the
+    /// shape #1730 met in the field.
+    struct AnswerParks {
+        parked: Arc<tokio::sync::Notify>,
+    }
+
+    impl DownloadSink for AnswerParks {
+        async fn buffered(&self) -> usize {
+            0
+        }
+        async fn send_chunk(&self, _chunk: &bytes::Bytes) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_json(&self, _msg: &crate::files::FilesOutgoing<'_>) {
+            self.parked.notify_one();
+            std::future::pending().await
+        }
+        async fn send_frame(&self, _frame: crate::files::FilesFrame) -> anyhow::Result<()> {
+            self.parked.notify_one();
+            std::future::pending().await
+        }
+        fn gone(&self) -> bool {
+            false
+        }
+    }
+
+    /// A listing whose answer cannot be sent ends once its session ends. Its
+    /// send parked with nothing racing it, so the task kept the channel and
+    /// the handler for as long as the daemon lived.
+    #[tokio::test]
+    async fn a_listing_whose_answer_cannot_be_sent_ends_with_its_session() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let handler = crate::files::FilesHandler::new();
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(answer_dir_listing(
+            AnswerParks {
+                parked: parked.clone(),
+            },
+            handler.clone(),
+            bson::oid::ObjectId::new(),
+            "parks".to_string(),
+            temp.path().to_string_lossy().into_owned(),
+            false,
+        ));
+        let sent = tokio::time::timeout(Duration::from_secs(5), parked.notified()).await;
+        handler.end_session().await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(sent.is_ok(), "the listing's answer was never sent");
+        let Ok(ended) = ended else {
+            panic!("the listing outlived its session, parked in its answer's send");
+        };
+        ended.expect("the listing's task");
+    }
+
+    /// The folder `name` in `temp`, of `n` empty files whose names are `len`
+    /// characters long, and those names in the order a listing gives them.
+    fn folder_of(
+        temp: &std::path::Path,
+        name: &str,
+        n: usize,
+        len: usize,
+    ) -> (std::path::PathBuf, Vec<String>) {
+        let at = temp.join(name);
+        std::fs::create_dir(&at).expect("a folder");
+        let names: Vec<String> = (0..n)
+            .map(|i| {
+                let head = format!("{i:05}-");
+                format!("{head}{}", "x".repeat(len.saturating_sub(head.len())))
+            })
+            .collect();
+        for file in &names {
+            std::fs::write(at.join(file), b"").expect("an empty file");
+        }
+        (at, names)
+    }
+
+    fn json_of(text: &str) -> Value {
+        serde_json::from_str(text).unwrap_or(Value::Null)
+    }
+
+    /// The start of a frame, for a message about it.
+    fn head_of(text: &str) -> &str {
+        let end = text
+            .char_indices()
+            .nth(200)
+            .map_or(text.len(), |(at, _)| at);
+        &text[..end]
+    }
+
+    /// A viewer's `files` channel whose device end nothing serves: the test
+    /// sends on that end itself, once it is open.
+    async fn bare_pair() -> (Pair, Arc<RTCDataChannel>) {
+        let stash = Arc::new(std::sync::Mutex::new(None));
+        let put = stash.clone();
+        let pair = Pair::open_with("files", move |device, _| {
+            *put.lock().unwrap() = Some(device);
+        })
+        .await;
+        let device = stash
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the channel's device end");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while device.ready_state() != RTCDataChannelState::Open
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (pair, device)
+    }
+
+    /// #4121 — a folder whose listing is over 64 KiB of JSON (1 500 names of
+    /// 120 characters, about 270 KB) reaches a viewer that joins pages, over
+    /// a real SCTP association: every entry, in order, each frame within the
+    /// budget and within the viewer's wait of the one before.
+    #[tokio::test]
+    async fn a_listing_over_64_kib_reaches_a_paging_viewer() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let (folder, names) = folder_of(temp.path(), "w23-1500", 1_500, 120);
+        let mut pair = Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await;
+        pair.ask(&json!({"t": "files:dir", "req_id": "big", "path": folder, "paged": true}))
+            .await;
+        let mut heard: Vec<String> = Vec::new();
+        let mut wait = Duration::from_secs(8);
+        while let Some(text) = pair.next_within(wait).await {
+            heard.push(text);
+            let pages = json_of(&heard[0])["pages"].as_u64().unwrap_or(1);
+            if heard.len() as u64 >= pages {
+                break;
+            }
+            wait = Duration::from_secs(5);
+        }
+        pair.close().await;
+        assert!(
+            !heard.is_empty(),
+            "no frame within 8 s: a ~270 KB listing never reached the viewer (#4121)"
+        );
+        let pages: Vec<Value> = heard.iter().map(|text| json_of(text)).collect();
+        for (i, (text, page)) in heard.iter().zip(&pages).enumerate() {
+            assert!(
+                text.len() <= DIR_PAGE_BUDGET,
+                "frame {i} is {} bytes: {}",
+                text.len(),
+                head_of(text)
+            );
+            assert_eq!(page["t"], "files:dir-list", "frame {i}: {}", head_of(text));
+            assert_eq!(page["req_id"], "big", "frame {i}");
+            assert_eq!(page["page"], i, "frame {i}");
+            assert_eq!(page["pages"], heard.len(), "frame {i}");
+            assert_eq!(page["total"], names.len(), "frame {i}");
+        }
+        let joined: Vec<&str> = pages
+            .iter()
+            .filter_map(|page| page["entries"].as_array())
+            .flatten()
+            .map(|entry| entry["name"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(joined, names, "the pages joined in order are the folder");
+    }
+
+    /// #4121 (D1-A) — the same folder, asked by a viewer that does not join
+    /// pages (every viewer before it): within that viewer's 5 s wait, one
+    /// `files:dir-error` naming the folder and its count, and nothing after.
+    #[tokio::test]
+    async fn a_listing_over_64_kib_tells_an_old_viewer_why() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let (folder, _) = folder_of(temp.path(), "w23-1500", 1_500, 120);
+        let mut pair = Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await;
+        let asked = std::time::Instant::now();
+        pair.ask(&json!({"t": "files:dir", "req_id": "old", "path": folder}))
+            .await;
+        let first = pair.next_within(Duration::from_secs(8)).await;
+        let took = asked.elapsed();
+        let more = pair.next_within(Duration::from_secs(1)).await;
+        pair.close().await;
+        let Some(first) = first else {
+            panic!("an old viewer heard nothing in 8 s (#4121)");
+        };
+        let refusal = json_of(&first);
+        assert_eq!(refusal["t"], "files:dir-error", "{}", head_of(&first));
+        assert_eq!(refusal["req_id"], "old");
+        assert!(
+            took <= Duration::from_secs(5),
+            "the refusal came {took:?} after the ask"
+        );
+        let message = refusal["message"].as_str().unwrap_or("");
+        for named in ["w23-1500", "1500"] {
+            assert!(message.contains(named), "{named:?} is not in {message:?}");
+        }
+        assert!(
+            more.is_none(),
+            "something followed the refusal: {}",
+            more.as_deref().map(head_of).unwrap_or("")
+        );
+    }
+
+    /// #4121 — a files answer the channel refuses (a frame over the SCTP
+    /// stack's message limit) is a WARN naming its kind, size, id and the
+    /// error, and never its text: a listing names a person's files.
+    #[tokio::test]
+    async fn a_files_answer_that_cannot_be_sent_is_a_warning() {
+        let (pair, device) = bare_pair().await;
+        let entries: Vec<crate::files::DirEntryView> = (0..400)
+            .map(|i| crate::files::DirEntryView {
+                name: format!("w23-private-name-{i:04}-{}", "y".repeat(100)),
+                is_dir: false,
+                size: Some(0),
+                mtime_unix: None,
+            })
+            .collect();
+        let msg = crate::files::FilesOutgoing::DirList {
+            req_id: "g1",
+            path: "/home/person/w23-g1",
+            parent: None,
+            entries: &entries,
+            page: None,
+            pages: None,
+            total: None,
+            capped: false,
+        };
+        let bytes = serde_json::to_string(&msg)
+            .expect("the answer as JSON")
+            .len();
+        let log = files_log_tests::Logged::start(tracing::Level::WARN);
+        send_files_json(&device, &msg).await;
+        let text = log.text();
+        drop(log);
+        pair.close().await;
+        assert!(
+            bytes > 65_536,
+            "the answer is {bytes} bytes, small enough to go"
+        );
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("files: answer not sent"))
+            .collect();
+        assert!(
+            !warned.is_empty(),
+            "the failed send left no WARN (#4121): {text:?}"
+        );
+        assert_eq!(warned.len(), 1, "{text:?}");
+        for part in [
+            "WARN",
+            "files:dir-list",
+            bytes.to_string().as_str(),
+            "\"g1\"",
+            "outbound packet larger than maximum message size",
+        ] {
+            assert!(
+                warned[0].contains(part),
+                "{part:?} is not in {:?}",
+                warned[0]
+            );
+        }
+        assert!(
+            !text.contains("w23-private-name"),
+            "an entry's name was logged: {text:?}"
+        );
+    }
+
+    /// A small folder is answered in one frame with today's keys, to a viewer
+    /// that joins pages and to one that does not.
+    #[tokio::test]
+    async fn a_small_listing_is_one_frame_as_today() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let (folder, names) = folder_of(temp.path(), "w23-4", 4, 12);
+        let mut pair = Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await;
+        let mut heard = Vec::new();
+        for (req_id, paged) in [("c1-old", None), ("c1-new", Some(true))] {
+            let mut ask = json!({"t": "files:dir", "req_id": req_id, "path": folder});
+            if let Some(paged) = paged {
+                ask["paged"] = json!(paged);
+            }
+            pair.ask(&ask).await;
+            heard.push((req_id, pair.next_within(Duration::from_secs(8)).await));
+        }
+        let more = pair.next_within(Duration::from_millis(500)).await;
+        pair.close().await;
+        let today: BTreeSet<&str> = ["t", "req_id", "path", "parent", "entries"].into();
+        for (req_id, frame) in &heard {
+            let listing = json_of(frame.as_deref().unwrap_or(""));
+            let keys: BTreeSet<&str> = listing
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(keys, today, "{req_id}: {frame:?}");
+            assert_eq!(listing["req_id"], *req_id);
+            let listed: Vec<&str> = listing["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| entry["name"].as_str().unwrap_or(""))
+                .collect();
+            assert_eq!(listed, names, "{req_id}");
+        }
+        assert!(more.is_none(), "a third frame: {more:?}");
+    }
+
+    /// A listing over the page budget but under the frame limit (about 320
+    /// names of 120 characters, about 57 KB) goes whole, in one frame, to a
+    /// viewer that joins pages.
+    #[tokio::test]
+    async fn a_listing_under_the_limit_is_one_frame() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let (folder, names) = folder_of(temp.path(), "w23-320", 320, 120);
+        let mut pair = Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await;
+        pair.ask(&json!({"t": "files:dir", "req_id": "c2", "path": folder, "paged": true}))
+            .await;
+        let first = pair.next_within(Duration::from_secs(8)).await;
+        let more = pair.next_within(Duration::from_secs(1)).await;
+        pair.close().await;
+        let first = first.unwrap_or_default();
+        assert!(
+            (DIR_PAGE_BUDGET + 1..=FILES_FRAME_MAX).contains(&first.len()),
+            "the listing is {} bytes; this test needs one between the budget and the limit",
+            first.len()
+        );
+        let listing = json_of(&first);
+        assert_eq!(listing["t"], "files:dir-list", "{}", head_of(&first));
+        assert!(listing.get("pages").is_none(), "{}", head_of(&first));
+        let listed: Vec<&str> = listing["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry["name"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(listed, names);
+        assert!(
+            more.is_none(),
+            "a second frame: {}",
+            more.as_deref().map(head_of).unwrap_or("")
+        );
+    }
+
+    /// #4121 — what the constants assume of the stack, over a real
+    /// association: a frame of 65 535 bytes arrives whole at a webrtc-rs
+    /// viewer, and one of 65 537 is refused at the send with the error a
+    /// failed answer logs.
+    #[tokio::test]
+    async fn the_stacks_limits_are_what_the_constants_assume() {
+        let (mut pair, device) = bare_pair().await;
+        let fits = device.send_text("x".repeat(FILES_FRAME_MAX)).await;
+        let heard = pair.next_within(Duration::from_secs(8)).await;
+        let over = device.send_text("x".repeat(FILES_FRAME_MAX + 2)).await;
+        pair.close().await;
+        assert!(fits.is_ok(), "65 535 bytes: {fits:?}");
+        assert_eq!(
+            heard.map(|text| text.len()),
+            Some(FILES_FRAME_MAX),
+            "65 535 bytes arrive whole"
+        );
+        let refused = over.expect_err("65 537 bytes are refused at the send");
+        assert!(
+            refused
+                .to_string()
+                .contains("outbound packet larger than maximum message size"),
+            "{refused}"
+        );
+        const { assert!(DIR_PAGE_BUDGET < FILES_FRAME_MAX) };
+    }
+}
+
+/// #4082 — an upload's end never holds the files channel's read loop. Its
+/// placement (a rename; a copy across volumes; on a Windows service install, a
+/// copy into the person's folder, as them) ran in that loop, so while a large
+/// file was copied no later message on the channel was read: not a listing,
+/// not a download's cancel. A test holds the placement where that copy runs
+/// ([`crate::files::drawer_edges::seams::hold_placing`]), over the loopback
+/// channel the listing's tests use ([`files_channel_tests::Pair`]).
+#[cfg(test)]
+mod upload_end_tests {
+    use super::files_channel_tests::Pair;
+    use super::files_log_tests::Logged;
+    use super::*;
+    use crate::files::drawer_edges::seams;
+    use roomler_ai_remote_control::permissions::Permissions;
+    use serde_json::{Value, json};
+
+    /// How long the viewer waits for a listing's answer, from its send
+    /// (`ui/src/composables/remoteDirListing.ts`).
+    const VIEWER_WAITS: Duration = Duration::from_secs(5);
+
+    /// A listing's own bound, from reaching its task to its answer
+    /// (`files::reads::LISTING_ANSWERED_WITHIN`, #3682).
+    const LISTING_BOUND: Duration = Duration::from_millis(4500);
+
+    async fn served() -> Pair {
+        Pair::open(
+            Permissions::default() | Permissions::FILES,
+            FilesChannel::Served,
+        )
+        .await
+    }
+
+    /// An id of this test's own: an accepted begin registers its partial
+    /// process-wide.
+    fn id_of(tag: &str) -> String {
+        format!("w42-{tag}-{}", std::process::id())
+    }
+
+    /// `n` bytes that differ from one offset to the next.
+    fn bytes_of(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Upload `payload` as `id` into `dest`, as the viewer sends one: its
+    /// begin, its chunks and its end, back to back.
+    async fn upload(pair: &Pair, id: &str, dest: &std::path::Path, payload: &[u8]) {
+        pair.ask(&json!({"t": "files:begin", "id": id, "name": "w42.bin", "size": payload.len(), "dest_path": dest}))
+            .await;
+        for chunk in payload.chunks(16 * 1024) {
+            pair.viewer
+                .send(&Bytes::copy_from_slice(chunk))
+                .await
+                .expect("the chunk went out");
+        }
+        pair.ask(&json!({"t": "files:end", "id": id})).await;
+    }
+
+    /// The frames the viewer hears within `wait`, up to the first one that
+    /// `matches`: that one, and every frame heard before it.
+    async fn heard_until(
+        pair: &mut Pair,
+        wait: Duration,
+        matches: impl Fn(&Value) -> bool,
+    ) -> (Option<Value>, Vec<Value>) {
+        let until = tokio::time::Instant::now() + wait;
+        let mut before = Vec::new();
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let Some(text) = pair.next_within(left).await else {
+                return (None, before);
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if matches(&frame) {
+                return (Some(frame), before);
+            }
+            before.push(frame);
+        }
+    }
+
+    /// Upload `id`'s answer: its `files:complete`, or its `files:error`.
+    fn answers(id: &str) -> impl Fn(&Value) -> bool + '_ {
+        move |f| f["id"] == id && (f["t"] == "files:complete" || f["t"] == "files:error")
+    }
+
+    /// The answer is upload `id`'s `files:complete`, and the file it names
+    /// holds `payload`, whole.
+    fn assert_whole(answer: Option<&Value>, id: &str, payload: &[u8]) {
+        let Some(answer) = answer else {
+            panic!("upload {id} was never answered");
+        };
+        assert_eq!(answer["t"], "files:complete", "{answer}");
+        assert_eq!(answer["bytes"], payload.len(), "{answer}");
+        let placed = std::path::Path::new(answer["path"].as_str().expect("the file's path"));
+        let landed = std::fs::read(placed).expect("the file landed");
+        assert_eq!(landed.len(), payload.len(), "its size: {answer}");
+        assert!(
+            landed == payload,
+            "its bytes differ from those sent: {answer}"
+        );
+    }
+
+    /// Whether a line logged within `wait` `says` it.
+    async fn logged_within(log: &Logged, wait: Duration, says: impl Fn(&str) -> bool) -> bool {
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            if log.text().lines().any(&says) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// AC1 — a listing asked while an upload's end places its file is
+    /// answered within its own bound, while the end still waits; the upload
+    /// then completes, its file whole. Red on master, where the read loop
+    /// read the listing only once the end was done.
+    #[tokio::test]
+    async fn a_listing_asked_during_an_uploads_end_is_answered_within_its_bound() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let dest = temp.path().join("dest");
+        let listed = temp.path().join("listed");
+        for folder in [&dest, &listed] {
+            std::fs::create_dir(folder).expect("a folder");
+        }
+        std::fs::write(listed.join("a.txt"), b"a").expect("a file to list");
+        let id = id_of("listing");
+        let payload = bytes_of(300 * 1024);
+        let held = seams::hold_placing(&dest);
+        let mut pair = served().await;
+        upload(&pair, &id, &dest, &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        let asked = std::time::Instant::now();
+        pair.ask(&json!({"t": "files:dir", "req_id": "w42-during", "path": listed}))
+            .await;
+        let (listing, _) =
+            heard_until(&mut pair, VIEWER_WAITS, |f| f["req_id"] == "w42-during").await;
+        let took = asked.elapsed();
+        // The copy is done: the end goes on.
+        held.release();
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        pair.close().await;
+        assert!(reached, "the upload's end never reached its placement");
+        let Some(listing) = listing else {
+            panic!(
+                "a listing asked during an upload's end was not answered within the \
+                 viewer's {VIEWER_WAITS:?} (#4082)"
+            );
+        };
+        assert_eq!(listing["t"], "files:dir-list", "{listing}");
+        assert!(
+            took <= LISTING_BOUND,
+            "the listing was answered {took:?} after its ask"
+        );
+        assert_whole(answer.as_ref(), &id, &payload);
+    }
+
+    /// AC1 — a download's `files:cancel` sent while an upload's end places its
+    /// file is acted on at once: the download stops and the cancel is done
+    /// with, while the end still waits. Red on master, where the read loop
+    /// read the cancel only once the end was done.
+    #[tokio::test]
+    async fn a_downloads_cancel_sent_during_an_uploads_end_is_acted_on_at_once() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let dest = temp.path().join("dest");
+        std::fs::create_dir(&dest).expect("a folder");
+        let wanted = temp.path().join("w42-wanted.bin");
+        std::fs::write(&wanted, bytes_of(1000)).expect("a file to download");
+        let (dl, id) = (id_of("download"), id_of("cancel"));
+        let payload = bytes_of(64 * 1024);
+        let log = Logged::start(tracing::Level::INFO);
+        // Still on its way when it is cancelled: its pump has sent the offer
+        // and waits before its first chunk.
+        let sending = seams::hold_sending(&dl);
+        let held = seams::hold_placing(&dest);
+        let mut pair = served().await;
+        pair.ask(&json!({"t": "files:get", "id": dl, "path": wanted}))
+            .await;
+        let (offer, _) = heard_until(&mut pair, Duration::from_secs(10), |f| {
+            f["id"] == dl.as_str()
+        })
+        .await;
+        let on_its_way = sending.reached_within(Duration::from_secs(10)).await;
+        upload(&pair, &id, &dest, &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        pair.ask(&json!({"t": "files:cancel", "id": dl})).await;
+        let quoted = format!("{dl:?}");
+        let stopped = logged_within(&log, Duration::from_secs(2), |line| {
+            line.contains("files: download stopped") && line.contains(&quoted)
+        })
+        .await;
+        let done_with = logged_within(&log, Duration::from_secs(2), |line| {
+            line.contains("files: cancel requested")
+                && line.contains(&dl)
+                && line.contains("out_cancelled=true")
+        })
+        .await;
+        // The copy is done: the end goes on.
+        held.release();
+        let (answer, heard) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        pair.close().await;
+        drop(log);
+        assert!(reached, "the upload's end never reached its placement");
+        assert_eq!(
+            offer.as_ref().map(|f| f["t"].clone()),
+            Some(json!("files:offer")),
+            "the download began"
+        );
+        assert!(on_its_way, "the download was not on its way");
+        assert!(
+            stopped,
+            "the download did not stop within 2 s of its cancel, sent during an upload's end (#4082)"
+        );
+        assert!(
+            done_with,
+            "the download's cancel was not done with within 2 s, during an upload's end (#4082)"
+        );
+        assert!(
+            !heard
+                .iter()
+                .any(|f| f["t"] == "files:eof" && f["id"] == dl.as_str()),
+            "the cancelled download ran to its end"
+        );
+        assert_whole(answer.as_ref(), &id, &payload);
+    }
+
+    /// Every frame for `id` the viewer hears within `wait`.
+    async fn more_for(pair: &mut Pair, id: &str, wait: Duration) -> Vec<Value> {
+        let (_, heard) = heard_until(pair, wait, |_| false).await;
+        heard.into_iter().filter(|f| f["id"] == id).collect()
+    }
+
+    /// Upload `id`'s staged `data` beside `dest`, while its end has not
+    /// placed it: how many bytes it holds.
+    fn staged(dest: &std::path::Path, id: &str) -> Option<u64> {
+        let data = dest.join(".roomler-partial").join(id).join("data");
+        std::fs::metadata(data).ok().map(|m| m.len())
+    }
+
+    /// Invariant 2 — an upload's end is answered once its placement is done,
+    /// never before, and once: `files:complete` with today's fields, and
+    /// nothing more for that upload.
+    #[tokio::test]
+    async fn an_uploads_end_is_answered_once_when_its_placement_is_done() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("once");
+        let payload = bytes_of(200 * 1024 + 11);
+        let held = seams::hold_placing(temp.path());
+        let mut pair = served().await;
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        let (early, _) = heard_until(&mut pair, Duration::from_secs(1), answers(&id)).await;
+        held.release();
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        let more = more_for(&mut pair, &id, Duration::from_secs(1)).await;
+        pair.close().await;
+        assert!(reached, "the upload's end never reached its placement");
+        assert!(early.is_none(), "answered before its placement: {early:?}");
+        let keys: std::collections::BTreeSet<&str> = answer
+            .as_ref()
+            .and_then(Value::as_object)
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let today: std::collections::BTreeSet<&str> = ["bytes", "id", "path", "t"].into();
+        assert_eq!(keys, today, "{answer:?}");
+        assert_whole(answer.as_ref(), &id, &payload);
+        assert!(more.is_empty(), "more for the upload: {more:?}");
+    }
+
+    /// Invariant 2 — an end that fails in its placement lane (a short upload)
+    /// is answered once, with today's words.
+    #[tokio::test]
+    async fn a_short_upload_is_answered_once_with_todays_words() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("short");
+        let mut pair = served().await;
+        pair.ask(&json!({"t": "files:begin", "id": id, "name": "w42.bin", "size": 102_400, "dest_path": temp.path()}))
+            .await;
+        for chunk in bytes_of(65_536).chunks(16 * 1024) {
+            pair.viewer
+                .send(&Bytes::copy_from_slice(chunk))
+                .await
+                .expect("the chunk went out");
+        }
+        pair.ask(&json!({"t": "files:end", "id": id})).await;
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        let more = more_for(&mut pair, &id, Duration::from_secs(1)).await;
+        pair.close().await;
+        assert_eq!(
+            answer,
+            Some(json!({
+                "t": "files:error",
+                "id": id,
+                "message": "short transfer: received 65536 of 102400 bytes",
+            }))
+        );
+        assert!(more.is_empty(), "more for the upload: {more:?}");
+    }
+
+    /// Invariant 3 (D2-A) — a begin read while an earlier end places its file
+    /// is taken at once, and its chunks land; its own end waits for the
+    /// earlier placement (into another folder, so only the channel makes it
+    /// wait), and both answers come in order, both files whole.
+    #[tokio::test]
+    async fn a_begin_during_an_end_is_taken_at_once_and_its_end_waits_for_the_earlier() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let (into_one, into_two) = (temp.path().join("one"), temp.path().join("two"));
+        for folder in [&into_one, &into_two] {
+            std::fs::create_dir(folder).expect("a folder");
+        }
+        let (first, second) = (id_of("first"), id_of("second"));
+        let (one, two) = (bytes_of(100 * 1024), bytes_of(300 * 1024 + 3));
+        let held = seams::hold_placing(&into_one);
+        let mut pair = served().await;
+        upload(&pair, &first, &into_one, &one).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        upload(&pair, &second, &into_two, &two).await;
+        let (accepted, _) = heard_until(&mut pair, Duration::from_secs(5), |f| {
+            f["id"] == second.as_str() && f["t"] == "files:accepted"
+        })
+        .await;
+        let (progress, _) = heard_until(&mut pair, Duration::from_secs(5), |f| {
+            f["id"] == second.as_str() && f["t"] == "files:progress"
+        })
+        .await;
+        let (early, _) = heard_until(&mut pair, Duration::from_secs(1), answers(&second)).await;
+        held.release();
+        let done = |f: &Value| f["t"] == "files:complete" || f["t"] == "files:error";
+        let (a, _) = heard_until(&mut pair, Duration::from_secs(20), done).await;
+        let (b, _) = heard_until(&mut pair, Duration::from_secs(20), done).await;
+        pair.close().await;
+        assert!(reached, "the first end never reached its placement");
+        assert!(
+            accepted.is_some(),
+            "a begin read during an end was not answered within 5 s"
+        );
+        assert!(
+            progress.is_some(),
+            "its chunks were not received during the earlier end"
+        );
+        assert!(
+            early.is_none(),
+            "its end was answered before the earlier placement was done: {early:?}"
+        );
+        assert_whole(a.as_ref(), &first, &one);
+        assert_whole(b.as_ref(), &second, &two);
+    }
+
+    /// Invariant 3 (D2-A) — the staging folder an end removes once empty,
+    /// racing a begin into the same folder that has made that staging folder
+    /// and not yet its own `<id>` in it: the begin makes it again and
+    /// succeeds, and both files land whole.
+    #[tokio::test]
+    async fn a_begin_into_the_same_folder_survives_the_end_removing_its_staging() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let dest = temp.path().join("dest");
+        std::fs::create_dir(&dest).expect("a folder");
+        let staging = dest.join(".roomler-partial");
+        let (first, second) = (id_of("same-first"), id_of("same-second"));
+        let (one, two) = (bytes_of(90 * 1024), bytes_of(40 * 1024 + 7));
+        let held = Arc::new(seams::hold_placing(&dest));
+        let mut pair = served().await;
+        upload(&pair, &first, &dest, &one).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        let (release, folder) = (held.clone(), staging.clone());
+        // The second begin, between its two makes: the first end goes on, and
+        // removes the staging folder once its own `<id>` is out of it.
+        seams::before_the_id(&dest, move || {
+            release.release();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while folder.exists() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = gone_tx.send(!folder.exists());
+        });
+        upload(&pair, &second, &dest, &two).await;
+        let done = |f: &Value| f["t"] == "files:complete" || f["t"] == "files:error";
+        let (a, _) = heard_until(&mut pair, Duration::from_secs(20), done).await;
+        let (b, _) = heard_until(&mut pair, Duration::from_secs(20), done).await;
+        pair.close().await;
+        assert!(reached, "the first end never reached its placement");
+        assert_eq!(
+            gone_rx.try_recv().ok(),
+            Some(true),
+            "the staging folder was not removed between the second begin's two makes"
+        );
+        assert_whole(a.as_ref(), &first, &one);
+        assert_whole(b.as_ref(), &second, &two);
+        assert!(!staging.exists(), "the staging folder is left behind");
+    }
+
+    /// D1-A — a `files:cancel` of the upload whose end is placing it leaves
+    /// it to that end: its staging stays while the placement reads it, the
+    /// file lands whole, and its one answer is the end's.
+    #[tokio::test]
+    async fn a_cancel_of_the_ending_upload_leaves_it_to_its_end() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("cancel-ending");
+        let payload = bytes_of(200 * 1024);
+        let log = Logged::start(tracing::Level::INFO);
+        let held = seams::hold_placing(temp.path());
+        let mut pair = served().await;
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        pair.ask(&json!({"t": "files:cancel", "id": id})).await;
+        let left = logged_within(&log, Duration::from_secs(5), |line| {
+            line.contains("files: cancel requested")
+                && line.contains(&id)
+                && line.contains("in_cancelled=false")
+                && line.contains("ending=true")
+        })
+        .await;
+        let still_staged = staged(temp.path(), &id);
+        held.release();
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        let more = more_for(&mut pair, &id, Duration::from_secs(1)).await;
+        pair.close().await;
+        drop(log);
+        assert!(reached, "the upload's end never reached its placement");
+        assert!(
+            left,
+            "the cancel was not read and left to the end within 5 s"
+        );
+        assert_eq!(
+            still_staged,
+            Some(payload.len() as u64),
+            "the staging the placement reads"
+        );
+        assert_whole(answer.as_ref(), &id, &payload);
+        assert!(more.is_empty(), "more for the upload: {more:?}");
+    }
+
+    /// A `files:resume` of the upload whose end is placing it is refused at
+    /// once, before its staging is touched; the file then lands whole.
+    #[tokio::test]
+    async fn a_resume_of_the_ending_upload_is_refused_at_once() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("resume-ending");
+        let payload = bytes_of(600 * 1024);
+        let held = seams::hold_placing(temp.path());
+        let mut pair = served().await;
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        pair.ask(&json!({"t": "files:resume", "id": id, "offset": 0}))
+            .await;
+        let (refused, _) = heard_until(&mut pair, Duration::from_secs(5), |f| {
+            f["id"] == id.as_str() && f["t"] == "files:error"
+        })
+        .await;
+        let still_staged = staged(temp.path(), &id);
+        held.release();
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        pair.close().await;
+        assert!(reached, "the upload's end never reached its placement");
+        assert_eq!(
+            refused,
+            Some(json!({
+                "t": "files:error",
+                "id": id,
+                "message": format!("files:resume {id} but its end is placing the file now"),
+            })),
+            "the resume's answer, within 5 s"
+        );
+        assert_eq!(
+            still_staged,
+            Some(payload.len() as u64),
+            "the staging the placement reads"
+        );
+        assert_whole(answer.as_ref(), &id, &payload);
+    }
+
+    /// Another `files:end` of the upload whose end is placing it gets no
+    /// answer of its own: the upload is answered once.
+    #[tokio::test]
+    async fn another_end_of_the_ending_upload_is_not_answered() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("end-twice");
+        let payload = bytes_of(70 * 1024);
+        let held = seams::hold_placing(temp.path());
+        let mut pair = served().await;
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        pair.ask(&json!({"t": "files:end", "id": id})).await;
+        let (early, _) = heard_until(&mut pair, Duration::from_secs(1), answers(&id)).await;
+        held.release();
+        let (answer, _) = heard_until(&mut pair, Duration::from_secs(20), answers(&id)).await;
+        let more = more_for(&mut pair, &id, Duration::from_secs(1)).await;
+        pair.close().await;
+        assert!(reached, "the upload's end never reached its placement");
+        assert!(early.is_none(), "the other end was answered: {early:?}");
+        assert_whole(answer.as_ref(), &id, &payload);
+        assert!(more.is_empty(), "more for the upload: {more:?}");
+    }
+
+    /// Invariant 4 — the session ends while an upload's end places its file:
+    /// the placement goes on and the file lands whole, its staging and its
+    /// entry in the registry go as on any end, and its answer is not sent,
+    /// though the channel is still up.
+    #[tokio::test]
+    async fn an_end_placing_when_its_session_ends_lands_whole_and_is_not_answered() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("session-ends");
+        let payload = bytes_of(300 * 1024);
+        let log = Logged::start(tracing::Level::DEBUG);
+        let held = seams::hold_placing(temp.path());
+        let mut pair = served().await;
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        pair.end_session();
+        // The session's teardown runs at once (`on_session_end`): by now the
+        // channel's handler has ended its session.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.release();
+        let placed = temp.path().join("w42.bin");
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !(placed.exists() && staged(temp.path(), &id).is_none())
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let completed = logged_within(&log, Duration::from_secs(5), |line| {
+            line.contains("files: complete") && line.contains(&id)
+        })
+        .await;
+        let not_sent = logged_within(&log, Duration::from_secs(5), |line| {
+            line.contains("files: the end's answer is not sent") && line.contains(&id)
+        })
+        .await;
+        let (answer, _) = heard_until(&mut pair, Duration::from_millis(500), answers(&id)).await;
+        let up = pair.viewer.ready_state();
+        pair.close().await;
+        let text = log.text();
+        drop(log);
+        assert!(reached, "the upload's end never reached its placement");
+        assert!(completed, "the placement did not finish: {text}");
+        assert!(not_sent, "its answer was not dropped: {text}");
+        assert_eq!(
+            up,
+            webrtc::data_channel::data_channel_state::RTCDataChannelState::Open,
+            "the channel went down before the answer could be sent"
+        );
+        assert!(
+            answer.is_none(),
+            "answered after its session ended: {answer:?}"
+        );
+        assert_eq!(
+            std::fs::read(&placed).expect("the file landed"),
+            payload,
+            "the file, whole"
+        );
+        assert!(
+            !temp.path().join(".roomler-partial").exists(),
+            "its staging is left behind"
+        );
+        let registered = crate::files::PARTIAL_REGISTRY
+            .lock()
+            .map(|r| r.contains_key(&id))
+            .unwrap_or(false);
+        assert!(!registered, "its entry is left in the registry");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("files: answer not sent") && line.contains(&id)),
+            "an answer was sent on the closed channel: {text}"
+        );
+    }
+
+    /// Condition 1 — after a drop the viewer's next channel is another one.
+    /// While an upload's end places its file, a resume of it on another
+    /// channel is refused and a cancel of it there leaves it alone: its
+    /// staging is untouched, and the file lands whole.
+    ///
+    /// #4306 — the staging is read where the placement reads it, at its
+    /// seam: a chunk's write lands in the background, and only the
+    /// placement's flush waits for the last one.
+    #[tokio::test]
+    async fn another_channel_leaves_an_ending_upload_to_its_end() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let dest = temp.path().to_string_lossy().into_owned();
+        let id = id_of("elsewhere");
+        let payload = bytes_of(600 * 1024);
+        let held = seams::hold_placing(temp.path());
+        let here = crate::files::FilesHandler::new();
+        let elsewhere = crate::files::FilesHandler::new();
+        here.begin(
+            id.clone(),
+            "w42.bin".into(),
+            payload.len() as u64,
+            None,
+            Some(dest.as_str()),
+        )
+        .await
+        .expect("the upload begun");
+        for chunk in payload.chunks(64 * 1024) {
+            here.chunk(chunk).await.expect("a chunk written");
+        }
+        let ending = here.begin_end(&id).await.expect("its end begun");
+        let resumed = elsewhere.resume_incoming(&id, 0).await;
+        let cancelled = elsewhere.cancel_incoming(&id).await;
+        let placing = tokio::spawn(ending.place());
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        let still_staged = staged(temp.path(), &id);
+        held.release();
+        let placed = placing.await.expect("the placement ran");
+        let resumed_after = elsewhere.resume_incoming(&id, 0).await;
+        assert!(reached, "the upload's end never reached its placement");
+        let refusal = resumed.expect_err("a resume elsewhere is refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!("files:resume {id} but its end is placing the file now")
+        );
+        assert!(
+            matches!(cancelled, Ok(false)),
+            "a cancel elsewhere touched it: {cancelled:?}"
+        );
+        assert_eq!(
+            still_staged,
+            Some(payload.len() as u64),
+            "the staging the placement reads"
+        );
+        let (path, bytes) = placed.expect("the file placed");
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(std::fs::read(path).expect("the file landed"), payload);
+        assert!(
+            !resumed_after
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("is placing the file now")),
+            "still refused as ending once placed: {resumed_after:?}"
+        );
+    }
+
+    /// Invariant 2 — the channel closes while an upload's end places its file
+    /// (the viewer closed it, and the session goes on): the placement runs
+    /// on, the file lands whole and its staging goes, and its answer is
+    /// dropped. No send is tried on the closed channel.
+    #[tokio::test]
+    async fn an_end_placing_when_its_channel_closes_lands_whole_and_is_not_answered() {
+        let temp = tempfile::tempdir().expect("a temp dir");
+        let id = id_of("channel-closes");
+        let payload = bytes_of(300 * 1024);
+        let log = Logged::start(tracing::Level::DEBUG);
+        let held = seams::hold_placing(temp.path());
+        let stash = Arc::new(std::sync::Mutex::new(None));
+        let put = stash.clone();
+        let pair = Pair::open_with("files", move |device, session_end| {
+            *put.lock().unwrap() = Some(device.clone());
+            attach_files(
+                device,
+                bson::oid::ObjectId::new(),
+                Permissions::default() | Permissions::FILES,
+                FilesChannel::Served,
+                session_end,
+            );
+        })
+        .await;
+        let device = stash
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the channel's device end");
+        upload(&pair, &id, temp.path(), &payload).await;
+        let reached = held.reached_within(Duration::from_secs(10)).await;
+        // The viewer closes the channel; the session goes on. A close from the
+        // far end always reaches the device's end, once its read loop is free.
+        let _ = pair.viewer.close().await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !channel_gone(device.ready_state()) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let gone = channel_gone(device.ready_state());
+        held.release();
+        let placed = temp.path().join("w42.bin");
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !(placed.exists() && staged(temp.path(), &id).is_none())
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let completed = logged_within(&log, Duration::from_secs(5), |line| {
+            line.contains("files: complete") && line.contains(&id)
+        })
+        .await;
+        let not_sent = logged_within(&log, Duration::from_secs(5), |line| {
+            line.contains("files: the end's answer is not sent") && line.contains(&id)
+        })
+        .await;
+        pair.close().await;
+        let text = log.text();
+        drop(log);
+        assert!(reached, "the upload's end never reached its placement");
+        assert!(
+            gone,
+            "the device's end did not hear the viewer's close while the end placed its file"
+        );
+        assert!(completed, "the placement did not finish: {text}");
+        assert!(not_sent, "its answer was not dropped: {text}");
+        assert_eq!(
+            std::fs::read(&placed).expect("the file landed"),
+            payload,
+            "the file, whole"
+        );
+        assert!(
+            !temp.path().join(".roomler-partial").exists(),
+            "its staging is left behind"
+        );
+        let registered = crate::files::PARTIAL_REGISTRY
+            .lock()
+            .map(|r| r.contains_key(&id))
+            .unwrap_or(false);
+        assert!(!registered, "its entry is left in the registry");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("files: answer not sent") && line.contains(&id)),
+            "a send was tried on the closed channel: {text}"
+        );
     }
 }

@@ -18,6 +18,44 @@
 #     on a task of its own (naming one still closing after 5 s), so one
 #     close that waits on the network no longer holds the agent's close and
 #     every other socket with it.
+#   - src/agent/agent_gather.rs (media dodges the overlay): a host candidate
+#     on the overlay ranges is signalled at type preference 90, below
+#     server-reflexive and above relay
+#     (`ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` turns it off).
+#   - src/agent/agent_selector.rs (2026-07-28): the controlled agent follows
+#     a renomination upward onto a real-path pair, or off a stale pair
+#     (`ROOMLER_ICE_FOLLOW_RENOMINATION` pins it), and keeps the validated
+#     pairs it is not using warm (`ROOMLER_ICE_WARM_STANDBY=0` turns it off).
+#   - src/agent/agent_config.rs, agent_internal.rs, agent_gather.rs and
+#     agent_selector.rs (FR-148 P4): the carrier rank,
+#     `AgentConfig::carrier_rank` (`None`, the default, changes nothing).
+#     Candidates only the mesh carries are signalled at priority 255, a relay
+#     allocated over TCP or TLS at local preference 32767, and after its first
+#     selection the controlled agent keeps checking the pairs its follow gate
+#     would follow. Cells: src/agent/agent_carrier_rank_test.rs.
+#   - src/agent/agent_config.rs, agent_internal.rs, agent_gather.rs,
+#     agent_selector.rs and mod.rs (FR-148 P4 step 2): the route rank,
+#     `CarrierRank::route`, `None` and inert under every `rc_carrier_rank`
+#     value but `route`. One predicate (`rides_the_mesh`) says whether a pair
+#     rides the mesh; a pair from a local candidate off the mesh to a remote
+#     on it is not formed while a TURN URL or a host candidate on the mesh
+#     carries the same route; the controlled agent holds its mesh-route pairs
+#     while a relay off the mesh can still come (`ROUTE_HOLD` at most); the
+#     follow gate and the checks after the selection read the same predicate;
+#     `Agent::route_read` reads a pair and the hold. Cells: the same file.
+#   - src/candidate/mod.rs, candidate_base.rs and src/agent/agent_gather.rs
+#     (FR-148 P0): `Candidate::relay_transport`, the transport and the scheme
+#     of the TURN URL a relay candidate's allocation was made over, stamped
+#     where `gather_candidates_relay` makes the candidate (`None` on every
+#     other candidate). Read only by the agent's carrier line. Cell:
+#     src/candidate/candidate_relay_test.rs
+#     (`a_relay_candidate_names_what_carries_its_allocation`).
+#   - src/agent/agent_config.rs, agent_internal.rs and agent_gather.rs
+#     (#4549): `AgentConfig::server_socket_bind`, where the server-reflexive
+#     gathers (STUN, and a 1:1 NAT mapping) and the TURN client over UDP bind
+#     their sockets. `ServerSocketBind::Unspecified`, the default, binds the
+#     `0.0.0.0` or `[::]` upstream binds; `Loopback` is set only by a test's
+#     confinement. Cells: `server_socket_bind_tests` in agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]

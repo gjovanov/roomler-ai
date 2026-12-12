@@ -33,7 +33,8 @@ use roomler_ai_mod_remote::RemoteState;
 use roomler_ai_remote_control::models::{EndReason, OsKind, RemoteSession};
 use roomler_ai_remote_control::signaling::ServerMsg;
 use roomler_core::cluster::session_slots::SlotScope;
-use roomler_core::{AgentCtx, AgentResume};
+use roomler_core::ws::writer::WsSender;
+use roomler_core::{AgentCtx, AgentResume, SocketQueue};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -76,20 +77,26 @@ pub(crate) fn claiming_connection(
     kept: Vec<ObjectId>,
 ) -> (AgentCtx, mpsc::Receiver<ServerMsg>) {
     let window = u32::try_from(WINDOW).unwrap();
-    let reg = app.state.fleet().rc_hub.register_agent_resuming(
-        agent_id,
-        tenant_id,
-        owner_user_id,
-        OsKind::Linux,
-        2,
-        true,
-        false,
-        ResumeHello {
-            advertised: true,
-            window: Some(window),
-            kept,
-        },
-    );
+    let reg = app
+        .state
+        .fleet()
+        .rc_hub
+        .register_agent_resuming(
+            agent_id,
+            tenant_id,
+            owner_user_id,
+            OsKind::Linux,
+            2,
+            true,
+            false,
+            0,
+            ResumeHello {
+                advertised: true,
+                window: Some(window),
+                kept,
+            },
+        )
+        .expect("no rotation floor here");
     let ctx = AgentCtx {
         conn_id: uuid::Uuid::new_v4().to_string(),
         agent_id,
@@ -99,13 +106,18 @@ pub(crate) fn claiming_connection(
         os: OsKind::Linux,
         dialed_tid: None,
         conn_established_ms: now_ms(),
+        generation: 0,
         tx: reg.tx.clone(),
+        // No socket: nothing here waits for its queue.
+        socket: SocketQueue::new(&WsSender::dropping(1, 1).0),
         resume: AgentResume {
             window_secs: window,
             claims: reg.claims.clone(),
             registered_at: Some(reg.registered_at),
             reaped: reg.reaped.clone(),
         },
+        tunnel: Default::default(),
+        server_ended: reg.cancel.server_ended(),
     };
     (ctx, reg.rx)
 }

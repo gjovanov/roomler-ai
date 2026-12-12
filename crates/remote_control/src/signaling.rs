@@ -74,8 +74,8 @@ pub enum RejectKind {
 /// forever. Tunnel clients match on it (`RejectKind::AgentError` + this
 /// substring) and treat it as session death — end the session so the flow
 /// supervisor re-opens with fresh state instead of failing every local
-/// connection. Wire-stable: the string predates the client-side match, so
-/// rejects from older agents match too. Do not reword.
+/// connection. Wire-stable: the string predates the client-side match, so rejects from older
+/// agents match too. AGENT-WORD-KEPT: released tunnel clients match it; do not reword.
 pub const REJECT_REASON_SESSION_GONE: &str = "tunnel session not open on agent";
 
 /// Reject reason the SERVER sends when it holds NO tunnel session for the
@@ -94,6 +94,31 @@ pub const REJECT_REASON_NO_SESSION: &str = "no open session (send rc:tunnel.open
 /// Wire-stable, do not reword. Emitted at `crates/modules/network/src/tunnel.rs`.
 pub const REJECT_REASON_SESSION_MISMATCH: &str = "session_id mismatch";
 
+/// FR-158 P2: one tunnel session a device kept through the loss of its
+/// control socket, as its hello claims it back (`kept_tunnels`): the session
+/// and the half the device holds of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptTunnel {
+    #[serde(with = "oid_hex")]
+    pub session_id: ObjectId,
+    pub role: KeptRole,
+}
+
+/// FR-158 P2: the half of a tunnel session a device claims. The server reads
+/// the role against the session's record and never trusts it: a claim whose
+/// role does not name the device in that record is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptRole {
+    /// The device opened the session.
+    Client,
+    /// The device serves the session as its exit.
+    Exit,
+    /// A role this build does not know: always refused.
+    #[serde(other)]
+    Unknown,
+}
+
 /// FR-137 S-B3 — the `rc:error` code that refuses an `rc:tunnel.open`
 /// carrying FR-90's retired agent-session grant ([`ClientMsg::TunnelOpen`]'s
 /// `net_grant`). Wire-stable since FR-90 P3-7-2a named it: a 0.4.199 device
@@ -108,6 +133,14 @@ pub const NET_GRANT_REFUSED: &str = "net_grant_refused";
 /// session ends as the plain `Error` every reader knows. Wire-stable, do not
 /// reword.
 pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
+
+/// #4690 — the `limit` an agent's `rc:terminate` names, with `reason`
+/// `Error`, when an offer reaches it for a session it holds no request for:
+/// a session's peer is built only from the setup its `rc:request` resolved.
+/// The hub keeps only the limits it knows (`device_end_limit`) and drops this
+/// one, so the session ends as the plain `Error`, which a viewer reads as a
+/// reason to ask again with a fresh request. Wire-stable, do not reword.
+pub const LIMIT_NO_REQUEST: &str = "no_request";
 
 /// FR-100 P1a — the length of a device key on the wire: the standard, padded
 /// base64 of a 65-byte uncompressed P-256 point.
@@ -591,6 +624,14 @@ pub enum ClientMsg {
         /// sessions end at the device's deadline.
         #[serde(default, skip_serializing_if = "Vec::is_empty", with = "vec_oid_hex")]
         kept_sessions: Vec<ObjectId>,
+        /// FR-158 P2: the tunnel sessions this device kept through the loss of
+        /// its last control socket, each with the half it holds. The server
+        /// answers each from the session's record before it reads the
+        /// device's next frame. Sent only by an agent that advertises
+        /// `tunnel-resume` and was announced a tunnel window, never sent
+        /// empty. An older server ignores the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept_tunnels: Vec<KeptTunnel>,
     },
 
     /// Agent periodic stats.
@@ -1662,11 +1703,11 @@ pub enum ClientMsg {
         supports_overlay_echo: bool,
         /// FR-19 — this node UNDERSTANDS `rc:overlay.relay_session` /
         /// `rc:overlay.relay_revoke` and the `org-relay` verdict. The server
-        /// never pushes those to a node that has not said so: an unknown
-        /// `ServerMsg` tag is dropped at `debug!` on the agent, which would make
-        /// a minted session evaporate silently. Absent from an older node ⇒
-        /// `false`. ⚠️ Distinct from the `relay-server` RPC verb, which says
-        /// "I SERVE relays" — this says "I can USE one".
+        /// never pushes those to a node that has not said so: a build older than
+        /// them drops such a frame at `debug!` (every such build predates #1129,
+        /// which made the drop `warn!`), so a minted session would evaporate silently.
+        /// Absent from an older node ⇒ `false`. ⚠️ Distinct from the `relay-server`
+        /// RPC verb, which says "I SERVE relays" — this says "I can USE one".
         #[serde(default)]
         supports_org_relay: bool,
         /// FR-47 — this node understands [`ServerMsg::OverlayJoinRefused`], so
@@ -1704,9 +1745,16 @@ pub enum ClientMsg {
         /// overlay (a Mac; Windows Home, #2077). The server can show it beside
         /// the route approval, so an admin sees "cannot serve" rather than
         /// nothing at all. Additive both ways: an older agent never sends it,
-        /// an older server ignores it.
+        /// an older server ignores it. #3562 — also the reason a setup that
+        /// failed withdrew the offer, re-sent at once by a re-join.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route_offer_withheld: Option<String>,
+        /// #3562 — whether this exit serves IPv6. Absent = an agent from before
+        /// #3562 (its clients keep the old rule), `false` = IPv4 only, `true` =
+        /// its own IPv6 NAT came up. Stated only by a node that offers a
+        /// default route. Absent stays absent on the wire, never `null`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_serves_v6: Option<bool>,
     },
 
     /// Node trickles updated connectivity candidates; the server fans a
@@ -1923,6 +1971,31 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         charge_org: Option<String>,
     },
+
+    /// FR-163 P2 — device → server, from a session's exit once the server
+    /// accepted its claim (`rc:tunnel.resumed`): the flows it still carries
+    /// for that session, so the pod the session resumed on can decide them
+    /// again. The server reads it as a list of flows to decide, never as a
+    /// grant: a flow it names is ended when the forward gate would refuse it,
+    /// and nothing is admitted on its word. Sent only by a device that
+    /// advertises [`crate::models::RpcCap::TunnelFlowEnd`]; a server that
+    /// does not know the tag drops the frame.
+    #[serde(rename = "rc:tunnel.flows")]
+    TunnelFlows {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flows: Vec<TunnelFlowReport>,
+    },
+}
+
+/// FR-163 P2 — one flow in [`ClientMsg::TunnelFlows`]: its id in the session,
+/// and what the exit dialed for it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TunnelFlowReport {
+    pub flow_id: u32,
+    pub proto: crate::models::ProtocolKind,
+    pub dst_host: String,
+    pub dst_port: u16,
 }
 
 /// FR-52 P4 — carried in `rc:request` when the session is an EXTERNAL one:
@@ -2035,6 +2108,7 @@ impl ClientMsg {
             ClientMsg::ExtauthKe2 { .. } => "rc:extauth.ke2",
             ClientMsg::ExtauthOutcome { .. } => "rc:extauth.outcome",
             ClientMsg::ExtauthSession { .. } => "rc:extauth.session",
+            ClientMsg::TunnelFlows { .. } => "rc:tunnel.flows",
         }
     }
 
@@ -2095,6 +2169,9 @@ impl ClientMsg {
             | ClientMsg::TunnelIce { .. }
             | ClientMsg::TunnelQuicReady { .. }
             | ClientMsg::TunnelQuicCandidate { .. }
+            // FR-163 P2 — an exit's flows after a resume: the network
+            // module decides them like any other forward.
+            | ClientMsg::TunnelFlows { .. }
             | ClientMsg::OverlayJoin { .. }
             | ClientMsg::OverlayEndpoints { .. }
             | ClientMsg::OverlaySrflx { .. }
@@ -2168,6 +2245,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:extauth.ke2", Owner::Remote),
     ("rc:extauth.outcome", Owner::Remote),
     ("rc:extauth.session", Owner::Remote),
+    ("rc:tunnel.flows", Owner::Network),
 ];
 
 #[cfg(test)]
@@ -2289,6 +2367,10 @@ mod namespace_tests {
                 chunk_framing: None,
                 audio_enabled: false,
                 charge_org: Some("6a975e17971e2d55ddcdedb2".into()),
+            },
+            ClientMsg::TunnelFlows {
+                session_id: ObjectId::new(),
+                flows: vec![],
             },
         ];
         for m in &samples {
@@ -2663,11 +2745,48 @@ pub enum ServerMsg {
     #[serde(rename = "rc:agent.resume_window")]
     AgentResumeWindow { secs: u32 },
 
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: a [`crate::handover::Level`] word, `shadow` or `act`. Sent
+    /// after the hello to an agent that advertises `ws-handover`, unless the
+    /// server's level is `off`. The device opens a second control socket at a
+    /// network change only on a connection that carried this, and does the
+    /// lower of this level and its own key's. A device reads a word it does
+    /// not know as `off`.
+    ///
+    /// ⚠️ Never sent to an agent without `ws-handover`, for the reason
+    /// `rc:agent.resume_window` is never sent blind. And a server that sends
+    /// it must read the unused probe's close as the expected end it is
+    /// ([`crate::ws_close::UNUSED_HANDOVER_PROBE`]), or every network change
+    /// on every device writes it a warning.
+    #[serde(rename = "rc:agent.handover")]
+    AgentHandover { level: String },
+
+    /// FR-158 P2: the window, in seconds, for which a live quic-v1 tunnel
+    /// session of this device outlives the loss of its control socket. Sent
+    /// after the hello to an agent that advertises `tunnel-resume` and is in
+    /// the resume scope while `rc.tunnel_resume_secs` is above 0, and again
+    /// when the scope changes; 0 withdraws it. The device caps it at 120 s.
+    ///
+    /// ⚠️ Never sent to an agent without `tunnel-resume`, for the reason
+    /// `rc:agent.resume_window` is never sent blind.
+    #[serde(rename = "rc:agent.tunnel_resume_window")]
+    AgentTunnelResumeWindow { secs: u32 },
+
     /// FR-138 — a claim was accepted: the device's (`kept_sessions` in its
     /// hello) or the viewer's (`rc:session.rejoin`). The session goes on as
     /// it was, under its own id. Sent to the agent and to the viewer.
     #[serde(rename = "rc:session.resumed")]
     SessionResumed {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+    },
+
+    /// FR-158 P2b — a tunnel claim was accepted: the session the device's
+    /// hello named in `kept_tunnels` goes on under its own id, in the role the
+    /// claim named. Sent to the claiming device only, so never to an agent
+    /// without `tunnel-resume` (one never claims).
+    #[serde(rename = "rc:tunnel.resumed")]
+    TunnelResumed {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
     },
@@ -2740,10 +2859,10 @@ pub enum ServerMsg {
         message: String,
     },
 
-    /// S1a — operator-triggered forced self-update ("Update now" in the
-    /// admin UI, single or bulk). The agent runs one update cycle
-    /// immediately — the same download/verify/install path as its
-    /// periodic updater, still honouring the 5-min install-storm
+    /// S1a — operator-triggered forced self-update ("Update" in the
+    /// admin UI, single or bulk). A device older than FR-156 P2b runs one
+    /// update cycle immediately — the same download/verify/install path as
+    /// its periodic updater, still honouring the 5-min install-storm
     /// cooldown. Back-compat mirrors `Goodbye`: pre-S1a agents fail to
     /// decode the unknown tag in their `Err(e) => debug!` decoder branch
     /// and ignore it — no WS disruption.
@@ -2754,6 +2873,25 @@ pub enum ServerMsg {
         /// admin explicitly chose a version).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pin: Option<String>,
+        /// FR-156 P2a — how long the device may wait for its live work to
+        /// end before it installs, in seconds; `0` is at once. The server
+        /// resolves it and always sends a number: 900 when the operator
+        /// named none, at most 7 × 3600, and 0 while `rc.update_wait` is
+        /// off. `None` comes only from a server older than P2a, or one rolled
+        /// back to it, and a device that waits reads it as 900 (FR-156's
+        /// Decision 12). A device older than P2b ignores the field, since
+        /// this enum has no `deny_unknown_fields`, and installs at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_secs: Option<u32>,
+        /// FR-156 P2a — this push's id, which the device's report names
+        /// (`AgentCaps::update_wait`, [`crate::models::UpdateWaitWord`]), so
+        /// a dashboard can tell the word that answers its push from one that
+        /// answers an older push. Opaque to the device: a word that repeats
+        /// it is all it is for. The server mints one per request, the same
+        /// on every frame of a bulk push. `None` from a server older than
+        /// P2a; a device older than P2b ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_id: Option<String>,
     },
 
     /// The device config an operator has asked for, for the agent to
@@ -2997,6 +3135,19 @@ pub enum ServerMsg {
         via_service: bool,
     },
 
+    /// FR-163 P2 — pushed to the **target** with the grants the server's
+    /// access decision refuses: the person each was minted for is not a
+    /// member of the device's org, does not hold `SSH_DEVICE` there, or is
+    /// not on the device's SSH allow-list. The device ends every session a
+    /// named grant admitted, and drops a named grant no session has redeemed
+    /// yet. One frame carries every grant of the device a pass refuses. Sent
+    /// only to a connection advertising [`crate::models::RpcCap::SshRevoke`].
+    #[serde(rename = "rc:ssh.revoke")]
+    SshRevoke {
+        /// Ids from [`Self::SshGrant`]'s `grant_id`.
+        grant_ids: Vec<String>,
+    },
+
     /// Answer to a device-originated [`ClientMsg::SshRequest`] — the
     /// `roomler ssh` CLI leg. Carries where to connect, or why not.
     #[serde(rename = "rc:ssh.response")]
@@ -3191,11 +3342,15 @@ pub enum ServerMsg {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
         reason: CloseReason,
+        /// Asks the exit to close this session's connection. Absent reads
+        /// `false`; a peer without the field ignores it.
+        #[serde(default)]
+        close_connection: bool,
     },
 
-    /// Server → client: status changed mid-session (admin set
-    /// `Quarantined`, soft-deleted the row, etc.). The WS will be
-    /// closed immediately after. Mirrors the T1 stub frame the
+    /// Server → client: status changed mid-session (a write to the
+    /// database set `Quarantined`, the row was soft-deleted, etc.). The WS
+    /// will be closed immediately after. Mirrors the T1 stub frame the
     /// revocation re-check task already emits in `ws/tunnel.rs`.
     #[serde(rename = "rc:tunnel.revoked")]
     TunnelRevoked { reason: String },
@@ -3511,6 +3666,30 @@ pub enum ServerMsg {
         /// session holds the slot. Absent on every other refusal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+
+    /// FR-163 P2 — server → device: end this TCP flow of a tunnel session:
+    /// the forward gate, deciding it again, does not admit it. Sent to the
+    /// session's exit, and to a device that originated the session, only on
+    /// a connection that advertises [`crate::models::RpcCap::TunnelFlowEnd`].
+    /// A device that says the verb ends the flow if it carries it, and the
+    /// exit then closes it as `rc:tunnel.tcp.closed` with
+    /// `server_terminated`; an end for a flow it does not carry changes
+    /// nothing.
+    #[serde(rename = "rc:tunnel.tcp.end")]
+    TcpFlowEnd {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flow_id: u32,
+    },
+
+    /// FR-163 P2 — [`Self::TcpFlowEnd`] for a UDP flow; the exit closes it as
+    /// `rc:tunnel.udp.closed` with `server_terminated`.
+    #[serde(rename = "rc:tunnel.udp.end")]
+    UdpFlowEnd {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+        flow_id: u32,
     },
 }
 
@@ -4073,6 +4252,12 @@ pub struct NetmapPeer {
     /// capability signal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_dialer_ok: Option<bool>,
+    /// #3562 — whether this exit serves IPv6, as its last join stated it:
+    /// absent = an exit (or a server) from before #3562, and a client then
+    /// keeps the old rule; `false` = IPv4 only, so a client keeps its IPv6
+    /// fail-closed and says why; `true` = its own IPv6 NAT came up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_serves_v6: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_home: Option<String>,
     /// C4 stage 2 — this peer's STANDING warm TURN allocation's relayed
@@ -4267,6 +4452,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:agent.hello""#));
@@ -4726,6 +4912,7 @@ mod tests {
             ssh_host_pubkey: KEY.into(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(
@@ -4769,6 +4956,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         assert!(
             !serde_json::to_string(&none)
@@ -4818,6 +5006,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key,
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let g = p256_g_b64();
         let s = serde_json::to_string(&hello(g.clone())).unwrap();
@@ -5174,6 +5363,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""arch":"aarch64""#), "{s}");
@@ -5211,6 +5401,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&native).unwrap();
         assert!(
@@ -7132,6 +7323,66 @@ mod tests {
         assert!(s.contains(r#""reason":"client_shutdown""#));
     }
 
+    /// `close_connection` is additive: a terminate that does not carry it
+    /// decodes with it unset.
+    #[test]
+    fn a_tunnel_terminate_without_close_connection_decodes_unset() {
+        let sid = ObjectId::new();
+        let frame = format!(
+            r#"{{"t":"rc:tunnel.terminate","session_id":"{}","reason":"server_terminated"}}"#,
+            sid.to_hex()
+        );
+        let decoded: ServerMsg = serde_json::from_str(&frame).expect("the frame decodes");
+        let wire = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(wire["session_id"], serde_json::json!(sid.to_hex()));
+        assert_eq!(wire["reason"], serde_json::json!("server_terminated"));
+        assert_eq!(
+            wire["close_connection"],
+            serde_json::json!(false),
+            "a terminate without close_connection decodes unset"
+        );
+    }
+
+    /// A terminate that asks the exit to close the connection, as this build
+    /// writes it, decodes on an agent whose decoder has no `close_connection`
+    /// (the frozen copy below), with its session and reason intact. serde
+    /// ignores an unknown field, and `ServerMsg` has no `deny_unknown_fields`.
+    #[test]
+    fn a_tunnel_terminate_that_asks_to_close_decodes_on_an_agent_without_the_field() {
+        // Spelled `rename(deserialize = …)`: the composition baseline counts
+        // every plain serde rename in this file as a wire name, and this copy
+        // is not one.
+        #[derive(Deserialize)]
+        #[serde(tag = "t")]
+        enum PinnedServerMsg {
+            #[serde(rename(deserialize = "rc:tunnel.terminate"))]
+            TunnelTerminate {
+                #[serde(with = "oid_hex")]
+                session_id: ObjectId,
+                reason: CloseReason,
+            },
+        }
+
+        let sid = ObjectId::new();
+        let frame = format!(
+            r#"{{"t":"rc:tunnel.terminate","session_id":"{}","reason":"server_terminated","close_connection":true}}"#,
+            sid.to_hex()
+        );
+        let decoded: ServerMsg = serde_json::from_str(&frame).expect("the frame decodes");
+        let wire = serde_json::to_string(&decoded).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            v["close_connection"],
+            serde_json::json!(true),
+            "this build writes close_connection back as it read it"
+        );
+
+        let PinnedServerMsg::TunnelTerminate { session_id, reason } =
+            serde_json::from_str(&wire).expect("an agent without the field decodes the frame");
+        assert_eq!(session_id, sid);
+        assert_eq!(reason, CloseReason::ServerTerminated);
+    }
+
     #[test]
     fn tunnel_sdp_offer_uses_distinct_discriminator() {
         // `rc:tunnel.sdp.offer` is distinct from the remote-control
@@ -7456,6 +7707,7 @@ mod tests {
             supports_derp_floor: true,
             advertised_routes: vec!["192.168.1.0/24".into()],
             route_offer_withheld: Some("WinNAT is not available".into()),
+            exit_serves_v6: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:overlay.join""#));
@@ -7609,25 +7861,100 @@ mod tests {
     fn agent_update_now_roundtrip() {
         // pin omitted entirely when None (wire-compat lock: old servers /
         // agents never see a null field).
-        let m = ServerMsg::UpdateNow { pin: None };
+        let m = ServerMsg::UpdateNow {
+            pin: None,
+            deadline_secs: None,
+            push_id: None,
+        };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:agent.update""#));
         assert!(!s.contains("pin"), "pin must be omitted when None: {s}");
+        assert!(
+            !s.contains("deadline_secs"),
+            "deadline_secs must be omitted when None: {s}"
+        );
+        assert!(
+            !s.contains("push_id"),
+            "push_id must be omitted when None: {s}"
+        );
         match serde_json::from_str::<ServerMsg>(&s).unwrap() {
-            ServerMsg::UpdateNow { pin } => assert_eq!(pin, None),
+            ServerMsg::UpdateNow { pin, .. } => assert_eq!(pin, None),
             other => panic!("expected UpdateNow, got {other:?}"),
         }
 
         let m = ServerMsg::UpdateNow {
             pin: Some("agent-v0.3.0-rc.260".to_string()),
+            deadline_secs: None,
+            push_id: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""pin":"agent-v0.3.0-rc.260""#));
         match serde_json::from_str::<ServerMsg>(&s).unwrap() {
-            ServerMsg::UpdateNow { pin } => {
+            ServerMsg::UpdateNow { pin, .. } => {
                 assert_eq!(pin.as_deref(), Some("agent-v0.3.0-rc.260"))
             }
             other => panic!("expected UpdateNow, got {other:?}"),
+        }
+    }
+
+    /// FR-156 P2a (W13) — the push's deadline and its id round-trip whole,
+    /// and today's frame, which names neither, still parses: no deadline and
+    /// no id, which a device that waits reads as 900 s (FR-156's Decision
+    /// 12). The frames are JSON, the shape every older reader sees.
+    #[test]
+    fn update_now_round_trips_its_deadline() {
+        // A server older than P2a: the tag alone, and with a pin.
+        for old in [
+            serde_json::json!({ "t": "rc:agent.update" }),
+            serde_json::json!({ "t": "rc:agent.update", "pin": "agent-v0.4.242" }),
+        ] {
+            match serde_json::from_value::<ServerMsg>(old.clone()).unwrap() {
+                ServerMsg::UpdateNow { deadline_secs, .. } => {
+                    assert_eq!(deadline_secs, None, "{old}")
+                }
+                other => panic!("expected UpdateNow, got {other:?}"),
+            }
+            let back =
+                serde_json::to_value(serde_json::from_value::<ServerMsg>(old.clone()).unwrap())
+                    .unwrap();
+            assert_eq!(back, old, "today's frame comes back as it was sent");
+        }
+
+        // A P2a server: the number it resolved, and the push's own id.
+        for frame in [
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "deadline_secs": 900,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+            }),
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "pin": "agent-v0.4.243",
+                "deadline_secs": 0,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d1",
+            }),
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "deadline_secs": 25_200,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d2",
+            }),
+        ] {
+            let parsed: ServerMsg = serde_json::from_value(frame.clone()).unwrap();
+            match &parsed {
+                ServerMsg::UpdateNow { deadline_secs, .. } => {
+                    assert_eq!(
+                        deadline_secs.map(u64::from),
+                        frame["deadline_secs"].as_u64(),
+                        "{frame}"
+                    )
+                }
+                other => panic!("expected UpdateNow, got {other:?}"),
+            }
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                frame,
+                "the deadline and the push's id round-trip whole"
+            );
         }
     }
 
@@ -7874,7 +8201,7 @@ mod tests {
             timeout_ms: 30_000,
             max_output_bytes: 262_144,
             cwd: None,
-            caller: "goran".into(),
+            caller: "casey".into(),
             consent_mode: Some(crate::models::ConsentMode::Auto),
             via_service: false,
             run_as: None,
@@ -7915,7 +8242,7 @@ mod tests {
                 assert_eq!(shell, "pwsh");
                 assert_eq!(timeout_ms, 30_000);
                 assert_eq!(max_output_bytes, 262_144);
-                assert_eq!(caller, "goran");
+                assert_eq!(caller, "casey");
             }
             other => panic!("expected RpcExec, got {other:?}"),
         }
@@ -8284,6 +8611,7 @@ mod tests {
                 srflx_nat: Some("cone".into()),
                 caps: None,
                 udp_dialer_ok: None,
+                exit_serves_v6: None,
                 relay_home: None,
                 warm_relay_endpoint: None,
                 reachable: true,
@@ -8520,10 +8848,10 @@ mod tests {
     ///
     /// Without `relay_strategy_lenient` the unknown tag is a hard serde error
     /// on the enclosing `ServerMsg` — the frame is lost, not the field — and
-    /// the agent's parse arm swallows it at `debug!`. That is a fleet-wide,
-    /// silent peer-install outage triggered by a server-side deploy, which is
-    /// why this asserts the surviving peer's other fields too: "it parsed" is
-    /// the claim, not merely "the enum was None".
+    /// the agent's parse arm drops it, at `warn!` since #1129 (`debug!`
+    /// before). That is a fleet-wide peer-install outage triggered by a
+    /// server-side deploy, which is why this asserts the surviving peer's other
+    /// fields too: "it parsed" is the claim, not merely "the enum was None".
     #[test]
     fn unknown_relay_strategy_tag_keeps_the_whole_netmap_parseable() {
         let json = r#"{
@@ -8698,6 +9026,72 @@ mod tests {
                 assert_eq!(udp_dialer_ok, Some(false));
             }
             other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #3562 AC W4 — an exit's IPv6 statement has three states on every hop,
+    /// and absent stays ABSENT on the wire, never `null`: an older exit sends
+    /// no key, an older server stores none, and every peer then reads `None`
+    /// and keeps the pre-#3562 rule.
+    #[test]
+    fn exit_serves_v6_round_trips_and_is_absent_when_unset() {
+        let json = r#"{
+            "node_id":"507f1f77bcf86cd799439011",
+            "overlay_ip":"100.64.0.4",
+            "wg_public_key":"cGVlcg==",
+            "reachable":true
+        }"#;
+        let p: NetmapPeer = serde_json::from_str(json).unwrap();
+        assert_eq!(p.exit_serves_v6, None, "an older server's peer");
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(
+            !s.contains("exit_serves_v6"),
+            "absent is omitted, never null: {s}"
+        );
+        for v in [false, true] {
+            let mut p2 = p.clone();
+            p2.exit_serves_v6 = Some(v);
+            let s2 = serde_json::to_string(&p2).unwrap();
+            assert!(s2.contains(&format!(r#""exit_serves_v6":{v}"#)), "{s2}");
+            assert_eq!(serde_json::from_str::<NetmapPeer>(&s2).unwrap(), p2);
+        }
+
+        let join = |exit_serves_v6: Option<bool>| ClientMsg::OverlayJoin {
+            network_hint: None,
+            wg_public_key: "cHVia2V5".into(),
+            key_epoch: 0,
+            supported: vec!["wireguard-v1".into()],
+            mtu: 1280,
+            endpoints: vec![],
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: false,
+            supports_forced_derp: false,
+            supports_overlay_echo: false,
+            supports_org_relay: false,
+            supports_join_refusal: true,
+            org_primary: None,
+            relay_port: None,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            advertised_routes: vec!["0.0.0.0/0".into()],
+            route_offer_withheld: None,
+            exit_serves_v6,
+        };
+        let stated = |wire: &str| match serde_json::from_str::<ClientMsg>(wire).unwrap() {
+            ClientMsg::OverlayJoin { exit_serves_v6, .. } => exit_serves_v6,
+            other => panic!("wrong variant: {other:?}"),
+        };
+        let older = serde_json::to_string(&join(None)).unwrap();
+        assert!(
+            !older.contains("exit_serves_v6"),
+            "absent is omitted, never null: {older}"
+        );
+        assert_eq!(stated(&older), None);
+        for v in [false, true] {
+            let wire = serde_json::to_string(&join(Some(v))).unwrap();
+            assert!(wire.contains(&format!(r#""exit_serves_v6":{v}"#)), "{wire}");
+            assert_eq!(stated(&wire), Some(v));
         }
     }
 
@@ -9146,6 +9540,7 @@ mod fr138_wire_tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions,
+            kept_tunnels: vec![],
         }
     }
 
@@ -9154,6 +9549,94 @@ mod fr138_wire_tests {
             ClientMsg::AgentHello { kept_sessions, .. } => kept_sessions,
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    fn tunnels_of(m: ClientMsg) -> Vec<KeptTunnel> {
+        match m {
+            ClientMsg::AgentHello { kept_tunnels, .. } => kept_tunnels,
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// FR-158 P2: `kept_tunnels` crosses as raw hex with its role, and only
+    /// when it holds something; a hello without it parses with none.
+    #[test]
+    fn the_hello_names_kept_tunnels_only_when_it_kept_some() {
+        let none = serde_json::to_value(hello(vec![])).unwrap();
+        assert!(none.get("kept_tunnels").is_none(), "{none}");
+        assert!(tunnels_of(serde_json::from_value(none).unwrap()).is_empty());
+
+        let mut two = hello(vec![]);
+        if let ClientMsg::AgentHello { kept_tunnels, .. } = &mut two {
+            *kept_tunnels = vec![
+                KeptTunnel {
+                    session_id: oid(S1),
+                    role: KeptRole::Client,
+                },
+                KeptTunnel {
+                    session_id: oid(S2),
+                    role: KeptRole::Exit,
+                },
+            ];
+        }
+        let two = serde_json::to_value(two).unwrap();
+        assert_eq!(
+            two["kept_tunnels"],
+            serde_json::json!([
+                { "session_id": S1, "role": "client" },
+                { "session_id": S2, "role": "exit" },
+            ])
+        );
+        assert_eq!(
+            tunnels_of(serde_json::from_value(two).unwrap())
+                .iter()
+                .map(|k| (k.session_id, k.role))
+                .collect::<Vec<_>>(),
+            vec![(oid(S1), KeptRole::Client), (oid(S2), KeptRole::Exit)]
+        );
+    }
+
+    /// FR-158 P2: a role this build does not know decodes as `unknown`, so a
+    /// newer device's hello still parses, and its claim is refused.
+    #[test]
+    fn a_kept_tunnel_with_an_unknown_role_decodes_as_unknown() {
+        let k: KeptTunnel =
+            serde_json::from_str(&format!(r#"{{"session_id":"{S1}","role":"relay"}}"#)).unwrap();
+        assert_eq!((k.session_id, k.role), (oid(S1), KeptRole::Unknown));
+        assert!(
+            serde_json::from_str::<KeptTunnel>(r#"{"session_id":"nothex","role":"exit"}"#).is_err(),
+            "a session id that is no id does not decode"
+        );
+    }
+
+    /// FR-158 P2: the tunnel window's tag and shape; 0 is a withdrawal.
+    #[test]
+    fn the_tunnel_window_has_its_wire_shape() {
+        let window = serde_json::to_value(ServerMsg::AgentTunnelResumeWindow { secs: 60 }).unwrap();
+        assert_eq!(
+            window,
+            serde_json::json!({ "t": "rc:agent.tunnel_resume_window", "secs": 60 })
+        );
+        let withdraw: ServerMsg =
+            serde_json::from_str(r#"{"t":"rc:agent.tunnel_resume_window","secs":0}"#).unwrap();
+        assert!(matches!(
+            withdraw,
+            ServerMsg::AgentTunnelResumeWindow { secs: 0 }
+        ));
+    }
+
+    /// FR-158 P2b: the accepted tunnel claim's tag and shape, the session as
+    /// raw hex.
+    #[test]
+    fn the_tunnel_resumed_answer_has_its_wire_shape() {
+        let sid = ObjectId::new();
+        let resumed = serde_json::to_value(ServerMsg::TunnelResumed { session_id: sid }).unwrap();
+        assert_eq!(
+            resumed,
+            serde_json::json!({ "t": "rc:tunnel.resumed", "session_id": sid.to_hex() })
+        );
+        let back: ServerMsg = serde_json::from_value(resumed).unwrap();
+        assert!(matches!(back, ServerMsg::TunnelResumed { session_id } if session_id == sid));
     }
 
     /// `kept_sessions` crosses as raw hex and only when it holds something;
@@ -9355,5 +9838,123 @@ mod fr138_wire_tests {
                 .collect::<Vec<_>>(),
             vec![Owner::Remote]
         );
+    }
+}
+
+/// FR-163 P2 — `rc:ssh.revoke`'s shape. At the end of the file so no anchor
+/// above moves.
+#[cfg(test)]
+mod fr163_ssh_revoke_wire_tests {
+    use super::*;
+
+    /// The tag and the one field are a compatibility surface: a device reads
+    /// exactly these.
+    #[test]
+    fn the_revoke_names_its_grants_under_its_tag() {
+        let ids = vec![
+            "507f1f77bcf86cd799439011".to_string(),
+            "507f1f77bcf86cd799439012".to_string(),
+        ];
+        let v = serde_json::to_value(ServerMsg::SshRevoke {
+            grant_ids: ids.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({ "t": "rc:ssh.revoke", "grant_ids": ids })
+        );
+        match serde_json::from_value::<ServerMsg>(v).unwrap() {
+            ServerMsg::SshRevoke { grant_ids } => assert_eq!(grant_ids, ids),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+}
+
+/// FR-163 P2 — the shapes of a forward's flow end and of an exit's report of
+/// its flows. At the end of the file so no anchor above moves.
+#[cfg(test)]
+mod fr163_flow_end_wire_tests {
+    use super::*;
+    use crate::models::ProtocolKind;
+
+    const SESSION: &str = "507f1f77bcf86cd799439011";
+
+    /// The tags and their two fields are a compatibility surface: a device
+    /// reads exactly these, and a TCP flow's end never reads as a UDP one's.
+    #[test]
+    fn a_flow_end_names_its_session_and_flow_under_its_tag() {
+        let session_id = ObjectId::parse_str(SESSION).unwrap();
+        for (msg, tag) in [
+            (
+                ServerMsg::TcpFlowEnd {
+                    session_id,
+                    flow_id: 7,
+                },
+                "rc:tunnel.tcp.end",
+            ),
+            (
+                ServerMsg::UdpFlowEnd {
+                    session_id,
+                    flow_id: 7,
+                },
+                "rc:tunnel.udp.end",
+            ),
+        ] {
+            let v = serde_json::to_value(&msg).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({ "t": tag, "session_id": SESSION, "flow_id": 7 })
+            );
+            let back = serde_json::from_value::<ServerMsg>(v).unwrap();
+            match (&msg, &back) {
+                (ServerMsg::TcpFlowEnd { .. }, ServerMsg::TcpFlowEnd { .. })
+                | (ServerMsg::UdpFlowEnd { .. }, ServerMsg::UdpFlowEnd { .. }) => {}
+                _ => panic!("{tag} read back as {back:?}"),
+            }
+        }
+    }
+
+    /// An exit's report of its flows: the session, then each flow's id,
+    /// protocol and destination.
+    #[test]
+    fn an_exits_report_names_each_flow_and_what_it_dialed() {
+        let session_id = ObjectId::parse_str(SESSION).unwrap();
+        let flows = vec![
+            TunnelFlowReport {
+                flow_id: 1,
+                proto: ProtocolKind::Tcp,
+                dst_host: "127.0.0.1".into(),
+                dst_port: 22,
+            },
+            TunnelFlowReport {
+                flow_id: 2,
+                proto: ProtocolKind::Udp,
+                dst_host: "db.internal".into(),
+                dst_port: 53,
+            },
+        ];
+        let v = serde_json::to_value(ClientMsg::TunnelFlows {
+            session_id,
+            flows: flows.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "t": "rc:tunnel.flows",
+                "session_id": SESSION,
+                "flows": [
+                    { "flow_id": 1, "proto": "tcp", "dst_host": "127.0.0.1", "dst_port": 22 },
+                    { "flow_id": 2, "proto": "udp", "dst_host": "db.internal", "dst_port": 53 },
+                ],
+            })
+        );
+        match serde_json::from_value::<ClientMsg>(v).unwrap() {
+            ClientMsg::TunnelFlows {
+                session_id: back,
+                flows: read,
+            } => assert_eq!((back, read), (session_id, flows)),
+            other => panic!("wrong variant: {other:?}"),
+        }
     }
 }

@@ -374,7 +374,7 @@ flowchart BT
   mapping are untouched by every phase. The lane's four build lines never change. What moves is
   *below* the package: sibling crates it depends on.
 - **Every `crate::X` path inside `roomlerd` keeps resolving.** An extracted module is re-exported at
-  its old place (`pub use roomler_node_tunnel as tunnel;` where `lib.rs:236` has `pub mod tunnel;`),
+  its old place (`pub use roomler_node_tunnel as tunnel;` where `lib.rs:301` has `pub mod tunnel;`),
   exactly as FR-21's P3e did for `roomler-node-core` (`agents/roomlerd/src/lib.rs:16-19`). The
   integration tests (`crates/tests`, 160 `roomlerd::` paths) and the wizard (`agents/roomler-setup`,
   which links the lib for `updater`, `enrollment`, `install_detect`) compile unchanged.
@@ -437,7 +437,7 @@ where a mistake costs little: 11 files, 8,195 lines, 31 doc anchors, 6 commits i
 | Today | After P1 |
 |---|---|
 | `agents/roomlerd/src/tunnel/{mod,acceptor,client_mgr,dialer,netwatch,peer,port_holder,quic_peer,quic_setup,reap,route_reconciler}.rs` (`tunnel/mod.rs:28-46`) | `crates/node-tunnel/src/{lib,…}.rs`, bodies byte-identical; `mod.rs` becomes `lib.rs` |
-| `lib.rs:236` `pub mod tunnel;` | `pub use roomler_node_tunnel as tunnel;` |
+| `lib.rs:301` `pub mod tunnel;` | `pub use roomler_node_tunnel as tunnel;` |
 | `tunnel/mod.rs:32` `pub use roomler_node_core::acl;` | the same line in the new `lib.rs`, so `crate::tunnel::acl::…` still resolves |
 | `tunnel/netwatch.rs:43`, `:57` call `crate::overlay::{primary_,}derp_tunnel_handle` | the registry moves into the crate: `DERP_TUNNEL_MUXES`, `register_derp_tunnel_mux`, `derp_tunnel_handle`, `primary_derp_tunnel_handle` (`overlay.rs:117-160`) become `roomler_node_tunnel::netwatch::*`; `overlay.rs` registers into it. `PRIMARY_TENANT_ID` stays in `overlay.rs` and is passed in |
 | `pub(crate) mod netwatch` and its `pub(crate)` functions, used by `signaling.rs` and `hive/supervisor/stream.rs` | `pub` |
@@ -503,7 +503,7 @@ v2 runners (§2.4):
 | binary | **−5.5 % Windows, −11.5 % macOS (measured)**: the duplicated generics vanish | today's: two units still instantiate the same generics twice |
 | packages | none change; `roomlerd` keeps its lib and bin | the lib and the bin must sit in different packages (a package's bin may not depend on a crate that depends on the package's lib) |
 | the lane | untouched | layout (ii) below leaves it untouched; (i) changes four build lines |
-| what else | `main.rs`'s tests (`agents/roomlerd/src/app.rs:6972` after the rename) start running under `--lib`; 59 anchors in 30 docs take the new file name at the same numbers (FR-28's two `main.rs:N` are the API's and stay) | the same, plus the layout's CI edits |
+| what else | `main.rs`'s tests (`agents/roomlerd/src/app.rs:6912` after the rename) start running under `--lib`; 59 anchors in 30 docs take the new file name at the same numbers (FR-28's two `main.rs:N` are the API's and stay) | the same, plus the layout's CI edits |
 
 **A first, then B if more time is needed.** A is one moved file, no package change, and the only
 option that improves both axes — it buys 1.2 MB of MSI headroom on Windows against a 22.00 MB
@@ -527,7 +527,7 @@ How A is cut, so that it is the measured shape and nothing else:
   file keeps its `roomlerd::` spelling (219 sites) behind `extern crate self as roomlerd;` in
   `lib.rs`, so an edit in flight on the old file still applies *and compiles* when its branch
   rebases. The `crate::` respelling is a later, quiet commit once the open PRs have landed.
-- **Its tests run for the first time.** `app::tests` (`agents/roomlerd/src/app.rs:6972`) — the CLI
+- **Its tests run for the first time.** `app::tests` (`agents/roomlerd/src/app.rs:6912`) — the CLI
   parses the wizard's snippets rely on, the config-path ladder, the self-heal predicate, the
   retired-spelling guard — ran in no lane while they were a bin's; under `--lib` the Linux, Windows
   and macOS unit steps now run them. They are pure (clap parses, pure predicates, a process-env

@@ -51,14 +51,14 @@ use roomler_ai_remote_control::{
 use roomler_ai_services::dao::base::DaoError;
 use roomler_ai_services::dao::overlay_node::NewOverlayNode;
 use tokio::net::lookup_host;
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 use tunnel_core::policy::{
     OverlayPeerRef, OverlaySource, evaluate_overlay, evaluate_overlay_ingress,
 };
 
 use roomler_core::turn::build_turn_config;
 
-use crate::NetworkState;
+use crate::{NetworkState, tunnel::Pushed};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -88,6 +88,19 @@ pub async fn relay_overlay_msg_from_node(
     ident: NodeIdentity,
     parsed: ClientMsg,
 ) -> Option<ClientMsg> {
+    relay_overlay_msg_from_node_judged(state, ident, parsed)
+        .await
+        .0
+}
+
+/// [`relay_overlay_msg_from_node`], and for an `rc:overlay.join` whether the
+/// join was admitted ([`handle_overlay_join`]): `Some(admitted)` for a join,
+/// `None` for every other frame (FR-162 P3).
+pub(crate) async fn relay_overlay_msg_from_node_judged(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    parsed: ClientMsg,
+) -> (Option<ClientMsg>, Option<bool>) {
     match parsed {
         ClientMsg::OverlayJoin {
             wg_public_key,
@@ -106,9 +119,10 @@ pub async fn relay_overlay_msg_from_node(
             relay_port,
             advertised_routes,
             route_offer_withheld,
+            exit_serves_v6,
             ..
         } => {
-            handle_overlay_join(
+            let admitted = handle_overlay_join(
                 state,
                 ident,
                 wg_public_key,
@@ -127,13 +141,14 @@ pub async fn relay_overlay_msg_from_node(
                 relay_port,
                 advertised_routes,
                 route_offer_withheld,
+                exit_serves_v6,
             )
             .await;
-            None
+            (None, Some(admitted))
         }
         ClientMsg::OverlayEndpoints { candidates } => {
             handle_overlay_endpoints(state, ident, candidates).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlaySrflx {
             candidates,
@@ -141,15 +156,15 @@ pub async fn relay_overlay_msg_from_node(
             udp_dialer_ok,
         } => {
             handle_overlay_srflx(state, ident, candidates, nat, udp_dialer_ok).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayNetcheck { caps } => {
             handle_overlay_netcheck(state, ident, caps).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayLeave {} => {
             handle_overlay_leave(state, ident).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayRelayRequest {
             peer_node_id,
@@ -168,11 +183,11 @@ pub async fn relay_overlay_msg_from_node(
                 },
             )
             .await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayWarmRelayRequest {} => {
             handle_overlay_warm_relay_request(state, ident).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayRelayProbe {
             relay_node_id,
@@ -189,9 +204,9 @@ pub async fn relay_overlay_msg_from_node(
                 rtt_ms,
             )
             .await;
-            None
+            (None, None)
         }
-        other => Some(other),
+        other => (Some(other), None),
     }
 }
 
@@ -242,6 +257,11 @@ async fn handle_overlay_warm_relay_request(state: &NetworkState, ident: NodeIden
 
 /// Join: IPAM (allocate or rehydrate) → persist → full netmap to the
 /// joiner → upsert delta to each permitted peer.
+///
+/// Whether the join is admitted (FR-162 P3): `true` once the node's row is
+/// written and kept, past [`settle_join_against_owner`], whatever happens
+/// after; `false` for every exit ahead of that. An admitted join is the
+/// step that turns a tunnel client's socket to carrying work.
 #[allow(clippy::too_many_arguments)]
 async fn handle_overlay_join(
     state: &NetworkState,
@@ -262,7 +282,8 @@ async fn handle_overlay_join(
     relay_port: Option<u16>,
     advertised_routes: Vec<String>,
     route_offer_withheld: Option<String>,
-) {
+    exit_serves_v6: Option<bool>,
+) -> bool {
     let node_ref = ident.node_ref();
     // FR-97 P0b — the device's own words, shown to admins: bounded and kept to
     // printable text, whatever the device sent (it bounds its own to 200).
@@ -304,7 +325,7 @@ async fn handle_overlay_join(
     }) = resolve_tenant_and_machine(state, ident).await
     else {
         warn!(?ident, "overlay.join from an unknown node; ignoring");
-        return;
+        return false;
     };
     // #1829, #1821 — a removed device or tunnel client takes no lease. Its socket
     // can outlive its row by the kick's trip or the 60 s revocation poll, and a
@@ -313,7 +334,7 @@ async fn handle_overlay_join(
     // the wire, because the goodbye that says why is already on its way.
     if removed {
         warn!(?ident, "overlay.join from a removed node; ignoring");
-        return;
+        return false;
     }
     // #3042 — and an archived org's mesh takes no new member. Archiving tombstones
     // its devices and quarantines its block, so this is for a live row that slipped
@@ -326,7 +347,7 @@ async fn handle_overlay_join(
         .is_ok_and(|t| t.is_archived)
     {
         warn!(%tenant_id, ?ident, "overlay.join into an archived org; ignoring");
-        return;
+        return false;
     }
     // Phase 0 — the DNS-safe base label from the node's display name.
     let base_name = dns_label(&display_name, &machine_id);
@@ -337,12 +358,12 @@ async fn handle_overlay_join(
         Ok(n) => n,
         Err(e) => {
             refuse(OverlayJoinRefusal::NetworkUnavailable, format!("{e}")).await;
-            return;
+            return false;
         }
     };
     let Some(network_id) = network.id else {
         warn!(%tenant_id, "overlay network missing _id");
-        return;
+        return false;
     };
 
     // Rehydrate-on-rejoin (keeps the leased IP) or allocate a fresh one. The
@@ -364,14 +385,14 @@ async fn handle_overlay_join(
                 %tenant_id, %machine_id,
                 "overlay.join: refused — wg_public_key already held by another live node"
             );
-            return;
+            return false;
         }
         Ok(false) => {}
         Err(e) => {
             // Fail CLOSED: this check exists to stop one node hijacking
             // another's identity, so an unverifiable claim must not proceed.
             warn!(%tenant_id, %e, "overlay.join: wg key uniqueness check failed");
-            return;
+            return false;
         }
     }
 
@@ -395,7 +416,7 @@ async fn handle_overlay_join(
                     order_rotation_for_retired_key(state, tenant_id, agent_id, &wg_public_key)
                         .await;
                 }
-                return;
+                return false;
             }
             Ok(Some(retired)) => {
                 warn!(
@@ -411,7 +432,7 @@ async fn handle_overlay_join(
                     format!("the retired-key check failed: {e}"),
                 )
                 .await;
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(%tenant_id, %e, "overlay.join: retired-key check failed (warn; admitted)");
@@ -419,13 +440,23 @@ async fn handle_overlay_join(
         }
     }
 
-    let self_node = match state
+    let live = match state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
         .await
     {
-        Ok(Some(existing)) => {
-            let Some(id) = existing.id else { return };
+        Ok(live) => live,
+        Err(e) => {
+            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
+            return false;
+        }
+    };
+    // #4674 — the rehydrate writes only while the node is live. A node released
+    // since the lookup answers `None`: nothing was written, and the join takes a
+    // fresh lease below, as for no live node.
+    let rehydrated = match live {
+        Some(existing) => {
+            let Some(id) = existing.id else { return false };
             // Keep the existing stable name (DNS mustn't churn on rejoin);
             // backfill a freshly-deduped one for a pre-Phase-0 empty row.
             let name = if existing.name.is_empty() {
@@ -468,18 +499,28 @@ async fn handle_overlay_join(
                     supports_org_relay,
                     &advertised_routes,
                     route_offer_withheld.as_deref(),
+                    exit_serves_v6,
                     retire.as_ref(),
                 )
                 .await
             {
-                Ok(n) => n,
+                Ok(Some(n)) => Some(n),
+                Ok(None) => {
+                    debug!(%tenant_id, %machine_id, node = %id,
+                        "overlay.join: the live node it found is released; taking a fresh lease");
+                    None
+                }
                 Err(e) => {
                     warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
-                    return;
+                    return false;
                 }
             }
         }
-        Ok(None) => {
+        None => None,
+    };
+    let self_node = match rehydrated {
+        Some(n) => n,
+        None => {
             // Fresh node — a per-network-unique name from the base label.
             let name = unique_node_name(state, tenant_id, network_id, &base_name, None).await;
             // Bounded retry: a `DuplicateKey` here means the address we were
@@ -528,7 +569,7 @@ async fn handle_overlay_join(
                             _ => OverlayJoinRefusal::StoreUnavailable,
                         };
                         refuse(reason, format!("{e}")).await;
-                        return;
+                        return false;
                     }
                 };
                 // FR-47 P5c — resolve through the BLOCK LIST, not the
@@ -551,7 +592,7 @@ async fn handle_overlay_join(
                         ),
                     )
                     .await;
-                    return;
+                    return false;
                 };
                 match state
                     .overlay_nodes
@@ -575,6 +616,7 @@ async fn handle_overlay_join(
                         supports_org_relay,
                         advertised_routes: advertised_routes.clone(),
                         route_offer_withheld: route_offer_withheld.clone(),
+                        exit_serves_v6,
                     })
                     .await
                 {
@@ -588,20 +630,23 @@ async fn handle_overlay_join(
                     }
                     Err(e) => {
                         warn!(%tenant_id, %e, "overlay.join: node create failed");
-                        return;
+                        return false;
                     }
                 }
             }
             match created {
                 Some(n) => n,
-                None => return,
+                None => return false,
             }
         }
-        Err(e) => {
-            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
-            return;
-        }
     };
+    // #4674 — the owner's row and its org once more, on the primary, now that
+    // the node is written: the start's two gates again. A refusal releases the
+    // node through the one release, and the join sends nothing, as the start
+    // sends nothing for a removed row.
+    if settle_join_against_owner(state, ident, &self_node).await == JoinSettlement::Released {
+        return false;
+    }
     // FR-19 P3c — what the join said beyond the row, for the mint: whether
     // this is the device's PRIMARY org and which port its relay server
     // listens on. Pod-local by design (the mint runs on this pod, by tenant
@@ -625,7 +670,7 @@ async fn handle_overlay_join(
         Ok(v) => v,
         Err(e) => {
             warn!(%tenant_id, %e, "overlay.join: peer list failed");
-            return;
+            return true;
         }
     };
 
@@ -749,8 +794,10 @@ async fn handle_overlay_join(
     // `removes` rather than mere omission: omitting a peer (or shipping
     // `reachable: false`) is a no-op against an already-installed peer — only
     // the removes branch tears down the WG peer, its route and its carrier.
+    let fan_roles = CompileRoles::new(self_node.tenant_id);
+    let mut fanned = FanCount::default();
     for peer in all.iter().filter(|n| n.id != self_node.id) {
-        let peer_src = overlay_source_of(state, peer).await;
+        let peer_src = overlay_source_of(state, peer, &fan_roles).await;
         // The shaped peer here is the JOINER, whose identity we already have.
         let joiner_ingress = acl.enforcing().then_some(&joiner_src);
         // U2 — this recipient's edge is `peer → self_node` (the joiner).
@@ -763,16 +810,32 @@ async fn handle_overlay_join(
             }
             None => (vec![], vec![self_node.id.unwrap_or_default()]),
         };
-        send_to_node(
-            state,
-            peer,
-            ServerMsg::OverlayNetmapDelta {
-                epoch,
-                upserts,
-                removes,
-            },
-        )
-        .await;
+        fanned.note(
+            push_to_node(
+                state,
+                &peer.node_ref,
+                ServerMsg::OverlayNetmapDelta {
+                    epoch,
+                    upserts,
+                    removes,
+                },
+                true,
+            )
+            .await,
+        );
+    }
+    // #4402 — one line for the pass, with its counts.
+    if fanned.peers() > 0 {
+        debug!(
+            pass = "join",
+            node = %self_node.name,
+            epoch,
+            peers = fanned.peers(),
+            sent = fanned.sent,
+            not_here = fanned.not_here,
+            queue_full = fanned.queue_full,
+            "overlay: delta fanned out"
+        );
     }
 
     // P7 — a node that restarted mid-escalation lost its client-side DERP pin
@@ -781,6 +844,7 @@ async fn handle_overlay_join(
     // the ONLY re-delivery path a single-relay DIALER has — it never sends a
     // relay_request, so it can't pick the pin back up reactively.
     repush_forced_pairs_on_join(state, &self_node).await;
+    true
 }
 
 /// FR-40 P2 — the words a `key_retired` refusal carries: to the device's log
@@ -1129,7 +1193,8 @@ async fn handle_overlay_relay_request(
     // decorative. Enforced only in `Enforce` mode; `Warn` logs and grants.
     let acl = load_acl(state, self_node.tenant_id).await;
     if !matches!(acl.mode, OverlayAclMode::Off) {
-        let src = overlay_source_of(state, &self_node).await;
+        let src =
+            overlay_source_of(state, &self_node, &CompileRoles::new(self_node.tenant_id)).await;
         // FR-97 P0b — the same offered set the netmap fans.
         let routes = peer.effective_routes();
         let access = evaluate_overlay(
@@ -1158,15 +1223,40 @@ async fn handle_overlay_relay_request(
     // one keeps exactly the path it has today.
     crate::org_relay::maybe_mint(state, &self_node, &peer).await;
 
+    // #2992 — keep what this request says about the requester's `/derp`, per
+    // node: only a relay request carries it, and the P4c-1 pin reads it for
+    // every pair the node is in, on both ends. A change re-stamps the node's
+    // pairs, while its org is over the allowance, the one time it moves a
+    // verdict, so the pin lets go of (or takes back) the pairs at once.
+    let now = Instant::now();
+    if note_derp_report(
+        &state.derp_unservable,
+        self_id,
+        evidence.derp_mux_failed,
+        now,
+    ) && self_node.supports_derp
+        && turn_withheld(state, &self_node)
+    {
+        tracing::info!(
+            %self_id, derp_mux_failed = evidence.derp_mux_failed,
+            "overlay relay: the node's /derp report changed — re-stamping its pairs (P4c-1 keeps no pair on DERP whose end cannot hold /derp)"
+        );
+        refan_node(state, &self_node).await;
+    }
+    let an_end_cannot_hold_derp = reported_unservable(&state.derp_unservable, &self_id, now)
+        || reported_unservable(&state.derp_unservable, &peer_node_id, now);
+
     // FR-115 P4c-1 — an org over its relay allowance keeps this pair on the
     // DERP floor: no TURN grant, the verdict stamped DERP on both ends now,
     // and a pin for ends too old to read the verdict. The org relay offer
-    // above still stands, because an org relay is never metered.
+    // above still stands, because an org relay is never metered. #2992 — not
+    // a pair with an end that reported it cannot hold `/derp`: that pair is
+    // granted TURN, the tier it would have had.
     if keeps_pair_on_derp(
         turn_withheld(state, &self_node),
         self_node.supports_derp,
         peer.supports_derp,
-        evidence.derp_mux_failed,
+        an_end_cannot_hold_derp,
     ) {
         if forced_derp_enabled() {
             for (to, other_id) in [(&self_node, peer_node_id), (&peer, self_id)] {
@@ -1872,6 +1962,14 @@ pub fn spawn_removes_applier(
 /// `machine_id`, and the unique index means only ONE of them can own the
 /// overlay node — so deleting the agent must not release a node the
 /// still-enrolled tunnel-client owns.
+///
+/// #4674 — the lookup reads the primary, whatever the connection string
+/// prefers, because the release acts on what it reads: the release a removal
+/// makes after its row (`agent_row_removed`, and a tunnel client's
+/// `end_tunnel_client`) sees every node written before that row went, which
+/// is what a join's check after its write ([`settle_join_against_owner`])
+/// relies on. No live node: `None`, said at no level. A failed read: `None`,
+/// logged at `warn`.
 pub async fn release_overlay_node_for(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1879,12 +1977,19 @@ pub async fn release_overlay_node_for(
     expect: &NodeRef,
     reason: &str,
 ) -> Option<ReleasedNode> {
-    let node = state
+    let node = match state
         .overlay_nodes
-        .find_live_by_tenant_and_machine(tenant_id, machine_id)
+        .find_live_by_tenant_and_machine_on_the_primary(tenant_id, machine_id)
         .await
-        .ok()
-        .flatten()?;
+    {
+        Ok(Some(node)) => node,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(%tenant_id, machine_id, reason, %e,
+                "overlay release: the machine's node could not be read; nothing released");
+            return None;
+        }
+    };
     if &node.node_ref != expect {
         debug!(%tenant_id, machine_id,
             "overlay release: the node on this machine belongs to another role; skipping");
@@ -1916,10 +2021,11 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
         }
     };
     let acl = load_acl(state, node.tenant_id).await;
+    let roles = CompileRoles::new(node.tenant_id);
     // P4 — the fanned node is the SHAPED peer for every recipient, so its
     // identity is resolved once, not per recipient.
     let node_src = if acl.enforcing() {
-        Some(overlay_source_of(state, node).await)
+        Some(overlay_source_of(state, node, &roles).await)
     } else {
         None
     };
@@ -1937,15 +2043,16 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
     let reverse = reachable && node.supports_server_relay_strategy;
     let (node_recip_src, peer_reach) = if reverse {
         (
-            Some(overlay_source_of(state, node).await),
+            Some(overlay_source_of(state, node, &roles).await),
             reachability(state, &peers).await,
         )
     } else {
         (None, HashMap::new())
     };
     let mut reverse_rows: Vec<NetmapPeer> = Vec::new();
+    let mut fanned = FanCount::default();
     for peer in peers.iter().filter(|p| p.id != node.id) {
-        let src = overlay_source_of(state, peer).await;
+        let src = overlay_source_of(state, peer, &roles).await;
         // U2 — the edge is `recipient=peer → this fanned node`; both full
         // rows are in hand, so stamp the server verdict onto the shaped peer.
         let verdict = server_relay_verdict(state, peer, node);
@@ -1956,16 +2063,19 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             }
             None => (vec![], vec![node.id.unwrap_or_default()]),
         };
-        send_to_node(
-            state,
-            peer,
-            ServerMsg::OverlayNetmapDelta {
-                epoch,
-                upserts,
-                removes,
-            },
-        )
-        .await;
+        fanned.note(
+            push_to_node(
+                state,
+                &peer.node_ref,
+                ServerMsg::OverlayNetmapDelta {
+                    epoch,
+                    upserts,
+                    removes,
+                },
+                true,
+            )
+            .await,
+        );
         // D0 — the mirror row for the changed node: recipient=node,
         // shaped=peer, verdict for the `node → peer` edge. Same shaping
         // rules as any row toward `node` (ACL from its source; the peer's
@@ -1985,23 +2095,45 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             }
         }
     }
+    // #4402 — the D0 push's rows and what became of it ride the pass's line.
+    let reverse_count = reverse_rows.len();
+    let mut reverse = None;
     if !reverse_rows.is_empty() {
-        debug!(
+        trace!(
             node = %node.name,
-            rows = reverse_rows.len(),
+            rows = reverse_count,
             epoch,
             "overlay: reverse verdict delta — re-stamping the changed node's outgoing edges (D0)"
         );
-        send_to_node(
-            state,
-            node,
-            ServerMsg::OverlayNetmapDelta {
-                epoch,
-                upserts: reverse_rows,
-                removes: vec![],
-            },
-        )
-        .await;
+        reverse = Some(
+            push_to_node(
+                state,
+                &node.node_ref,
+                ServerMsg::OverlayNetmapDelta {
+                    epoch,
+                    upserts: reverse_rows,
+                    removes: vec![],
+                },
+                true,
+            )
+            .await,
+        );
+    }
+    // #4402 — one line for the pass, with its counts.
+    if fanned.peers() > 0 {
+        debug!(
+            pass = "change",
+            node = %node.name,
+            epoch,
+            reachable,
+            peers = fanned.peers(),
+            sent = fanned.sent,
+            not_here = fanned.not_here,
+            queue_full = fanned.queue_full,
+            reverse_rows = reverse_count,
+            reverse = reverse.map_or("none", Delivery::label),
+            "overlay: delta fanned out"
+        );
     }
 }
 
@@ -2015,8 +2147,9 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
 /// [`fan_upsert_shaped`] maintains on ordinary changes.
 async fn fan_pair_verdicts(state: &NetworkState, a: &OverlayNode, b: &OverlayNode) {
     let acl = load_acl(state, a.tenant_id).await;
-    let a_src = overlay_source_of(state, a).await;
-    let b_src = overlay_source_of(state, b).await;
+    let roles = CompileRoles::new(a.tenant_id);
+    let a_src = overlay_source_of(state, a, &roles).await;
+    let b_src = overlay_source_of(state, b, &roles).await;
     let reach = reachability(state, std::slice::from_ref(b)).await;
     let epoch = next_epoch();
     // Toward `a`: b's row, stamped with the a→b verdict. The requester `a`
@@ -2086,75 +2219,205 @@ async fn fan_delta_to(
     upserts: Vec<NetmapPeer>,
     removes: Vec<ObjectId>,
 ) {
+    let mut fanned = FanCount::default();
     for peer in peers.iter().filter(|n| n.id != exclude) {
-        send_to_node(
-            state,
-            peer,
-            ServerMsg::OverlayNetmapDelta {
-                epoch,
-                upserts: upserts.clone(),
-                removes: removes.clone(),
-            },
-        )
-        .await;
+        fanned.note(
+            push_to_node(
+                state,
+                &peer.node_ref,
+                ServerMsg::OverlayNetmapDelta {
+                    epoch,
+                    upserts: upserts.clone(),
+                    removes: removes.clone(),
+                },
+                true,
+            )
+            .await,
+        );
+    }
+    // #4402 — one line for the pass, with its counts.
+    if fanned.peers() > 0 {
+        debug!(
+            pass = "release",
+            node_id = %exclude.map(|id| id.to_hex()).unwrap_or_default(),
+            epoch,
+            peers = fanned.peers(),
+            sent = fanned.sent,
+            not_here = fanned.not_here,
+            queue_full = fanned.queue_full,
+            upserts = upserts.len(),
+            removes = removes.len(),
+            "overlay: delta fanned out"
+        );
+    }
+}
+
+/// #4402 — what one push did. A fan-out pass counts these into one line
+/// ([`FanCount`]); a single send's miss keeps a line of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// Queued on the node's socket on this pod.
+    Sent,
+    /// No socket for the node on this pod: the device is offline (its row
+    /// stays in the network, so every fan includes it), or its socket is on
+    /// the other pod. A removal reaches the other pod through
+    /// `overlay_removes` (#1186); an upsert waits for the node's next join or
+    /// that pod's own refresh.
+    NotHere,
+    /// A socket on this pod that did not take the push, its queue full: a
+    /// live node missed this delta. A tunnel-client node's socket ends for it.
+    QueueFull,
+}
+
+impl Delivery {
+    /// The name the pass's line gives it.
+    fn label(self) -> &'static str {
+        match self {
+            Delivery::Sent => "sent",
+            Delivery::NotHere => "not_here",
+            Delivery::QueueFull => "queue_full",
+        }
+    }
+}
+
+/// #4402 — what an agent's failed push stands for. The Hub fails a push in
+/// two ways (`Hub::send_to_agent`): no socket for the agent on this pod, or
+/// a socket whose queue is full. A failure it does not name yet is counted
+/// with the full queue, so its line stays at DEBUG.
+fn agent_miss(e: &roomler_ai_remote_control::error::Error) -> Delivery {
+    match e {
+        roomler_ai_remote_control::error::Error::AgentOffline(_) => Delivery::NotHere,
+        _ => Delivery::QueueFull,
+    }
+}
+
+/// #4402 — does a missed push write its own line at DEBUG, production's
+/// level for this crate? A single send's does, as it always did, and so does
+/// a fan's push that a live node missed. A fan's push to a node with no
+/// socket here writes at TRACE: its pass's line counts it, and one line a
+/// peer was 40 % of the busier pod's log.
+fn miss_at_debug(in_fan: bool, miss: Delivery) -> bool {
+    !in_fan || miss != Delivery::NotHere
+}
+
+/// #4402 — the counts one fan-out pass writes in its line,
+/// `overlay: delta fanned out`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FanCount {
+    sent: usize,
+    not_here: usize,
+    queue_full: usize,
+}
+
+impl FanCount {
+    fn note(&mut self, delivery: Delivery) {
+        match delivery {
+            Delivery::Sent => self.sent += 1,
+            Delivery::NotHere => self.not_here += 1,
+            Delivery::QueueFull => self.queue_full += 1,
+        }
+    }
+
+    /// The peers the pass pushed to.
+    fn peers(&self) -> usize {
+        self.sent + self.not_here + self.queue_full
+    }
+}
+
+/// #4402 — a missed push's own line, at DEBUG or at TRACE
+/// ([`miss_at_debug`]). `tracing` fixes an event's level where the event is
+/// written, so each wording has a call site at each level.
+macro_rules! miss_line {
+    ($at_debug:expr, $($line:tt)+) => {
+        if $at_debug {
+            tracing::debug!($($line)+);
+        } else {
+            tracing::trace!($($line)+);
+        }
+    };
+}
+
+/// Deliver a `ServerMsg` to one overlay node by its [`NodeRef`]: agent nodes
+/// go through the Hub, tunnel-client nodes through the connection-lifetime
+/// registry. Best-effort — a node with no socket here is simply skipped (it
+/// re-syncs on its next join). `in_fan`: the push is one of a fan-out
+/// pass's, whose own line counts a miss (#4402).
+async fn push_to_node(
+    state: &NetworkState,
+    node_ref: &NodeRef,
+    msg: ServerMsg,
+    in_fan: bool,
+) -> Delivery {
+    match node_ref {
+        NodeRef::Agent { agent_id } => match state.fleet.rc_hub.send_to_agent(*agent_id, msg) {
+            Ok(()) => Delivery::Sent,
+            Err(e) => {
+                let miss = agent_miss(&e);
+                miss_line!(miss_at_debug(in_fan, miss),
+                    // AGENT-WORD-KEPT: a log message; reads of the server log count this wording
+                    agent_id = %agent_id, %e, "overlay: agent node unreachable; skipped"
+                );
+                miss
+            }
+        },
+        NodeRef::TunnelClient { tunnel_client_id } => {
+            push_to_client_node(&state.overlay_nodes_by_id, tunnel_client_id, msg, in_fan).await
+        }
+    }
+}
+
+/// #4662 — [`push_to_node`] for a tunnel-client node: `msg` onto the queue
+/// `nodes` holds for it, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]). A full queue ends the node's socket
+/// and counts as [`Delivery::QueueFull`].
+async fn push_to_client_node(
+    nodes: &crate::TunnelClientOutbound,
+    tunnel_client_id: &ObjectId,
+    msg: ServerMsg,
+    in_fan: bool,
+) -> Delivery {
+    // Clone the queue out of the DashMap Ref, so the shard guard is held for
+    // the clone alone.
+    let Some(queue) = nodes.get(tunnel_client_id).map(|e| e.value().clone()) else {
+        miss_line!(
+            miss_at_debug(in_fan, Delivery::NotHere),
+            %tunnel_client_id, "overlay: client node not connected; skipped"
+        );
+        return Delivery::NotHere;
+    };
+    match queue.send(msg) {
+        Pushed::Queued => Delivery::Sent,
+        Pushed::Full => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::QueueFull),
+                %tunnel_client_id, "overlay: client node queue full; skipped"
+            );
+            Delivery::QueueFull
+        }
+        Pushed::Closed => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::NotHere),
+                %tunnel_client_id, "overlay: client node channel closed; skipped"
+            );
+            Delivery::NotHere
+        }
     }
 }
 
 /// Deliver a `ServerMsg` to one overlay node, resolving its `node_ref`:
 /// agent nodes go through the Hub, tunnel-client nodes through the
 /// connection-lifetime registry. Best-effort — an offline node is
-/// simply skipped (it re-syncs on its next join).
+/// simply skipped (it re-syncs on its next join). A miss writes its own
+/// line at DEBUG; a fan-out pass pushes with [`push_to_node`] instead and
+/// counts its misses in one line (#4402).
 pub async fn send_to_node(state: &NetworkState, node: &OverlayNode, msg: ServerMsg) {
-    match &node.node_ref {
-        NodeRef::Agent { agent_id } => {
-            if let Err(e) = state.fleet.rc_hub.send_to_agent(*agent_id, msg) {
-                debug!(agent_id = %agent_id, %e, "overlay: agent node unreachable; skipped");
-            }
-        }
-        NodeRef::TunnelClient { tunnel_client_id } => {
-            // Clone the Sender out of the DashMap Ref so the shard guard
-            // isn't held across the `.await` (the established pattern in
-            // `remote_control::relay_to_client`).
-            let tx = state
-                .overlay_nodes_by_id
-                .get(tunnel_client_id)
-                .map(|e| e.value().clone());
-            match tx {
-                Some(tx) => {
-                    if let Err(e) = tx.send(msg).await {
-                        debug!(%tunnel_client_id, %e, "overlay: client node channel closed; skipped");
-                    }
-                }
-                None => debug!(%tunnel_client_id, "overlay: client node not connected; skipped"),
-            }
-        }
-    }
+    push_to_node(state, &node.node_ref, msg, false).await;
 }
 
 /// [`send_to_node`] by [`NodeRef`] alone — for callers that hold a session
 /// record rather than a row (FR-19's mint re-push and revoke).
 pub async fn send_to_node_ref(state: &NetworkState, node_ref: &NodeRef, msg: ServerMsg) {
-    match node_ref {
-        NodeRef::Agent { agent_id } => {
-            if let Err(e) = state.fleet.rc_hub.send_to_agent(*agent_id, msg) {
-                debug!(agent_id = %agent_id, %e, "overlay: agent node unreachable; skipped");
-            }
-        }
-        NodeRef::TunnelClient { tunnel_client_id } => {
-            let tx = state
-                .overlay_nodes_by_id
-                .get(tunnel_client_id)
-                .map(|e| e.value().clone());
-            match tx {
-                Some(tx) => {
-                    if let Err(e) = tx.send(msg).await {
-                        debug!(%tunnel_client_id, %e, "overlay: client node channel closed; skipped");
-                    }
-                }
-                None => debug!(%tunnel_client_id, "overlay: client node not connected; skipped"),
-            }
-        }
-    }
+    push_to_node(state, node_ref, msg, false).await;
 }
 
 /// What a node identity's agent or tunnel-client row says about it.
@@ -2452,10 +2715,9 @@ pub async fn load_acl(state: &NetworkState, tenant_id: ObjectId) -> AclCtx {
         })
 }
 
-/// Resolve the identity a decision is being made FOR: the node itself, plus
-/// the owner + roles of its backing agent / tunnel client so `UserId` /
-/// `RoleId` selectors can match — or the read error, when the backing row or
-/// the membership could not be read.
+/// The identity a decision is made FOR: the node, plus the owner and roles of
+/// its backing agent / tunnel client that `UserId` / `RoleId` selectors match
+/// ([`counted`]) — or the error of a read (the row, the membership) that failed.
 ///
 /// The strict form. A `UserId`/`RoleId`-scoped grant cannot be evaluated for
 /// a node whose owner is unknown, and a caller deciding an affirmative
@@ -2465,6 +2727,7 @@ pub async fn load_acl(state: &NetworkState, tenant_id: ObjectId) -> AclCtx {
 pub async fn try_overlay_source_of(
     state: &NetworkState,
     node: &OverlayNode,
+    roles: &CompileRoles,
 ) -> Result<OverlaySource, DaoError> {
     let owner_user_id = match &node.node_ref {
         NodeRef::Agent { agent_id } => {
@@ -2485,25 +2748,77 @@ pub async fn try_overlay_source_of(
                 .owner_user_id
         }
     };
-    let role_ids = state
-        .tenants
-        .member_role_ids(node.tenant_id, owner_user_id)
-        .await?;
+    let held = roles.member_roles(state, node, owner_user_id).await?;
+    let (owner_user_id, role_ids) = counted(Some(owner_user_id), held);
     Ok(OverlaySource {
         node_id: node.id.unwrap_or_default(),
-        owner_user_id: Some(owner_user_id),
+        owner_user_id,
         role_ids,
     })
 }
 
-/// [`try_overlay_source_of`] for NETMAP shaping: degrades instead of failing —
-/// an unknown owner matches only `AllNodes` / `NodeId` rules and unreadable
-/// roles match none — because a spurious error here would withhold peers.
+/// The roles one overlay compile matches `RoleId` selectors against: the
+/// org's role ids, read on first use and reused for every node the compile
+/// resolves, intersected with each node owner's membership row.
 ///
-/// Each swallowed error is LOGGED. Before FR-19 this was `.ok()` and
-/// `unwrap_or_default()`: a scoped rule silently failing to match, with no
-/// trace to explain a peer that vanished from a netmap.
-pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> OverlaySource {
+/// A compile (a node's full netmap, a delta fan, the DERP allow table, a relay
+/// decision) asks once per node, and the org's role set is the same for all of
+/// them, so this costs one `roles` query per compile rather than one per node.
+/// The compile is the point of use: a role deleted, or taken from someone,
+/// stops matching at the next compile, and a role change re-fans the org
+/// (`crate::membership`'s `org_roles_changed`). A failed read is not kept:
+/// the next node asks again.
+///
+/// ⚠️ An id in a member's row that is no role of the org (deleted since, or
+/// another org's) never matches here. That is the read-time half of the rule,
+/// and the half no write path can get around.
+pub struct CompileRoles {
+    tenant_id: ObjectId,
+    org: tokio::sync::OnceCell<roomler_ai_services::dao::tenant::OrgRoleIds>,
+}
+
+impl CompileRoles {
+    /// A compile over the nodes of `tenant_id`.
+    pub fn new(tenant_id: ObjectId) -> Self {
+        Self {
+            tenant_id,
+            org: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The roles `owner` holds in the compile's org, as `RoleId` selectors
+    /// see them; `None` when `owner` is no member of it (FR-163), and for a
+    /// node of another org (never in one compile, by construction).
+    async fn member_roles(
+        &self,
+        state: &NetworkState,
+        node: &OverlayNode,
+        owner: ObjectId,
+    ) -> Result<Option<Vec<ObjectId>>, DaoError> {
+        if node.tenant_id != self.tenant_id {
+            warn!(node = %node.id.unwrap_or_default(), compile = %self.tenant_id,
+                "overlay acl: a node of another org in this compile; owner- and role-scoped rules will not match it");
+            return Ok(None);
+        }
+        let org = self
+            .org
+            .get_or_try_init(|| state.tenants.org_role_ids(self.tenant_id))
+            .await?;
+        state.tenants.member_live_role_ids_in(org, owner).await
+    }
+}
+
+/// [`try_overlay_source_of`] for NETMAP shaping: degrades instead of failing —
+/// an unknown owner, or one whose membership is unreadable, matches only
+/// `AllNodes` / `NodeId` rules — as a spurious error here would withhold peers.
+///
+/// Each swallowed error is LOGGED (before FR-19 it was `.ok()`: a scoped rule
+/// silently failed to match, and nothing explained a peer gone from a netmap).
+pub async fn overlay_source_of(
+    state: &NetworkState,
+    node: &OverlayNode,
+    roles: &CompileRoles,
+) -> OverlaySource {
     let node_id = node.id.unwrap_or_default();
     let owner = match &node.node_ref {
         NodeRef::Agent { agent_id } => state
@@ -2528,17 +2843,18 @@ pub async fn overlay_source_of(state: &NetworkState, node: &OverlayNode) -> Over
             None
         }
     };
-    let role_ids = match owner_user_id {
-        Some(uid) => match state.tenants.member_role_ids(node.tenant_id, uid).await {
-            Ok(roles) => roles,
+    let held = match owner_user_id {
+        Some(uid) => match roles.member_roles(state, node, uid).await {
+            Ok(held) => held,
             Err(e) => {
                 warn!(%node_id, %e,
-                    "overlay acl: roles unreadable; role-scoped rules will not match this node");
-                Vec::new()
+                    "overlay acl: membership unreadable; owner- and role-scoped rules will not match this node");
+                None
             }
         },
-        None => Vec::new(),
+        None => None,
     };
+    let (owner_user_id, role_ids) = counted(owner_user_id, held);
     OverlaySource {
         node_id,
         owner_user_id,
@@ -2577,16 +2893,29 @@ fn server_relay_verdict(
 ) -> Option<RelayStrategyWire> {
     // Force-DERP pin wins first (the server owns it), gated on both ends'
     // DERP support exactly as the client's pin check is. FR-115 P4c-1 pins
-    // the same way while the org is over its relay allowance.
-    let pinned = recipient.supports_derp
-        && peer.supports_derp
-        && (turn_withheld(state, recipient)
-            || turn_withheld(state, peer)
-            || matches!((recipient.id, peer.id), (Some(a), Some(b))
-                if state
-                    .relay_pair_churn
-                    .get(&pair_key(a, b))
-                    .is_some_and(|pc| forced_active(&pc, Instant::now()))));
+    // the same way while the org is over its relay allowance, except a pair
+    // with an end that reported it cannot hold `/derp` (#2992).
+    let both_derp = recipient.supports_derp && peer.supports_derp;
+    let over_allowance =
+        both_derp && (turn_withheld(state, recipient) || turn_withheld(state, peer));
+    let now = Instant::now();
+    let an_end_cannot_hold_derp = over_allowance
+        && [recipient.id, peer.id]
+            .into_iter()
+            .flatten()
+            .any(|id| reported_unservable(&state.derp_unservable, &id, now));
+    let p7_forced = both_derp
+        && matches!((recipient.id, peer.id), (Some(a), Some(b))
+            if state
+                .relay_pair_churn
+                .get(&pair_key(a, b))
+                .is_some_and(|pc| forced_active(&pc, now)));
+    let pinned = pair_pinned_to_derp(
+        both_derp,
+        over_allowance,
+        p7_forced,
+        an_end_cannot_hold_derp,
+    );
     // FR-19 — an ACTIVE org-relay session for this pair outranks every rule
     // below: the mint already applied the gates, and the client cascade picks
     // Org over Turn/Derp when a session exists (§6). Gated on BOTH ends'
@@ -2615,16 +2944,75 @@ fn turn_withheld(state: &NetworkState, node: &OverlayNode) -> bool {
 
 /// FR-115 P4c-1 — keep a relay request's pair on the DERP floor instead of
 /// granting it TURN? Only while the org is over its allowance (`withheld`),
-/// both ends can ride DERP, and the requester's `/derp` is up. Any other
-/// pair is granted TURN as before: withholding it there would refuse the
-/// pair, which the allowance never does.
+/// both ends can ride DERP, and neither end has reported that it cannot hold
+/// `/derp` (#2992: the requester on this request, or either end on an
+/// earlier one, see [`reported_unservable`]). Any other pair is granted TURN
+/// as before: withholding it there would refuse the pair, which the
+/// allowance never does.
 fn keeps_pair_on_derp(
     withheld: bool,
     requester_derp: bool,
     peer_derp: bool,
-    derp_mux_failed: bool,
+    an_end_cannot_hold_derp: bool,
 ) -> bool {
-    withheld && requester_derp && peer_derp && !derp_mux_failed
+    withheld && requester_derp && peer_derp && !an_end_cannot_hold_derp
+}
+
+/// The netmap verdict's pin, resolved: is the pair stamped DERP whatever its
+/// capability says? A P7 force-DERP pin, or FR-115 P4c-1 while the org is
+/// over its allowance; both only when both ends can ride DERP. #2992 — P4c-1
+/// skips a pair with an end that reported it cannot hold `/derp`, as the
+/// TURN grant does ([`keeps_pair_on_derp`]), so the pair takes the tier its
+/// capability gives it. P7 is left to its own U1 healer, which clears the
+/// pin on the pair's own report.
+fn pair_pinned_to_derp(
+    both_derp: bool,
+    over_allowance: bool,
+    p7_forced: bool,
+    an_end_cannot_hold_derp: bool,
+) -> bool {
+    both_derp && ((over_allowance && !an_end_cannot_hold_derp) || p7_forced)
+}
+
+/// #2992 — how long the server remembers that a node reported it cannot hold
+/// `/derp`. Each relay request from the node replaces the report, so this
+/// bounds only a node that stopped asking: once it lapses the node's pairs may
+/// be stamped DERP again, and the agent's next establishment re-reports within
+/// its own bound (60 s of a `/derp` WS that does not come up).
+const DERP_REPORT_MEMORY: Duration = Duration::from_secs(30 * 60);
+
+/// #2992 — record what a relay request says about its requester's `/derp`
+/// (`derp_mux_failed`): a failure remembers the node from `now`, a request
+/// with `/derp` up forgets it. Returns whether the node's standing changed,
+/// so the caller can re-stamp its pairs.
+fn note_derp_report(
+    map: &dashmap::DashMap<ObjectId, Instant>,
+    node: ObjectId,
+    derp_mux_failed: bool,
+    now: Instant,
+) -> bool {
+    let was = reported_unservable(map, &node, now);
+    if derp_mux_failed {
+        // A node that reported and left keeps no row past the memory: the
+        // sweep runs only on a failure, which is rare, and the map holds at
+        // most one row per node this pod serves.
+        map.retain(|_, at| now.saturating_duration_since(*at) < DERP_REPORT_MEMORY);
+        map.insert(node, now);
+    } else {
+        map.remove(&node);
+    }
+    was != derp_mux_failed
+}
+
+/// #2992 — has `node` reported, within [`DERP_REPORT_MEMORY`], that it cannot
+/// hold `/derp`?
+fn reported_unservable(
+    map: &dashmap::DashMap<ObjectId, Instant>,
+    node: &ObjectId,
+    now: Instant,
+) -> bool {
+    map.get(node)
+        .is_some_and(|at| now.saturating_duration_since(*at) < DERP_REPORT_MEMORY)
 }
 
 /// U2 — the node-level verdict (the pin resolved to a bool by the caller so
@@ -2776,14 +3164,15 @@ pub async fn shape_full_netmap(
     reach: &HashMap<ObjectId, bool>,
 ) -> ShapedNetmap {
     let acl = load_acl(state, self_node.tenant_id).await;
-    let self_src = overlay_source_of(state, self_node).await;
+    let roles = CompileRoles::new(self_node.tenant_id);
+    let self_src = overlay_source_of(state, self_node, &roles).await;
     let mut peers: Vec<NetmapPeer> = Vec::new();
     for n in all.iter().filter(|n| n.id != self_node.id) {
         // P4 — resolving the peer's own identity costs up to 2 reads, so do it
         // ONLY when the tenant is enforcing and the rules will actually ship.
         // An `off`/`warn` tenant's join path is unchanged.
         let peer_src = if acl.enforcing() {
-            Some(overlay_source_of(state, n).await)
+            Some(overlay_source_of(state, n, &roles).await)
         } else {
             None
         };
@@ -2900,6 +3289,7 @@ fn to_netmap_peer(node: &OverlayNode, reachable: bool) -> NetmapPeer {
         // Dialer honesty — surface the node's raw-dial verdict VERBATIM
         // (`None` = pre-honesty agent; peers then keep legacy role inputs).
         udp_dialer_ok: node.udp_dialer_ok,
+        exit_serves_v6: node.exit_serves_v6,
         relay_home: node.relay_home.clone(),
         // C4 stage 2 (PR-B) — surface the node's standing warm-leg address
         // (heartbeat-mirrored) so a single-relay dialer can dial this anchor
@@ -3246,6 +3636,108 @@ async fn resolve_pick_worker(host: &str, port: u16, pair_key: &str) -> Option<Ip
     pick_worker_fnv1a(pair_key, ips)
 }
 
+/// What a join's check of its owner after its write decided
+/// ([`settle_join_against_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSettlement {
+    /// The owner's row is live and its org is not archived: the join goes on
+    /// to the netmap and the fan.
+    Admitted,
+    /// The owner's row is removed or gone or could not be read, or its org is
+    /// archived: the node the join wrote is released, and the join sends
+    /// nothing.
+    Released,
+}
+
+/// The release reason when the owner's row is removed or gone at the check.
+const JOIN_OWNER_REMOVED: &str = "join_owner_removed";
+/// The release reason when the owner's row could not be read at the check.
+const JOIN_OWNER_UNREAD: &str = "join_owner_unread";
+/// The release reason when the owner's org is archived at the check.
+const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
+
+/// #4674 — a join's check of its owner, after it wrote its node and before it
+/// builds the netmap or fans the node (`handle_overlay_join`).
+///
+/// The join's start reads the owner's row (the agent's or the tunnel
+/// client's) and its org once, and refuses a removed row (#1829) or an
+/// archived org (#3042). This reads both again, on the primary, and applies
+/// the same two gates. When one refuses, the node is released through
+/// [`release_overlay_node`] (the tombstone, then the pool, then the peers'
+/// `removes`) and the answer is [`JoinSettlement::Released`]: the join
+/// returns and sends nothing else, no netmap, no fan and no refusal frame, as
+/// the start sends nothing for a removed row.
+///
+/// A removal releases the machine's node again after its row
+/// (`agent_row_removed`), a tunnel client's removal tombstones its row before
+/// it releases, and an archive sets its flag before it releases the org's
+/// nodes, each reading them on the primary. So they agree with a join in any
+/// order: this read sees the row or the flag, or that release sees the node.
+///
+/// A failed read does what the start's does. An owner row that cannot be read
+/// refuses, as the start admits no join whose owner it could not read; an org
+/// that cannot be read admits, as the start's archive read goes on.
+pub async fn settle_join_against_owner(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    node: &OverlayNode,
+) -> JoinSettlement {
+    let tenant_id = node.tenant_id;
+    let owner_removed = match ident {
+        NodeIdentity::Agent(id) => state
+            .fleet
+            .agents
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|a| a.deleted_at.is_some()),
+        NodeIdentity::TunnelClient(id) => state
+            .tunnel_clients
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|c| c.deleted_at.is_some()),
+    };
+    let refusal = match owner_removed {
+        Ok(false) => None,
+        Ok(true) | Err(DaoError::NotFound) => Some(JOIN_OWNER_REMOVED),
+        Err(e) => {
+            warn!(?ident, %tenant_id, %e,
+                "overlay.join: the owner's row could not be read at the check after the write");
+            Some(JOIN_OWNER_UNREAD)
+        }
+    };
+    let refusal = match refusal {
+        Some(reason) => Some(reason),
+        None => match state.tenants.find_by_id_on_the_primary(tenant_id).await {
+            Ok(t) if t.is_archived => Some(JOIN_ORG_ARCHIVED),
+            Ok(_) => None,
+            Err(e) => {
+                debug!(%tenant_id, %e,
+                    "overlay.join: the org could not be read at the check after the write; admitted");
+                None
+            }
+        },
+    };
+    let Some(reason) = refusal else {
+        return JoinSettlement::Admitted;
+    };
+    warn!(?ident, %tenant_id, node = ?node.id, reason,
+        "overlay.join: refused at the check after the write; releasing the node it wrote");
+    release_overlay_node(state, node, reason).await;
+    JoinSettlement::Released
+}
+
+/// FR-163 — what a compile matches a node by, from its backing row's `owner`
+/// and that owner's membership of the compile's org (`held`: the roles held
+/// there, `None` for no membership). The owner counts for `UserId` selectors
+/// only while a member, and `RoleId` selectors see the roles held there. At
+/// the end of the file so no anchor above moves.
+fn counted(
+    owner: Option<ObjectId>,
+    held: Option<Vec<ObjectId>>,
+) -> (Option<ObjectId>, Vec<ObjectId>) {
+    (owner.filter(|_| held.is_some()), held.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3254,6 +3746,135 @@ mod tests {
     // `roomler_ai_remote_control::models` (the free pool needs the inverse, and
     // the model crate is shared with `services` and the agent). Their tests —
     // including the round-trip that pins the two together — moved with them.
+
+    /// #4402 — a fan's push to a node with no socket on this pod writes its
+    /// line at TRACE, because the pass's line counts it. A single send's
+    /// miss, and a push a live node missed for a full queue, keep theirs at
+    /// DEBUG.
+    #[test]
+    fn only_a_fans_push_to_a_node_not_here_writes_its_line_at_trace() {
+        assert!(!miss_at_debug(true, Delivery::NotHere));
+        assert!(miss_at_debug(true, Delivery::QueueFull));
+        assert!(miss_at_debug(false, Delivery::NotHere));
+        assert!(miss_at_debug(false, Delivery::QueueFull));
+    }
+
+    /// #4402 — the Hub's two failures: no socket here, or a full queue.
+    #[test]
+    fn an_agents_failed_push_is_read_from_the_hubs_error() {
+        use roomler_ai_remote_control::error::Error;
+        assert_eq!(
+            agent_miss(&Error::AgentOffline("507f1f77bcf86cd799439011".into())),
+            Delivery::NotHere
+        );
+        assert_eq!(agent_miss(&Error::SendFailed), Delivery::QueueFull);
+    }
+
+    /// #4402 — a pass counts each push once, under what it did; its peers are
+    /// every push it made.
+    #[test]
+    fn a_pass_counts_each_push_under_what_it_did() {
+        let mut fanned = FanCount::default();
+        for d in [
+            Delivery::Sent,
+            Delivery::NotHere,
+            Delivery::NotHere,
+            Delivery::QueueFull,
+            Delivery::Sent,
+            Delivery::NotHere,
+        ] {
+            fanned.note(d);
+        }
+        assert_eq!(
+            fanned,
+            FanCount {
+                sent: 2,
+                not_here: 3,
+                queue_full: 1
+            }
+        );
+        assert_eq!(fanned.peers(), 6);
+        assert_eq!(FanCount::default().peers(), 0);
+        assert_eq!(Delivery::Sent.label(), "sent");
+        assert_eq!(Delivery::NotHere.label(), "not_here");
+        assert_eq!(Delivery::QueueFull.label(), "queue_full");
+    }
+
+    /// A pass's delta that removes node `n`.
+    fn delta(n: u64) -> ServerMsg {
+        ServerMsg::OverlayNetmapDelta {
+            epoch: n,
+            upserts: Vec::new(),
+            removes: vec![ObjectId::new()],
+        }
+    }
+
+    /// One push to tunnel-client node `id`, as a fan-out pass pushes, which
+    /// returns at once.
+    async fn push_now(
+        nodes: &crate::TunnelClientOutbound,
+        id: ObjectId,
+        msg: ServerMsg,
+    ) -> Delivery {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            push_to_client_node(nodes, &id, msg, true),
+        )
+        .await
+        .expect("the push returns at once")
+    }
+
+    /// #4662 — an overlay push to a tunnel-client node whose queue is full
+    /// returns at once, ends that node's socket, once, and counts as a full
+    /// queue; a later push finds the socket ended, as one to a node with no
+    /// socket here finds none.
+    #[tokio::test]
+    async fn an_overlay_push_to_a_full_tunnel_client_node_ends_that_socket_once() {
+        let id = ObjectId::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let nodes = crate::TunnelClientOutbound::default();
+        nodes.insert(
+            id,
+            crate::tunnel::OriginQueue::tunnel_client(
+                id,
+                tx,
+                crate::tunnel::QueuedBytes::new(usize::MAX),
+                write_side.abort_handle(),
+            ),
+        );
+
+        let mut fanned = FanCount::default();
+        for n in 0..2 {
+            fanned.note(push_now(&nodes, id, delta(n)).await);
+        }
+
+        assert_eq!(
+            fanned,
+            FanCount {
+                sent: 1,
+                not_here: 0,
+                queue_full: 1
+            }
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), write_side)
+            .await
+            .expect("the full queue ends the node's socket");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(push_now(&nodes, id, delta(2)).await, Delivery::NotHere);
+        assert_eq!(
+            push_now(&nodes, ObjectId::new(), delta(3)).await,
+            Delivery::NotHere
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::OverlayNetmapDelta { epoch: 0, .. })
+            ),
+            "the first delta is queued"
+        );
+        assert!(rx.try_recv().is_err(), "nothing more is queued");
+    }
 
     /// A node row with just enough shape for `to_netmap_peer`.
     fn node(name: &str, ip: &str) -> OverlayNode {
@@ -3292,6 +3913,7 @@ mod tests {
             approved_routes: vec![],
             is_exit_node: false,
             route_offer_withheld: None,
+            exit_serves_v6: None,
             status: AgentStatus::Online,
             last_seen_at: now,
             created_at: now,
@@ -3414,6 +4036,28 @@ mod tests {
         assert!(!to_netmap_peer(&n, false).reachable);
     }
 
+    /// #3562 AC W4 — the exit's IPv6 statement on the stored row and on the
+    /// netmap peer built from it: absent stays ABSENT in the BSON document
+    /// (an older agent's row, never `null`), and a statement round-trips
+    /// through the row into every peer's netmap as it was sent.
+    #[test]
+    fn the_exit_s_v6_statement_is_stored_as_sent_and_absent_when_unset() {
+        let older = node("exit-a", "100.64.0.15");
+        assert_eq!(older.exit_serves_v6, None);
+        let doc = bson::to_document(&older).unwrap();
+        assert!(!doc.contains_key("exit_serves_v6"), "{doc:?}");
+        assert_eq!(to_netmap_peer(&older, true).exit_serves_v6, None);
+        for v in [false, true] {
+            let mut n = node("exit-a", "100.64.0.15");
+            n.exit_serves_v6 = Some(v);
+            let doc = bson::to_document(&n).unwrap();
+            assert_eq!(doc.get_bool("exit_serves_v6"), Ok(v), "{doc:?}");
+            let back: OverlayNode = bson::from_document(doc).unwrap();
+            assert_eq!(back.exit_serves_v6, Some(v));
+            assert_eq!(to_netmap_peer(&back, true).exit_serves_v6, Some(v));
+        }
+    }
+
     #[test]
     fn pair_key_is_symmetric() {
         let a = ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap();
@@ -3449,7 +4093,7 @@ mod tests {
     /// the allowance throttles and never refuses.
     #[test]
     fn only_a_pair_with_a_derp_floor_is_kept_off_turn() {
-        // (withheld, requester DERP, peer DERP, requester's /derp failed)
+        // (withheld, requester DERP, peer DERP, an end cannot hold /derp)
         assert!(keeps_pair_on_derp(true, true, true, false));
         assert!(
             !keeps_pair_on_derp(false, true, true, false),
@@ -3465,8 +4109,77 @@ mod tests {
         );
         assert!(
             !keeps_pair_on_derp(true, true, true, true),
-            "a requester whose /derp failed keeps TURN, or the pair would go dark"
+            "a pair with an end whose /derp failed keeps TURN, or the pair would go dark"
         );
+    }
+
+    /// #2992 — once an end has reported that it cannot hold `/derp`, the
+    /// P4c-1 pin no longer stamps its pairs DERP: they take the tier their
+    /// capability gives them, as the TURN grant does. A P7 pin is untouched
+    /// here (its U1 healer clears it on the pair's own report).
+    #[test]
+    fn the_allowance_pin_skips_a_pair_with_an_end_that_cannot_hold_derp() {
+        // (both DERP, over the allowance, P7 forced, an end cannot hold /derp)
+        assert!(pair_pinned_to_derp(true, true, false, false), "P4c-1 pins");
+        assert!(
+            !pair_pinned_to_derp(true, true, false, true),
+            "a reported end lets the P4c-1 pin go"
+        );
+        assert!(pair_pinned_to_derp(true, false, true, false), "P7 pins");
+        assert!(
+            pair_pinned_to_derp(true, true, true, true),
+            "a P7 pin stands until its own healer clears it"
+        );
+        assert!(
+            !pair_pinned_to_derp(false, true, true, false),
+            "never a pair that cannot ride DERP"
+        );
+        assert!(!pair_pinned_to_derp(true, false, false, false));
+    }
+
+    /// #2992 — the server's memory of a node's `/derp` report: a failure is
+    /// remembered from when it was made, a request with `/derp` up forgets it,
+    /// the memory lapses on its own, and the return says when the node's
+    /// standing changed (the caller re-stamps its pairs then, and only then).
+    #[test]
+    fn a_derp_report_is_remembered_per_node_until_it_is_replaced_or_lapses() {
+        let map = dashmap::DashMap::new();
+        let (a, b) = (ObjectId::new(), ObjectId::new());
+        let t0 = Instant::now();
+        assert!(!reported_unservable(&map, &a, t0));
+        assert!(
+            !note_derp_report(&map, a, false, t0),
+            "/derp up on a node never reported changes nothing"
+        );
+        assert!(
+            note_derp_report(&map, a, true, t0),
+            "the first failure changes it"
+        );
+        assert!(reported_unservable(&map, &a, t0));
+        assert!(!reported_unservable(&map, &b, t0), "per node");
+        let later = t0 + Duration::from_secs(60);
+        assert!(
+            !note_derp_report(&map, a, true, later),
+            "a repeat refreshes the memory without a re-stamp"
+        );
+        assert!(reported_unservable(
+            &map,
+            &a,
+            later + DERP_REPORT_MEMORY - Duration::from_secs(1)
+        ));
+        assert!(
+            !reported_unservable(&map, &a, later + DERP_REPORT_MEMORY),
+            "the memory lapses"
+        );
+        assert!(
+            note_derp_report(&map, a, false, later),
+            "/derp up again forgets it"
+        );
+        assert!(!reported_unservable(&map, &a, later));
+        // A lapsed row is swept by the next failure, of any node.
+        assert!(note_derp_report(&map, b, true, t0));
+        assert!(note_derp_report(&map, a, true, t0 + DERP_REPORT_MEMORY * 2));
+        assert!(map.get(&b).is_none(), "the lapsed report is gone");
     }
 
     /// U2 — the PARITY LOCK: the server's pure verdict core must reproduce the
@@ -3904,5 +4617,63 @@ mod tests {
         pc.last_grant_at = Some(late - Duration::from_secs(30));
         assert!(!churn_note_request(&mut pc, late));
         assert_eq!(pc.cycles, 1, "stale window must reset, not accumulate");
+    }
+
+    /// FR-163 — a node matches a `UserId` rule through its owner only while
+    /// the owner is a member of the compile's org, and `RoleId` rules see
+    /// only the roles held there: an owner with no membership matches neither,
+    /// and the node stays visible through a rule that names no person.
+    #[test]
+    fn a_node_matches_through_its_owner_only_while_the_owner_is_a_member() {
+        use roomler_ai_remote_control::models::{
+            OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
+        };
+        let (owner, role) = (ObjectId::new(), ObjectId::new());
+        let now = bson::DateTime::now();
+        let acl_for = |sources: Vec<OverlaySelector>| AclCtx {
+            mode: OverlayAclMode::Enforce,
+            policies: vec![OverlayPolicy {
+                id: None,
+                tenant_id: ObjectId::new(),
+                name: "the mesh".into(),
+                enabled: true,
+                sources,
+                via: vec![OverlayTarget::AllNodes],
+                destinations: vec![OverlayRule {
+                    cidr: "100.64.0.0/10".into(),
+                    port_range: PortRange {
+                        low: 1,
+                        high: u16::MAX,
+                    },
+                    proto: ProtocolKind::Any,
+                }],
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            }],
+        };
+        let peer = node("peer", "100.64.0.9");
+        let source = |held: Option<Vec<ObjectId>>| {
+            let (owner_user_id, role_ids) = counted(Some(owner), held);
+            OverlaySource {
+                node_id: ObjectId::new(),
+                owner_user_id,
+                role_ids,
+            }
+        };
+        let member = source(Some(vec![role]));
+        let gone = source(None);
+
+        let by_owner = acl_for(vec![OverlaySelector::UserId { user_id: owner }]);
+        assert!(shape_peer(&by_owner, &member, &peer, None, true).is_some());
+        assert!(
+            shape_peer(&by_owner, &gone, &peer, None, true).is_none(),
+            "an owner with no membership matches no rule that names them"
+        );
+        let by_role = acl_for(vec![OverlaySelector::RoleId { role_id: role }]);
+        assert!(shape_peer(&by_role, &member, &peer, None, true).is_some());
+        assert!(shape_peer(&by_role, &gone, &peer, None, true).is_none());
+        let everyone = acl_for(vec![OverlaySelector::AllNodes]);
+        assert!(shape_peer(&everyone, &gone, &peer, None, true).is_some());
     }
 }

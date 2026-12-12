@@ -66,6 +66,10 @@ pub mod gate;
 /// #3272 — the pump's side of [`ScreenCapture::next_frame`]'s contract.
 pub mod pace;
 
+/// FR-135 R4b — the capture stage: a thread of its own that asks the capture
+/// at the cadence and hands the newest frame over a one-frame slot.
+pub mod stage;
+
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
@@ -90,27 +94,148 @@ pub mod pointer;
 ))]
 pub mod gpu_frame;
 
+/// FR-135 R17 — the CPU buffers the SYSTEM-context arm's COPY-queue readback
+/// fills, which come back when their frame is dropped.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub mod cpu_pool;
+
 /// FR-118 P5 — a frame that stays on the GPU on macOS: the IOSurface the
 /// display stream delivered.
 #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
 pub mod iosurface_frame;
 
-/// FR-118 — the kill switch for GPU-resident frames, on every platform:
-/// `ROOMLERD_ZERO_COPY` (config `zero_copy`), default OFF. A capture backend
-/// reads it once, when it opens, and delivers GPU frames only while it is on.
-pub fn zero_copy_enabled() -> bool {
+/// FR-118 — the switch for GPU-resident frames, on every platform:
+/// `ROOMLERD_ZERO_COPY` (config `zero_copy`). A capture backend reads it once,
+/// when it opens; an encoder at every open; the probe once per process.
+///
+/// FR-132 P2 — it reads three ways, as its config key does (`kind:
+/// "tribool"`): `On` takes the GPU form on every cell the probe proved, `Off`
+/// on none, and `Unset` on the cells of the built-in default list
+/// ([`DEFAULT_CELLS`]) only. Read it through [`zero_copy_admits`] (an
+/// encoder's open, the probe's candidates) or [`zero_copy_capture`] (a
+/// capture's open), never as a yes or no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroCopy {
+    On,
+    Off,
+    Unset,
+}
+
+/// The switch as this process reads it now.
+pub fn zero_copy() -> ZeroCopy {
     zero_copy_from(tunnel_core::env::node_env("ZERO_COPY").as_deref())
 }
 
-/// `1`, `true`, `yes` or `on`, in any case, turn it on; anything else leaves
-/// it off.
-fn zero_copy_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        ["1", "true", "yes", "on"]
-            .iter()
-            .any(|on| v.eq_ignore_ascii_case(on))
-    })
+/// `1`, `true`, `yes` or `on`, in any case, turn it on; absent or blank leave
+/// it unset, as a blank config value does; anything else turns it off, as
+/// every other value did before P2.
+fn zero_copy_from(value: Option<&str>) -> ZeroCopy {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return ZeroCopy::Unset;
+    };
+    if ["1", "true", "yes", "on"]
+        .iter()
+        .any(|on| v.eq_ignore_ascii_case(on))
+    {
+        ZeroCopy::On
+    } else {
+        ZeroCopy::Off
+    }
+}
+
+/// FR-132 P2 — the built-in default list: the encoders whose GPU-input form
+/// opens with `zero_copy` unset. Whole names, matched by equality. It ships
+/// EMPTY, so P2 alone changes nothing a session does: a cell joins it in a
+/// release of its own after a clean canary week (P3 to P5; `docs/encoders.md`
+/// records each flip), and decision 9 keeps `hevc_qsv` and `h264_qsv` off it.
+/// A listed cell is held to everything a cell turned on by hand is: the
+/// probe's proof, `zero_copy_deny`, the adapter.
+pub const DEFAULT_CELLS: &[&str] = &[];
+
+/// Whether `name` is on the default list in force: [`DEFAULT_CELLS`], or a
+/// test's own list on its thread ([`with_default_cells`]).
+fn default_listed(name: &str) -> bool {
+    #[cfg(test)]
+    if let Some(list) = TEST_DEFAULT_CELLS.with(|l| l.borrow().clone()) {
+        return list.iter().any(|n| n == name);
+    }
+    DEFAULT_CELLS.contains(&name)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own default list, for its thread only, as a release that
+    /// listed those cells would ship it: the built-in one is empty, and a
+    /// process-wide list would decide every other test's open.
+    static TEST_DEFAULT_CELLS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `names` as the default list on this thread.
+#[cfg(test)]
+pub(crate) fn with_default_cells<T>(names: &[&str], f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DEFAULT_CELLS.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    TEST_DEFAULT_CELLS
+        .with(|l| *l.borrow_mut() = Some(names.iter().map(|n| n.to_string()).collect()));
+    let _reset = Reset;
+    f()
+}
+
+/// FR-132 P2 — the switch's gate: the first gate an encoder's GPU-input open
+/// reads (`gpu_input::plan`, `vt_input::plan`), and the one the probe's GPU
+/// phase picks its candidates by (`caps::child::candidates_gpu`), so both
+/// entry points read it alike. `Ok` lets `name` on to the gates after it;
+/// `Err` is why it takes CPU frames: `switch_off` with the switch off,
+/// `default_off` with it unset and `name` not on the list.
+pub fn zero_copy_admits(name: &str) -> Result<(), &'static str> {
+    match zero_copy() {
+        ZeroCopy::On => Ok(()),
+        ZeroCopy::Off => Err("switch_off"),
+        ZeroCopy::Unset if default_listed(name) => Ok(()),
+        ZeroCopy::Unset => Err("default_off"),
+    }
+}
+
+/// FR-132 P2 — whether a capture opening now delivers GPU frames. It decides
+/// at its open, before the session's encoder is known: on, it does, and off,
+/// it does not, as before P2; unset, it does only when one of `cells`, the
+/// proven GPU-input cells its frames would go to, is on the list. An encoder
+/// on an unlisted cell then reads such a frame back through [`Frame::cpu`].
+pub fn zero_copy_capture(cells: &[String]) -> bool {
+    match zero_copy() {
+        ZeroCopy::On => true,
+        ZeroCopy::Off => false,
+        ZeroCopy::Unset => cells.iter().any(|c| default_listed(c)),
+    }
+}
+
+/// FR-118 P3 — the encoders whose GPU-input form the capability probe proved,
+/// as the capture side sees them: the list the encoders' GPU-input gates read,
+/// installed by `caps::detect` before any session, and again only when a later
+/// try's answer is adopted with no session live (#3280). FR-132 P2 moved it
+/// here from `gpu_frame`, so that macOS's capture reads it too.
+static GPU_INPUT_CELLS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn install_gpu_input_cells(names: Vec<String>) {
+    *GPU_INPUT_CELLS.write().unwrap_or_else(|e| e.into_inner()) = names;
+}
+
+/// The proven GPU-input cells, as `caps::detect` installed them.
+pub fn gpu_input_cells() -> Vec<String> {
+    GPU_INPUT_CELLS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// A captured frame, in an encoder-agnostic representation.
@@ -171,6 +296,13 @@ impl Frame {
             FrameData::Gpu(gpu) => gpu.cpu(),
             #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
             FrameData::IoSurface(surface) => surface.cpu(),
+            #[cfg(all(
+                target_os = "windows",
+                feature = "system-context",
+                feature = "mf-encoder",
+                feature = "scrap-capture"
+            ))]
+            FrameData::Pooled(pooled) => pooled.bytes(),
         }
     }
 
@@ -189,6 +321,18 @@ impl Frame {
         if let FrameData::IoSurface(surface) = &self.data {
             self.data = FrameData::Cpu(surface.cpu().to_vec());
         }
+        #[cfg(all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        ))]
+        if let FrameData::Pooled(_) = &self.data
+            && let FrameData::Pooled(pooled) =
+                std::mem::replace(&mut self.data, FrameData::Cpu(Vec::new()))
+        {
+            self.data = FrameData::Cpu(pooled.into_vec());
+        }
         match &mut self.data {
             FrameData::Cpu(bytes) => bytes,
             #[cfg(all(
@@ -199,6 +343,15 @@ impl Frame {
             #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
             FrameData::IoSurface(_) => {
                 unreachable!("an IOSurface frame was replaced by its bytes just above")
+            }
+            #[cfg(all(
+                target_os = "windows",
+                feature = "system-context",
+                feature = "mf-encoder",
+                feature = "scrap-capture"
+            ))]
+            FrameData::Pooled(_) => {
+                unreachable!("a pooled frame was replaced by its bytes just above")
             }
         }
     }
@@ -225,6 +378,19 @@ pub enum FrameData {
     /// long as a consumer holds the frame.
     #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
     IoSurface(iosurface_frame::IoSurfaceFrame),
+    /// FR-135 R17 — in system memory, in a buffer of the capture's pool that
+    /// goes back to it when the frame's last clone is dropped: the SYSTEM-context
+    /// arm's COPY-queue readback (`system_context::copy_readback`). A consumer
+    /// that changes the pixels ([`Frame::cpu_mut`], the recorder's pointer)
+    /// takes the buffer when it is the last holder, so the pool makes a new one
+    /// at a later frame, what `Map`'s frames cost each frame.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    Pooled(cpu_pool::PooledBytes),
 }
 
 impl From<Vec<u8>> for FrameData {
@@ -505,16 +671,17 @@ pub trait ScreenCapture: Send {
     ///   `Ok(None)` and sleeps on nothing. So an `Ok(None)` comes after a bounded
     ///   wait for a frame (an event, a timer, an acquire with a timeout), not at
     ///   once. WGC, the portal, scrap and DRM wait in here.
-    /// - **The wait is bounded.** A pump reads its keepalive, its teardown and
-    ///   its pending settings between calls, so nothing here waits for long.
+    /// - **The wait is bounded, and an empty one suspends the task.** A pump reads
+    ///   its keepalive and settings between calls, and its teardown is an abort.
     /// - **Stray instant empties are fine.** A pull backend's next ask can be
     ///   already due after a slow encode, and the ask after it sleeps. A stream
     ///   of them is a spin: [`pace::EmptyGuard`] warns once and floors each.
     ///
     /// ⚠️ One backend meets this only when asked: the SYSTEM-context capture,
-    /// through [`open_async`]'s `paced`. The two DataChannel pumps do not ask, and
-    /// sleep on an empty themselves. FR-98 C7 moves them over and deletes the
-    /// opt-in.
+    /// through [`open_async`]'s `paced`. The RTP pump asks. The two DataChannel
+    /// pumps ask on a session that runs the `capture_wait` media path
+    /// ([`pace::dc_capture_wait`], FR-135 R4a), and sleep on an empty themselves
+    /// on every other. #3275's delete removes the opt-in.
     async fn next_frame(&mut self) -> Result<Option<Frame>>;
 
     fn monitor_count(&self) -> u8;
@@ -544,6 +711,18 @@ pub trait ScreenCapture: Send {
     /// rate proven on one backend is no evidence for another.
     fn backend(&self) -> &'static str {
         "unknown"
+    }
+
+    /// FR-135 R4b (§6.9) — this capture's rung on the capture ladder: its
+    /// backend, or, for a capture that falls back inside itself, the arm it
+    /// captures on now. The SYSTEM-context capture falls from DXGI to GDI and
+    /// climbs back in its own worker while its `backend` stays
+    /// `system-context`, so it names the arm here. The capture stage reads it
+    /// after every ask and at a reopen, and a change is one ladder step.
+    /// `backend` stays what it is: the rate class, the heartbeat and the plan's
+    /// encoder line read it.
+    fn rung(&self) -> &'static str {
+        self.backend()
     }
 
     /// FR-119 P2b-3 — the captured display's refresh rate in Hz, read once at
@@ -648,6 +827,26 @@ impl CaptureArm {
     pub fn attended(self) -> bool {
         matches!(self, Self::Portal)
     }
+
+    /// #3918 — the arm a wire spelling names: [`Self::wire`] read back, in
+    /// this one place. `None` for a spelling this build does not know, which
+    /// every reader takes as an arm it knows nothing of.
+    pub fn from_wire(s: &str) -> Option<Self> {
+        [Self::Drm, Self::Mutter, Self::Portal, Self::X11]
+            .into_iter()
+            .find(|arm| arm.wire() == s)
+    }
+
+    /// #3918 — whether this arm's capture is a client of an X server, which
+    /// on a device with the virtual desktop is the desktop's, and dies with it
+    /// (`media_share::try_join`). No wildcard: a new arm does not compile
+    /// until someone decides it here.
+    pub fn reads_an_x_server(self) -> bool {
+        match self {
+            Self::X11 => true,
+            Self::Drm | Self::Mutter | Self::Portal => false,
+        }
+    }
 }
 
 /// P8a — re-project tracked damage through a downscale. Per-EDGE
@@ -745,31 +944,87 @@ impl CaptureUnavailableCode {
                 if cfg!(target_os = "macos") {
                     MAC_PERMISSION_HINT
                 } else {
-                    "The host denied this agent permission to capture the screen. Grant it on \
+                    "The host denied roomlerd permission to capture the screen. Grant it on \
                      the host, then reconnect."
                 }
             }
             Self::NoDisplay => {
                 if cfg!(target_os = "macos") {
-                    "This agent runs as a system daemon, which has no desktop session and \
-                     therefore no screen to capture. Connect to this machine's user-session \
-                     agent instead. Remote shell works here."
+                    mac_no_display_hint(crate::consent_relay::one_row())
                 } else {
-                    "This host has no display to capture (headless, or no desktop session). \
-                     Remote shell and file transfer still work."
+                    no_display_hint(crate::files::follows_the_screen())
                 }
             }
             Self::NotBuilt => {
-                "This agent was built without a capture backend — it can signal, but never \
-                 send pixels. Install a full agent build."
+                "This roomlerd was built without a capture backend — it can signal, but never \
+                 send pixels. Install a full roomlerd build."
             }
             Self::BackendError => {
                 "The host's capture backend failed to start. Its own error is in the detail; \
-                 the agent log has the full line."
+                 roomlerd's log has the full line."
             }
             Self::WaylandNotEnabled => wayland_hint(running_as_root()),
             Self::X11NotEnabled => x11_hint(running_as_root()),
         }
+    }
+}
+
+/// #3711 — what a hint says of file transfer where it works only as the
+/// person signed in at the screen (`files::follows_the_screen`: a Linux
+/// system install, `docs/desktop-companion.md` §9.4): with nobody signed in
+/// there, it browses and sends nothing, and a received file is root's alone.
+/// A macro, so each hint stays one `&'static str`.
+///
+/// ⚠️ On the wire as a JSON literal, unescaped
+/// (`capture_unavailable_payload`): no double quote, no backslash.
+macro_rules! files_follow_the_screen {
+    () => {
+        "Remote shell still works. File transfer works as the person signed in at the \
+         screen: with nobody signed in there, this computer's files cannot be browsed or \
+         downloaded, and a file sent to it is kept where only root can read it."
+    };
+}
+
+/// [`files_follow_the_screen!`], for a sentence composed at run time
+/// (`apps::Unavailable::reason`).
+pub(crate) const FILES_FOLLOW_THE_SCREEN: &str = files_follow_the_screen!();
+
+/// The `no_display` sentence on a Mac, which only its root daemon reaches: it
+/// runs in no login session. #4543 — `one_row`: this is a one-row Mac's root
+/// daemon (`consent_relay::one_row`), whose Mac has no other row to connect
+/// to. Off one row a two-row Mac's `-daemon` row sends the viewer to the
+/// person's own row, as it always did.
+///
+/// ⚠️ On the wire as a JSON literal, unescaped
+/// (`capture_unavailable_payload`): no double quote, no backslash.
+fn mac_no_display_hint(one_row: bool) -> &'static str {
+    if one_row {
+        // No user-session roomlerd to send the viewer to: the screen is the
+        // person's screen worker's, and a session asked before it attached
+        // crosses to it at its offer (#4543), so this one found none.
+        "This roomlerd runs as a system daemon, which has no desktop session and therefore no \
+         screen to capture. On this Mac the screen is captured by the screen worker of the \
+         person signed in at it, and none served this session. Reconnect once someone is \
+         signed in at the Mac. Remote shell works here."
+    } else {
+        "This roomlerd runs as a system daemon, which has no desktop session and therefore no \
+         screen to capture. Connect to this machine's user-session roomlerd instead. Remote \
+         shell works here."
+    }
+}
+
+/// The `no_display` sentence off macOS, which only Linux reaches. #3711 —
+/// with no display there may well be nobody at the screen, so where file
+/// transfer works only as the person signed in there, the hint says that.
+fn no_display_hint(follows_the_screen: bool) -> &'static str {
+    if follows_the_screen {
+        concat!(
+            "This host has no display to capture (headless, or no desktop session). ",
+            files_follow_the_screen!()
+        )
+    } else {
+        "This host has no display to capture (headless, or no desktop session). \
+         Remote shell and file transfer still work."
     }
 }
 
@@ -803,12 +1058,33 @@ fn x11_hint(root: bool) -> &'static str {
         root,
         NO_SURFACE.load(std::sync::atomic::Ordering::Relaxed),
         NO_LOCK_REPORT.load(std::sync::atomic::Ordering::Relaxed),
+        crate::files::follows_the_screen(),
     )
 }
 
 /// [`x11_hint`], with the last system plan's refusals passed in: "no
-/// surface", and (FR-113 D4) "the desktop does not report its lock".
-fn x11_hint_with(root: bool, no_surface: bool, no_lock_report: bool) -> &'static str {
+/// surface", and (FR-113 D4) "the desktop does not report its lock". #3711 —
+/// and whether file transfer works only as the person signed in at the
+/// screen (`files::follows_the_screen`), which the login screen has nobody
+/// for. The first two find a person's desktop on screen, so it still works.
+fn x11_hint_with(
+    root: bool,
+    no_surface: bool,
+    no_lock_report: bool,
+    follows_the_screen: bool,
+) -> &'static str {
+    // The root sentence with nothing found, with either ending below.
+    macro_rules! not_captured {
+        () => {
+            "This computer is showing an X11 desktop that this system install does not capture \
+             by itself right now: nobody is signed in at the screen (the login screen is never \
+             captured by default), or automatic capture is switched off (wayland_auto), or a \
+             capture key is set. On the host an administrator can run sudo roomler config ls, \
+             clear wayland_auto and any capture key it shows as set (drm_capture, \
+             portal_capture, mutter_capture, window_capture) with sudo roomler config clear, \
+             then sudo roomler restart. "
+        };
+    }
     if root && no_lock_report {
         "This computer is showing an X11 desktop whose screen locker does not report a lock to \
          the system (GNOME and KDE do; this desktop does not), so a system install does not \
@@ -824,16 +1100,15 @@ fn x11_hint_with(root: bool, no_surface: bool, no_lock_report: bool) -> &'static
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
          shell and file transfer still work."
+    } else if root && follows_the_screen {
+        concat!(not_captured!(), files_follow_the_screen!())
     } else if root {
-        "This computer is showing an X11 desktop that this system install does not capture by \
-         itself right now: nobody is signed in at the screen (the login screen is never captured \
-         by default), or automatic capture is switched off (wayland_auto), or a capture key is \
-         set. On the host an administrator can run sudo roomler config ls, clear wayland_auto \
-         and any capture key it shows as set (drm_capture, portal_capture, mutter_capture, \
-         window_capture) with sudo roomler config clear, then sudo roomler restart. Remote shell \
-         and file transfer still work."
+        concat!(
+            not_captured!(),
+            "Remote shell and file transfer still work."
+        )
     } else {
-        "This computer is showing an X11 desktop, and this agent was started without access to \
+        "This computer is showing an X11 desktop, and roomlerd was started without access to \
          it (no DISPLAY). Restart it from inside the desktop session, with roomler restart in a \
          terminal there, or install the system service. Remote shell and file transfer still \
          work."
@@ -849,11 +1124,29 @@ fn x11_hint_with(root: bool, no_surface: bool, no_lock_report: bool) -> &'static
 /// ⚠️ A hint goes on the wire as a JSON literal, unescaped
 /// (`capture_unavailable_payload`): no double quote, no backslash.
 fn wayland_hint(root: bool) -> &'static str {
-    wayland_hint_with(root, NO_SURFACE.load(std::sync::atomic::Ordering::Relaxed))
+    wayland_hint_with(
+        root,
+        NO_SURFACE.load(std::sync::atomic::Ordering::Relaxed),
+        crate::files::follows_the_screen(),
+    )
 }
 
 /// [`wayland_hint`], with the last system plan's "no surface" passed in.
-fn wayland_hint_with(root: bool, no_surface: bool) -> &'static str {
+/// #3711 — and whether file transfer works only as the person signed in at
+/// the screen (`files::follows_the_screen`): a Wayland login screen reaches
+/// the keys-only sentence too, with nobody signed in. "No surface" finds a
+/// person's session on screen, so it still works there.
+fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> &'static str {
+    // The root keys-only sentence, with either ending below.
+    macro_rules! switched_off {
+        () => {
+            "This computer is showing a Wayland desktop, and capturing it is switched off on \
+             this device. On the host an administrator can run sudo roomler config set \
+             drm_capture true and sudo roomler config set uinput true, then sudo roomler \
+             restart. That capture reads the screen below the desktop, the lock screen \
+             included. "
+        };
+    }
     if root && no_surface {
         "This computer is showing a Wayland desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
@@ -862,12 +1155,13 @@ fn wayland_hint_with(root: bool, no_surface: bool) -> &'static str {
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
          shell and file transfer still work."
+    } else if root && follows_the_screen {
+        concat!(switched_off!(), files_follow_the_screen!())
     } else if root {
-        "This computer is showing a Wayland desktop, and capturing it is switched off on this \
-         device. On the host an administrator can run sudo roomler config set drm_capture true \
-         and sudo roomler config set uinput true, then sudo roomler restart. That capture reads \
-         the screen below the desktop, the lock screen included. Remote shell and file transfer \
-         still work."
+        concat!(
+            switched_off!(),
+            "Remote shell and file transfer still work."
+        )
     } else {
         "This computer is showing a Wayland desktop, and capturing it is switched off on this \
          device. On the host, run roomler config clear wayland_auto, and roomler config clear for \
@@ -1410,6 +1704,42 @@ pub(crate) fn planned_input_route(f: &ArmFacts) -> Option<crate::input::reach::R
         CaptureArm::Portal => f.portal_input.then_some(RouteKind::Portal),
         CaptureArm::Drm | CaptureArm::X11 => None,
     }
+}
+
+/// #3671 — the facts say a session on this device captures its virtual
+/// desktop: the arm [`planned_arm`] gives with the desktop counted as up is
+/// X11. It is asked as the desktop goes down, when [`arm_facts`] counts it as
+/// gone. One decision for the device, which misses one session: one whose
+/// explicit `drm_capture` or `portal_capture` arm failed at its open and fell
+/// through to the desktop's X11. That session is not told; it shows its last
+/// picture until the person reconnects (`docs/linux-capture.md` §2.2), and
+/// its shared pipeline is not retired. The supervisor marks it all the same,
+/// as every session open at the exit (#3918): it has no input of the new
+/// desktop, and its pipeline takes no joiner (`media_share::try_join`), so a
+/// later viewer of its profile runs a capture of its own, where the marks are
+/// kept and read (`input::has_no_picture`). The exact per-session rule is
+/// FR-135's pipeline record to carry (#3293).
+#[cfg(target_os = "linux")]
+pub(crate) fn plans_the_virtual_desktop(facts: ArmFacts) -> bool {
+    planned_arm(&ArmFacts {
+        virtual_desktop: true,
+        ..facts
+    }) == Some(CaptureArm::X11)
+}
+
+/// #3671 — a session open on this device now captures the daemon's virtual
+/// desktop ([`plans_the_virtual_desktop`] on this device's facts). Read by
+/// the desktop's supervisor, on its own thread, when the desktop goes down
+/// and once it is back: with the desktop requested, both automatic plans
+/// answer at once (`wayland_plan`, `system_plan`), so this asks no bus.
+#[cfg(target_os = "linux")]
+pub(crate) fn sessions_capture_the_virtual_desktop() -> bool {
+    if !crate::virtual_desktop::requested() {
+        return false;
+    }
+    // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    plans_the_virtual_desktop(arm_facts(None, uid == 0, uid, false))
 }
 
 /// FR-93 P2b — gather [`ArmFacts`] the way [`open_with`] reads them. `sessions`
@@ -2446,6 +2776,12 @@ pub struct CaptureUnavailable {
     pub code: CaptureUnavailableCode,
     /// The backend's own words, capped. A quote, never a paraphrase.
     pub detail: String,
+    /// #3918 — the reason is this daemon's own virtual desktop: it is down,
+    /// or its X server is gone. A fact for the daemon, never on the wire: the
+    /// notice's payload carries the code, the detail and the hint only. A
+    /// session told this is marked: no input of the desktop while its input
+    /// would reach the desktop's X server (`input::told_no_picture`).
+    virtual_desktop_down: bool,
 }
 
 impl CaptureUnavailable {
@@ -2460,7 +2796,29 @@ impl CaptureUnavailable {
         } else {
             detail
         };
-        Self { code, detail }
+        Self {
+            code,
+            detail,
+            virtual_desktop_down: false,
+        }
+    }
+
+    /// #3643, #3918 — the reason a session has no picture of this daemon's
+    /// own virtual desktop while it is down, or after its X server went:
+    /// `backend_error` with `detail` (the down sentence). Made where the
+    /// sessions are told: the supervisor's tell, and a session's open refused
+    /// while the desktop is down.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn virtual_desktop_down(detail: impl Into<String>) -> Self {
+        Self {
+            virtual_desktop_down: true,
+            ..Self::new(CaptureUnavailableCode::BackendError, detail)
+        }
+    }
+
+    /// #3918 — whether this is [`Self::virtual_desktop_down`]'s reason.
+    pub(crate) fn is_the_virtual_desktop_down(&self) -> bool {
+        self.virtual_desktop_down
     }
 }
 
@@ -2655,7 +3013,7 @@ pub fn open_default(target_fps: u32, downscale: DownscalePolicy) -> Box<dyn Scre
         target_fps,
         downscale,
         pointer::PointerRequest::Separate,
-        false,
+        false.into(),
     )
 }
 
@@ -2689,14 +3047,20 @@ pub async fn open_default_async(
 /// the open waits for a seat the capture before it is letting go of, the acquire
 /// waits for a frame (so frames stay off the GPU: a wait holds the device's lock),
 /// and GDI holds to its target. It is said here, not after the open, because the
-/// open is the first thing it changes. Only the RTP pump asks; FR-98 C7 moves the
-/// others over and deletes the choice.
+/// open is the first thing it changes. The RTP pump asks, and a DataChannel pump
+/// on a session that runs `capture_wait` ([`pace::dc_capture_wait`]); #3275's
+/// delete removes the choice.
+///
+/// FR-135 R17 — `open` is `paced` alone (a `bool`), or a DataChannel pump's
+/// whole answer ([`pace::dc_open`]), which also carries its session's
+/// `copy_readback` to the SYSTEM-context capture.
 pub async fn open_async(
     target_fps: u32,
     downscale: DownscalePolicy,
-    paced: bool,
+    open: impl Into<pace::Open>,
     on_wait: OnOpenWait,
 ) -> Box<dyn ScreenCapture> {
+    let open = open.into();
     let pointer = pointer::PointerRequest::Separate;
     #[cfg(target_os = "linux")]
     {
@@ -2706,7 +3070,7 @@ pub async fn open_async(
         let _mark = SetOnDrop(std::sync::Arc::clone(&abandoned));
         match tokio::task::spawn_blocking(move || {
             let _hook = ParkHook::install(on_wait, abandoned);
-            open_with(target_fps, downscale, pointer, paced)
+            open_with(target_fps, downscale, pointer, open)
         })
         .await
         {
@@ -2724,7 +3088,7 @@ pub async fn open_async(
     {
         // No open here waits for a person: there is no portal off Linux.
         drop(on_wait);
-        open_with(target_fps, downscale, pointer, paced)
+        open_with(target_fps, downscale, pointer, open)
     }
 }
 
@@ -2938,17 +3302,17 @@ pub fn open_for_recording(target_fps: u32) -> Box<dyn ScreenCapture> {
         target_fps,
         DownscalePolicy::Never,
         pointer::PointerRequest::InFrame,
-        false,
+        false.into(),
     )
 }
 
-/// The backend cascade, shared by the live path and the recorder. `_paced`:
+/// The backend cascade, shared by the live path and the recorder. `_open`:
 /// see [`open_async`].
 fn open_with(
     _target_fps: u32,
     _downscale: DownscalePolicy,
     _pointer: pointer::PointerRequest,
-    _paced: bool,
+    _open: pace::Open,
 ) -> Box<dyn ScreenCapture> {
     // Phase 1 — synthetic-frame-source short-circuit. When the agent
     // is running inside the agent-e2e Pod (or any headless CI
@@ -2990,7 +3354,7 @@ fn open_with(
                 match crate::system_context::capture_pump::SystemContextCapture::primary(
                     _target_fps,
                     _downscale,
-                    _paced,
+                    _open,
                 ) {
                     Ok(c) => {
                         tracing::info!(
@@ -3345,7 +3709,7 @@ fn open_with(
     #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
     if let Some(detail) = crate::virtual_desktop::down_detail() {
         tracing::warn!(%detail, "capture: the virtual desktop is down — nothing to capture until it is back");
-        let reason = CaptureUnavailable::new(CaptureUnavailableCode::BackendError, detail);
+        let reason = CaptureUnavailable::virtual_desktop_down(detail);
         return Box::new(NoopCapture::unavailable(reason));
     }
 
@@ -3527,17 +3891,21 @@ mod frame_tests {
         assert_eq!(copy.cpu(), f.cpu(), "a clone carries the same bytes");
     }
 
-    /// FR-118 — the switch is off unless it says on: unset, empty, `0` and
-    /// anything unrecognised all leave a host on today's path.
+    /// FR-132 P2 — the switch reads three ways, as its config key does: `on`
+    /// (`1`, `true`, `yes`, `on`, any case), unset (absent, or blank, as a
+    /// blank config value is), and `off`, which is anything else, as it was
+    /// before P2: `0` and a value nobody recognises stay on today's path.
     #[test]
-    fn the_zero_copy_switch_is_off_unless_it_says_on() {
+    fn the_zero_copy_switch_reads_on_off_or_unset() {
         for on in ["1", "true", "TRUE", "yes", "On", " on "] {
-            assert!(zero_copy_from(Some(on)), "{on:?} turns it on");
+            assert_eq!(zero_copy_from(Some(on)), ZeroCopy::On, "{on:?}");
         }
-        for off in ["0", "false", "no", "off", "", "2", "enabled"] {
-            assert!(!zero_copy_from(Some(off)), "{off:?} leaves it off");
+        for off in ["0", "false", "no", "off", "2", "enabled"] {
+            assert_eq!(zero_copy_from(Some(off)), ZeroCopy::Off, "{off:?}");
         }
-        assert!(!zero_copy_from(None));
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(zero_copy_from(unset), ZeroCopy::Unset, "{unset:?}");
+        }
     }
 
     // P8a — damage re-projection through a downscale (moved here with
@@ -3719,7 +4087,8 @@ mod frame_tests {
 mod wayland_reason_tests {
     use super::CaptureUnavailableCode::{self, *};
     use super::{
-        MAC_PERMISSION_HINT, SeatKind, linux_no_pixels_code, wayland_hint,
+        FILES_FOLLOW_THE_SCREEN, MAC_PERMISSION_HINT, SeatKind, linux_no_pixels_code,
+        mac_no_display_hint, no_display_hint, wayland_hint, wayland_hint_with,
         wayland_not_enabled_detail, x11_hint, x11_hint_with, x11_not_enabled_detail,
         xwayland_verdict,
     };
@@ -3909,20 +4278,20 @@ mod wayland_reason_tests {
     /// `no_display`.
     #[test]
     fn the_x11_hint_names_what_this_install_can_use() {
-        let no_surface = x11_hint_with(true, true, false);
+        let no_surface = x11_hint_with(true, true, false, true);
         assert!(no_surface.contains("X11 desktop"), "{no_surface}");
         assert!(no_surface.contains("being viewed"), "{no_surface}");
         assert!(no_surface.contains("desktop companion"), "{no_surface}");
-        let off = x11_hint_with(true, false, false);
+        let off = x11_hint_with(true, false, false, true);
         assert!(off.contains("sudo roomler config clear"), "{off}");
         assert!(off.contains("login screen"), "{off}");
         assert!(!off.contains("x11_auto_system"), "{off}");
-        let user = x11_hint_with(false, false, false);
+        let user = x11_hint_with(false, false, false, true);
         assert!(user.contains("DISPLAY"), "{user}");
         assert!(!user.contains("sudo"), "{user}");
         for (no_surface, no_lock_report) in [(true, false), (false, true), (true, true)] {
             assert_eq!(
-                x11_hint_with(false, no_surface, no_lock_report),
+                x11_hint_with(false, no_surface, no_lock_report, true),
                 user,
                 "the system half's refusals are not a per-user daemon's"
             );
@@ -3934,13 +4303,13 @@ mod wayland_reason_tests {
     /// operator's choice.
     #[test]
     fn an_unreported_lock_is_named_with_the_keys_that_read_it_anyway() {
-        let hint = x11_hint_with(true, false, true);
+        let hint = x11_hint_with(true, false, true, true);
         assert!(hint.contains("does not report a lock"), "{hint}");
         assert!(hint.contains("GNOME and KDE do"), "{hint}");
         assert!(hint.contains("drm_capture true"), "{hint}");
         assert!(hint.contains("the lock screen included"), "{hint}");
         assert_eq!(
-            x11_hint_with(true, true, true),
+            x11_hint_with(true, true, true, true),
             hint,
             "it outranks no surface"
         );
@@ -3962,17 +4331,25 @@ mod wayland_reason_tests {
         let mut hints: Vec<&str> = codes.iter().map(|c| c.hint()).collect();
         // #3164 — the macOS sentence, checked on every platform.
         hints.push(MAC_PERMISSION_HINT);
+        // #4543 — both macOS `no_display` sentences, on every platform too.
+        hints.push(mac_no_display_hint(true));
+        hints.push(mac_no_display_hint(false));
         hints.push(wayland_hint(true));
         hints.push(wayland_hint(false));
         hints.push(x11_hint(true));
         hints.push(x11_hint(false));
-        for root in [true, false] {
-            for no_surface in [true, false] {
-                for no_lock_report in [true, false] {
-                    hints.push(x11_hint_with(root, no_surface, no_lock_report));
+        for follows in [true, false] {
+            hints.push(no_display_hint(follows));
+            for root in [true, false] {
+                for no_surface in [true, false] {
+                    hints.push(wayland_hint_with(root, no_surface, follows));
+                    for no_lock_report in [true, false] {
+                        hints.push(x11_hint_with(root, no_surface, no_lock_report, follows));
+                    }
                 }
             }
         }
+        hints.push(FILES_FOLLOW_THE_SCREEN);
         for hint in hints {
             assert!(
                 !hint
@@ -3980,6 +4357,75 @@ mod wayland_reason_tests {
                     .any(|c| c == '"' || c == '\\' || (c as u32) < 0x20),
                 "a hint would break the payload: {hint}"
             );
+        }
+    }
+
+    /// #3711 — a hint says what file transfer does here. Where it works only
+    /// as the person signed in at the screen (a Linux system install), the
+    /// sentences that may find nobody there (no display, the X11 and Wayland
+    /// ones with nothing found, the login screen among them) say so. Where a
+    /// person's desktop is on screen, or the install is a per-user one, or
+    /// the switch gives the daemon's identity back, it still works, in the
+    /// words the hints have always used.
+    #[test]
+    fn a_hint_says_what_file_transfer_does_here() {
+        const STILL: &str = "Remote shell and file transfer still work.";
+        assert!(
+            FILES_FOLLOW_THE_SCREEN.starts_with("Remote shell still works.")
+                && FILES_FOLLOW_THE_SCREEN.contains("cannot be browsed or downloaded")
+                && FILES_FOLLOW_THE_SCREEN.contains("only root can read"),
+            "{FILES_FOLLOW_THE_SCREEN}"
+        );
+        // May find nobody at the screen: the ending follows the install.
+        let maybe_nobody = |follows: bool| {
+            [
+                no_display_hint(follows),
+                x11_hint_with(true, false, false, follows),
+                wayland_hint_with(true, false, follows),
+            ]
+        };
+        for hint in maybe_nobody(true) {
+            assert!(hint.ends_with(FILES_FOLLOW_THE_SCREEN), "{hint}");
+            assert!(!hint.contains("file transfer still work"), "{hint}");
+        }
+        for hint in maybe_nobody(false) {
+            assert!(hint.ends_with(STILL), "{hint}");
+        }
+        // The switch off: each sentence exactly as it was.
+        assert_eq!(
+            no_display_hint(false),
+            "This host has no display to capture (headless, or no desktop session). \
+             Remote shell and file transfer still work."
+        );
+        assert_eq!(
+            x11_hint_with(true, false, false, false),
+            "This computer is showing an X11 desktop that this system install does not capture by \
+             itself right now: nobody is signed in at the screen (the login screen is never captured \
+             by default), or automatic capture is switched off (wayland_auto), or a capture key is \
+             set. On the host an administrator can run sudo roomler config ls, clear wayland_auto \
+             and any capture key it shows as set (drm_capture, portal_capture, mutter_capture, \
+             window_capture) with sudo roomler config clear, then sudo roomler restart. Remote shell \
+             and file transfer still work."
+        );
+        assert_eq!(
+            wayland_hint_with(true, false, false),
+            "This computer is showing a Wayland desktop, and capturing it is switched off on this \
+             device. On the host an administrator can run sudo roomler config set drm_capture true \
+             and sudo roomler config set uinput true, then sudo roomler restart. That capture reads \
+             the screen below the desktop, the lock screen included. Remote shell and file transfer \
+             still work."
+        );
+        // A person's desktop on screen, or a per-user daemon: still works.
+        for follows in [true, false] {
+            for hint in [
+                x11_hint_with(true, true, false, follows),
+                x11_hint_with(true, false, true, follows),
+                wayland_hint_with(true, true, follows),
+                x11_hint_with(false, false, false, follows),
+                wayland_hint_with(false, false, follows),
+            ] {
+                assert!(hint.ends_with(STILL), "{hint}");
+            }
         }
     }
 
@@ -4000,6 +4446,31 @@ mod wayland_reason_tests {
         assert!(
             !h.contains("to Roomler in"),
             "names the menu-bar app's entry: {h}"
+        );
+    }
+
+    /// #4543 — a one-row Mac has no user-session roomlerd: its screen is
+    /// captured by the screen worker of the person signed in at it. So its
+    /// root daemon's `no_display` sentence names no row to connect to; it
+    /// says that no screen worker served this session, and when a reconnect
+    /// helps. Off one row the sentence is the one it always was.
+    #[test]
+    fn a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row() {
+        let one_row = mac_no_display_hint(true);
+        assert!(!one_row.contains("user-session"), "{one_row}");
+        assert!(!one_row.contains("Connect to"), "{one_row}");
+        assert!(one_row.contains("screen worker"), "{one_row}");
+        assert!(one_row.contains("none served this session"), "{one_row}");
+        assert!(
+            one_row.contains("Reconnect once someone is signed in at the Mac"),
+            "{one_row}"
+        );
+        assert!(one_row.ends_with("Remote shell works here."), "{one_row}");
+        assert_eq!(
+            mac_no_display_hint(false),
+            "This roomlerd runs as a system daemon, which has no desktop session and therefore no \
+             screen to capture. Connect to this machine's user-session roomlerd instead. Remote \
+             shell works here."
         );
     }
 
@@ -4180,17 +4651,17 @@ mod system_auto_tests {
             system_plan(true, true, BOTH, false, false, alice(), told(false)),
             SystemPlan::NoSurface
         );
-        let hint = wayland_hint_with(true, true);
+        let hint = wayland_hint_with(true, true, true);
         assert!(hint.contains("being viewed"), "{hint}");
         assert!(hint.contains("desktop companion"), "{hint}");
         assert!(hint.contains("drm_capture"), "{hint}");
         assert!(
-            !wayland_hint_with(true, false).contains("being viewed"),
+            !wayland_hint_with(true, false, true).contains("being viewed"),
             "the keys-only hint stays as it was"
         );
         assert_eq!(
-            wayland_hint_with(false, true),
-            wayland_hint_with(false, false),
+            wayland_hint_with(false, true, true),
+            wayland_hint_with(false, false, true),
             "a per-user install's hint is not the system half's"
         );
     }
@@ -4928,5 +5399,115 @@ mod login_session_tests {
         )
         .expect_err("the open's own failure");
         assert_eq!(format!("{e:#}"), "creating scrap::Capturer: other error");
+    }
+}
+
+#[cfg(test)]
+mod zero_copy_tests {
+    //! FR-132 P2 — the default list, and the switch's gate, read at both
+    //! entry points' first step (the probe's GPU candidates, an encoder's open)
+    //! and at a capture's open.
+    use super::*;
+    use tunnel_core::env::test_env::{Saved, clear, set};
+
+    /// The lock every test that sets the zero-copy knobs takes.
+    fn knobs() -> std::sync::MutexGuard<'static, ()> {
+        crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cells(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// The list ships EMPTY, so P2 changes nothing a session does. A cell
+    /// joins it in a release of its own (P3 to P5), after its canary week, and
+    /// decision 9 keeps `hevc_qsv` and `h264_qsv` off it.
+    #[test]
+    fn the_default_list_ships_empty() {
+        assert!(DEFAULT_CELLS.is_empty(), "{DEFAULT_CELLS:?}");
+    }
+
+    /// AC4's gate: `on` admits every cell and `off` none, whatever the list
+    /// says; unset admits exactly the listed cells, and the rest read
+    /// `default_off`. Names compare whole, so `av1_qsv` lists no prefix of
+    /// itself and nothing that merely starts with it.
+    #[test]
+    fn the_list_is_read_only_while_the_switch_is_unset() {
+        let _guard = knobs();
+        let _switch = Saved::cleared("ZERO_COPY");
+        with_default_cells(&["av1_qsv", "hevc_nvenc"], || {
+            for name in ["av1_qsv", "hevc_nvenc"] {
+                assert_eq!(zero_copy_admits(name), Ok(()), "unset, listed: {name}");
+            }
+            for name in [
+                "hevc_qsv",
+                "h264_qsv",
+                "av1_nvenc",
+                "av1_qs",
+                "av1_qsv:gpu",
+                "",
+            ] {
+                assert_eq!(
+                    zero_copy_admits(name),
+                    Err("default_off"),
+                    "unset, unlisted: {name:?}"
+                );
+            }
+            // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+            unsafe { set("ZERO_COPY", "0") };
+            for name in ["av1_qsv", "hevc_nvenc", "hevc_qsv"] {
+                assert_eq!(zero_copy_admits(name), Err("switch_off"), "off: {name}");
+            }
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "1") };
+            for name in ["av1_qsv", "hevc_nvenc", "hevc_qsv", "h264_qsv"] {
+                assert_eq!(zero_copy_admits(name), Ok(()), "on: {name}");
+            }
+        });
+        // SAFETY: as above.
+        unsafe { clear("ZERO_COPY") };
+        for name in ["av1_qsv", "hevc_nvenc", "hevc_videotoolbox"] {
+            assert_eq!(
+                zero_copy_admits(name),
+                Err("default_off"),
+                "the built-in list: {name}"
+            );
+        }
+    }
+
+    /// The capture's half (spec 3c): a capture decides at its open, before the
+    /// session's cell is known. `on` delivers GPU frames and `off` does not,
+    /// as before P2; unset delivers them only when one of the cells its frames
+    /// would go to is listed.
+    #[test]
+    fn unset_the_capture_delivers_gpu_frames_only_for_a_listed_cell() {
+        let _guard = knobs();
+        let _switch = Saved::cleared("ZERO_COPY");
+        assert!(
+            !zero_copy_capture(&cells(&["hevc_qsv", "av1_qsv", "hevc_videotoolbox"])),
+            "the built-in list is empty"
+        );
+        with_default_cells(&["av1_qsv"], || {
+            assert!(zero_copy_capture(&cells(&["hevc_qsv", "av1_qsv"])));
+            assert!(!zero_copy_capture(&cells(&["hevc_qsv", "h264_qsv"])));
+            assert!(
+                !zero_copy_capture(&[]),
+                "nothing proven: nothing to take them"
+            );
+            // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+            unsafe { set("ZERO_COPY", "0") };
+            assert!(
+                !zero_copy_capture(&cells(&["av1_qsv"])),
+                "off wins over the list"
+            );
+            // SAFETY: as above.
+            unsafe { set("ZERO_COPY", "1") };
+            assert!(
+                zero_copy_capture(&[]),
+                "on: as before P2, whatever is proven"
+            );
+        });
     }
 }

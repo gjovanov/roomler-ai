@@ -4,10 +4,13 @@ use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::Database;
 use roomler_ai_remote_control::models::{AgentStatus, OsKind, TunnelClient};
 
-use super::base::{BaseDao, DaoResult, PaginatedResult, PaginationParams};
+use super::base::{BaseDao, DaoError, DaoResult, PaginatedResult, PaginationParams};
 
 pub struct TunnelClientDao {
     pub base: BaseDao<TunnelClient>,
+    /// The same rows, read on the primary: an overlay join's check of its
+    /// owner after its write ([`Self::find_any_in_tenant_on_the_primary`]).
+    on_the_primary: BaseDao<TunnelClient>,
 }
 
 /// Which tunnel-client row a re-enrollment may write (#3328). The enroll
@@ -26,13 +29,38 @@ pub enum ReviveScope {
     LiveOrRemoved(ObjectId),
 }
 
+/// What [`TunnelClientDao::claim`] did (FR-159). The update matches only
+/// while the row holds no `instance_id`, so when it matches nothing the row is
+/// read again to tell why.
+#[derive(Debug)]
+pub enum Claim {
+    /// The row held no install and was in scope: revived, and it now holds
+    /// the install's id.
+    Claimed(TunnelClient),
+    /// The same install claimed it first (one config enrolling twice at once,
+    /// with two tokens): revived within the scope, as a row found by that id
+    /// is. Not a new row: the unique index on `instance_id` would refuse it.
+    Revived(TunnelClient),
+    /// Another install claimed it first. Nothing was written: this install
+    /// gets a row of its own.
+    TakenByAnother,
+    /// The row left the scope the route decided (removed since, say), and no
+    /// install holds it. Nothing was written: the route refuses it, as a
+    /// revival that lost its scope is refused.
+    OutOfScope,
+}
+
 impl TunnelClientDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, TunnelClient::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, TunnelClient::COLLECTION),
         }
     }
 
+    /// A new row. An FR-159 client passes its `instance_id` as `machine_id`
+    /// too: unique under the `machine_id` index, a value no older client
+    /// sends, and so a row no legacy hash ever finds.
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         &self,
@@ -40,6 +68,7 @@ impl TunnelClientDao {
         owner_user_id: ObjectId,
         name: String,
         machine_id: String,
+        instance_id: Option<String>,
         os: OsKind,
         client_version: String,
     ) -> DaoResult<TunnelClient> {
@@ -53,6 +82,7 @@ impl TunnelClientDao {
             tags: Vec::new(),
             name_admin_set: false,
             machine_id,
+            instance_id,
             os,
             client_version,
             status: AgentStatus::Offline,
@@ -84,6 +114,23 @@ impl TunnelClientDao {
             .await
     }
 
+    /// FR-159 — the row an install's own id holds, live or removed, as
+    /// [`Self::find_by_tenant_and_machine`] reads the legacy hash: the unique
+    /// `(tenant_id, instance_id)` index covers removed rows too, so a removed
+    /// client is revived in place, never inserted again.
+    pub async fn find_by_tenant_and_instance(
+        &self,
+        tenant_id: ObjectId,
+        instance_id: &str,
+    ) -> DaoResult<Option<TunnelClient>> {
+        self.base
+            .find_one(doc! {
+                "tenant_id": tenant_id,
+                "instance_id": instance_id,
+            })
+            .await
+    }
+
     /// Refresh at re-enrollment, within `scope`: clear `deleted_at`, refresh
     /// os / client_version, bump `updated_at`. Returns the updated row so the
     /// caller can mint a fresh tunnel-client token, or `None` when the row is
@@ -91,10 +138,10 @@ impl TunnelClientDao {
     /// nothing is written (#3328).
     ///
     /// `name` refreshes ONLY while `name_admin_set` is unset — same
-    /// rehydrate-clobber protection as `AgentDao::rehydrate`. `token_gen` and
-    /// an admin's name, labels and status are left alone, and so is the owner,
-    /// except that a REMOVED row a device manager revives becomes theirs
-    /// ([`ReviveScope::LiveOrRemoved`]).
+    /// rehydrate-clobber protection as `AgentDao::rehydrate`. `token_gen`,
+    /// `status` and an admin's name and labels are left alone (a re-enrollment
+    /// lifts no quarantine, #4671), and so is the owner, except that a REMOVED
+    /// row a device manager revives becomes theirs ([`ReviveScope::LiveOrRemoved`]).
     ///
     /// One update, a pipeline, so the write itself reads whether the row is
     /// removed: a removal or a revival that lands after the route's read can
@@ -109,6 +156,71 @@ impl TunnelClientDao {
         client_version: &str,
         scope: ReviveScope,
     ) -> DaoResult<Option<TunnelClient>> {
+        self.revive(client_id, name, os, client_version, scope, None)
+            .await
+    }
+
+    /// FR-159 — claim a row no install holds yet for the install
+    /// `instance_id`: [`Self::rehydrate`] within `scope`, and the row takes the
+    /// id in the same update, which matches only while the row holds none. It
+    /// never writes `machine_id`, because the row's overlay node is keyed by
+    /// it, and it moves no `token_gen` (D3): the token comes at the row's
+    /// generation, as every re-enrollment's does.
+    ///
+    /// An update that matched nothing is told apart by reading the row again
+    /// ([`Claim`]).
+    pub async fn claim(
+        &self,
+        client_id: ObjectId,
+        instance_id: &str,
+        name: &str,
+        os: OsKind,
+        client_version: &str,
+        scope: ReviveScope,
+    ) -> DaoResult<Claim> {
+        if let Some(row) = self
+            .revive(
+                client_id,
+                name,
+                os,
+                client_version,
+                scope,
+                Some(instance_id),
+            )
+            .await?
+        {
+            return Ok(Claim::Claimed(row));
+        }
+        let held = match self.base.find_by_id(client_id).await {
+            Ok(row) => row.instance_id,
+            Err(DaoError::NotFound) => return Ok(Claim::OutOfScope),
+            Err(e) => return Err(e),
+        };
+        Ok(match held.as_deref() {
+            // The same install claimed it first: the row is this install's,
+            // revived within the scope as a row found by its id is.
+            Some(held) if held == instance_id => self
+                .rehydrate(client_id, name, os, client_version, scope)
+                .await?
+                .map_or(Claim::OutOfScope, Claim::Revived),
+            Some(_) => Claim::TakenByAnother,
+            // No install holds it, so the scope is what no longer held.
+            None => Claim::OutOfScope,
+        })
+    }
+
+    /// The update [`Self::rehydrate`] documents. With `claim`, the row also
+    /// takes that install's id in the same update, which then matches only
+    /// while the row holds none.
+    async fn revive(
+        &self,
+        client_id: ObjectId,
+        name: &str,
+        os: OsKind,
+        client_version: &str,
+        scope: ReviveScope,
+        claim: Option<&str>,
+    ) -> DaoResult<Option<TunnelClient>> {
         let os_bson = bson::to_bson(&os).unwrap_or(bson::Bson::Null);
         let mut set = doc! {
             "os": { "$literal": os_bson },
@@ -116,7 +228,7 @@ impl TunnelClientDao {
             "updated_at": DateTime::now(),
             "deleted_at": bson::Bson::Null,
         };
-        let filter = match scope {
+        let mut filter = match scope {
             // `deleted_at: null` (null OR absent), as every live read here.
             ReviveScope::LiveOwnedBy(owner) => doc! {
                 "_id": client_id,
@@ -134,6 +246,12 @@ impl TunnelClientDao {
                 doc! { "_id": client_id }
             }
         };
+        if let Some(instance_id) = claim {
+            // `null` is null OR absent: an unclaimed row has no field at all
+            // (`skip_serializing_if`), and nothing ever writes it null.
+            filter.insert("instance_id", bson::Bson::Null);
+            set.insert("instance_id", doc! { "$literal": instance_id });
+        }
         let matched = self
             .base
             .collection()
@@ -160,7 +278,7 @@ impl TunnelClientDao {
         self.base
             .find_paginated(
                 doc! { "tenant_id": tenant_id, "deleted_at": null },
-                Some(doc! { "created_at": -1 }),
+                Some(doc! { "created_at": -1, "_id": -1 }),
                 params,
             )
             .await
@@ -229,11 +347,11 @@ impl TunnelClientDao {
     }
 
     /// The per-client lookup that also returns a TOMBSTONE — for the readers
-    /// whose job is the tombstone, and nothing else: the tunnel WS
-    /// connect-time check and the 60 s revocation poll (`ws::tunnel`), and
-    /// `accepted_tunnel_client`, which refuses a tunnel client's own HTTP
-    /// requests the same way (FR-103). They read `deleted_at` to refuse a
-    /// removed client with its reason: the socket sends the typed
+    /// whose job is the tombstone, and nothing else: the callers of the
+    /// tunnel-client admission rule (the socket's upgrade, its 60 s poll and
+    /// each `rc:tunnel.open` in `network::tunnel`, and `accepted_tunnel_client`
+    /// behind the client's own HTTP requests, FR-103). They read `deleted_at`
+    /// to refuse a removed client with its reason: the socket sends the typed
     /// `rc:tunnel.revoked` the CLI logs and stops reconnecting on. With a LIVE
     /// lookup a removal would reach them as `Err(NotFound)` — the poll keeps
     /// the socket OPEN on an error (a Mongo blip must not revoke a healthy
@@ -257,6 +375,26 @@ impl TunnelClientDao {
             .await
     }
 
+    /// [`Self::find_any_in_tenant`], read on the primary whatever the
+    /// connection string prefers. For an overlay join's check of its owner
+    /// after its write (#4674): it reads the row as the primary holds it, so a
+    /// removal that tombstoned the row before the read is seen, and it must see
+    /// a tombstone to release the node the join wrote. The agent's reader is
+    /// `AgentDao::find_any_in_tenant_on_the_primary`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an overlay join's check after its write releases its node when its tunnel client was removed"
+    )]
+    pub async fn find_any_in_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        client_id: ObjectId,
+    ) -> DaoResult<TunnelClient> {
+        self.on_the_primary
+            .find_any_by_id_in_tenant(tenant_id, client_id)
+            .await
+    }
+
     /// The filter every ADMIN-driven setter below writes through: this row,
     /// in this tenant, and LIVE (#1829). The routes look the client up live
     /// first; this closes the window between that read and the write, and
@@ -264,35 +402,25 @@ impl TunnelClientDao {
     /// entry point, or it is a courtesy"). A tombstone matches nothing, so the
     /// setter reports `false` and the removal time it carries stays as it was.
     ///
-    /// The DEVICE-written fields (`mark_status`, `touch_heartbeat`) keep the
-    /// plain by-id filter: their writer is the tunnel WS handler, which only
-    /// runs after the connect-time check admitted a live row and whose poll
-    /// re-reads the row before every heartbeat. `rehydrate` is the one write
-    /// whose JOB is the tombstone (re-enrolment revives it) and keeps its own
-    /// filter too.
+    /// The DEVICE-written field (`touch_heartbeat`) keeps the plain by-id
+    /// filter: its writer is the tunnel WS handler, which only runs after the
+    /// connect-time check admitted a live row and whose poll re-reads the row
+    /// before every heartbeat. `rehydrate` is the one write whose JOB is the
+    /// tombstone (re-enrolment revives it) and keeps its own filter too.
+    ///
+    /// No socket writes `status` (#4553), and no route does once `create` wrote
+    /// it `Offline`: only a write to the database sets another (#4671). A
+    /// tunnel client's presence is derived from its live socket
+    /// (`fleet::agent::derive_tunnel_client_presence`), never stored. With two
+    /// pods a disconnect's write could land after the reconnect on the other.
     fn live_row(tenant_id: ObjectId, client_id: ObjectId) -> bson::Document {
         doc! { "_id": client_id, "tenant_id": tenant_id, "deleted_at": null }
     }
 
-    pub async fn mark_status(&self, client_id: ObjectId, status: AgentStatus) -> DaoResult<bool> {
-        self.base
-            .update_by_id(
-                client_id,
-                doc! {
-                    "$set": {
-                        "status": bson::to_bson(&status).unwrap(),
-                        "last_seen_at": DateTime::now(),
-                    }
-                },
-            )
-            .await
-    }
-
-    /// Per plan §"What changed from v1" #4 — the WS handler polls
-    /// this row every 60 s and closes the connection if `status`
-    /// leaves `{Online, Offline}` (e.g. an admin sets `Quarantined`).
-    /// The 60 s lag is acceptable for v1; a Redis pub/sub fast-path
-    /// is a 3-day add later if it bites in practice.
+    /// Per plan §"What changed from v1" #4 — the WS handler polls this row every 60 s
+    /// and closes the connection if `status` leaves `{Online, Offline}` (only a write to
+    /// the database moves it, #4671). The 60 s lag is acceptable for v1; a Redis pub/sub
+    /// fast-path is a 3-day add later if it bites in practice.
     pub async fn touch_heartbeat(&self, client_id: ObjectId) -> DaoResult<bool> {
         self.base
             .update_by_id(
@@ -376,5 +504,80 @@ impl TunnelClientDao {
                 },
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+
+    /// An overlay join's check after its write reads its tunnel client's row
+    /// on the primary whatever the connection string prefers (#4674), while
+    /// every other reader keeps the handle's preference. The driver connects
+    /// lazily: no server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_join_check_reads_its_tunnel_client_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let clients = TunnelClientDao::new(&client.database("tunnel_client_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                clients.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            clients.base.collection().selection_criteria()
+        );
+
+        let check = clients.on_the_primary.collection();
+        assert_eq!(check.name(), TunnelClient::COLLECTION);
+        assert!(
+            matches!(
+                check.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the check reads {:?}",
+            check.selection_criteria()
+        );
+    }
+
+    /// FR-163 P2 — an access pass reads a forward's tunnel client row on the
+    /// primary, whatever the connection string prefers, while the forward
+    /// gate's read of it keeps its preference.
+    #[tokio::test]
+    async fn an_access_pass_reads_a_forwards_tunnel_client_on_the_primary() {
+        let (db, count) = crate::dao::base::read_probe::database("tunnel_client_reads");
+        let clients = TunnelClientDao::new(&db);
+        let (tenant, client) = (ObjectId::new(), ObjectId::new());
+
+        let read = clients
+            .find_any_in_tenant_on_the_primary(tenant, client)
+            .await;
+        assert!(read.is_err(), "no server answers, so the read ran");
+        assert_eq!(
+            crate::dao::base::read_probe::asked(&count),
+            0,
+            "the pass's read went by the connection string's preference"
+        );
+
+        // The control: the gate's read goes by it.
+        assert!(clients.find_any_in_tenant(tenant, client).await.is_err());
+        assert!(
+            crate::dao::base::read_probe::asked(&count) > 0,
+            "the probe saw no read"
+        );
     }
 }

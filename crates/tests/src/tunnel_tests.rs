@@ -33,6 +33,23 @@
 //!   against an admin in tenant A exfiltrating an enrollment token
 //!   that grants tunnel access into tenant B's agents).
 //!
+//! * `the_check_closes_a_socket_the_rule_refuses_within_one_period` (#4574)
+//!   — the 60 s check applies the upgrade's rule (`tunnel_admission::refusal`):
+//!   a socket per refusal the rule gives is told `rc:tunnel.revoked` with the
+//!   rule's reason and closed within one period, and a socket the rule admits
+//!   is still served once its check has run.
+//!
+//! * `a_tunnel_clients_open_asks_the_admission_rule` (#4574) — each
+//!   `rc:tunnel.open` asks the same rule, with the generation the socket was
+//!   admitted at: an open the rule refuses is answered `rc:error` with code
+//!   `origin_revoked` and the rule's reason, and a socket the rule admits opens.
+//!
+//! * `the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason`
+//!   (#4671) — the upgrade asks the same rule, with the token it is handed: a
+//!   connect the rule refuses reads `rc:tunnel.revoked` with the rule's
+//!   reason, for a deleted, quarantined or unenrolled row its own, then the
+//!   close 4003.
+//!
 //! * `agent_originates_tunnel_authorized_and_relayed_to_target` (P3b-2)
 //!   — an agent drives the tunnel-CLIENT role over its own agent WS
 //!   (`Principal::Agent`), opens a tunnel to another agent, and the
@@ -40,9 +57,62 @@
 //!   forward to the target. Locks the identity-model-(b) origination
 //!   path end-to-end.
 //!
+//! * `an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends`
+//!   (#4542) — the originator's own `rc:tunnel.terminate`, relayed to the
+//!   exit, carries `close_connection: false`; once the server ends the
+//!   originating agent (its device removed), the teardown's terminate carries
+//!   `close_connection: true`.
+//!
+//! * `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (#4670) —
+//!   the server ends a removed device's control socket within its bound, and
+//!   the socket's teardown ends every tunnel session the device holds: each
+//!   exit of a session it opened is told `close_connection: true`, and the
+//!   client of a session it is the exit of is told the session ended.
+//!
+//! * `the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects`
+//!   (#4608) — one frame of each kind the server relays from a session's exit
+//!   reaches the session's client, and again from the exit's next control
+//!   socket after it reconnects within `rc.tunnel_grace_secs`.
+//!
+//! * `a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it`
+//!   (#4662) — a tunnel client's own socket takes a burst of 768 frames from
+//!   a session's exit (256 flows, three frames each), in order, and one frame
+//!   of each relayed kind, and stays connected, its queue still registered.
+//!
 //! * `agent_tunnel_open_cross_tenant_rejected` (P3b-2) — the cross-tenant
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
 //!   tunnel to a tenant-2 agent).
+//!
+//! * `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
+//!   (#4639) — step 3b asks fleet's rule for devices about the originating
+//!   device's own row: a row it refuses (quarantined, deleted, or both), written
+//!   while the device is connected, is answered `rc:error` `origin_revoked` with
+//!   the rule's reason, and no session starts.
+//!
+//! * `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
+//!   (#4639) — a row that cannot be read, here gone outright, is answered
+//!   `origin_lookup_failed`, which every client retries, and no session starts.
+//!
+//! * `a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing`
+//!   (#4749) — once the server has ended a device origin's connection, its next
+//!   forward is refused `acl_denied` with `origin refused`, and audited, and the
+//!   session's exit hears nothing more from its side: no forward, no SDP offer,
+//!   ICE or QUIC candidate.
+//!
+//! * `a_forward_from_a_device_is_refused_while_its_row_refuses_it_or_cannot_be_read`
+//!   (#4749) — a device origin's forward reads its row: quarantined or deleted
+//!   refuses it with fleet's reason, a row that cannot be read refuses it too,
+//!   and none of it ends the session, whose next forward goes through once the
+//!   row is back.
+//!
+//! * `a_forward_from_a_deleted_tunnel_client_is_refused_before_its_sockets_next_check`
+//!   (#4749) — a tunnel client's forward asks the admission rule about its row:
+//!   once the client is deleted, its next forward is refused with the rule's
+//!   reason before its socket's 60 s check has run.
+//!
+//! * `a_forward_from_a_live_origin_is_admitted_as_before` (#4749) — the
+//!   control: a live device's forward (to another device, and to itself) and a
+//!   live tunnel client's reach the exit.
 //!
 //! * `agent_daemon_originated_forward_reaches_target` (P3b-2 PR-C) — the
 //!   DAEMON consumer end-to-end: origin A's REAL signaling loop runs with a
@@ -75,7 +145,11 @@
 //! field gate.
 
 use crate::fixtures::test_app::TestApp;
+use crate::tunnel_policy_permission_tests::{
+    Ws as TunnelWs, connect_tunnel_client, frame_for_flow,
+};
 use futures::{SinkExt, StreamExt};
+use roomler_ai_mod_fleet::hub::REMOVED_CLOSE_WITHIN;
 use roomlerd::config::AgentConfig;
 use roomlerd::encode::EncoderPreference;
 use roomlerd::tunnel::client_mgr::TunnelClientHub;
@@ -83,6 +157,7 @@ use roomlerd::{enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::Gather;
 
 #[tokio::test]
 async fn policy_crud_round_trips() {
@@ -489,6 +564,18 @@ async fn enroll_tunnel_client(
     machine_id: &str,
     machine_name: &str,
 ) -> String {
+    enroll_tunnel_client_with_token(app, seeded, machine_id, machine_name)
+        .await
+        .0
+}
+
+/// [`enroll_tunnel_client`], with the client's token: `(id, token)`.
+pub(crate) async fn enroll_tunnel_client_with_token(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    machine_id: &str,
+    machine_name: &str,
+) -> (String, String) {
     let et: Value = app
         .auth_post(
             &format!(
@@ -519,10 +606,16 @@ async fn enroll_tunnel_client(
         .json()
         .await
         .unwrap();
-    enrolled["tunnel_client_id"]
-        .as_str()
-        .expect("tunnel_client_id in enroll response")
-        .to_string()
+    (
+        enrolled["tunnel_client_id"]
+            .as_str()
+            .expect("tunnel_client_id in enroll response")
+            .to_string(),
+        enrolled["tunnel_client_token"]
+            .as_str()
+            .expect("tunnel_client_token in enroll response")
+            .to_string(),
+    )
 }
 
 /// #1829 — removal is FINAL on the per-client routes, not only in the
@@ -726,6 +819,718 @@ async fn a_live_tunnel_client_whose_deleted_at_field_is_absent_is_still_live() {
         1,
         "the listing agrees"
     );
+}
+
+/// The tunnel client's row, deleted or not.
+pub(crate) async fn tunnel_client_row(
+    app: &TestApp,
+    tid: bson::oid::ObjectId,
+    cid: bson::oid::ObjectId,
+) -> roomler_ai_remote_control::models::TunnelClient {
+    app.state
+        .network()
+        .tunnel_clients
+        .find_any_in_tenant(tid, cid)
+        .await
+        .expect("the tunnel client's row")
+}
+
+/// The socket answers a ping within 5 s, and no frame it reads on the way to
+/// the pong is `rc:tunnel.revoked`.
+pub(crate) async fn served_unrevoked(ws: &mut TunnelWs) -> Result<(), String> {
+    ws.send(Message::Ping(b"admission".to_vec().into()))
+        .await
+        .map_err(|e| format!("ping: {e}"))?;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Pong(_)))) => return Ok(()),
+            Ok(Some(Ok(Message::Text(t))))
+                if serde_json::from_str::<Value>(&t)
+                    .is_ok_and(|v| v["t"] == "rc:tunnel.revoked") =>
+            {
+                return Err(format!("told {}", t.as_str()));
+            }
+            Ok(Some(Ok(Message::Close(frame)))) => return Err(format!("closed: {frame:?}")),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => return Err(format!("read: {e}")),
+            Ok(None) => return Err("the socket ended".into()),
+            Err(_) => return Err("no pong in 5 s".into()),
+        }
+    }
+}
+
+/// The reason of the `rc:tunnel.revoked` the socket is told, once the socket
+/// has closed too, both by `until`.
+pub(crate) async fn revoked_then_closed(
+    ws: &mut TunnelWs,
+    until: tokio::time::Instant,
+) -> Result<String, String> {
+    let mut reason = None;
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value =
+                    serde_json::from_str(&t).map_err(|e| format!("{e}: {}", t.as_str()))?;
+                if v["t"] == "rc:tunnel.revoked" {
+                    reason = Some(v["reason"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                return reason.ok_or_else(|| "closed, and never told rc:tunnel.revoked".into());
+            }
+            Ok(Some(Ok(_))) => {}
+            Err(_) => {
+                return Err(match reason {
+                    Some(r) => format!("told rc:tunnel.revoked ({r}), and still open"),
+                    None => "not told rc:tunnel.revoked".into(),
+                });
+            }
+        }
+    }
+}
+
+/// #4574 — the 60 s check applies the upgrade's rule,
+/// `tunnel_admission::refusal`, with the generation the socket was admitted
+/// at. One socket per refusal the rule gives, each named by its refusal, and
+/// each row changed so that the rule gives it (the generation's row stays
+/// live): every one is told `rc:tunnel.revoked` with the rule's reason, and is
+/// closed, within one period of the check (60 s, waited for here at most
+/// 75 s). A socket whose row the rule admits is still served once its check
+/// has run (its `last_seen_at` moved).
+#[tokio::test]
+async fn the_check_closes_a_socket_the_rule_refuses_within_one_period() {
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-admission-rule").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+
+    // The socket whose row the rule admits. Connected first, so its check is
+    // due no later than any other socket's.
+    let (id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-rule-admits", "Admitted").await;
+    let admitted_cid = ObjectId::parse_str(&id).unwrap();
+    // Enrollment mints the token at the row's generation.
+    let admitted_gen = tunnel_client_row(&app, tid, admitted_cid).await.token_gen;
+    let mut admitted = connect_tunnel_client(&app, &token).await;
+    // A pong means the socket's loop runs, so its connect-time `last_seen_at`
+    // write is done.
+    served_unrevoked(&mut admitted)
+        .await
+        .expect("the upgrade admits the socket");
+    let seen_at_connect = tunnel_client_row(&app, tid, admitted_cid)
+        .await
+        .last_seen_at;
+
+    // One socket per refusal the rule gives, named by it.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut refused = Vec::new();
+    for want in [
+        Refusal::Deleted,
+        Refusal::Quarantined,
+        Refusal::Unenrolled,
+        generation,
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-rule-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // The token's generation, the row's at enrollment, as above.
+        let socket_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        let mut ws = connect_tunnel_client(&app, &token).await;
+        served_unrevoked(&mut ws)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the upgrade admits the socket: {e}"));
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at the next generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, socket_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+        refused.push((name, want, ws));
+    }
+
+    // Each is told the rule's reason and closed within one period. Every
+    // socket is read the whole time, side by side, so it answers whatever the
+    // server sends it meanwhile.
+    let until = tokio::time::Instant::now() + Duration::from_secs(75);
+    let readers: Vec<_> = refused
+        .into_iter()
+        .map(|(name, want, mut ws)| {
+            tokio::spawn(async move { (name, want, revoked_then_closed(&mut ws, until).await) })
+        })
+        .collect();
+
+    // The admitted socket is pinged until its check has run: its
+    // `last_seen_at`, written at connect and by the check alone, moved.
+    loop {
+        served_unrevoked(&mut admitted)
+            .await
+            .expect("the admitted socket stays served");
+        let row = tunnel_client_row(&app, tid, admitted_cid).await;
+        if row.last_seen_at > seen_at_connect {
+            assert_eq!(
+                refusal(&row, admitted_gen, enforced),
+                None,
+                "the rule admits the row"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the admitted socket's check ran within 75 s"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    served_unrevoked(&mut admitted)
+        .await
+        .expect("the admitted socket is open past its check");
+
+    for reader in readers {
+        let (name, want, told) = reader.await.expect("the reader task ends");
+        let told = told.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(told, want.reason(), "{name}: the rule's reason");
+    }
+}
+
+/// The goodbye the upgrade gives a socket it refuses, read in order within
+/// 10 s: the reason of the `rc:tunnel.revoked` that comes first, then the
+/// close frame's code and reason. A Ping or a Pong is passed over; any other
+/// frame, or a socket that ends without a close frame, is an `Err` naming
+/// what came.
+async fn the_upgrades_goodbye(ws: &mut TunnelWs) -> Result<(String, u16, String), String> {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut reason: Option<String> = None;
+    loop {
+        let frame = match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(e))) => return Err(format!("read: {e}, told {reason:?}")),
+            Ok(None) => {
+                return Err(format!(
+                    "the socket ended with no close frame, told {reason:?}"
+                ));
+            }
+            Err(_) => return Err(format!("no close frame within 10 s, told {reason:?}")),
+        };
+        match frame {
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Text(t) if reason.is_none() => {
+                let v: Value =
+                    serde_json::from_str(&t).map_err(|e| format!("{e}: {}", t.as_str()))?;
+                if v["t"] != "rc:tunnel.revoked" {
+                    return Err(format!("told {} before rc:tunnel.revoked", t.as_str()));
+                }
+                let said = v["reason"]
+                    .as_str()
+                    .ok_or_else(|| format!("no reason: {v}"))?;
+                reason = Some(said.to_string());
+            }
+            Message::Close(Some(close)) if reason.is_some() => {
+                return Ok((
+                    reason.unwrap_or_default(),
+                    u16::from(close.code),
+                    close.reason.as_str().to_string(),
+                ));
+            }
+            other => return Err(format!("{other:?}, told {reason:?}")),
+        }
+    }
+}
+
+/// #4671 — the upgrade tells a client it refuses for its own row the rule's
+/// reason (`Refusal::reason`), as the 60 s check, an open's `origin_revoked`
+/// and the HTTP routes' 401 do. One client per refusal the rule gives, each
+/// row changed so that the rule gives it before the client dials (the
+/// generation's row stays live): every connect reads `rc:tunnel.revoked` with
+/// the rule's reason, then the close 4003. Its reason is the deleted row's,
+/// `tunnel_client_deleted`, for every refusal of the row, and
+/// `tunnel_client_superseded` for the generation's.
+#[tokio::test]
+async fn the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-upgrade-refusal").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+
+    // One client per refusal the rule gives, named by it, with the reason of
+    // the close its goodbye ends on.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for (want, close_reason) in [
+        (Refusal::Deleted, "tunnel_client_deleted"),
+        (Refusal::Quarantined, "tunnel_client_deleted"),
+        (Refusal::Unenrolled, "tunnel_client_deleted"),
+        (generation, "tunnel_client_superseded"),
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-upgrade-refuses-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let token_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, token_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+
+        let mut ws = connect_tunnel_client(&app, &token).await;
+        match the_upgrades_goodbye(&mut ws).await {
+            Ok((reason, code, close))
+                if reason == want.reason() && code == 4003 && close == close_reason => {}
+            Ok((reason, code, close)) => wrong.push(format!(
+                "{name}: told {reason:?}, then close {code} {close:?}; the rule's reason is {:?}, \
+                 then close 4003 {close_reason:?}",
+                want.reason()
+            )),
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    assert_no_problems("the upgrade's goodbye to a client the rule refuses", &wrong);
+}
+
+/// The answer an `rc:tunnel.open` gets on `ws`: the first `rc:tunnel.opened`
+/// or `rc:error` within 5 s, or `null` when neither comes.
+pub(crate) async fn open_answer(ws: &mut TunnelWs) -> Value {
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["t"] == "rc:tunnel.opened" || v["t"] == "rc:error" {
+                    return v;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => return Value::Null,
+        }
+    }
+}
+
+/// #4574 — each `rc:tunnel.open` a tunnel client sends asks the admission
+/// rule, `tunnel_admission::refusal`, with the generation its socket was
+/// admitted at. One socket per refusal the rule gives, each named by its
+/// refusal: the socket is open and served, its row is changed so that the rule
+/// gives it (the generation's row stays live), and the open it sends at once
+/// is answered `rc:error` with code `origin_revoked` and the rule's reason. A
+/// socket whose row the rule admits opens.
+#[tokio::test]
+async fn a_tunnel_clients_open_asks_the_admission_rule() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-open-rule").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+
+    // The device every open names: of the org, live and online.
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-open-rule-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+    let open = json!({
+        "t": "rc:tunnel.open",
+        "agent_id": target_id,
+        "transport": "webrtc-dc-v1",
+    });
+
+    // A socket whose row the rule admits opens.
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-open-rule-admits", "Admitted").await;
+    let mut admitted = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut admitted, open.clone()).await;
+    let answer = open_answer(&mut admitted).await;
+    assert_eq!(
+        answer["t"], "rc:tunnel.opened",
+        "the rule admits the row, so the client opens: {answer}"
+    );
+
+    // One socket per refusal the rule gives, named by it.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for want in [
+        Refusal::Deleted,
+        Refusal::Quarantined,
+        Refusal::Unenrolled,
+        generation,
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-open-rule-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let socket_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        let mut ws = connect_tunnel_client(&app, &token).await;
+        // A pong means the socket's loop runs: the upgrade admitted it.
+        served_unrevoked(&mut ws)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the upgrade admits the socket: {e}"));
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, socket_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+        send_frame(&mut ws, open.clone()).await;
+        let answer = open_answer(&mut ws).await;
+        let told = (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        );
+        let refused = (
+            Some("rc:error"),
+            Some("origin_revoked"),
+            Some(want.reason()),
+        );
+        if told != refused {
+            wrong.push(format!(
+                "{name}: wants rc:error origin_revoked with {:?}",
+                want.reason()
+            ));
+        }
+    }
+    assert_no_problems("an open the admission rule refuses", &wrong);
+}
+
+/// #4649 — a new `rc:tunnel.open` on a tunnel client's socket ends the session
+/// the socket holds, as a close does: the session's exit is told once, with a
+/// close's terminate, the session leaves the session map and the by-exit
+/// index, and its close is audited; the new session is the one the socket
+/// holds. An open the admission rule refuses leaves the held session alone,
+/// and the socket's end then ends it.
+#[tokio::test]
+async fn a_new_open_ends_the_session_it_replaces() {
+    use bson::{doc, oid::ObjectId};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-open-replaces").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let (exit_id, exit_token) =
+        enroll_agent(&app, &seeded, "mach-open-replaces-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let exit_oid = ObjectId::parse_str(&exit_id).unwrap();
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-open-replaces", "Replaces").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    let open = json!({
+        "t": "rc:tunnel.open",
+        "agent_id": exit_id,
+        "transport": "webrtc-dc-v1",
+    });
+    let opened = |answer: &Value| {
+        assert_eq!(answer["t"], "rc:tunnel.opened", "the open opens: {answer}");
+        ObjectId::parse_str(answer["session_id"].as_str().unwrap()).unwrap()
+    };
+    let by_exit = || {
+        network
+            .tunnel_sessions_by_target_agent
+            .get(&exit_oid)
+            .map(|sessions| sessions.value().clone())
+            .unwrap_or_default()
+    };
+
+    send_frame(&mut client, open.clone()).await;
+    let first = opened(&open_answer(&mut client).await);
+    send_frame(&mut client, open.clone()).await;
+    let second = opened(&open_answer(&mut client).await);
+    assert_ne!(first, second, "the second open is a session of its own");
+
+    let told = read_until(&mut exit, "rc:tunnel.terminate")
+        .await
+        .expect("the exit is told the replaced session ended");
+    assert_eq!(told["session_id"].as_str(), Some(first.to_hex().as_str()));
+    assert_eq!(
+        (&told["reason"], &told["close_connection"]),
+        (&json!("client_shutdown"), &json!(false)),
+        "a close's terminate: {told}"
+    );
+    assert!(
+        !network.tunnel_clients_by_session.contains_key(&first),
+        "the replaced session leaves the session map"
+    );
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&second),
+        "the new session is in the session map"
+    );
+    assert_eq!(
+        by_exit(),
+        std::collections::HashSet::from([second]),
+        "the by-exit index holds the new session alone"
+    );
+    let closes = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! { "tunnel_session_id": first, "kind": "peer_close" })
+        .await
+        .unwrap();
+    assert_eq!(closes, 1, "the replaced session's close is audited");
+
+    // An open the admission rule refuses leaves the held session alone.
+    let cid = ObjectId::parse_str(&client_id).unwrap();
+    assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+    send_frame(&mut client, open).await;
+    let refused = open_answer(&mut client).await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str()),
+        (Some("rc:error"), Some("origin_revoked")),
+        "the rule refuses the open: {refused}"
+    );
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&second),
+        "a refused open leaves the held session in the session map"
+    );
+    assert_eq!(by_exit(), std::collections::HashSet::from([second]));
+
+    // The socket's end ends the session it holds, and only that one.
+    let _ = client.close(None).await;
+    let torn = read_until(&mut exit, "rc:tunnel.terminate")
+        .await
+        .expect("the exit is told the held session ended");
+    assert_eq!(
+        torn["session_id"].as_str(),
+        Some(second.to_hex().as_str()),
+        "the next terminate the exit is told is the held session's: {torn}"
+    );
+}
+
+/// #4662 — a tunnel client that reads stays connected while its session's
+/// exit relays to it. A burst of 768 frames, 256 flows opened at once and each
+/// accepted, half-closed and closed (the flows' part of the burst the queue is
+/// sized for, `OUTBOUND_CAP`), reaches the client in the order the exit sent
+/// it; the socket is then still served, and its queue is still registered for
+/// the session; and one frame of each kind the server relays reaches it too.
+/// The socket never joined the overlay, so it holds no overlay entry
+/// (FR-162 P3: the entry is the socket's that joined).
+#[tokio::test]
+async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it() {
+    use bson::oid::ObjectId;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-client-relays").await;
+    let network = app.state.network();
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "mach-relays-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-relays-client", "Reads").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(
+        &mut client,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": exit_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let opened = open_answer(&mut client).await;
+    assert_eq!(opened["t"], "rc:tunnel.opened", "the open opens: {opened}");
+    let session = opened["session_id"]
+        .as_str()
+        .expect("the session's id")
+        .to_owned();
+
+    // The exit relays the burst while the client reads it.
+    let burst: Vec<Value> = (0..256u64)
+        .flat_map(|flow| {
+            [
+                json!({
+                    "t": "rc:tunnel.tcp.accept",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "dc_index": 1,
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.half_close",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "direction": "dst_to_src",
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.closed",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "reason": "eof",
+                }),
+            ]
+        })
+        .collect();
+    let sent: Vec<(String, u64)> = burst
+        .iter()
+        .map(|f| {
+            (
+                f["t"].as_str().unwrap().to_owned(),
+                f["flow_id"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let exit_relays = tokio::spawn(async move {
+        for frame in burst {
+            send_frame(&mut exit, frame).await;
+        }
+        exit
+    });
+    let mut read = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while read.len() < sent.len() {
+        match tokio::time::timeout_at(until, client.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["session_id"] == json!(session)
+                    && let (Some(name), Some(flow)) = (v["t"].as_str(), v["flow_id"].as_u64())
+                {
+                    read.push((name.to_owned(), flow));
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!(
+                "the burst did not reach the client: {} of {} frames, then {other:?}",
+                read.len(),
+                sent.len()
+            ),
+        }
+    }
+    assert_eq!(
+        read, sent,
+        "every frame reaches the client, in the exit's order"
+    );
+    let mut exit = exit_relays.await.unwrap();
+    served_unrevoked(&mut client)
+        .await
+        .expect("the client's socket is still served");
+    let session_oid = ObjectId::parse_str(&session).unwrap();
+    let client_oid = ObjectId::parse_str(&client_id).unwrap();
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&session_oid),
+        "the client's queue is still registered for the session"
+    );
+    assert!(
+        !network.overlay_nodes_by_id.contains_key(&client_oid),
+        "a socket that never joined the overlay holds no overlay entry"
+    );
+
+    exit_frames_reach_the_client(&mut exit, &mut client, &session, 1000).await;
 }
 
 #[tokio::test]
@@ -1174,6 +1979,346 @@ async fn agent_originates_tunnel_authorized_and_relayed_to_target() {
     assert_eq!(fwd["dst_port"].as_u64(), Some(9000));
 }
 
+/// Send one JSON frame on an agent WS.
+async fn send_frame(ws: &mut AgentWs, frame: Value) {
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+/// Open a tunnel from the agent on `ws` to `target`; returns the session id.
+async fn open_tunnel_from(ws: &mut AgentWs, target: &str) -> String {
+    send_frame(
+        ws,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": target,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let opened = read_until(ws, "rc:tunnel.opened")
+        .await
+        .expect("the originating agent receives rc:tunnel.opened");
+    opened["session_id"]
+        .as_str()
+        .expect("session_id in rc:tunnel.opened")
+        .to_string()
+}
+
+/// #4542 — what the exit hears for sessions an agent originated: the agent's
+/// own terminate, relayed, does not ask the exit to close the connection; once
+/// the server ends the agent itself (its device is removed), the terminate the
+/// teardown sends does.
+#[tokio::test]
+async fn an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4542-close").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4542-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4542-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(
+        &mut a_ws,
+        json!({
+            "t": "rc:tunnel.hello",
+            "role": "client",
+            "version": "0.3.0",
+            "supported_transports": ["webrtc-dc-v1"],
+        }),
+    )
+    .await;
+
+    let first = open_tunnel_from(&mut a_ws, &b_id).await;
+    send_frame(
+        &mut a_ws,
+        json!({
+            "t": "rc:tunnel.terminate",
+            "session_id": first,
+            "reason": "client_shutdown",
+        }),
+    )
+    .await;
+    let relayed = read_until(&mut b_ws, "rc:tunnel.terminate")
+        .await
+        .expect("the exit receives the originator's terminate");
+    assert_eq!(relayed["session_id"].as_str(), Some(first.as_str()));
+    assert_eq!(
+        relayed["close_connection"],
+        json!(false),
+        "the originator's own terminate does not ask the exit to close: {relayed}"
+    );
+
+    let second = open_tunnel_from(&mut a_ws, &b_id).await;
+    let resp = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", seeded.tenant_id, a_id),
+            &seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "the removal itself");
+    assert!(
+        read_until(&mut a_ws, "rc:goodbye").await.is_some(),
+        "the removed device is told"
+    );
+    // The daemon closes its socket on the goodbye; the teardown follows.
+    let _ = a_ws.close(None).await;
+    let torn = read_until(&mut b_ws, "rc:tunnel.terminate")
+        .await
+        .expect("the exit receives the teardown's terminate");
+    assert_eq!(torn["session_id"].as_str(), Some(second.as_str()));
+    assert_eq!(
+        torn["close_connection"],
+        json!(true),
+        "a session the server ends asks the exit to close the connection: {torn}"
+    );
+}
+
+/// The `rc:tunnel.terminate` frames `ws` hears for `sessions` until each has
+/// one or `deadline` passes, by session id. Other frames are skipped.
+async fn terminates_by(
+    ws: &mut AgentWs,
+    sessions: &[&str],
+    deadline: tokio::time::Instant,
+) -> std::collections::HashMap<String, Value> {
+    let mut heard = std::collections::HashMap::new();
+    while heard.len() < sessions.len() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text)
+                    && v["t"] == "rc:tunnel.terminate"
+                    && let Some(sid) = v["session_id"].as_str()
+                    && sessions.contains(&sid)
+                {
+                    heard.insert(sid.to_string(), v);
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        }
+    }
+    heard
+}
+
+/// #4670 — a removal ends the device's control socket within its bound, and
+/// the socket's teardown ends every tunnel session the device holds. Each exit
+/// of a session the device opened is told `rc:tunnel.terminate` with
+/// `close_connection: true`, and the client of a session the device is the
+/// exit of is told its session ended.
+#[tokio::test]
+async fn a_removal_ends_the_devices_tunnel_sessions_within_its_bound() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4670-ends").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4670-A", "removed-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4670-B", "exit-B").await;
+    let (c_id, c_tok) = enroll_agent(&app, &seeded, "mach-4670-C", "exit-C").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "removed-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    let mut c_ws = connect_agent_ws(&app, &c_tok, "exit-C").await;
+    for id in [&a_id, &b_id, &c_id] {
+        wait_agent_online(&app, &seeded, id).await;
+    }
+    let hello = json!({
+        "t": "rc:tunnel.hello",
+        "role": "client",
+        "version": "0.3.0",
+        "supported_transports": ["webrtc-dc-v1"],
+    });
+    send_frame(&mut a_ws, hello.clone()).await;
+    send_frame(&mut b_ws, hello).await;
+    let to_b = open_tunnel_from(&mut a_ws, &b_id).await;
+    let to_c = open_tunnel_from(&mut a_ws, &c_id).await;
+    // And one that B opens to A: A is that session's exit.
+    let from_b = open_tunnel_from(&mut b_ws, &a_id).await;
+
+    let resp = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", seeded.tenant_id, a_id),
+            &seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "the removal itself");
+    let deadline = tokio::time::Instant::now() + REMOVED_CLOSE_WITHIN + Duration::from_secs(3);
+    assert!(
+        read_until(&mut a_ws, "rc:goodbye").await.is_some(),
+        "the removed device is told"
+    );
+
+    let at_c = terminates_by(&mut c_ws, &[to_c.as_str()], deadline).await;
+    let at_b = terminates_by(&mut b_ws, &[to_b.as_str(), from_b.as_str()], deadline).await;
+    for (exit, heard, session) in [("C", &at_c, &to_c), ("B", &at_b, &to_b)] {
+        let told = heard.get(session).unwrap_or_else(|| {
+            panic!(
+                "exit {exit} is told within the bound that the session {session} the \
+                 removed device opened ended; heard {heard:?}"
+            )
+        });
+        assert_eq!(
+            told["close_connection"],
+            json!(true),
+            "exit {exit} is asked to close the session's connection: {told}"
+        );
+    }
+    assert!(
+        at_b.contains_key(&from_b),
+        "the client of a session the removed device is the exit of is told it ended \
+         within the bound; heard {at_b:?}"
+    );
+}
+
+/// One frame of each kind the server relays from a session's exit, sent on
+/// `exit` for `session`. Each must reach `client` as the server's frame of the
+/// same name, carrying every field the exit set as the exit set it. `base`
+/// numbers the flows and marks the texts, so one call's frames are never read
+/// as another's.
+async fn exit_frames_reach_the_client(
+    exit: &mut AgentWs,
+    client: &mut AgentWs,
+    session: &str,
+    base: u64,
+) {
+    let frames = [
+        json!({
+            "t": "rc:tunnel.tcp.accept",
+            "session_id": session,
+            "flow_id": base,
+            "dc_index": 1,
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.reject",
+            "session_id": session,
+            "flow_id": base + 1,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.half_close",
+            "session_id": session,
+            "flow_id": base,
+            "direction": "dst_to_src",
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.closed",
+            "session_id": session,
+            "flow_id": base,
+            "reason": "eof",
+        }),
+        json!({
+            "t": "rc:tunnel.udp.accept",
+            "session_id": session,
+            "flow_id": base + 2,
+            "dc_index": 2,
+        }),
+        json!({
+            "t": "rc:tunnel.udp.reject",
+            "session_id": session,
+            "flow_id": base + 3,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.udp.closed",
+            "session_id": session,
+            "flow_id": base + 2,
+            "reason": "idle_timeout",
+        }),
+        json!({
+            "t": "rc:tunnel.sdp.answer",
+            "session_id": session,
+            "sdp": format!("v=0 answer {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.ice",
+            "session_id": session,
+            "candidate": {
+                "candidate": format!("candidate:{base} 1 udp 1 127.0.0.1 9 typ host"),
+            },
+        }),
+        json!({
+            "t": "rc:tunnel.quic.ready",
+            "session_id": session,
+            "cert_fingerprint": format!("{base:064x}"),
+            "addrs": [format!("127.0.0.1:{}", 4000 + base)],
+            "derp_pubkey": format!("{:064x}", base + 1),
+        }),
+        json!({
+            "t": "rc:tunnel.terminate",
+            "session_id": session,
+            "reason": "io_error",
+        }),
+    ];
+    for sent in frames {
+        let t = sent["t"].as_str().expect("a frame's name").to_owned();
+        send_frame(exit, sent.clone()).await;
+        let got = read_until(client, &t)
+            .await
+            .unwrap_or_else(|| panic!("the client receives the exit's {t} ({base})"));
+        for (field, value) in sent.as_object().expect("a frame is an object") {
+            assert_eq!(
+                &got[field], value,
+                "{t} ({base}): {field} as the exit sent it: {got}"
+            );
+        }
+    }
+}
+
+/// #4608 — the server relays the exit's frames to the client of the session
+/// it serves: one frame of each relayed kind, and the same again from the
+/// exit's next control socket, after its first one drops and the exit
+/// reconnects within the grace.
+#[tokio::test]
+async fn the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects() {
+    let app = TestApp::spawn_with_settings(|s| {
+        // The grace keeps the session while the exit is away (R3).
+        s.rc.tunnel_grace_secs = 30;
+        // Fast presence writes, so the reconnect's offline and online marks
+        // land inside their waits.
+        s.rc.presence_batch_ms = 50;
+    })
+    .await;
+    let seeded = app.seed_tenant("t4608-exit").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4608-A", "client-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4608-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "client-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(
+        &mut a_ws,
+        json!({
+            "t": "rc:tunnel.hello",
+            "role": "client",
+            "version": "0.3.0",
+            "supported_transports": ["webrtc-dc-v1"],
+        }),
+    )
+    .await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 1).await;
+
+    // The exit's control socket drops, and the exit comes back on a new one
+    // within the grace, after the gap a real reconnect has
+    // (`wait_agent_offline`).
+    let _ = b_ws.close(None).await;
+    drop(b_ws);
+    wait_agent_offline(&app, &seeded, &b_id).await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 101).await;
+}
+
 #[tokio::test]
 async fn agent_tunnel_open_cross_tenant_rejected() {
     // The cross-tenant wall holds for the agent-origination path: an agent
@@ -1209,11 +2354,640 @@ async fn agent_tunnel_open_cross_tenant_rejected() {
     );
 }
 
+/// What a test writes to an originating device's row, directly, while the device
+/// is connected: the window a removal's write opens before its `rc:goodbye`.
+enum OriginRow {
+    /// `$set` these fields on the row.
+    Set(bson::Document),
+    /// Delete the row outright, as a temporary device's removal does.
+    Gone,
+}
+
+/// #4639 — an originating device of `seeded`'s org, online, whose row is then
+/// changed as `row` says: the answer to the `rc:tunnel.open` it sends next to
+/// `target_id` over its own agent socket ([`open_answer`]), and whether a
+/// session started for it (the by-origin index holds one, or a `peer_open` is
+/// audited for it).
+async fn open_from_an_origin_whose_row(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    target_id: &str,
+    name: &str,
+    row: OriginRow,
+) -> (Value, bool) {
+    use bson::{doc, oid::ObjectId};
+
+    let machine = format!("mach-4639-origin-{name}");
+    let (origin_id, token) = enroll_agent(app, seeded, &machine, name).await;
+    let oid = ObjectId::parse_str(&origin_id).unwrap();
+    let mut ws = connect_agent_ws(app, &token, name).await;
+    // Online: the upgrade admitted the socket, and the hub registered it.
+    wait_agent_online(app, seeded, &origin_id).await;
+    let agents = app.db.collection::<bson::Document>("agents");
+    match row {
+        OriginRow::Set(fields) => {
+            let changed = agents
+                .update_one(doc! { "_id": oid }, doc! { "$set": fields })
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, 1, "{name}: the row is changed");
+        }
+        OriginRow::Gone => {
+            let deleted = agents.delete_one(doc! { "_id": oid }).await.unwrap();
+            assert_eq!(deleted.deleted_count, 1, "{name}: the row is deleted");
+        }
+    }
+    send_frame(
+        &mut ws,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": target_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let answer = open_answer(&mut ws).await;
+    let indexed = app
+        .state
+        .network()
+        .tunnel_sessions_by_origin_agent
+        .get(&oid)
+        .is_some_and(|sessions| !sessions.is_empty());
+    let audited = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! { "origin_agent_id": oid, "kind": "peer_open" })
+        .await
+        .unwrap();
+    (answer, indexed || audited > 0)
+}
+
+/// #4639 — each `rc:tunnel.open` a device sends over its own agent socket asks
+/// fleet's rule for devices (`auth_agent::refusal_reason`) about the device's
+/// own row, at step 3b of the open, as a tunnel client's open asks the
+/// admission rule. A row the rule refuses, written while the device is connected,
+/// is answered `rc:error` with code `origin_revoked` and the rule's reason, and
+/// no session starts. One origin per refusal, each named by it; the rule reads
+/// the deletion before the status. A live origin's open opens
+/// (`agent_originates_tunnel_authorized_and_relayed_to_target`).
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::doc;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-refused").await;
+    // The device every open names: of the org, live and online.
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-refused-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let mut wrong = Vec::new();
+    for (name, fields, reason) in [
+        (
+            "Quarantined",
+            doc! { "status": "quarantined" },
+            "device is quarantined",
+        ),
+        // A tombstone that still reads `online`.
+        (
+            "Deleted",
+            doc! { "deleted_at": bson::DateTime::now() },
+            "device has been deleted",
+        ),
+        (
+            "DeletedQuarantined",
+            doc! { "deleted_at": bson::DateTime::now(), "status": "quarantined" },
+            "device has been deleted",
+        ),
+    ] {
+        let (answer, started) =
+            open_from_an_origin_whose_row(&app, &seeded, &target_id, name, OriginRow::Set(fields))
+                .await;
+        let told = (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        );
+        if told != (Some("rc:error"), Some("origin_revoked"), Some(reason)) {
+            wrong.push(format!(
+                "{name}: wants rc:error origin_revoked with {reason:?}"
+            ));
+        }
+        if started {
+            wrong.push(format!("{name}: wants no session"));
+        }
+    }
+    assert_no_problems("an open whose origin's row is refused", &wrong);
+}
+
+/// #4639 — an originating device whose row cannot be read is answered
+/// `rc:error` with code `origin_lookup_failed`, which every client retries,
+/// and never `origin_revoked`, which ends a route: here the row is deleted
+/// outright while the device is connected, as a temporary device's removal
+/// deletes it. No session starts.
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-gone").await;
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-gone-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let (answer, started) =
+        open_from_an_origin_whose_row(&app, &seeded, &target_id, "Gone", OriginRow::Gone).await;
+    assert_eq!(
+        (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        ),
+        (
+            Some("rc:error"),
+            Some("origin_lookup_failed"),
+            Some("originating device could not be read; retry the open"),
+        ),
+        "a row that cannot be read is retried, never refused for good"
+    );
+    assert!(!started, "no session starts");
+}
+
+/// #4749 — the hello a device or a tunnel client sends before it opens a
+/// session as that session's client.
+fn client_hello() -> Value {
+    json!({
+        "t": "rc:tunnel.hello",
+        "role": "client",
+        "version": "0.3.0",
+        "supported_transports": ["webrtc-dc-v1"],
+    })
+}
+
+/// #4749 — the policy the forward cells run under: any principal of the org,
+/// a device's or a tunnel client's, may reach the loopback range's high ports
+/// on any of its devices, over TCP or UDP.
+async fn allow_loopback_forwards(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant) {
+    let resp = app
+        .auth_post(
+            &format!("/api/tenant/{}/tunnel-policy", seeded.tenant_id),
+            &seeded.admin.access_token,
+        )
+        .json(&json!({
+            "name": "allow-loopback",
+            "subjects": [{ "kind": "all_users" }],
+            "targets": [{ "kind": "all_agents" }],
+            "allowlist": [{
+                "host_pattern": { "kind": "cidr", "value": "127.0.0.0/8" },
+                "port_range": { "low": 9000, "high": 9999 }
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "the policy is created: {}",
+        resp.status()
+    );
+}
+
+/// #4749 — a forward request over `proto` (`tcp` or `udp`) for `flow` on
+/// `session`, to a port [`allow_loopback_forwards`] grants.
+fn forward_request(proto: &str, session: &str, flow: u64) -> Value {
+    json!({
+        "t": format!("rc:tunnel.{proto}.request"),
+        "session_id": session,
+        "flow_id": flow,
+        "dst_host": "127.0.0.1",
+        "dst_port": 9000,
+    })
+}
+
+/// #4749 — one of each frame, other than a forward request, that the server
+/// relays from a session's client to its exit, under the name the exit hears
+/// it by: an SDP offer, an ICE candidate and a QUIC candidate. `mark` tells
+/// one call's frames from another's.
+fn client_signals(session: &str, mark: u64) -> [Value; 3] {
+    [
+        json!({
+            "t": "rc:tunnel.sdp.offer",
+            "session_id": session,
+            "sdp": format!("v=0 offer {mark}"),
+        }),
+        json!({
+            "t": "rc:tunnel.ice",
+            "session_id": session,
+            "candidate": {
+                "candidate": format!("candidate:{mark} 1 udp 1 127.0.0.1 9 typ host"),
+            },
+        }),
+        json!({
+            "t": "rc:tunnel.quic.candidate",
+            "session_id": session,
+            "addrs": [format!("127.0.0.1:{}", 4000 + mark)],
+        }),
+    ]
+}
+
+/// #4749 — the forward of `flow` over `proto`, refused for its origin: the
+/// reject the session's client is told within 5 s, `acl_denied` with a reason
+/// that starts `origin refused`. The reason, or what was wrong.
+async fn refused_for_its_origin(
+    ws: &mut AgentWs,
+    proto: &str,
+    flow: u64,
+) -> Result<String, String> {
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+
+    let Some(reject) = frame_for_flow(ws, &format!("rc:tunnel.{proto}.reject"), flow).await else {
+        return Err(format!(
+            "{proto} flow {flow}: wants a reject, and none came within 5 s"
+        ));
+    };
+    let reason = reject["reason"].as_str().unwrap_or_default();
+    if reject["kind"] != "acl_denied" || !reason.starts_with(REJECT_REASON_ORIGIN_REFUSED) {
+        return Err(format!(
+            "{proto} flow {flow}: wants acl_denied with {REJECT_REASON_ORIGIN_REFUSED:?}: {reject}"
+        ));
+    }
+    Ok(reason.to_string())
+}
+
+/// #4749 — the flows of the forwards the exit hears, in order, up to and with
+/// `flow`'s, within 5 s. A forward the exit heard before `flow`'s is listed
+/// before it.
+async fn forwards_until(ws: &mut AgentWs, flow: u64) -> Vec<u64> {
+    let mut heard = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if v["t"] == "rc:tunnel.tcp.forward" || v["t"] == "rc:tunnel.udp.forward" {
+            let at = v["flow_id"].as_u64().unwrap_or_default();
+            heard.push(at);
+            if at == flow {
+                break;
+            }
+        }
+    }
+    heard
+}
+
+/// #4749 — what the exit hears of `session` that the server relays from the
+/// session's client (a forward, an SDP offer, an ICE or a QUIC candidate),
+/// until the session's terminate or `until`: each such frame, and whether the
+/// terminate came.
+async fn relayed_until_its_end(
+    ws: &mut AgentWs,
+    session: &str,
+    until: tokio::time::Instant,
+) -> (Vec<Value>, bool) {
+    let relayed = [
+        "rc:tunnel.tcp.forward",
+        "rc:tunnel.udp.forward",
+        "rc:tunnel.sdp.offer",
+        "rc:tunnel.ice",
+        "rc:tunnel.quic.candidate",
+    ];
+    let mut heard = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if v["session_id"] != session {
+            continue;
+        }
+        if v["t"] == "rc:tunnel.terminate" {
+            return (heard, true);
+        }
+        if relayed.iter().any(|t| v["t"] == *t) {
+            heard.push(v);
+        }
+    }
+    (heard, false)
+}
+
+/// #4749 — once the server has ended a device origin's connection, the forward
+/// gate reads that end before anything else: each forward the device asks for
+/// on its session, TCP and UDP, is refused `acl_denied` with `origin refused`,
+/// and audited, and the three frames the server relays from a session's client
+/// (an SDP offer, an ICE and a QUIC candidate) are relayed no more. The exit
+/// hears none of it, up to the session's end within the bound. The device's row
+/// stays live throughout: the end alone is what is read. Before the end, each
+/// of those frames reaches the exit.
+#[tokio::test]
+async fn a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_fleet::hub::KickOutcome;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-ended").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-ended-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-ended-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+
+    // While the server holds the device's connection, each frame reaches the
+    // exit.
+    for sent in client_signals(&session, 1) {
+        let t = sent["t"].as_str().expect("a frame's name").to_owned();
+        send_frame(&mut a_ws, sent).await;
+        let heard = read_until(&mut b_ws, &t)
+            .await
+            .unwrap_or_else(|| panic!("the exit hears the device's {t}"));
+        assert_eq!(heard["session_id"], session.as_str(), "{heard}");
+    }
+    for (proto, flow) in [("tcp", 1), ("udp", 2)] {
+        send_frame(&mut a_ws, forward_request(proto, &session, flow)).await;
+        frame_for_flow(&mut b_ws, &format!("rc:tunnel.{proto}.forward"), flow)
+            .await
+            .unwrap_or_else(|| panic!("the exit hears the device's {proto} forward"));
+    }
+
+    // The server ends the device's connection, untold; its row stays live.
+    let origin = ObjectId::parse_str(&a_id).unwrap();
+    let kicked = app.state.fleet().rc_hub.kick_removed_agent(origin, false);
+    assert_eq!(
+        kicked,
+        KickOutcome::NotTold,
+        "the server ends the device's connection"
+    );
+    let until = tokio::time::Instant::now() + REMOVED_CLOSE_WITHIN + Duration::from_secs(5);
+
+    for sent in client_signals(&session, 2) {
+        send_frame(&mut a_ws, sent).await;
+    }
+    let mut wrong = Vec::new();
+    for (proto, flow) in [("tcp", 3), ("udp", 4)] {
+        send_frame(&mut a_ws, forward_request(proto, &session, flow)).await;
+        if let Err(e) = refused_for_its_origin(&mut a_ws, proto, flow).await {
+            wrong.push(e);
+        }
+    }
+    let audited = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! {
+            "tunnel_session_id": ObjectId::parse_str(&session).unwrap(),
+            "kind": "tcp_reject",
+            "reason": { "$regex": "origin refused" },
+        })
+        .await
+        .unwrap();
+    if audited != 2 {
+        wrong.push(format!("wants both refusals audited, and {audited} are"));
+    }
+    let (heard, ended) = relayed_until_its_end(&mut b_ws, &session, until).await;
+    if !heard.is_empty() {
+        wrong.push(format!(
+            "wants the exit to hear nothing more from the device, and it heard {heard:?}"
+        ));
+    }
+    if !ended {
+        wrong.push("wants the session to end within the bound".into());
+    }
+    assert_no_problems("a forward from an origin the server has ended", &wrong);
+}
+
+/// #4749 — a device origin's forward reads the device's own row, in the read
+/// that fetches the exit's, and judges it by fleet's rule for a device
+/// (`auth_agent::refusal_reason`), as the device's open does: quarantined or
+/// deleted refuses the forward `acl_denied` with `origin refused` and the
+/// rule's reason, and a row that cannot be read, here gone outright, refuses
+/// it too. A refusal ends neither the session nor the socket: with the row as
+/// it was, the next forward reaches the exit, and the exit never hears a
+/// refused one. The pod's row round is off here, so what is seen is the
+/// forward's own read.
+#[tokio::test]
+async fn a_forward_from_a_device_is_refused_while_its_row_refuses_it_or_cannot_be_read() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+
+    let app = TestApp::spawn_with_settings(|s| s.rc.row_liveness_check = false).await;
+    let seeded = app.seed_tenant("t4749-row").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-row-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-row-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+    let origin = ObjectId::parse_str(&a_id).unwrap();
+    let agents = app.db.collection::<bson::Document>("agents");
+    let as_it_was = agents
+        .find_one(doc! { "_id": origin })
+        .await
+        .unwrap()
+        .expect("the device's row");
+
+    let mut wrong = Vec::new();
+    let mut flow = 0;
+    for (name, row, why) in [
+        (
+            "Quarantined",
+            OriginRow::Set(doc! { "status": "quarantined" }),
+            Some("device is quarantined"),
+        ),
+        // A tombstone that still reads `online`.
+        (
+            "Deleted",
+            OriginRow::Set(doc! { "deleted_at": bson::DateTime::now() }),
+            Some("device has been deleted"),
+        ),
+        ("Gone", OriginRow::Gone, None),
+    ] {
+        // As it was, the forward reaches the exit, and no refused one came
+        // before it.
+        flow += 1;
+        send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+        let heard = forwards_until(&mut b_ws, flow).await;
+        if heard != [flow] {
+            wrong.push(format!(
+                "{name}: wants the exit to hear forward {flow} alone, and it heard {heard:?}"
+            ));
+        }
+        match row {
+            OriginRow::Set(fields) => {
+                let changed = agents
+                    .update_one(doc! { "_id": origin }, doc! { "$set": fields })
+                    .await
+                    .unwrap();
+                assert_eq!(changed.matched_count, 1, "{name}: the row is changed");
+            }
+            OriginRow::Gone => {
+                let deleted = agents.delete_one(doc! { "_id": origin }).await.unwrap();
+                assert_eq!(deleted.deleted_count, 1, "{name}: the row is deleted");
+            }
+        }
+        flow += 1;
+        send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+        match refused_for_its_origin(&mut a_ws, "tcp", flow).await {
+            Ok(reason) => {
+                if let Some(why) = why
+                    && reason != format!("{REJECT_REASON_ORIGIN_REFUSED}: {why}")
+                {
+                    wrong.push(format!(
+                        "{name}: wants the rule's reason {why:?}, and the reason is {reason:?}"
+                    ));
+                }
+            }
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+        // The row as it was.
+        agents.delete_one(doc! { "_id": origin }).await.unwrap();
+        agents.insert_one(as_it_was.clone()).await.unwrap();
+    }
+    flow += 1;
+    send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+    let heard = forwards_until(&mut b_ws, flow).await;
+    if heard != [flow] {
+        wrong.push(format!(
+            "wants the session to carry forward {flow} alone to the exit, and it heard {heard:?}"
+        ));
+    }
+    assert_no_problems("a forward from a device whose row refuses it", &wrong);
+}
+
+/// #4749 — a tunnel client's forward asks the admission rule
+/// (`tunnel_admission::refusal`) about the client's row, with the generation
+/// its socket was admitted at, as its open does: once the client is deleted,
+/// as its removal writes its row, its next forward is refused `acl_denied`
+/// with `origin refused` and the rule's reason, the exit hears no forward, and
+/// the socket is still served, its 60 s check yet to run.
+#[tokio::test]
+async fn a_forward_from_a_deleted_tunnel_client_is_refused_before_its_sockets_next_check() {
+    use bson::oid::ObjectId;
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+    use roomler_ai_mod_network::tunnel_admission::Refusal;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-client-deleted").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    allow_loopback_forwards(&app, &seeded).await;
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "mach-4749-client-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-4749-client", "Deleted").await;
+    let cid = ObjectId::parse_str(&client_id).unwrap();
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut client, client_hello()).await;
+    let session = open_tunnel_from(&mut client, &exit_id).await;
+
+    send_frame(&mut client, forward_request("tcp", &session, 1)).await;
+    assert_eq!(
+        forwards_until(&mut exit, 1).await,
+        [1],
+        "the live client's forward reaches the exit"
+    );
+
+    assert!(
+        app.state
+            .network()
+            .tunnel_clients
+            .soft_delete(tid, cid)
+            .await
+            .unwrap(),
+        "the client's row reads deleted"
+    );
+    send_frame(&mut client, forward_request("tcp", &session, 2)).await;
+    let reason = refused_for_its_origin(&mut client, "tcp", 2)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        reason,
+        format!(
+            "{REJECT_REASON_ORIGIN_REFUSED}: {}",
+            Refusal::Deleted.reason()
+        ),
+        "the rule's reason"
+    );
+    served_unrevoked(&mut client)
+        .await
+        .expect("the socket is still served: its check has not run");
+    // A forward relayed to the exit would have been queued to it before the
+    // reject was queued to the client.
+    let mut heard = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(until, exit.next()).await
+    {
+        if let Ok(v) = serde_json::from_str::<Value>(&text)
+            && v["t"] == "rc:tunnel.tcp.forward"
+        {
+            heard.push(v);
+        }
+    }
+    assert!(heard.is_empty(), "the exit hears no forward: {heard:?}");
+}
+
+/// #4749 — the control: the forwards of a live origin reach their exit, as
+/// they did before the forward gate read the origin. A device's TCP and UDP
+/// forwards to another device, its forward to itself (the one row is both the
+/// origin's and the exit's), and a tunnel client's forward.
+#[tokio::test]
+async fn a_forward_from_a_live_origin_is_admitted_as_before() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-live").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-live-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-live-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+
+    let to_b = open_tunnel_from(&mut a_ws, &b_id).await;
+    for (proto, flow) in [("tcp", 1), ("udp", 2)] {
+        send_frame(&mut a_ws, forward_request(proto, &to_b, flow)).await;
+        let heard = frame_for_flow(&mut b_ws, &format!("rc:tunnel.{proto}.forward"), flow)
+            .await
+            .unwrap_or_else(|| panic!("the device's {proto} forward reaches the other device"));
+        assert_eq!(heard["session_id"], to_b.as_str(), "{heard}");
+    }
+
+    let to_a = open_tunnel_from(&mut a_ws, &a_id).await;
+    send_frame(&mut a_ws, forward_request("tcp", &to_a, 3)).await;
+    let heard = frame_for_flow(&mut a_ws, "rc:tunnel.tcp.forward", 3)
+        .await
+        .expect("the device's forward to itself reaches it");
+    assert_eq!(heard["session_id"], to_a.as_str(), "{heard}");
+
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-4749-live-client", "Live").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut client, client_hello()).await;
+    let from_client = open_tunnel_from(&mut client, &b_id).await;
+    send_frame(&mut client, forward_request("tcp", &from_client, 4)).await;
+    let heard = frame_for_flow(&mut b_ws, "rc:tunnel.tcp.forward", 4)
+        .await
+        .expect("the tunnel client's forward reaches the device");
+    assert_eq!(heard["session_id"], from_client.as_str(), "{heard}");
+}
+
 /// Enroll an agent via the agent LIBRARY (returns a full `AgentConfig` pointed
 /// at the test server), so we can run its real `signaling::run` loop in-process.
 /// Mirrors `agent_tests::enrol_via_agent_lib` (duplicated so the tunnel suite
 /// stands alone).
-async fn enrol_agent_lib(
+pub(crate) async fn enrol_agent_lib(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     machine_id: &str,
@@ -1236,6 +3010,10 @@ async fn enrol_agent_lib(
         machine_id,
         machine_name,
         install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect("agent enrollment")
@@ -1245,10 +3023,31 @@ async fn enrol_agent_lib(
 /// [`TunnelClientHub`] (so the test can drive `create_forward` on the SAME hub
 /// the loop publishes its egress into). Mirrors
 /// `agent_tests::spawn_agent_signaling` + the extra P3b-2 PR-C hub arg.
-fn spawn_origin_signaling(
+pub(crate) fn spawn_origin_signaling(
     cfg: AgentConfig,
     hub: TunnelClientHub,
     stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_origin_signaling_with(cfg, hub, stop_rx, false)
+}
+
+/// [`spawn_origin_signaling`] with FR-158's tunnel switch on
+/// (`tunnel_sessions_survive_reattach`), as a device that set it runs.
+pub(crate) fn spawn_origin_signaling_keeping(
+    cfg: AgentConfig,
+    hub: TunnelClientHub,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_origin_signaling_with(cfg, hub, stop_rx, true)
+}
+
+/// [`spawn_origin_signaling`], with the tunnel switch read from the caller
+/// rather than the environment.
+fn spawn_origin_signaling_with(
+    cfg: AgentConfig,
+    hub: TunnelClientHub,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    keep_tunnels: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1262,9 +3061,12 @@ fn spawn_origin_signaling(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly)
+            .with_tunnel_keep(keep_tunnels),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.
@@ -1301,7 +3103,7 @@ fn spawn_origin_signaling(
 
 /// A free loopback TCP port (bind :0 → read the port → drop). The daemon's
 /// `create_forward` re-binds it; the tiny window is a non-issue in a test.
-async fn free_local_port() -> u16 {
+pub(crate) async fn free_local_port() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
@@ -1358,7 +3160,7 @@ async fn agent_daemon_originated_forward_reaches_target() {
     // Origin A: its REAL signaling loop + the hub we drive.
     let a_cfg = enrol_agent_lib(&app, &seeded, "mach-p3b2c-A", "origin-A").await;
     let a_id = a_cfg.agent_id.clone();
-    let hub = TunnelClientHub::new("0.3.0-test".into());
+    let hub = TunnelClientHub::new_with("0.3.0-test".into(), Gather::LoopbackOnly);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let sig = spawn_origin_signaling(a_cfg, hub.clone(), stop_rx);
     wait_agent_online(&app, &seeded, &a_id).await;
@@ -1655,4 +3457,603 @@ async fn tunnel_grace_reregister_cancels_terminate() {
         !matches!(saw_terminate, Ok(true)),
         "a re-register within grace must CANCEL the pending terminate (A received one)"
     );
+}
+
+/// #3636 — the ids a tunnel-policy answer carries, and what saving one back
+/// stores.
+///
+/// Every answer (create, list, get, update) names a subject's or a target's id
+/// as the 24-hex string `docs/api.md` promises. The web app reads it as a
+/// string, names the subject by it, and its editor sends it back on save; the
+/// answers carried bson's extended JSON `{"$oid": …}` before, which the
+/// Tunnel ACL tab printed as `[object Object]`. What a save stores, what the
+/// forward gate compiles and what `forget_agent` (#3627) finds are pinned
+/// here too: the fix is a projection at the route, and none of them may move.
+mod policy_ids_on_the_wire {
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+    use crate::tunnel_policy_permission_tests::call;
+    use bson::{Bson, RawDocumentBuf, doc, oid::ObjectId, spec::ElementType};
+    use std::collections::BTreeMap;
+
+    /// `(kind, id)` of one subject or target as a request names it and an
+    /// answer must carry it back; `None` for a catch-all.
+    type Entry = (&'static str, Option<String>);
+
+    /// One org with one of every kind a tunnel policy names by id: its owner,
+    /// a role of the org, an enrolled tunnel client and an enrolled device.
+    struct EveryKind {
+        seeded: SeededTenant,
+        user: String,
+        role: String,
+        client: String,
+        device: String,
+    }
+
+    impl EveryKind {
+        fn tenant(&self, tail: &str) -> String {
+            format!("/api/tenant/{}{tail}", self.seeded.tenant_id)
+        }
+
+        fn token(&self) -> &str {
+            &self.seeded.admin.access_token
+        }
+
+        fn tid(&self) -> ObjectId {
+            ObjectId::parse_str(&self.seeded.tenant_id).unwrap()
+        }
+
+        /// The subjects a policy names by id, in the order an admin listed them.
+        fn id_subjects(&self) -> Vec<Entry> {
+            vec![
+                ("user_id", Some(self.user.clone())),
+                ("role_id", Some(self.role.clone())),
+                ("tunnel_client_id", Some(self.client.clone())),
+                ("agent_id", Some(self.device.clone())),
+            ]
+        }
+
+        fn id_targets(&self) -> Vec<Entry> {
+            vec![("agent_id", Some(self.device.clone()))]
+        }
+    }
+
+    async fn every_kind(app: &TestApp, tag: &str) -> EveryKind {
+        let seeded = app.seed_tenant(tag).await;
+        let (status, role) = call(
+            app,
+            "POST",
+            &format!("/api/tenant/{}/role", seeded.tenant_id),
+            &seeded.admin.access_token,
+            Some(json!({ "name": "tunnel operators", "permissions": 0 })),
+        )
+        .await;
+        assert_eq!(status, 200, "the owner makes a role: {role}");
+        let role = role["id"].as_str().expect("role id").to_string();
+        let client =
+            enroll_tunnel_client(app, &seeded, &format!("mach-{tag}-client"), "acl-client").await;
+        let (device, _token) =
+            enroll_agent(app, &seeded, &format!("mach-{tag}-device"), "acl-device").await;
+        let user = seeded.admin.id.clone();
+        EveryKind {
+            seeded,
+            user,
+            role,
+            client,
+            device,
+        }
+    }
+
+    fn hex_id(id: &str) -> Value {
+        json!(id)
+    }
+
+    /// The form every answer carried before #3636, which a request still takes.
+    fn extended_json_id(id: &str) -> Value {
+        json!({ "$oid": id })
+    }
+
+    /// `want` as a request body names it: `{kind, id}`, the id written by
+    /// `id_form`; a catch-all as a bare `{kind}`.
+    fn entries(want: &[Entry], id_form: fn(&str) -> Value) -> Value {
+        Value::Array(
+            want.iter()
+                .map(|(kind, id)| match id {
+                    Some(id) => json!({ "kind": kind, "id": id_form(id) }),
+                    None => json!({ "kind": kind }),
+                })
+                .collect(),
+        )
+    }
+
+    /// A policy that reaches nothing: TEST-NET-1, port 9.
+    fn policy_body(name: &str, subjects: Value, targets: Value) -> Value {
+        json!({
+            "name": name,
+            "subjects": subjects,
+            "targets": targets,
+            "allowlist": [{
+                "host_pattern": { "kind": "cidr", "value": "192.0.2.1/32" },
+                "port_range": { "low": 9, "high": 9 },
+                "proto": "tcp"
+            }],
+        })
+    }
+
+    /// The two policies the cells start from: one that names a user, a role,
+    /// a tunnel client and a device (and the device as its target), and one
+    /// with the two catch-alls. Their ids, in that order.
+    async fn create_both(app: &TestApp, k: &EveryKind) -> (String, String) {
+        let mut ids = Vec::new();
+        for body in [
+            policy_body(
+                "names every kind",
+                entries(&k.id_subjects(), hex_id),
+                entries(&k.id_targets(), hex_id),
+            ),
+            policy_body(
+                "catch-alls",
+                json!([{ "kind": "all_users" }]),
+                json!([{ "kind": "all_agents" }]),
+            ),
+        ] {
+            let (status, created) = call(
+                app,
+                "POST",
+                &k.tenant("/tunnel-policy"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 201, "create: {created}");
+            ids.push(created["id"].as_str().expect("policy id").to_string());
+        }
+        (ids[0].clone(), ids[1].clone())
+    }
+
+    fn is_hex24(s: &str) -> bool {
+        s.len() == 24 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// What is wrong with an answer's `subjects` or `targets` as the browser
+    /// reads them, against `want`: an id must be the 24-hex string sent, a
+    /// catch-all is the single key `kind`, and nothing is lost, added or
+    /// reordered.
+    fn wire_problems(what: &str, entries: &Value, want: &[Entry]) -> Vec<String> {
+        let Some(got) = entries.as_array() else {
+            return vec![format!("{what}: not an array: {entries}")];
+        };
+        let mut wrong = Vec::new();
+        if got.len() != want.len() {
+            wrong.push(format!(
+                "{what}: {} entries, want {}: {entries}",
+                got.len(),
+                want.len()
+            ));
+        }
+        for (i, (entry, (kind, id))) in got.iter().zip(want).enumerate() {
+            let at = format!("{what}[{i}] ({kind})");
+            if entry["kind"] != *kind {
+                wrong.push(format!("{at}: the kind is {}", entry["kind"]));
+            }
+            let keys = entry.as_object().map_or(0, |o| o.len());
+            match id {
+                None if keys != 1 => wrong.push(format!(
+                    "{at}: a catch-all is the single key `kind`: {entry}"
+                )),
+                None => {}
+                Some(id) => match entry["id"].as_str() {
+                    None => wrong.push(format!("{at}: the id is not a string: {entry}")),
+                    Some(s) if !is_hex24(s) => {
+                        wrong.push(format!("{at}: the id is not 24 lowercase hex: {s}"))
+                    }
+                    Some(s) if s != id => {
+                        wrong.push(format!("{at}: the id {s} is not the one sent, {id}"))
+                    }
+                    Some(_) if keys != 2 => {
+                        wrong.push(format!("{at}: `kind` and `id` only: {entry}"))
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+        wrong
+    }
+
+    /// Every problem with one policy answer: its subjects, its targets, and
+    /// any `$oid` text anywhere in it.
+    fn answer_problems(
+        what: &str,
+        answer: &Value,
+        subjects: &[Entry],
+        targets: &[Entry],
+    ) -> Vec<String> {
+        let mut wrong = wire_problems(&format!("{what}: subjects"), &answer["subjects"], subjects);
+        wrong.extend(wire_problems(
+            &format!("{what}: targets"),
+            &answer["targets"],
+            targets,
+        ));
+        if answer.to_string().contains("$oid") {
+            wrong.push(format!("{what}: the answer carries `$oid`: {answer}"));
+        }
+        wrong
+    }
+
+    /// GET policy `pid` and PUT its `subjects` and `targets` back exactly as
+    /// the answer carried them, as the web app's editor does when it saves.
+    async fn echo_policy(app: &TestApp, k: &EveryKind, pid: &str) {
+        let one = k.tenant(&format!("/tunnel-policy/{pid}"));
+        let (status, got) = call(app, "GET", &one, k.token(), None).await;
+        assert_eq!(status, 200, "GET {pid}: {got}");
+        let echo =
+            json!({ "subjects": got["subjects"].clone(), "targets": got["targets"].clone() });
+        let (status, saved) = call(app, "PUT", &one, k.token(), Some(echo)).await;
+        assert_eq!(status, 200, "the echo of {pid} is accepted: {saved}");
+    }
+
+    /// Policy `pid` as Mongo holds it, raw.
+    async fn stored_policy(app: &TestApp, pid: &str) -> RawDocumentBuf {
+        app.db
+            .collection::<RawDocumentBuf>("tunnel_policies")
+            .find_one(doc! { "_id": ObjectId::parse_str(pid).unwrap() })
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("policy {pid} is stored"))
+    }
+
+    async fn policy_count(app: &TestApp, tid: ObjectId) -> u64 {
+        app.db
+            .collection::<bson::Document>("tunnel_policies")
+            .count_documents(doc! { "tenant_id": tid })
+            .await
+            .unwrap()
+    }
+
+    /// What differs between two stored rows' `subjects` and `targets`, byte
+    /// for byte and `Bson` for `Bson`, and every id element of `after` that
+    /// is not an ObjectId. `ids` is how many id elements `after` must hold,
+    /// so the check cannot pass over an empty list.
+    fn stored_problems(
+        what: &str,
+        before: &RawDocumentBuf,
+        after: &RawDocumentBuf,
+        ids: usize,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let (b, a) = (before.to_document().unwrap(), after.to_document().unwrap());
+        let mut seen = 0;
+        for field in ["subjects", "targets"] {
+            let (raw_b, raw_a) = (
+                before.get_array(field).unwrap(),
+                after.get_array(field).unwrap(),
+            );
+            if raw_b.as_bytes() != raw_a.as_bytes() {
+                wrong.push(format!("{what}: {field}: the stored bytes changed"));
+            }
+            if b.get(field) != a.get(field) {
+                wrong.push(format!(
+                    "{what}: {field}: was {:?}, is {:?}",
+                    b.get(field),
+                    a.get(field)
+                ));
+            }
+            for entry in a.get_array(field).unwrap() {
+                let Some(id) = entry.as_document().and_then(|e| e.get("id")) else {
+                    continue;
+                };
+                seen += 1;
+                if id.element_type() != ElementType::ObjectId {
+                    wrong.push(format!(
+                        "{what}: {field}: an id is stored as {:?}: {entry}",
+                        id.element_type()
+                    ));
+                }
+            }
+        }
+        if seen != ids {
+            wrong.push(format!("{what}: {seen} id elements stored, want {ids}"));
+        }
+        wrong
+    }
+
+    /// The typed policies the forward gate compiles for the org, keyed by
+    /// id, each as a document without `updated_at`: the gate's only input
+    /// (`list_active_for_tenant`, `crates/modules/network/src/tunnel.rs`).
+    async fn gate_input(app: &TestApp, tid: ObjectId) -> BTreeMap<String, bson::Document> {
+        let policies = app
+            .state
+            .network()
+            .tunnel_policies
+            .list_active_for_tenant(tid)
+            .await
+            .unwrap();
+        policies
+            .iter()
+            .map(|p| {
+                let mut d = bson::to_document(p).unwrap();
+                d.remove("updated_at");
+                (p.id.expect("a stored policy has an id").to_hex(), d)
+            })
+            .collect()
+    }
+
+    /// Create, list, get and update each answer a policy's ids as the 24-hex
+    /// strings sent, and a catch-all as a bare `{"kind"}`.
+    #[tokio::test]
+    async fn every_tunnel_policy_answer_names_its_ids_as_hex_strings() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-wire").await;
+        let named = (k.id_subjects(), k.id_targets());
+        let catch_alls: (Vec<Entry>, Vec<Entry>) =
+            (vec![("all_users", None)], vec![("all_agents", None)]);
+        let mut wrong = Vec::new();
+
+        let mut ids = Vec::new();
+        for (what, body, want) in [
+            (
+                "create",
+                policy_body(
+                    "names every kind",
+                    entries(&named.0, hex_id),
+                    entries(&named.1, hex_id),
+                ),
+                &named,
+            ),
+            (
+                "create (catch-alls)",
+                policy_body(
+                    "catch-alls",
+                    entries(&catch_alls.0, hex_id),
+                    entries(&catch_alls.1, hex_id),
+                ),
+                &catch_alls,
+            ),
+        ] {
+            let (status, created) = call(
+                &app,
+                "POST",
+                &k.tenant("/tunnel-policy"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 201, "{what}: {created}");
+            wrong.extend(answer_problems(what, &created, &want.0, &want.1));
+            ids.push(created["id"].as_str().expect("policy id").to_string());
+        }
+
+        let (status, list) = call(&app, "GET", &k.tenant("/tunnel-policy"), k.token(), None).await;
+        assert_eq!(status, 200, "list: {list}");
+        let items = list["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "both policies, on one page: {list}");
+        for (id, what, want) in [
+            (&ids[0], "list", &named),
+            (&ids[1], "list (catch-alls)", &catch_alls),
+        ] {
+            let item = items
+                .iter()
+                .find(|p| p["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("{what}: {id} is listed: {list}"));
+            wrong.extend(answer_problems(what, item, &want.0, &want.1));
+        }
+
+        for (id, what, want) in [
+            (&ids[0], "", &named),
+            (&ids[1], " (catch-alls)", &catch_alls),
+        ] {
+            let one = k.tenant(&format!("/tunnel-policy/{id}"));
+            let (status, got) = call(&app, "GET", &one, k.token(), None).await;
+            assert_eq!(status, 200, "get{what}: {got}");
+            wrong.extend(answer_problems(
+                &format!("get{what}"),
+                &got,
+                &want.0,
+                &want.1,
+            ));
+            let rename = json!({ "name": format!("renamed{what}") });
+            let (status, renamed) = call(&app, "PUT", &one, k.token(), Some(rename)).await;
+            assert_eq!(status, 200, "update{what}: {renamed}");
+            wrong.extend(answer_problems(
+                &format!("update{what}"),
+                &renamed,
+                &want.0,
+                &want.1,
+            ));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What the editor saves is what the server answered. An echo of a
+    /// policy's `subjects` and `targets` (objects before the fix, strings
+    /// after it) stores the bytes that were stored, every id still an
+    /// ObjectId element. A subject lost, reordered or re-typed on the way out
+    /// would be revoked or broken by the next save.
+    #[tokio::test]
+    async fn an_echoed_tunnel_policy_stores_the_bytes_it_stored() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-echo").await;
+        let (named, catch_alls) = create_both(&app, &k).await;
+        let mut wrong = Vec::new();
+        for (pid, ids) in [(&named, 5), (&catch_alls, 0)] {
+            let before = stored_policy(&app, pid).await;
+            echo_policy(&app, &k, pid).await;
+            let after = stored_policy(&app, pid).await;
+            wrong.extend(stored_problems(pid, &before, &after, ids));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A request names an id as the bare hex or as the `{"$oid": …}` map the
+    /// answers carried before #3636, on create and on update, and both store
+    /// the same ObjectId elements: a page loaded before the fix still saves
+    /// what it shows.
+    #[tokio::test]
+    async fn a_tunnel_policy_request_takes_a_hex_id_and_an_extended_json_id_alike() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-forms").await;
+        let mut rows = Vec::new();
+        for (form, id_form) in [
+            ("hex", hex_id as fn(&str) -> Value),
+            ("$oid", extended_json_id),
+        ] {
+            let body = policy_body(
+                form,
+                entries(&k.id_subjects(), id_form),
+                entries(&k.id_targets(), id_form),
+            );
+            let (status, created) = call(
+                &app,
+                "POST",
+                &k.tenant("/tunnel-policy"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, 201, "create, ids as {form}: {created}");
+            let pid = created["id"].as_str().expect("policy id").to_string();
+            rows.push((pid.clone(), stored_policy(&app, &pid).await));
+        }
+        let mut wrong = stored_problems("create, hex vs $oid", &rows[0].1, &rows[1].1, 5);
+
+        let (pid, before) = &rows[0];
+        let update = json!({
+            "subjects": entries(&k.id_subjects(), extended_json_id),
+            "targets": entries(&k.id_targets(), extended_json_id),
+        });
+        let one = k.tenant(&format!("/tunnel-policy/{pid}"));
+        let (status, saved) = call(&app, "PUT", &one, k.token(), Some(update)).await;
+        assert_eq!(status, 200, "update, ids as $oid: {saved}");
+        let after = stored_policy(&app, pid).await;
+        wrong.extend(stored_problems("update, ids as $oid", before, &after, 5));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A functional control on the request side: an id that is not one, the
+    /// text `"x"` or the number `42`, is refused on create and on update, and
+    /// nothing is stored. The status is printed for the record.
+    #[tokio::test]
+    async fn a_tunnel_policy_request_with_a_malformed_id_is_refused_and_stores_nothing() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-malformed").await;
+        let (named, _) = create_both(&app, &k).await;
+        let one = k.tenant(&format!("/tunnel-policy/{named}"));
+        for bad in [json!("x"), json!(42)] {
+            let count = policy_count(&app, k.tid()).await;
+            let body = policy_body(
+                "malformed",
+                json!([{ "kind": "user_id", "id": bad }]),
+                json!([{ "kind": "all_agents" }]),
+            );
+            let (status, answer) = call(
+                &app,
+                "POST",
+                &k.tenant("/tunnel-policy"),
+                k.token(),
+                Some(body),
+            )
+            .await;
+            eprintln!("#3636 a malformed id {bad}: create answered {status}");
+            assert!(
+                status == 400 || status == 422,
+                "create with the id {bad} is refused: {status} {answer}"
+            );
+            assert_eq!(
+                policy_count(&app, k.tid()).await,
+                count,
+                "create with the id {bad} stores nothing"
+            );
+
+            let before = stored_policy(&app, &named).await;
+            let body = json!({ "targets": [{ "kind": "agent_id", "id": bad }] });
+            let (status, answer) = call(&app, "PUT", &one, k.token(), Some(body)).await;
+            eprintln!("#3636 a malformed id {bad}: update answered {status}");
+            assert!(
+                status == 400 || status == 422,
+                "update with the id {bad} is refused: {status} {answer}"
+            );
+            assert_eq!(
+                stored_policy(&app, &named).await.as_bytes(),
+                before.as_bytes(),
+                "update with the id {bad} changes nothing"
+            );
+        }
+    }
+
+    /// #3627's guard on an echoed row: after the editor's save, taking the
+    /// device out of the org's policies still finds it by the ObjectId the
+    /// row holds. A save that wrote the id back as a string would hide the
+    /// device from `forget_agent`, and a revived device would keep the
+    /// removed one's grants.
+    #[tokio::test]
+    async fn forget_agent_still_finds_the_device_in_an_echoed_tunnel_policy() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-forget").await;
+        let (named, catch_alls) = create_both(&app, &k).await;
+        echo_policy(&app, &k, &named).await;
+        echo_policy(&app, &k, &catch_alls).await;
+        let device = Bson::ObjectId(ObjectId::parse_str(&k.device).unwrap());
+        let changed = app
+            .state
+            .network()
+            .tunnel_policies
+            .forget_agent(k.tid(), ObjectId::parse_str(&k.device).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(changed, 1, "the one policy that names the device");
+        let row = stored_policy(&app, &named).await.to_document().unwrap();
+        for field in ["subjects", "targets"] {
+            let naming = row
+                .get_array(field)
+                .unwrap()
+                .iter()
+                .filter(|e| e.as_document().and_then(|d| d.get("id")) == Some(&device))
+                .count();
+            assert_eq!(naming, 0, "{field} no longer name the device: {row}");
+        }
+        let kinds: Vec<&str> = row
+            .get_array("subjects")
+            .unwrap()
+            .iter()
+            .map(|e| e.as_document().unwrap().get_str("kind").unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["user_id", "role_id", "tunnel_client_id"],
+            "every other subject stays: {row}"
+        );
+        assert!(
+            row.get_array("targets").unwrap().is_empty(),
+            "the device was the policy's only target: {row}"
+        );
+        assert_eq!(
+            stored_policy(&app, &catch_alls)
+                .await
+                .to_document()
+                .unwrap()
+                .get_array("subjects")
+                .unwrap(),
+            &[Bson::Document(doc! { "kind": "all_users" })],
+            "a policy that never named the device is untouched"
+        );
+    }
+
+    /// The forward gate's only input is the typed rows
+    /// `list_active_for_tenant` reads. An echo leaves every field of them as
+    /// it was, `updated_at` aside, so the gate decides as it did.
+    #[tokio::test]
+    async fn an_echoed_tunnel_policy_compiles_as_it_did() {
+        let app = TestApp::spawn().await;
+        let k = every_kind(&app, "tpol-gate").await;
+        let (named, catch_alls) = create_both(&app, &k).await;
+        let before = gate_input(&app, k.tid()).await;
+        assert_eq!(before.len(), 2, "both policies compile: {before:?}");
+        echo_policy(&app, &k, &named).await;
+        echo_policy(&app, &k, &catch_alls).await;
+        assert_eq!(
+            gate_input(&app, k.tid()).await,
+            before,
+            "what the gate compiles"
+        );
+    }
 }

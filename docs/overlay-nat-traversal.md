@@ -95,7 +95,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:650`):
+sample before the capture probe at `netstate.rs:1118`):
 
 ```mermaid
 flowchart TD
@@ -324,7 +324,7 @@ cascade's guarantees while replacing its reactive counters:
   Two bounds keep it safe: only ESTABLISHED **direct** carriers are armed, and
   the chattier addr/iface cause (a virtual adapter blinking, a lease renewal —
   up to once per 3 s for a real move and once per 60 s for a burst that moved
-  nothing, vs. one Major per 120 s) still arms its poke on the **tier**
+  nothing, vs. at most two Majors per 120 s) still arms its poke on the **tier**
   deadline. The residual hole is now dominated by netstate's own
   debounce (0.75 s, capped at 3 s during a signal storm), which is deliberate
   flap damping — see `MAJOR_PUBLISH_COOLDOWN`.
@@ -476,7 +476,7 @@ cascade's guarantees while replacing its reactive counters:
   inbound payload between the WG and tunnel routes with `payload_is_wg_or_disco`
   ([`derp_frame.rs:39`](../crates/remote_control/src/derp_frame.rs#L39)), and the server's
   relay reads the same function to decide what its tunnel shaper applies to
-  ([`modules/network/src/derp.rs:709`](../crates/modules/network/src/derp.rs#L709)). It
+  ([`modules/network/src/derp.rs:1086`](../crates/modules/network/src/derp.rs#L1086)). It
   read the first byte only, 1..=4, and quinn **greases QUIC's fixed bit** by default
   (RFC 9287): an end whose peer advertised the parameter clears the bit on about half of
   what it sends, so a tunnel short header can open on any byte below 0x40. Measured over a
@@ -489,20 +489,20 @@ cascade's guarantees while replacing its reactive counters:
   and the DERP endpoints advertise no greasing, so nobody greases toward them
   (`derp_endpoint_config`, [`quic.rs:254`](../crates/tunnel-core/src/transport/quic.rs#L254);
   the measurement is `quic_over_derp_never_clears_the_fixed_bit`,
-  [`quic.rs:1191`](../crates/tunnel-core/src/transport/quic.rs#L1191)).
+  [`quic.rs:1546`](../crates/tunnel-core/src/transport/quic.rs#L1546)).
   ⚠️ During a rollout an old peer still advertises greasing, so a fixed build still
   greases toward it, and the old peer still reads by the first byte: the old-to-fixed
   direction is clean at once, the fixed-to-old one once the old end upgrades.
 - **A retired Hive frame is dropped and counted, never `Unrouted` (FR-137 S-B1).** FR-90's
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
-  ([`derp.rs:166`](../crates/tunnel-core/src/transport/derp.rs#L166)). Hive is parked and no build sends one, but a 0.4.199
+  ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:527`](../crates/tunnel-core/src/transport/derp.rs#L527), [`derp.rs:464`](../crates/tunnel-core/src/transport/derp.rs#L464)).
+  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:826`](../crates/tunnel-core/src/transport/derp.rs#L826)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
@@ -512,6 +512,9 @@ cascade's guarantees while replacing its reactive counters:
   carries `(unrouted, backpressure)` and `roomler status` prints a `derp drops`
   line when either is non-zero — silent at zero, because a permanent zero line
   is noise, but after a transition `unrouted` is the first thing to read.
+  Since FR-148 D52 each `/derp` socket's drop line carries the same two counts,
+  its mux's own, beside the two outbound ones and with each count's move since
+  the line before ([every drop on the relay path](overlay-communication.md#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)).
   ⚠️ Cumulative since daemon start: **diff two readings**, never judge the
   absolute. ⚠️ And measure on a host whose network actually moves — the
   reference box saw zero.
@@ -601,6 +604,10 @@ straight over TURN, released the allocation the peer was dialing, and a peer who
 `/derp` had never opened sat with no carrier for 12 minutes, where 0.4.172 kept
 the pair on TURN. Now a peer that does not answer within 15 s keeps the pair on
 TURN, and is not probed again for 10 minutes (`STAMP_PROBE_BACKOFF`).
+A node that has no `/derp` of its own open (its floor off, its STUN working) opens it
+on the stamp and probes once it registers; one that cannot hold it reports so, and the
+pair keeps TURN (#2992, [overlay-communication.md](overlay-communication.md),
+*Lazy connection*).
 ⚠️ Only an installed **TURN** carrier is probed, and only on the server's stamp,
 never on a local derivation. A direct carrier, an org relay, a pair with another
 probe in flight and a pair still being established are left alone: DERP is a
@@ -682,7 +689,7 @@ consolidation they share **one implementation** —
 IPv4 → sort → dedup → FNV-1a 64 of the key `% len`; `pick_index_fnv1a` for
 fixed configured lists):
 
-- **overlay broker** (`crates/api/src/ws/overlay.rs`): computes the pick
+- **overlay broker** (`crates/modules/network/src/overlay.rs`): computes the pick
   authoritatively over a 300 s-cached resolve of the worker set, appends it
   as `&pin=<ip>` to the granted TURN URLs, and hands the *same* result to
   both ends of the pair (the `pair_key` is symmetric by construction);

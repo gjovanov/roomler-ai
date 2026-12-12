@@ -13,6 +13,9 @@ members = [
     # (via path dep) the vendored webrtc-ice's gather arm.
     "crates/tcp-turn-conn",
     "crates/roomler-setup-core",
+    # #3403 — the one way a test reads its own log lines (a dev-dependency of
+    # every crate whose tests do; root clippy.toml refuses any other way).
+    "crates/log-capture",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",
@@ -139,9 +142,9 @@ exclude = [
 # bounds the loop by the chunk. Second delta (#1856): upstream's write
 # loop closed the association on ANY failed send, so one EHOSTUNREACH
 # (a route absent for 3 ms) killed every DataChannel of a remote-desktop
-# session; ours drops the packet and lets SCTP retransmit it. One
-# canonical diff: crates/vendored/webrtc-sctp.patch
-# (scripts/revendor-webrtc-sctp.sh).
+# session; ours drops the packet and lets SCTP retransmit it. The later
+# deltas are listed atop crates/vendored/webrtc-sctp/Cargo.toml. One canonical
+# diff: crates/vendored/webrtc-sctp.patch (scripts/revendor-webrtc-sctp.sh).
 [patch.crates-io]
 rtp = { path = "crates/vendored/rtp" }
 webrtc-ice = { path = "crates/vendored/webrtc-ice" }
@@ -151,7 +154,7 @@ wintun-bindings = { path = "crates/vendored/wintun-bindings" }
 scrap = { path = "crates/vendored/scrap" }
 
 [workspace.package]
-version = "0.4.215"
+version = "0.4.246"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 
@@ -317,7 +320,13 @@ enigo = "0.6"
 # NSPasteboard). Used by the clipboard data-channel handler on the
 # agent side. No system deps required on Windows/macOS; Linux pulls
 # `x11rb` which we already have from `enigo`.
-arboard = { version = "3", default-features = false }
+# #3671 — exact: the clipboard worker's rebuild after an X server restart
+# (agents/roomlerd/src/clipboard.rs, `x11_follow`) relies on arboard 3.6.1's
+# handle-counting `Drop` (src/platform/linux/x11.rs, `MIN_OWNERS`). An upgrade
+# re-reads that Drop, and CI's negative control
+# (`x11_real_without_the_second_handle_the_clipboard_stays_on_the_dead_server`)
+# says when the rule changed.
+arboard = { version = "=3.6.1", default-features = false }
 
 # FR-6 wave 23 (#773): the crypto crates build optimized even in the dev and
 # test profiles. Unoptimized, one `Argon2::default()` hash or verify took

@@ -32,7 +32,7 @@
 //! |---|---|---|
 //! | Windows | the `.zip` | its `roomler.exe` replaces the running exe |
 //! | macOS, and Linux where no package owns this binary | the `.tar.gz` | its `roomler` is written beside the running binary and renamed over it, so the swap is atomic |
-//! | Linux where dpkg owns this binary (`install.sh`'s Debian path) | the `.deb` | `dpkg -i`, so dpkg's database keeps naming the version on disk |
+//! | Linux where dpkg owns this binary (`install.sh`'s Debian path) | the `.deb` | `dpkg --force-confold -i`, so dpkg's database keeps naming the version on disk, and a configuration file the person edited stays (#3932) |
 //!
 //! A binary in a root-owned directory needs root to replace, and `dpkg -i`
 //! always does: the command says to re-run under `sudo`.
@@ -41,6 +41,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tunnel_core::pgp_verify;
 
+use crate::cli::say;
 use crate::config::TunnelConfig;
 
 /// This build's version (the workspace `version`, e.g. `0.4.149`).
@@ -128,11 +129,20 @@ fn manifest_asset<'a>(
 
 /// Entry point for the `self-update` subcommand.
 pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
+    self_update_within(cfg, check_only, LOOKUP, DOWNLOAD).await
+}
+
+/// #4869 — [`self_update`] with `lookup` for its release lookup and its
+/// signature's fetch ([`LOOKUP`]), and `download` for the artifact's download
+/// ([`DOWNLOAD`]), or a test's.
+async fn self_update_within(
+    cfg: &TunnelConfig,
+    check_only: bool,
+    lookup: roomler_node_core::http::Bound,
+    download: roomler_node_core::http::Bound,
+) -> Result<()> {
     let base = cfg.server_url.trim_end_matches('/');
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("roomler-cli/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("build http client")?;
+    let http = client(lookup)?;
 
     // 1) Latest release (public endpoint — no auth).
     let releases: Vec<Release> = http
@@ -152,16 +162,16 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
         .tag_name
         .trim_start_matches("tunnel-v")
         .trim_start_matches('v');
-    println!("roomler: current {CURRENT}, latest {latest_ver}");
+    say!("roomler: current {CURRENT}, latest {latest_ver}")?;
 
     if !is_newer(latest_ver, CURRENT) {
-        println!("Already up to date.");
+        say!("Already up to date.")?;
         return Ok(());
     }
     if check_only {
-        println!(
+        say!(
             "Update available: {CURRENT} -> {latest_ver} (run `self-update` without --check to install)."
-        );
+        )?;
         return Ok(());
     }
 
@@ -184,8 +194,8 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     //    corporate AV trusts it over a raw github.com pull), pinned to the
     //    version the manifest offered, so a release published in between
     //    cannot swap the bytes under the check.
-    println!("Downloading {} ...", asset.name);
-    let bytes = http
+    say!("Downloading {} ...", asset.name)?;
+    let bytes = client(download)?
         .get(format!(
             "{base}/api/tunnel/installer/{token}?version={latest_ver}"
         ))
@@ -201,7 +211,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     // 4) Verify: the manifest's digest when it has one, then the pinned key.
     if let Some(expected) = asset.digest.as_deref() {
         verify_sha256(&bytes, expected)?;
-        println!("SHA-256 matches the manifest.");
+        say!("SHA-256 matches the manifest.")?;
     }
     let url = asset.browser_download_url.as_deref().with_context(|| {
         format!(
@@ -230,7 +240,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
             asset.name
         )
     })?;
-    println!("Signature verified against the pinned release key.");
+    say!("Signature verified against the pinned release key.")?;
 
     // 5) Install.
     match kind {
@@ -239,14 +249,47 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
             replace_self(&exe, &new_exe)?;
         }
         Kind::Tarball => {
-            let dir = tarball_dir(latest_ver, triple);
-            let new_exe = extract_tarball_binary(&bytes, &dir)?;
+            let dirs = tarball_dirs(latest_ver, triple);
+            let new_exe = extract_tarball_binary(&bytes, &dirs)?;
             replace_self(&exe, &new_exe)?;
         }
         Kind::Deb => install_deb(&bytes, latest_ver)?,
     }
-    println!("Updated to {latest_ver}. Restart roomler to run the new version.");
+    say!("Updated to {latest_ver}. Restart roomler to run the new version.")?;
     Ok(())
+}
+
+/// #4869 — the bound of a release lookup: the latest-release list, and the
+/// artifact's detached signature. Small answers: 30 s, the daemon's update
+/// check's (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:950`), for
+/// the whole and its connect phase, as the setup wizard's release list has
+/// (#4815). Before it neither had a bound.
+const LOOKUP: roomler_node_core::http::Bound = roomler_node_core::http::Bound::new(
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(30),
+);
+
+/// #4869 — the bound of the artifact's download: 600 s for the whole, the
+/// daemon's update download's (`download_asset`, `updater.rs:1445`), and 30 s
+/// to connect, as the setup wizard's download and every enrollment have, so a
+/// handshake that never finishes ends in half a minute, not ten. The largest
+/// artifact, the macOS tarball (13.0 MiB at 0.4.215), arrives within the whole
+/// at an average of 23 KB/s.
+const DOWNLOAD: roomler_node_core::http::Bound = roomler_node_core::http::Bound::new(
+    std::time::Duration::from_secs(600),
+    std::time::Duration::from_secs(30),
+);
+
+/// The User-Agent of every request the self-update sends.
+const USER_AGENT: &str = concat!("roomler-cli/", env!("CARGO_PKG_VERSION"));
+
+/// #4869 — a client for the self-update's requests with `bound`, from the one
+/// builder (`roomler_node_core::http::builder`), with [`USER_AGENT`].
+fn client(bound: roomler_node_core::http::Bound) -> Result<reqwest::Client> {
+    roomler_node_core::http::builder(bound)
+        .user_agent(USER_AGENT)
+        .build()
+        .context("build http client")
 }
 
 /// The running binary. On Linux and macOS, symlinks resolved: a swap replaces
@@ -382,26 +425,50 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
 }
 
 // RETIRED-NAME-ANCHOR-BEGIN
-// Reads a PUBLISHED artifact's layout: `release-tunnel.yml` names every tunnel
-// asset, and the dir inside its tarball, `roomler-tunnel-<version>-<triple>`.
-// Release asset names are frozen by FR-21 D6.
-/// The one top-level dir of a release tarball (`release-tunnel.yml` tars
-/// `roomler-tunnel-<version>-<triple>/`). It is inside the signed bytes, so
-/// it names the version from the artifact itself.
-fn tarball_dir(version: &str, triple: &str) -> String {
-    format!("roomler-tunnel-{version}-{triple}")
+// Reads a PUBLISHED artifact's layout. Every tunnel release so far tars its CLI
+// under `roomler-tunnel-<version>-<triple>/` (`release-tunnel.yml`), and FR-46
+// P1c step 2 renames that dir to `roomler-<version>-<triple>/`. This reader
+// takes both, because a host on it is offered releases under either spelling,
+// and step 2 waits until no tunnel-only host runs a CLI older than it
+// (docs/fr/FR-46 §P1c). The retired arm can go only after step 2 has shipped.
+/// The top-level dirs a release tarball may hold the binary under, the current
+/// spelling first: [`extract_tarball_binary`] takes the first that holds it.
+/// Each names the offered version and this host's triple, and the dir is
+/// inside the signed bytes, so the artifact names its own version.
+fn tarball_dirs(version: &str, triple: &str) -> [String; 2] {
+    [
+        format!("roomler-{version}-{triple}"),
+        format!("roomler-tunnel-{version}-{triple}"),
+    ]
 }
 // RETIRED-NAME-ANCHOR-END
 
 /// The `roomler` binary from a release tarball, read in memory: nothing is
 /// extracted to disk, so no directory is ever created or chowned, as root or
-/// otherwise. The binary must sit at `<dir>/roomler`, where `dir` names the
-/// version the artifact was offered as; an archive of another version, or one
-/// with no such entry, is refused.
+/// otherwise. The binary must be a regular file at exactly `<dir>/roomler`
+/// for one of `dirs`, which name the version the artifact was offered as; an
+/// archive of another version, or one with no such entry, is refused. An
+/// archive that holds it under more than one of `dirs` gives the first of
+/// them, whatever the order of its entries.
 #[cfg(unix)]
-fn extract_tarball_binary(tgz: &[u8], dir: &str) -> Result<Vec<u8>> {
+fn extract_tarball_binary(tgz: &[u8], dirs: &[String]) -> Result<Vec<u8>> {
+    for dir in dirs {
+        if let Some(binary) = tarball_file(tgz, &format!("{dir}/roomler"))? {
+            return Ok(binary);
+        }
+    }
+    let wanted: Vec<String> = dirs.iter().map(|d| format!("`{d}/roomler`")).collect();
+    bail!(
+        "the tarball has no {}: it is not the release it was offered as, or not a tunnel CLI archive; refusing it",
+        wanted.join(" or ")
+    )
+}
+
+/// The bytes of the regular file at exactly `want` in a gzipped tar, where a
+/// leading `./` is not part of a name, or `None` when the archive has none.
+#[cfg(unix)]
+fn tarball_file(tgz: &[u8], want: &str) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let want = format!("{dir}/roomler");
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tgz));
     for entry in archive.entries().context("read the release tarball")? {
         let mut entry = entry.context("read a tarball entry")?;
@@ -413,16 +480,14 @@ fn extract_tarball_binary(tgz: &[u8], dir: &str) -> Result<Vec<u8>> {
             entry
                 .read_to_end(&mut buf)
                 .context("read roomler from the tarball")?;
-            return Ok(buf);
+            return Ok(Some(buf));
         }
     }
-    bail!(
-        "the tarball has no `{want}`: it is not the release it was offered as, or not a tunnel CLI archive; refusing it"
-    )
+    Ok(None)
 }
 
 #[cfg(not(unix))]
-fn extract_tarball_binary(_tgz: &[u8], _dir: &str) -> Result<Vec<u8>> {
+fn extract_tarball_binary(_tgz: &[u8], _dirs: &[String]) -> Result<Vec<u8>> {
     bail!("a tarball installs only on Linux and macOS")
 }
 
@@ -551,15 +616,133 @@ fn install_deb(deb: &[u8], offered: &str) -> Result<()> {
             version.trim()
         );
     }
-    let st = std::process::Command::new("dpkg")
-        .arg("-i")
-        .arg(&path)
-        .status()
-        .context("run dpkg -i")?;
+    let mut dpkg = std::process::Command::new("dpkg");
+    dpkg.args(dpkg_install_args(&path));
+    let st = run_to_its_end(dpkg).context("run dpkg -i")?;
     if !st.success() {
         bail!("dpkg -i exited {:?}", st.code());
     }
     Ok(())
+}
+
+/// #4707 — run `cmd`, the install's `dpkg -i`, to its end, and give back
+/// its exit status, whatever happens to the readers of this process's
+/// stdout and stderr.
+///
+/// Where one of ours is a terminal, the child's is ours, inherited
+/// ([`child_stream`]): a terminal's reader does not go (its hangup is
+/// SIGHUP), and dpkg shows it what it always has. Any other (a pipe, a
+/// file, `/dev/null`) the child gets as a pipe of its own, which a thread
+/// of this process reads to its end and says on ours a line at a time
+/// ([`forward_lines`]). The child's SIGPIPE is at its default, as std's
+/// spawn leaves every child's, and dpkg's maintainer scripts inherit it:
+/// on a pipe of ours whose reader had gone, the child's next write ended
+/// the install part-way. Our write returns EPIPE instead, since
+/// `self-update` keeps SIGPIPE ignored (`cli::OnBrokenPipe::ReturnError`),
+/// and the line is dropped.
+///
+/// Each pipe and its thread are made before the child is, so a failure to
+/// make either fails the install before dpkg starts; once it has, only the
+/// wait can fail. Both streams are read at once, neither waiting on the
+/// other, and both to their end before the status comes back, so every
+/// line of the child's is said before the command's next. As with
+/// [`std::process::Command::output`], a process the child starts that
+/// keeps one of its streams open keeps this waiting until it closes it.
+#[cfg(unix)]
+pub(crate) fn run_to_its_end(
+    mut cmd: std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::io::IsTerminal as _;
+    std::thread::scope(move |scope| {
+        let stdout = child_side(scope, std::io::stdout().is_terminal(), std::io::stdout())?;
+        let stderr = child_side(scope, std::io::stderr().is_terminal(), std::io::stderr())?;
+        let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
+        // The pipes' write ends this process holds go with the command, so
+        // each thread reads to its end once the child's ends are closed.
+        drop(cmd);
+        child.wait()
+    })
+}
+
+/// What a child of the install has for one of its stdout and stderr.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildStream {
+    /// Ours, inherited.
+    Inherited,
+    /// A pipe of its own, which this process reads and says on ours.
+    Forwarded,
+}
+
+/// A child's stream, by whether ours is a terminal: a terminal is
+/// inherited, as it always was, and anything else is forwarded.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn child_stream(ours_is_a_terminal: bool) -> ChildStream {
+    if ours_is_a_terminal {
+        ChildStream::Inherited
+    } else {
+        ChildStream::Forwarded
+    }
+}
+
+/// What the child gets for our stream `ours` ([`child_stream`]): ours
+/// itself, or the write end of a pipe whose read end a thread of `scope`
+/// forwards onto `ours`.
+#[cfg(unix)]
+fn child_side<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    ours_is_a_terminal: bool,
+    mut ours: impl std::io::Write + Send + 'scope,
+) -> std::io::Result<std::process::Stdio> {
+    Ok(match child_stream(ours_is_a_terminal) {
+        ChildStream::Inherited => std::process::Stdio::inherit(),
+        ChildStream::Forwarded => {
+            let (from, to) = std::io::pipe()?;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || forward_lines(from, &mut ours))?;
+            to.into()
+        }
+    })
+}
+
+/// The longest line [`forward_lines`] holds: a longer one is said in
+/// pieces, in order.
+#[cfg(unix)]
+const LONGEST_LINE: u64 = 64 * 1024;
+
+/// `from` read to its end and said on `ours` a line at a time, each with
+/// [`crate::cli::write_line`], which drops a line whose reader has gone. A
+/// line it cannot write for any other reason is dropped too, and the
+/// reading goes on: whatever happens to `ours`, the child writing `from`
+/// never meets a pipe whose reader has gone.
+#[cfg(unix)]
+fn forward_lines(from: impl std::io::Read, ours: &mut impl std::io::Write) {
+    use std::io::{BufRead as _, Read as _};
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut from).take(LONGEST_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let _ = crate::cli::write_line(ours, &line);
+            }
+        }
+    }
+}
+
+/// `dpkg`'s arguments to install the verified `.deb` at `path`: dpkg's
+/// [`tunnel_core::dpkg::OPTIONS`] before its action (#3932), so a
+/// configuration file the person edited stays and dpkg asks nothing, in their
+/// terminal either. The CLI's package ships none today; every package install
+/// of ours takes the options.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn dpkg_install_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        tunnel_core::dpkg::dpkg_args().map(Into::into).collect();
+    args.push("-i".into());
+    args.push(path.into());
+    args
 }
 
 #[cfg(not(unix))]
@@ -600,7 +783,9 @@ pub fn config_for_self_update(path: Option<std::path::PathBuf>) -> Result<Tunnel
 }
 
 /// The invoking user's config under `sudo`: the default path, re-based from
-/// this process's home onto theirs.
+/// this process's home onto theirs. #3866: on Linux this process's home is
+/// its own account's (`appdirs::own_folders`), the one the default path is
+/// beneath: `/root` for a root command, whatever `HOME` it was given.
 #[cfg(unix)]
 fn sudo_user_config_path() -> Option<std::path::PathBuf> {
     let user = std::env::var("SUDO_USER")
@@ -608,6 +793,9 @@ fn sudo_user_config_path() -> Option<std::path::PathBuf> {
         .filter(|u| !u.is_empty() && u != "root")?;
     let their_home = home_of(&user)?;
     let ours = crate::config::default_config_path().ok()?;
+    #[cfg(target_os = "linux")]
+    let our_home = roomler_node_core::appdirs::own_folders()?.home;
+    #[cfg(not(target_os = "linux"))]
     let our_home = directories::BaseDirs::new()?.home_dir().to_path_buf();
     rebase_home(&ours, &our_home, &their_home)
 }
@@ -668,6 +856,43 @@ fn home_of(user: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4869 — `roomler self-update --check` against a server that takes the
+    /// connection and never answers: its release lookup ends at its bound, as
+    /// a timeout, and says which request it was. Before it the lookup, and the
+    /// download after it, had no bound.
+    #[tokio::test]
+    async fn a_release_lookup_that_gets_no_answer_ends_at_its_bound() {
+        use crate::silent::{SHORT, SLACK};
+        use roomler_node_core::http::RanOut;
+        let silent = crate::silent::server().await;
+        let cfg = TunnelConfig {
+            server_url: silent.base("http"),
+            tunnel_client_token: "a-clients-token".to_string(),
+            machine_name: "a-laptop".to_string(),
+            allow_plaintext_server: false,
+        };
+        let started = std::time::Instant::now();
+        let checked = tokio::time::timeout(
+            SHORT.total() + SLACK * 2,
+            self_update_within(&cfg, true, SHORT, SHORT),
+        )
+        .await
+        .expect("the release lookup is still waiting past every bound");
+        let took = started.elapsed();
+        let err = checked.expect_err("a server that never answers offered a release");
+        println!("after {took:?}: {err:#}");
+        assert_eq!(RanOut::of(&err), Some(RanOut::Sent), "{err:#}");
+        assert!(
+            took >= SHORT.total() && took < SHORT.total() + SLACK,
+            "ended after {took:?}, its bound is {:?}",
+            SHORT.total()
+        );
+        assert!(
+            format!("{err:#}").starts_with("GET /api/tunnel/latest-release"),
+            "{err:#}"
+        );
+    }
 
     // FR-97 P6b — `sudo roomler self-update` reads the invoking user's config.
     #[test]
@@ -733,8 +958,8 @@ mod tests {
     }
 
     // RETIRED-NAME-ANCHOR-BEGIN
-    // Fixtures of PUBLISHED tunnel artifacts: their names, and the dir inside a
-    // tarball, are `roomler-tunnel-<version>-<triple>`, frozen by FR-21 D6.
+    // Fixtures of PUBLISHED tunnel artifacts, `roomler-tunnel-<version>-<triple>`: every
+    // release before FR-46 P1c step 2 carries it, so the reader's retired arm stays till then.
     fn asset(name: &str) -> ReleaseAsset {
         ReleaseAsset {
             name: name.into(),
@@ -744,65 +969,92 @@ mod tests {
     }
 
     // FR-97 P6b — every host's artifact, by the server picker's own rule.
+    // FR-46 P1c: under the published spelling and under the current one,
+    // `roomler-<version>-<triple>`, which step 2 publishes.
     #[test]
     fn each_host_takes_its_own_artifact_and_never_a_sidecar() {
         let v = "0.4.149";
-        // Each sidecar is listed BEFORE its artifact, so a match on "contains
-        // the extension" would take the sidecar and fail this test.
-        let assets: Vec<ReleaseAsset> = [
-            "x86_64-unknown-linux-gnu.tar.gz.asc",
-            "x86_64-unknown-linux-gnu.tar.gz.sha256",
-            "x86_64-unknown-linux-gnu.tar.gz",
-            "x86_64-unknown-linux-gnu.deb.asc",
-            "x86_64-unknown-linux-gnu.deb",
-            "aarch64-unknown-linux-gnu.tar.gz.asc",
-            "aarch64-unknown-linux-gnu.tar.gz",
-            "aarch64-unknown-linux-gnu.deb.sha256",
-            "aarch64-unknown-linux-gnu.deb",
-            "universal-apple-darwin.tar.gz.asc",
-            "universal-apple-darwin.tar.gz",
-            "x86_64-pc-windows-msvc.zip.asc",
-            "x86_64-pc-windows-msvc.zip",
-        ]
-        .iter()
-        .map(|t| asset(&format!("roomler-tunnel-{v}-{t}")))
-        .collect();
-        let pick = |platform, kind| {
-            let (token, triple, ext) = artifact_for(platform, kind).expect("an artifact");
-            (
-                token,
-                manifest_asset(&assets, triple, ext).map(|a| a.name.clone()),
-            )
-        };
-        let named = |t: &str| Some(format!("roomler-tunnel-{v}-{t}"));
-        assert_eq!(
-            pick("linux-x86_64", Kind::Tarball),
-            ("linux-x86_64", named("x86_64-unknown-linux-gnu.tar.gz"))
-        );
-        assert_eq!(
-            pick("linux-x86_64", Kind::Deb),
-            ("linux-deb", named("x86_64-unknown-linux-gnu.deb"))
-        );
-        assert_eq!(
-            pick("linux-aarch64", Kind::Tarball),
-            ("linux-aarch64", named("aarch64-unknown-linux-gnu.tar.gz"))
-        );
-        assert_eq!(
-            pick("linux-aarch64", Kind::Deb),
-            ("linux-deb-aarch64", named("aarch64-unknown-linux-gnu.deb"))
-        );
-        assert_eq!(
-            pick("macos", Kind::Tarball),
-            ("macos", named("universal-apple-darwin.tar.gz"))
-        );
-        assert_eq!(
-            pick("windows-x86_64", Kind::Zip),
-            ("windows-x86_64", named("x86_64-pc-windows-msvc.zip"))
-        );
+        for spelling in ["roomler-tunnel", "roomler"] {
+            // Each sidecar is listed BEFORE its artifact, so a match on "contains
+            // the extension" would take the sidecar and fail this test. The
+            // release key comes first: every signed release carries it.
+            let assets: Vec<ReleaseAsset> = std::iter::once(asset("roomler-release-pubkey.asc"))
+                .chain(
+                    [
+                        "x86_64-unknown-linux-gnu.tar.gz.asc",
+                        "x86_64-unknown-linux-gnu.tar.gz.sha256",
+                        "x86_64-unknown-linux-gnu.tar.gz",
+                        "x86_64-unknown-linux-gnu.deb.asc",
+                        "x86_64-unknown-linux-gnu.deb",
+                        "aarch64-unknown-linux-gnu.tar.gz.asc",
+                        "aarch64-unknown-linux-gnu.tar.gz",
+                        "aarch64-unknown-linux-gnu.deb.sha256",
+                        "aarch64-unknown-linux-gnu.deb",
+                        "universal-apple-darwin.tar.gz.asc",
+                        "universal-apple-darwin.tar.gz",
+                        "x86_64-pc-windows-msvc.zip.asc",
+                        "x86_64-pc-windows-msvc.zip",
+                    ]
+                    .iter()
+                    .map(|t| asset(&format!("{spelling}-{v}-{t}"))),
+                )
+                .collect();
+            let pick = |platform, kind| {
+                let (token, triple, ext) = artifact_for(platform, kind).expect("an artifact");
+                (
+                    token,
+                    manifest_asset(&assets, triple, ext).map(|a| a.name.clone()),
+                )
+            };
+            let named = |t: &str| Some(format!("{spelling}-{v}-{t}"));
+            assert_eq!(
+                pick("linux-x86_64", Kind::Tarball),
+                ("linux-x86_64", named("x86_64-unknown-linux-gnu.tar.gz"))
+            );
+            assert_eq!(
+                pick("linux-x86_64", Kind::Deb),
+                ("linux-deb", named("x86_64-unknown-linux-gnu.deb"))
+            );
+            assert_eq!(
+                pick("linux-aarch64", Kind::Tarball),
+                ("linux-aarch64", named("aarch64-unknown-linux-gnu.tar.gz"))
+            );
+            assert_eq!(
+                pick("linux-aarch64", Kind::Deb),
+                ("linux-deb-aarch64", named("aarch64-unknown-linux-gnu.deb"))
+            );
+            assert_eq!(
+                pick("macos", Kind::Tarball),
+                ("macos", named("universal-apple-darwin.tar.gz"))
+            );
+            assert_eq!(
+                pick("windows-x86_64", Kind::Zip),
+                ("windows-x86_64", named("x86_64-pc-windows-msvc.zip"))
+            );
+        }
         // No artifact is built for these, so no download is attempted.
         assert_eq!(artifact_for("macos", Kind::Deb), None);
         assert_eq!(artifact_for("unknown", Kind::Tarball), None);
         assert_eq!(artifact_for("windows-x86_64", Kind::Tarball), None);
+    }
+
+    /// FR-46 P1c: a manifest that lists a host's artifact under both spellings
+    /// gives the first listed, in either order. That is the server's rule
+    /// (`pick_installer_asset`, pinned by its mirror of this test): the CLI
+    /// reads the digest and the `.asc` URL from this pick while the proxy
+    /// streams the bytes of its own, so the two picks must never differ.
+    #[test]
+    fn with_both_spellings_the_manifest_gives_the_first_listed_as_the_server_does() {
+        let retired = "roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu.tar.gz";
+        let current = "roomler-0.4.149-x86_64-unknown-linux-gnu.tar.gz";
+        for (first, second) in [(retired, current), (current, retired)] {
+            let assets = [asset(first), asset(second)];
+            assert_eq!(
+                manifest_asset(&assets, "x86_64-unknown-linux-gnu", ".tar.gz")
+                    .map(|a| a.name.as_str()),
+                Some(first)
+            );
+        }
     }
 
     #[test]
@@ -855,6 +1107,45 @@ mod tests {
         assert!(!deb_version_is("", "0.4.149"));
     }
 
+    /// #3932 — dpkg gets `tunnel_core::dpkg::OPTIONS` before its action (it
+    /// stops reading options at the first argument that is not one): the argv
+    /// the real-dpkg cell ran, which kept an edited configuration file and read
+    /// nothing from stdin, so nothing is asked on the person's terminal either.
+    /// #4707 — the install's status is dpkg's: a stand-in that exits 3 gives
+    /// 3 back through the spawn that runs dpkg.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_gives_back_dpkgs_exit_status() {
+        let mut dpkg = std::process::Command::new("sh");
+        dpkg.args(["-c", "exit 3"]);
+        let status = run_to_its_end(dpkg).expect("the stand-in runs");
+        assert_eq!(status.code(), Some(3), "{status:?}");
+    }
+
+    /// #4707 — a stream of ours that is a terminal reaches dpkg inherited,
+    /// as it always has; anything else is a pipe whose lines the CLI says.
+    #[test]
+    fn a_terminal_is_inherited_and_anything_else_forwarded() {
+        assert_eq!(child_stream(true), ChildStream::Inherited);
+        assert_eq!(child_stream(false), ChildStream::Forwarded);
+    }
+
+    #[test]
+    fn dpkg_keeps_an_edited_configuration_file_and_asks_nothing() {
+        let deb = std::path::Path::new("/tmp/roomler-update-x/roomler-cli.deb");
+        assert_eq!(
+            dpkg_install_args(deb),
+            [
+                "--force-confold",
+                "-i",
+                "/tmp/roomler-update-x/roomler-cli.deb"
+            ]
+            .map(std::ffi::OsString::from)
+        );
+        // The vector above is the whole set: a new option is a new cell run.
+        assert_eq!(tunnel_core::dpkg::OPTIONS, ["--force-confold"]);
+    }
+
     /// A gzipped tar of `(path, bytes)` files, as `release-tunnel.yml` makes one.
     #[cfg(unix)]
     fn tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -878,34 +1169,152 @@ mod tests {
             .expect("finish gzip")
     }
 
+    /// A gzipped tar holding one symlink, `path` -> `target`.
+    #[cfg(unix)]
+    fn tgz_link(path: &str, target: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder
+            .append_link(&mut header, path, target)
+            .expect("append link");
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_tarball_gives_up_its_binary_only_under_the_offered_version() {
-        let dir = tarball_dir("0.4.149", "x86_64-unknown-linux-gnu");
-        assert_eq!(dir, "roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu");
-        let good = tgz(&[
-            (&format!("{dir}/README"), b"readme"),
-            (&format!("{dir}/roomler"), b"the new binary"),
-        ]);
+        let dirs = tarball_dirs("0.4.149", "x86_64-unknown-linux-gnu");
+        // The current spelling first: it is the one taken when both are there.
         assert_eq!(
-            extract_tarball_binary(&good, &dir).expect("found"),
-            b"the new binary"
+            dirs,
+            [
+                "roomler-0.4.149-x86_64-unknown-linux-gnu",
+                "roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu",
+            ]
         );
-        // Tarred as `./<dir>`.
-        let dotted = tgz(&[(&format!("./{dir}/roomler"), b"dotted")]);
-        assert_eq!(
-            extract_tarball_binary(&dotted, &dir).expect("found"),
-            b"dotted"
-        );
-        // An older release offered as this one: its dir names its own version.
-        let old = tgz(&[(
+        for dir in &dirs {
+            let good = tgz(&[
+                (&format!("{dir}/README"), b"readme"),
+                (&format!("{dir}/roomler"), b"the new binary"),
+            ]);
+            assert_eq!(
+                extract_tarball_binary(&good, &dirs).expect("found"),
+                b"the new binary"
+            );
+            // Tarred as `./<dir>`.
+            let dotted = tgz(&[(&format!("./{dir}/roomler"), b"dotted")]);
+            assert_eq!(
+                extract_tarball_binary(&dotted, &dirs).expect("found"),
+                b"dotted"
+            );
+            // An archive without the binary.
+            let empty = tgz(&[(&format!("{dir}/README"), b"readme")]);
+            assert!(extract_tarball_binary(&empty, &dirs).is_err());
+        }
+        // An older release offered as this one, under either spelling: its dir
+        // names its own version. A build for another triple names its own too.
+        for refused in [
             "roomler-tunnel-0.4.148-x86_64-unknown-linux-gnu/roomler",
-            b"old binary",
+            "roomler-0.4.148-x86_64-unknown-linux-gnu/roomler",
+            "roomler-0.4.1490-x86_64-unknown-linux-gnu/roomler",
+            "roomler-tunnel-0.4.149-aarch64-unknown-linux-gnu/roomler",
+            "roomler-0.4.149-aarch64-unknown-linux-gnu/roomler",
+        ] {
+            let tarball = tgz(&[(refused, b"another build")]);
+            assert!(
+                extract_tarball_binary(&tarball, &dirs).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// FR-46 P1c step 1: a tarball under the current spelling,
+    /// `roomler-<version>-<triple>/roomler`, installs.
+    #[cfg(unix)]
+    #[test]
+    fn the_tarball_gives_up_its_binary_under_the_current_spelling() {
+        let dirs = tarball_dirs("0.4.149", "x86_64-unknown-linux-gnu");
+        let current = tgz(&[(
+            "roomler-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            b"the current spelling",
         )]);
-        assert!(extract_tarball_binary(&old, &dir).is_err());
-        // An archive without the binary.
-        let empty = tgz(&[(&format!("{dir}/README"), b"readme")]);
-        assert!(extract_tarball_binary(&empty, &dir).is_err());
+        assert_eq!(
+            extract_tarball_binary(&current, &dirs).expect("the current spelling installs"),
+            b"the current spelling"
+        );
+    }
+
+    /// FR-46 P1c step 1: a tarball that holds the binary under both spellings
+    /// gives the current one, whatever the order of its entries.
+    #[cfg(unix)]
+    #[test]
+    fn with_both_spellings_the_current_one_wins_whatever_the_order() {
+        let dirs = tarball_dirs("0.4.149", "x86_64-unknown-linux-gnu");
+        let retired: (&str, &[u8]) = (
+            "roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            b"retired",
+        );
+        let current: (&str, &[u8]) = (
+            "roomler-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            b"current",
+        );
+        for files in [[retired, current], [current, retired]] {
+            assert_eq!(
+                extract_tarball_binary(&tgz(&files), &dirs).expect("found"),
+                b"current"
+            );
+        }
+    }
+
+    /// FR-46 P1c: the dir and the entry are compared whole, never by a prefix.
+    /// `roomler` begins other lanes' names, and every lane signs with the one
+    /// release key, so the `.asc` check cannot tell them apart. The daemon's
+    /// own tarball (`scripts/stage-linux-tarball.sh`) even holds a `roomler`:
+    /// the shim that re-execs `roomlerd cli`.
+    #[cfg(unix)]
+    #[test]
+    fn the_tarball_dir_and_entry_are_matched_whole_never_by_a_prefix() {
+        let dirs = tarball_dirs("0.4.149", "x86_64-unknown-linux-gnu");
+        for refused in [
+            // The daemon's tarball, as it is published.
+            "roomlerd-0.4.149-x86_64-unknown-linux-gnu/usr/bin/roomler",
+            // Other lanes' names, holding the entry this reader wants.
+            "roomlerd-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            "roomler-setup-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            "roomler-desktop-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            // A longer dir, a deeper entry, a longer entry, no dir at all.
+            "roomler-0.4.149-x86_64-unknown-linux-gnu-x/roomler",
+            "roomler-0.4.149-x86_64-unknown-linux-gnu/sub/roomler",
+            "roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu/sub/roomler",
+            "roomler-0.4.149-x86_64-unknown-linux-gnu/roomlerd",
+            "roomler",
+        ] {
+            let tarball = tgz(&[(refused, b"not the tunnel CLI")]);
+            let refusal = extract_tarball_binary(&tarball, &dirs).expect_err(refused);
+            // The refusal names both of the names it looked for.
+            assert!(
+                refusal.to_string().contains(
+                    "`roomler-0.4.149-x86_64-unknown-linux-gnu/roomler` or `roomler-tunnel-0.4.149-x86_64-unknown-linux-gnu/roomler`"
+                ),
+                "{refusal}"
+            );
+        }
+        // The right name, as a link rather than a regular file.
+        let link = tgz_link(
+            "roomler-0.4.149-x86_64-unknown-linux-gnu/roomler",
+            "/usr/bin/roomlerd",
+        );
+        assert!(extract_tarball_binary(&link, &dirs).is_err());
     }
     // RETIRED-NAME-ANCHOR-END
 

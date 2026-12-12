@@ -40,13 +40,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bson::{DateTime, Document, doc, oid::ObjectId};
-use redis::aio::ConnectionManager;
 use roomler_ai_mod_fleet::hub::{OrgPolicy, ResumeHello};
 use roomler_ai_remote_control::models::{ConsentMode, OsKind, RcOverlayMode};
 use roomler_ai_remote_control::permissions::Permissions;
 use roomler_ai_remote_control::signaling::{ExternalGrant, ServerMsg};
 use roomler_ai_services::dao::rc_resume_scope::ResumeScopeKind;
 use roomler_core::cluster::session_slots::{Lease, SlotClaim, SlotScope};
+use roomler_core::ws::redis_conn::RedisConnection;
 use tokio::sync::mpsc;
 
 use crate::fixtures::test_app::TestApp;
@@ -77,7 +77,7 @@ fn resume_by_ms(r: &Document) -> i64 {
 
 /// `sid`'s score in the payer's set `set` (its lease's expiry, ms), when the
 /// set holds it.
-async fn score(conn: &mut ConnectionManager, set: &str, sid: ObjectId) -> Option<i64> {
+async fn score(conn: &mut RedisConnection, set: &str, sid: ObjectId) -> Option<i64> {
     let s: Option<String> = redis::cmd("ZSCORE")
         .arg(set)
         .arg(sid.to_hex())
@@ -88,7 +88,7 @@ async fn score(conn: &mut ConnectionManager, set: &str, sid: ObjectId) -> Option
 }
 
 /// A key's time to live, in ms (-2: no key, -1: no expiry).
-async fn pttl(conn: &mut ConnectionManager, key: &str) -> i64 {
+async fn pttl(conn: &mut RedisConnection, key: &str) -> i64 {
     redis::cmd("PTTL").arg(key).query_async(conn).await.unwrap()
 }
 
@@ -422,20 +422,23 @@ async fn an_external_session_is_marked_on_its_row_only_under_a_window() {
     let mut kept = Vec::new();
     for (window, marked) in [(Some(60), true), (None, false)] {
         let (agent_id, tenant_id) = (ObjectId::new(), ObjectId::new());
-        let reg = hub.register_agent_resuming(
-            agent_id,
-            tenant_id,
-            ObjectId::new(),
-            OsKind::Linux,
-            2,
-            true,
-            false,
-            ResumeHello {
-                advertised: true,
-                window,
-                kept: Vec::new(),
-            },
-        );
+        let reg = hub
+            .register_agent_resuming(
+                agent_id,
+                tenant_id,
+                ObjectId::new(),
+                OsKind::Linux,
+                2,
+                true,
+                false,
+                0,
+                ResumeHello {
+                    advertised: true,
+                    window,
+                    kept: Vec::new(),
+                },
+            )
+            .expect("no rotation floor here");
         let (tx, rx) = mpsc::channel(32);
         let sid = hub
             .create_session_full(

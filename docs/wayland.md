@@ -43,6 +43,15 @@ flowchart TD
   only while that session is on screen and unlocked
   ([`linux-capture.md`](linux-capture.md) §1.2.1). Otherwise, or with the keys
   set to off, the viewer is told `wayland_not_enabled` and what is missing.
+- **The banner counts only once it is shown to be there** (#2531). A session
+  counts as told by the companion's banner only after that person's companion
+  has read the live sessions from the daemon, within 6 s of the capture
+  opening. A companion that cannot reach the daemon, or that stops reading for
+  longer than that, gets the notification instead, and the daemon's log names
+  which one said it. The companion reaches a root daemon through a socket in the
+  person's own runtime directory, and that socket now follows them through a
+  log-out and log-in by itself
+  ([`desktop-companion.md`](desktop-companion.md) §12.5).
 - **Every refusal names itself.** A Wayland desktop that no arm may capture
   says so, never a black stream and never "headless"
   ([`linux-capture.md`](linux-capture.md) §1.1).
@@ -152,7 +161,7 @@ Where neither a panel nor the companion can show the question, the daemon posts
 it as the desktop's own notification (P6f), from inside the person's session, at
 critical urgency. Approve and Deny answer it; closing it is a Deny; a click on its
 body brings it back; and it leaves the screen when the question ends any other
-way ([`remote-control.md`](remote-control.md), "Prompt surfaces").
+way ([`remote-control.md`](remote-control.md#112-consent) §11.2, "Prompt surfaces").
 `ROOMLERD_NOTIFY_CONSENT=0` switches it off.
 
 ⚠️ **The desktop's own stop control did not end a session** on 0.4.135. The
@@ -213,4 +222,4 @@ ones that decide this page:
 | — | `ROOMLERD_SESSION_WATCH` | on | the user-switch notice (`session_away`); off = the last frame stays, with no reason |
 | — | `ROOMLERD_SLEEP_NOTICE` | on | the sleep notice (`host_sleep`) and the logind delay inhibitor that gives it time; off = a sleeping computer says nothing, as before P5h |
 | — | `ROOMLERD_NOTIFY_CONSENT` | on | a consent question no panel or companion can show goes to the desktop's notification (P6f); off = `no_prompt_surface` there, as before |
-| — | `ROOMLERD_VIEWING_NOTICE` | on | a session on the DRM arm, which no compositor indicator shows, starts the companion, else posts a being-viewed notification with Disconnect (P6g); off = nothing at the screen, as before |
+| — | `ROOMLERD_VIEWING_NOTICE` | on | a session on the DRM arm, which no compositor indicator shows, starts the companion, else posts a being-viewed notification with Disconnect (P6g). Since #2531 the banner counts only once the companion has read the session within 6 s, and the notification goes up when it has not, or when it stops reading; off = nothing at the screen, as before |

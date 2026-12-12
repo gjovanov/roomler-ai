@@ -34,6 +34,277 @@
 #     so it never goes ahead of a write the check let through.
 #   - src/stream/stream_test.rs: the regression test for that order (a
 #     reset taken while a write holds its turn queues behind the write).
+#   - src/queue/pending_queue.rs and src/stream/mod.rs (#3755): a write cut
+#     short (a timeout, a `select!` arm, a task abort) leaves its stream
+#     whole. Upstream spent the stream's sequence number and added to
+#     `buffered_amount` in `packetize`, before the waits for the queue's
+#     lock and room, so a write dropped in those waits left a gap: the
+#     receiver of an ordered stream waited for that number forever (RFC
+#     4960 §6.6), and every later message of the stream waited behind it.
+#     The queue now commits a write (`Stream::commit_write`) once its first
+#     chunk has room, with no await before that chunk's push. A large
+#     message cut after its first chunk queues its rest as it drops
+#     (`BegunMessage`), owing the rest's bytes before it reads the room
+#     (`PendingQueue::overdraft`, which the free room and then `pop` pay
+#     back). A `pop` that decided what it pays before the debt was recorded
+#     gives its chunk back after the drop read the room: one chunk of room
+#     free per racing drop while the rest is owed, one rest added per race
+#     (a large message that begins on it, cut while owed), so at most
+#     (1 + races) times the largest message owed; exact at rest. A
+#     write that must wait for room wakes the write loop first: on an
+#     association with nothing in flight nothing else woke it, and a
+#     message larger than the room left waited forever.
+#   - src/queue/queue_test.rs, src/stream/stream_test.rs,
+#     src/association/association_test.rs and test-only seams in
+#     src/association/association_internal.rs and src/queue/pending_queue.rs:
+#     the regression tests (a cut write, a cut large write, writers cut at
+#     random on one thread and on two, the queue's accounting at rest, pops
+#     during a cut message's drop and one split around it, a refused and an
+#     empty write).
+#   - src/association/delivery.rs (new), src/association/mod.rs,
+#     src/association/association_internal.rs and src/queue/pending_queue.rs
+#     (FR-148 P0): the association's acknowledgement clock, read without its
+#     lock (`Association::delivery_clock`). The SACK handler counts the user
+#     data the peer acknowledged, over every stream; the pending queue counts
+#     each time it fills and runs empty. The agent reads both to tell a
+#     delivery rate the path carried while bytes waited from one an idle
+#     sender set; the write call cannot, as it returns once SCTP has queued
+#     the bytes. Counting only: nothing the association does changes.
+#     src/queue/queue_test.rs holds its test (the fills, the empties and the
+#     acknowledged bytes, read through the clock).
+#   - src/association/association_internal.rs and src/association/delivery.rs
+#     (FR-148 P0): the clock counts the bytes the peer received. Under
+#     partial reliability a FORWARD TSN lets the cumulative point pass a
+#     chunk the peer never had, and `maxRetransmits: 0` marks every chunk
+#     abandoned at its first send, so the flag says nothing about loss. An
+#     abandoned chunk is left out when a SACK reported it missing or it was
+#     outstanding at a T3-rtx expiry (`DeliveryCounters::loss_mark`); the
+#     buffer release and the congestion window still use the full sum.
+#     src/association/association_internal/association_internal_test.rs
+#     holds its tests (a skipped chunk, a gap-acked one counted once, a
+#     T3-rtx expiry, and an abandoned chunk with no evidence of loss).
+#   - src/association/gauges.rs (new), src/association/mod.rs,
+#     src/association/association_internal.rs and src/queue/pending_queue.rs
+#     (FR-148 P0 step 4a): the association's congestion gauges, read without
+#     its lock (`Association::gauges`): the congestion window, the slow start
+#     threshold, the peer's receive window, the bytes in flight and waiting,
+#     the fast retransmissions and T3-rtx expiries, and the acknowledgement
+#     delay of the newest chunk a SACK newly acknowledged that was sent once.
+#     The agent's open-time train reads them to tell the path's push-back
+#     from a window of SCTP's own. Each is a relaxed store, add or min where
+#     its value changes; nothing in the association reads one, so a reader
+#     changes nothing it sends.
+#     src/association/association_internal/association_internal_test.rs
+#     holds its tests (one scripted exchange run with and without a reader,
+#     compared packet by packet; the acknowledgement delay; a clock gone
+#     backwards).
+#   - src/association/gauges.rs and src/association/mod.rs (FR-148 O10):
+#     `GaugeReader::peek`, the gauges read as `take` reads them but resetting
+#     nothing, so the agent's open-path line, which only looks, leaves the
+#     least acknowledgement delay to the reader that takes it.
+#     src/association/association_internal/association_internal_test.rs
+#     holds its test (a peek between two SACKs, then a take).
+#   - src/association/association_internal.rs (#4033): `on_ack_timeout`
+#     stops the delayed acknowledgement timer that fired. Its task left
+#     `close_tx` set, and `AckTimer::start` arms nothing while it is, so
+#     after one delayed SACK the next lone DATA packet armed no timer: its
+#     SACK waited for another packet or for the sender's T3-rtx (this
+#     crate's at 1 s at the earliest), whose expiry also cuts the sender's
+#     congestion window to one packet (RFC 4960 §7.2.3). It reached every
+#     association this crate receives on: what a viewer sends the agent
+#     (input, clipboard, uploads) and tunnel bytes on webrtc-dc-v1. A late
+#     timeout (its timer stopped, and another armed, while it waited for the
+#     association's lock) stops that other timer too, and the SACK that one
+#     was for goes at once: none is lost, and the timer is never left
+#     unarmed for good. Upstream's timer is the same in 0.17.3, and its
+#     `on_ack_timeout` in 0.17.0.
+#     src/association/association_test.rs and
+#     src/association/association_internal/association_internal_test.rs
+#     hold its tests (two lone packets, each acknowledged within the
+#     interval; a late timeout delivered in the race's order).
+#   - src/stream/mod.rs (#4116): `read_sctp` registers its wait (an
+#     enabled `Notified`) before it checks `read_shutdown` and the
+#     reassembly queue. Both shutdowns, `Stream::shutdown` and the
+#     association's `unregister_stream`, set that flag and then wake the
+#     waiters of that instant with `notify_waiters()`, which stores no
+#     permit. Upstream made its wait only once it had found nothing to
+#     read, so a shutdown that landed between the check and the wait was
+#     lost, and the read waited for good for data that never came: a
+#     data channel's read loop, kept with its stream by a closed channel
+#     (#4103's class, one layer down). A chunk's `notify_one()` still
+#     stores a permit when nobody waits, and one that reaches the
+#     registered wait of a read that then finds data is passed on as the
+#     `Notified` drops (tokio 1.52.3, `src/sync/notify.rs:1365-1375`).
+#     src/stream/stream_test.rs and
+#     src/association/association_internal/association_internal_test.rs
+#     hold its tests (a channel's close and the association's close, each
+#     landing between a read's check and its wait; a chunk that races a
+#     read for the queue's lock, both ways round).
+#   - src/association/association_internal.rs, src/association/mod.rs,
+#     src/stream/mod.rs, src/queue/pending_queue.rs,
+#     src/queue/payload_queue.rs, src/chunk/chunk_payload_data.rs and
+#     src/association/gauges.rs (FR-148 P4b-1, D55): a stream can be marked
+#     deadline-limited (`Association::mark_deadline_stream`, by stream id;
+#     the vendored webrtc crate's `RTCSctpTransport::mark_deadline_stream`
+#     reaches it), for the agent's deadline video channel: unordered with
+#     `maxRetransmits: 0`, on carriers that deliver in order (the mesh relay,
+#     TURN over TCP or TLS). The agent's lane sets it under `video_deadline`
+#     `on` (FR-148 P4b-3), and an association with no marked stream sends
+#     what it sent before, byte for byte. Once a stream is marked, the
+#     association:
+#     - serves ordered and unordered messages in the order they were written
+#       (each chunk carries the order the pending queue took it in). Upstream
+#       serves the unordered queue first at every message boundary, so video
+#       on an unordered channel would go ahead of control, cursor and files;
+#     - abandons a chunk of a marked stream whose reliability is Rexmit 0
+#       when a SACK reports it missing, or when T3-rtx expires while it is
+#       out, not at its first send. Upstream abandons every such chunk as it
+#       sends it, so a FORWARD TSN followed nearly every SACK and covered
+#       chunks still in flight. The chunk is never retransmitted, its loss
+#       never counts toward fast recovery (a T3-rtx expiry still cuts the
+#       window), and #3980's clock still leaves it out of `delivered`;
+#     - sends a FORWARD TSN again only when its point moved, or when a SACK
+#       reports a chunk sent after the last one went (so that one was lost);
+#       T3-rtx still sends one (RFC 3758 A5).
+#     A gauge, `Gauges::forward_tsns`, counts the FORWARD TSN packets sent,
+#     marked or not. Upstream's `maxRetransmits: N`, which allows N - 1
+#     retransmissions, is left as it is.
+#     src/association/association_internal/deadline_test.rs holds its tests:
+#     twin associations over an in-order pipe with a delay (the order
+#     written, with and without a mark; one chunk lost and nothing lost;
+#     T3-rtx, marked and not; FORWARD TSNs per SACK under a steady load; four
+#     seeds of random traffic, each the same digest as before).
+#   - src/association/association_internal.rs and src/association/mod.rs
+#     (FR-148 P4b): `Association::deadline_streams`, the streams marked
+#     deadline-limited, in ascending order: a read that marks nothing, so a
+#     caller can say which stream a mark reached (the vendored webrtc crate's
+#     `RTCSctpTransport::deadline_streams` reaches it, and the agent's cells
+#     read it). deadline_test.rs holds its test.
+#   - src/association/pacer.rs, src/association/association_internal.rs and
+#     src/association/mod.rs (FR-148 P0, D43, D64, D65): a pacer, off unless a
+#     writer turns it on (`Association::pacer`, a lock-free `PaceSwitch`).
+#     While it is on, new data moves from the pending queue into flight at
+#     the share of the congestion window its writer steers it to over the
+#     least round trip seen since it was turned on, in slow start, and the
+#     whole window above the threshold; and it waits while in flight is at
+#     or above a cap the writer may set. A pause saves up 2 ms of the rate,
+#     a late wake lets out up to 17 ms of it. It never changes cwnd,
+#     ssthresh, the growth rule or a retransmission, and before its first
+#     round-trip sample it gates nothing. Off, it keeps no state and arms no
+#     timer: every byte and every timer is as before. The agent's open-time
+#     train turns it on while it runs: unpaced, a flight left back to back,
+#     every later one reached the bottleneck at twice the link, and a queue
+#     shorter than half the pipe overflowed before a round carried the link.
+#     src/association/pacer/pacer_test.rs holds its tests (off, before a
+#     round trip, the share in slow start and the whole window above it, the
+#     least round trip, a pause, a late wake, the cap, a cap that rises, the
+#     switch off and on again, a switch of no association). The three
+#     `test_pacer_*` in association_internal_test.rs run it in the send path
+#     (off and before a round trip, a SACK's round trip, the cap and a
+#     retransmission that never waits for it), and association_test.rs's
+#     `test_assoc_pacer_*` runs the write loop, which wakes for the chunk the
+#     pacer held with no SACK to wake it.
+#   - src/association/windows.rs (new), src/association/mod.rs and
+#     src/association/association_internal.rs (FR-148 P0 step 4b-1, D35): a
+#     handle onto the association's congestion window, slow start threshold
+#     and `partial_bytes_acked` (`Association::windows`), which holds a `Weak`
+#     of the association's state and so keeps nothing alive. `snapshot`
+#     reads the three under the association's lock. `try_restore` writes them
+#     back: it never waits for the lock, and writes only while nothing of any
+#     stream is pending or in flight, outside fast recovery, and when the
+#     caller's gate, asked under the lock, agrees. `try_lower` lowers the
+#     window to the snapshot's, or to the bytes in flight where that is more:
+#     it never raises the window, never touches the other two, never waits
+#     for the lock, and writes nothing in fast recovery. Both writes store
+#     the gauges, as every window write does, and a refusal says why
+#     (`RestoreRefusal`, one word each for a log line). Neither write leaves
+#     the window below one MTU, the floor a T3-rtx expiry keeps, because slow
+#     start grows a window by `min(acked, cwnd)` and one of 0 would never
+#     grow back; the association never writes a window below it, so for its
+#     own snapshots the floor changes nothing. `Windows` has no `Default`,
+#     because zeros are not a snapshot. The agent's open-time
+#     train paces a session's first flight, and in shadow it hands the
+#     association back as it found it: its first write takes the snapshot,
+#     and the restore writes it back once the flight has drained. The
+#     lowering is there because slow start grows the window by
+#     `min(acked, cwnd)` at every SACK while anything waits, not while the
+#     window is used: a paced train ends with a window several times the
+#     flight its pacer held, a message written then would leave at once at
+#     the sender's line rate into all of it, and after the train's `ready`
+#     stop, the first frame's hand-off, the restore, which needs nothing
+#     pending or in flight, may never run. Lowered to what is in flight,
+#     nothing leaves at once, and in slow start each SACK then lets out at
+#     most twice what it acknowledged. Nothing in the association calls
+#     either, so every packet, timer and window is as before unless a caller
+#     restores or lowers; `partial_bytes_acked` is crate-visible for the
+#     tests. association_test.rs's `test_windows_*` hold their tests (a
+#     restore, each refusal, a held lock answered at once, the gate under
+#     the lock, a gone association, the first flight after a restore, a
+#     handle that keeps nothing alive, the lowering's bound, a window it
+#     never raises, the two values it leaves, its refusal in fast recovery,
+#     nothing released at once after it, the gauges both writes store, and
+#     the floor under each write in
+#     `test_windows_a_lowering_never_leaves_the_window_below_one_mtu` and
+#     `test_windows_a_restore_never_leaves_the_window_below_one_mtu`),
+#     `windows_has_no_default` stops their build if `Windows` derives
+#     `Default` again, and association_internal_test.rs's
+#     `test_windows_a_window_handle_changes_no_packet` runs the scripted
+#     exchange with a handle's snapshot after every packet and without,
+#     compared packet by packet. Its twin now holds the agent's side behind
+#     a lock, which a handle needs.
+#   - src/association/delivery.rs and src/association/association_internal.rs
+#     (FR-148 P0 step 4b-5b): the clock counts the SACKs the handler accepts
+#     and finishes, and keeps the instant of the last on tokio's clock, the
+#     one the association's timers run on (`DeliveryClock::acks`, two
+#     lock-free loads). A SACK dropped before the association is established
+#     or as older than the cumulative point, and one whose processing fails,
+#     is not counted, so the association's own SACK statistic, which counts
+#     an older one too, is not reused. The count moves last in `handle_sack`,
+#     after the windows the SACK stored in the gauges, and after its instant,
+#     both `SeqCst`: a reader that loads the count, then the gauges, reads the
+#     windows of the last SACK it counted, or later ones, and never a count
+#     above 0 without an instant. The agent's open-time train counts the
+#     acknowledgements in its span and the longest gap between two, and reads
+#     the peer's window only once a SACK has said it: one side of a new
+#     association holds 0 until its first SACK. Counting only: nothing the
+#     association does changes.
+#     src/association/association_internal/association_internal_test.rs
+#     holds its tests (an accepted SACK and its instant; a SACK dropped
+#     before the association is established, one older than the cumulative
+#     point and one whose processing fails; a reader thread that reads the
+#     count, then the window, while SACKs come; and the order in the source).
+#   - src/chunk/chunk_payload_data.rs, src/association/association_internal.rs
+#     and src/association/gauges.rs (FR-148 P3-3, D95): the acknowledgement
+#     delay's sample, whole. Where a DATA chunk's `since` is stamped at its
+#     first transmission, it records the bytes in flight ahead of it then
+#     (`inflight_ahead`: the inflight queue's unacknowledged user data, its
+#     own not yet among it). The SACK path that finds the newest chunk sent
+#     once reports that chunk's delay and the bytes in flight once it had
+#     left, its own among them, as one pair, and the gauges keep the pair
+#     with the least delay since a reader's last take, packed in one word
+#     (`Gauges::ack_sample_min`, `AckSample`), so a delay is never paired
+#     with another chunk's in flight. The agent's probe beside a stream read
+#     the in flight from its own log at the step that wrote the padding,
+#     while the pacer's tokens could hold the padding in the pending queue
+#     after it: the acknowledgements that came in the hold made its reading
+#     over what the packet left with. `ack_delay_min` and everything the
+#     association sends are unchanged. Its tests, in
+#     src/association/association_internal/association_internal_test.rs:
+#     the sample is one chunk's (Karn's chunk left out, two SACKs whose
+#     least delay comes first, a gap block's chunk), and a chunk the
+#     pacer's tokens held is sampled at its departure.
+#   - src/association/gauges.rs (FR-148 D96): the same least-delay sample in
+#     a second word (`GaugeCounters::span_sample_min`), packed as
+#     `ack_sample_min` is and fed by the same SACKs, with one more
+#     `fetch_min` in `on_ack_sample`. Only its own take resets it
+#     (`GaugeReader::take_span`), and that take touches nothing else; `take`
+#     and `peek` never touch it, so the delivery sampler's take of
+#     `ack_sample_min` keeps every sample it had. Its one taker is the
+#     agent's probe session, once a span at rest, which reads the path's
+#     noise from it, so that a probe's slack beside a stream covers samples
+#     that waited in no queue. Nothing the association sends changes.
+#     `span_word_test` in gauges.rs holds its tests (the least across SACKs
+#     lands in each word, whole; a take of one word leaves the other).
 
 [package]
 edition = "2021"

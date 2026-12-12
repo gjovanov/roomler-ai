@@ -224,6 +224,32 @@ async fn the_server_records_the_carrier_a_sample_names_and_never_unlearns_it() {
     );
 }
 
+/// FR-148 AC33 — a later sample with another code moves the row: the server
+/// keeps the last live sample's carrier, so a record the viewer's report
+/// reconciled, and one a later report gave back, each reach the row. No
+/// server code changed for this; the agent's reconciliation leans on it.
+#[tokio::test]
+async fn a_later_sample_with_another_code_moves_the_row() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("carrier-moves").await;
+    let (agent_id, mut agent) = connect_agent(&app, &seeded, "carrier-moves-host").await;
+    let (_ctl, sid) = ask(&app, &seeded.admin.access_token, &agent_id).await;
+    wait_for_session_row(&app, &seeded, &sid).await;
+
+    for (code, why) in [
+        ("direct", "the record"),
+        ("turn", "the record the viewer's report reconciled"),
+        ("direct", "the record a later report gave back"),
+    ] {
+        report(&mut agent, &sid, Some(code)).await;
+        assert_eq!(
+            await_carrier(&app, &sid, Some(code)).await.as_deref(),
+            Some(code),
+            "{why} reaches the row"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_session_whose_agent_recorded_no_carrier_has_none() {
     let app = TestApp::spawn().await;
@@ -266,12 +292,14 @@ async fn a_session_whose_agent_recorded_no_carrier_has_none() {
 // ────────────────────────────────────────────────────────────────────────────
 
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
-use std::net::IpAddr;
 use std::sync::Arc;
+use tunnel_core::transport::webrtc_dc::{Gather, confine_to_loopback};
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -294,9 +322,11 @@ pub(crate) fn spawn_real_agent(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             roomlerd::delegate::Delegation::Off,
             cfg,
             EncoderPreference::Software,
@@ -305,7 +335,10 @@ pub(crate) fn spawn_real_agent(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             roomlerd::remote_config::RemoteConfigServices::new(
                 std::path::PathBuf::from("unused-in-tests.toml"),
                 Arc::new(tokio::sync::Mutex::new(())),
@@ -341,6 +374,10 @@ pub(crate) async fn enrol_real(
         machine_id,
         machine_name: machine_id,
         install: None,
+        program: enrollment::EnrollingProgram::new(
+            enrollment::EnrollingProgramName::Roomlerd,
+            env!("CARGO_PKG_VERSION"),
+        ),
     })
     .await
     .expect("agent enrollment")
@@ -360,22 +397,6 @@ pub(crate) async fn wait_online(app: &TestApp, seeded: &SeededTenant, cfg: &Agen
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("the agent never came online");
-}
-
-/// The overlay's address ranges, as the agent's carrier observation reads them
-/// (`roomlerd::peer::addr_is_overlay_range`): the CGNAT `/10` the overlay
-/// lives in, and the derived-v6 ULA `fd72:6f6f:6d6c::/48`.
-pub(crate) fn is_overlay_range(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
-        }
-    }
 }
 
 /// The stored `carrier`, or `None` if absent/null.
@@ -401,13 +422,14 @@ async fn a_short_real_session_records_its_carrier() {
     // a peer and answers, and collect its ICE candidates to cross-feed.
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    // No host candidate on an overlay address: on a box with an overlay
-    // interface, a pair on `100.64.0.0/10` (or the derived-v6 ULA) reads as an
-    // overlay carrier — `unknown` here, where no overlay runtime answers — not
-    // `direct`. CI's runner has no overlay; the filter makes a dev box read the
-    // same. (The agent keeps its own overlay addresses out by interface name.)
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket, as
+    // the agent's (its loop asks for `Gather::LoopbackOnly`). So no pair is on
+    // an overlay address: on a box with an overlay interface, a pair on
+    // `100.64.0.0/10` (or the derived-v6 ULA) would read as an overlay carrier
+    // — `unknown` here, where no overlay runtime answers — not `direct`, and a
+    // dev box reads as CI's runner does.
     let mut setting = SettingEngine::default();
-    setting.set_ip_filter(Box::new(|ip| !is_overlay_range(ip)));
+    confine_to_loopback(&mut setting);
     let api = APIBuilder::new()
         .with_media_engine(me)
         .with_setting_engine(setting)
@@ -534,5 +556,185 @@ async fn a_short_real_session_records_its_carrier() {
         Some("direct"),
         "a session held well under 30 s records its carrier (FR-102 P9d); \
          a loopback host↔host pair is `direct`"
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// FR-148 AC33 — the order of `rc:carrier`. The agent tells the viewer its
+// session's carrier on the control channel at the channel's open, after the
+// record, and after each change the viewer's report makes. Each send reads the
+// carrier under one lock held across the write, so the viewer's newest message
+// is the carrier's newest value. The agent's unit cells hold the lock's order;
+// this one holds it on a real agent and a real viewer peer, with the session's
+// row as the carrier's witness.
+//
+// The viewer's candidates are not forwarded, so the agent learns the viewer
+// from its connectivity checks, as peer-reflexive, and records the pair
+// `direct`, host to prflx. The viewer then reports a relay (`rc:decodestat`'s
+// `relay`), which reconciles the record to `turn` (`turn_local` at a
+// fast-local address), and then a report without the key, which gives
+// `direct` back. After each step the row and the viewer's newest `rc:carrier`
+// agree.
+// ────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_real_viewer_hears_the_carrier_its_session_row_holds() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("carrier-told").await;
+    let cfg = enrol_real(&app, &seeded, "carrier-told-host").await;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig = spawn_real_agent(cfg.clone(), stop_rx);
+    wait_online(&app, &seeded, &cfg).await;
+
+    let mut me = MediaEngine::default();
+    me.register_default_codecs().unwrap();
+    // No host candidate on an overlay address (see above).
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(me)
+        .with_setting_engine(setting)
+        .build();
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    let control = pc
+        .create_data_channel("control", Some(RTCDataChannelInit::default()))
+        .await
+        .unwrap();
+    // Every `rc:carrier` the viewer hears, in order: its `carrier`, a code or
+    // null (`false` marks one that is neither).
+    let heard: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    {
+        let heard = heard.clone();
+        control.on_message(Box::new(move |msg: DataChannelMessage| {
+            let heard = heard.clone();
+            Box::pin(async move {
+                if let Ok(v) = serde_json::from_slice::<Value>(&msg.data)
+                    && v.get("t").and_then(Value::as_str) == Some("rc:carrier")
+                {
+                    let carrier = v.get("carrier").cloned().unwrap_or(Value::Bool(false));
+                    heard.lock().unwrap().push(carrier);
+                }
+            })
+        }));
+    }
+    let offer = pc.create_offer(None).await.unwrap();
+    pc.set_local_description(offer.clone()).await.unwrap();
+
+    let url = format!(
+        "ws://{}/ws?token={}",
+        app.addr,
+        urlencode(&seeded.admin.access_token)
+    );
+    let (mut ctl, _) = connect_async(&url).await.expect("controller ws");
+    let _ = tokio::time::timeout(Duration::from_millis(300), ctl.next()).await;
+    ctl.send(Message::Text(
+        json!({ "t": "rc:session.request", "agent_id": cfg.agent_id, "permissions": "VIEW" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Handshake, feed the agent's candidates to the viewer (never the
+    // viewer's to the agent), then walk the three steps: the record, the
+    // relay report, the report without the key.
+    let mut sid: Option<ObjectId> = None;
+    let mut sid_hex = String::new();
+    let mut answered = false;
+    let mut pending_agent_ice: Vec<Value> = Vec::new();
+    let mut rows: Vec<Option<String>> = Vec::new();
+    let mut step = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    while tokio::time::Instant::now() < deadline && step < 3 {
+        if let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(200), ctl.next()).await
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+        {
+            match v.get("t").and_then(|t| t.as_str()) {
+                Some("rc:session.created") => {
+                    sid_hex = v["session_id"].as_str().unwrap().to_string();
+                    sid = Some(ObjectId::parse_str(&sid_hex).unwrap());
+                }
+                Some("rc:ready") => {
+                    ctl.send(Message::Text(
+                        json!({ "t": "rc:sdp.offer", "session_id": sid_hex, "sdp": offer.sdp })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                Some("rc:sdp.answer") => {
+                    let answer =
+                        RTCSessionDescription::answer(v["sdp"].as_str().unwrap().to_string())
+                            .unwrap();
+                    pc.set_remote_description(answer).await.unwrap();
+                    answered = true;
+                    for c in pending_agent_ice.drain(..) {
+                        if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(c) {
+                            let _ = pc.add_ice_candidate(init).await;
+                        }
+                    }
+                }
+                Some("rc:ice") => {
+                    let cand = v["candidate"].clone();
+                    if answered {
+                        if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(cand) {
+                            let _ = pc.add_ice_candidate(init).await;
+                        }
+                    } else {
+                        pending_agent_ice.push(cand);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(sid) = sid.as_ref() else { continue };
+        if control.ready_state() != RTCDataChannelState::Open {
+            continue;
+        }
+        let row = stored_carrier(&app, sid).await;
+        let told = heard.lock().unwrap().last().cloned();
+        let agree = row.is_some() && told.as_ref().and_then(Value::as_str) == row.as_deref();
+        let next = match (step, row.as_deref()) {
+            (0, Some("direct")) if agree => Some(
+                json!({ "t": "rc:decodestat", "fps": 30, "struggling": false, "relay": "udp" }),
+            ),
+            (1, Some("turn" | "turn_local")) if agree => {
+                Some(json!({ "t": "rc:decodestat", "fps": 30, "struggling": false }))
+            }
+            (2, Some("direct")) if agree => Some(Value::Null),
+            _ => None,
+        };
+        if let Some(report) = next {
+            if !report.is_null() {
+                control.send_text(report.to_string()).await.unwrap();
+            }
+            rows.push(row);
+            step += 1;
+        }
+    }
+    let all = heard.lock().unwrap().clone();
+
+    pc.close().await.ok();
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sig).await;
+
+    assert_eq!(
+        step, 3,
+        "the row and the viewer's newest rc:carrier agree after the record, the relay \
+         report and the report without it: rows {rows:?}, heard {all:?}"
+    );
+    assert!(
+        all.iter().all(|c| c.is_null() || c.is_string()),
+        "every rc:carrier names a code or null: {all:?}"
+    );
+    assert!(
+        matches!(all.first().and_then(Value::as_str), None | Some("direct")),
+        "the first is the open's, pending, or the record's: {all:?}"
     );
 }

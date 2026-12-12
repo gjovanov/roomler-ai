@@ -3,6 +3,12 @@ mod association_test;
 
 mod association_internal;
 mod association_stats;
+// roomler (FR-148): the acknowledgement clock (`Association::delivery_clock`).
+pub mod delivery;
+// roomler (FR-148 P0): the congestion gauges (`Association::gauges`).
+pub mod gauges;
+// roomler (FR-148 P0, D43): the pacer a writer turns on (`Association::pacer`).
+pub mod pacer;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -246,6 +252,12 @@ pub struct Association {
     net_conn: Arc<dyn Conn + Send + Sync>,
     bytes_received: Arc<AtomicUsize>,
     bytes_sent: Arc<AtomicUsize>,
+    // roomler (FR-148): read without `association_internal`'s lock.
+    delivery: delivery::DeliveryClock,
+    // roomler (FR-148 P0): read without `association_internal`'s lock.
+    gauges: gauges::GaugeReader,
+    // roomler (FR-148 P0, D43): set without `association_internal`'s lock.
+    pacer: pacer::PaceSwitch,
 
     pub(crate) association_internal: Arc<Mutex<AssociationInternal>>,
 }
@@ -346,6 +358,9 @@ impl Association {
         let max_message_size = Arc::clone(&ai.max_message_size);
         let inflight_queue_length = Arc::clone(&ai.inflight_queue_length);
         let will_send_shutdown = Arc::clone(&ai.will_send_shutdown);
+        let delivery = ai.delivery_clock(); // roomler (FR-148)
+        let gauges = ai.gauge_reader(); // roomler (FR-148 P0)
+        let pacer = ai.pace_switch(); // roomler (FR-148 P0, D43)
 
         let mut init = ChunkInit {
             initial_tsn: ai.my_next_tsn,
@@ -429,6 +444,9 @@ impl Association {
                 net_conn,
                 bytes_received,
                 bytes_sent,
+                delivery,
+                gauges,
+                pacer,
                 association_internal,
             },
             handshake_completed_ch_rx,
@@ -505,9 +523,12 @@ impl Association {
 
         'outer: while !done.load(Ordering::Relaxed) {
             //log::debug!("[{}] gather_outbound begin", name);
-            let (packets, continue_loop) = {
+            // roomler (FR-148 P0, D43): and when the pacer's next chunk may
+            // leave, if it held one; never while it is off.
+            let (packets, continue_loop, pace_wake) = {
                 let mut ai = association_internal.lock().await;
-                ai.gather_outbound().await
+                let (packets, continue_loop) = ai.gather_outbound().await;
+                (packets, continue_loop, ai.take_pace_wake())
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
@@ -605,6 +626,8 @@ impl Association {
                 _ = close_loop_ch.recv() => {
                     done.store(true, Ordering::Relaxed);
                 }
+                // roomler (FR-148 P0, D43): no timer unless the pacer holds a chunk.
+                _ = pacer::until(pace_wake) => {}
             };
             //log::debug!("[{}] wait awake_write_loop_ch done", name);
         }
@@ -617,6 +640,44 @@ impl Association {
         }
 
         log::debug!("[{}] write_loop exited", name);
+    }
+
+    /// roomler (FR-148): what the peer has acknowledged, and when the queue of
+    /// written, not yet sent chunks filled and ran empty, read without this
+    /// association's lock (`delivery::DeliveryClock::read`). `bytes_sent`
+    /// below counts packets written to the wire, retransmissions included.
+    pub fn delivery_clock(&self) -> delivery::DeliveryClock {
+        self.delivery.clone()
+    }
+
+    /// roomler (FR-148 P0): the congestion window, the slow start threshold,
+    /// the peer's receive window, what is in flight and what waits, the loss
+    /// events and the acknowledgement delay, read without this association's
+    /// lock (`gauges::GaugeReader::take`, or `peek` to reset nothing). The
+    /// association stores them and never reads them back.
+    pub fn gauges(&self) -> gauges::GaugeReader {
+        self.gauges.clone()
+    }
+
+    /// roomler (FR-148 P0, D43): the switch of this association's pacer,
+    /// off until a writer turns it on. While it is on, new data moves from
+    /// the pending queue into flight at the share of the congestion window
+    /// its writer steers it to over the least round trip in slow start, the
+    /// whole window above the threshold, and waits while in flight is at or
+    /// above the cap its writer may set (`pacer`); off, the association
+    /// sends as it always did.
+    pub fn pacer(&self) -> pacer::PaceSwitch {
+        self.pacer.clone()
+    }
+
+    /// roomler (FR-148 P0, D35): a handle onto this association's congestion
+    /// window, slow start threshold and `partial_bytes_acked`: a snapshot of
+    /// the three under its lock, a restore of them behind a complete gate, and
+    /// a lowering of the window that never raises it (`windows`). The handle
+    /// holds a `Weak` of the association's state, so it keeps nothing alive.
+    /// Nothing in the association calls it.
+    pub fn windows(&self) -> windows::WindowHandle {
+        windows::WindowHandle::new(Arc::downgrade(&self.association_internal))
     }
 
     /// bytes_sent returns the number of bytes sent
@@ -637,6 +698,29 @@ impl Association {
     ) -> Result<Arc<Stream>> {
         let mut ai = self.association_internal.lock().await;
         ai.open_stream(stream_identifier, default_payload_type)
+    }
+
+    /// roomler (FR-148 P4b-1, D55): marks stream `stream_identifier`
+    /// deadline-limited, for a data channel that is unordered with
+    /// `maxRetransmits: 0` on a carrier that delivers in order. The
+    /// association then serves ordered and unordered messages in the order
+    /// they were written, and abandons such a stream's chunk when a SACK
+    /// reports it missing or T3-rtx expires while it is out, never at its
+    /// first send; it never retransmits one, and a FORWARD TSN covers only
+    /// what is missing. Every stream of another reliability keeps today's
+    /// rules. The mark is never cleared. False when the association has no
+    /// such stream: nothing is marked.
+    pub async fn mark_deadline_stream(&self, stream_identifier: u16) -> bool {
+        let mut ai = self.association_internal.lock().await;
+        ai.mark_deadline_stream(stream_identifier)
+    }
+
+    /// roomler (FR-148 P4b): the streams marked deadline-limited
+    /// (`mark_deadline_stream`), in ascending order. A read: it marks and
+    /// clears nothing, so a caller can say which stream a mark reached.
+    pub async fn deadline_streams(&self) -> Vec<u16> {
+        let ai = self.association_internal.lock().await;
+        ai.deadline_streams()
     }
 
     /// accept_stream accepts a stream
@@ -674,3 +758,8 @@ impl Association {
         self.state.load(Ordering::SeqCst).into()
     }
 }
+
+// roomler (FR-148 P0, D35): the window snapshot, its gated restore and the
+// lowering (`Association::windows`). Declared at the end, so that the line
+// anchors the docs keep into this file do not move.
+pub mod windows;

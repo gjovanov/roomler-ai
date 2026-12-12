@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all twelve names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all fourteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -59,6 +59,20 @@ pub enum MediaPath {
     RecordingDoor,
     /// R12 — the high-refresh ladder and gate.
     HighRefresh,
+    /// R17 — the frame carried across adapters to NVENC's (PR 3): the
+    /// `gpu-cross` proof run, and, on a host in the route's class with
+    /// `zero_copy` on, the SYSTEM arm's frames landed on the NVIDIA adapter's
+    /// device where that proof passed (`system_context::cross_adapter`). A
+    /// session it claims hands out no GPU frame on the panel's adapter. Old
+    /// code: the panel adapter's frames, which every cell there refuses as GPU
+    /// input, read back on that adapter.
+    CrossAdapter,
+    /// R17 — the COPY queue's readback of a SYSTEM-context DXGI frame (PR 2):
+    /// the `gpu-cross` proof run, and the DXGI-direct arm's native CPU frames
+    /// read through the panel adapter's COPY queue where that proof passed
+    /// (`system_context::copy_readback`). Old code: D3D11's `CopyResource` and
+    /// `Map`.
+    CopyReadback,
 }
 
 use MediaPath::*;
@@ -67,7 +81,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 12] = [
+    pub const ALL: [MediaPath; 14] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -80,6 +94,8 @@ impl MediaPath {
         RtpSink,
         RecordingDoor,
         HighRefresh,
+        CrossAdapter,
+        CopyReadback,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -97,6 +113,8 @@ impl MediaPath {
             RtpSink => "rtp_sink",
             RecordingDoor => "recording_door",
             HighRefresh => "high_refresh",
+            CrossAdapter => "cross_adapter",
+            CopyReadback => "copy_readback",
         }
     }
 
@@ -152,8 +170,30 @@ impl Rules {
     /// default. `stats` is instruments and nothing else (FR-135 §7.1: R0's
     /// fields only add to what the reads parse), so it is on from its first
     /// release, with `rc_media_legacy=stats` as its switch.
+    ///
+    /// R4a's capture wait has new code too, and runs the old by default: the
+    /// first of §7.1's three steps for a change to what an agent does. A device
+    /// turns it on with `rc_media_canary=capture_wait`, and its flip is a
+    /// release of its own (#3275).
+    ///
+    /// R4b's capture stage likewise (#4769), on the FFmpeg DataChannel pump.
+    /// It stands on the capture wait, so a device turns it on with
+    /// `rc_media_canary=capture_wait,capture_stage`.
+    ///
+    /// R17's two names are built and off by default (D19 = C). Either one
+    /// turns on the `gpu-cross` proof run at a consented session's start
+    /// (`encode::gpu_cross::trigger`). `copy_readback` also turns on the
+    /// SYSTEM arm's COPY-queue readback where that proof passed (PR 2,
+    /// `system_context::copy_readback`), and `cross_adapter` the route across
+    /// adapters there, on a host in its class (PR 3,
+    /// `system_context::cross_adapter`).
     pub const THIS_BUILD: Rules = Rules {
-        built: Stats.bit() | MediaPlan.bit(),
+        built: Stats.bit()
+            | MediaPlan.bit()
+            | CaptureWait.bit()
+            | CaptureStage.bit()
+            | CrossAdapter.bit()
+            | CopyReadback.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
     };
 }
@@ -415,7 +455,7 @@ mod tests {
         }
     }
 
-    const EVERY: u16 = (1 << 12) - 1;
+    const EVERY: u16 = (1 << 14) - 1;
 
     fn subset(mask: u16) -> Vec<MediaPath> {
         MediaPath::ALL
@@ -424,7 +464,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is twelve whole names, each one way round, and none is a
+    /// The vocabulary is fourteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -476,8 +516,15 @@ mod tests {
             SctpRto,
             CellTable,
             RecordingDoor,
+            CrossAdapter,
+            CopyReadback,
         ] {
             assert!(need(p).is_empty(), "{p}");
+        }
+        // R17's two names stand on nothing, and nothing stands on them, so
+        // neither forces another path (FR-135 §6.3, "Switches").
+        for p in [CrossAdapter, CopyReadback] {
+            assert!(p.needed_by().is_empty(), "{p}");
         }
     }
 
@@ -549,10 +596,85 @@ mod tests {
         assert_eq!(s.refused_wire(), vec!["encode_stage:not_built"]);
     }
 
+    /// FR-135 R4a (#3275) — this build has `capture_wait`'s new code and runs
+    /// the old by default. The device's canary key turns it on, a pushed legacy
+    /// entry sends the session back and wins, and of what stands on it only
+    /// R4b's `capture_stage` has code yet (#4769).
+    #[test]
+    fn capture_wait_is_built_and_off_until_a_device_s_canary_asks() {
+        assert!(CaptureWait.built());
+        assert!(!MediaPaths::default().is_new(CaptureWait));
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureWait]));
+        assert!(s.is_new(CaptureWait));
+        assert_eq!(s.canary, vec![CaptureWait]);
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let s = resolve(&entries(&[CaptureWait]), &entries(&[CaptureWait]));
+        assert!(!s.is_new(CaptureWait));
+        assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
+
+        for p in [EncodeStage, HighRefresh] {
+            assert!(!p.built(), "{p}");
+        }
+    }
+
+    /// FR-135 R4b (#4769) — `capture_stage` is built and off by default. It
+    /// takes only with the wait it stands on, and a pushed legacy entry for
+    /// either sends it back.
+    #[test]
+    fn capture_stage_is_built_and_off_until_a_device_s_canary_asks_with_the_wait() {
+        assert!(CaptureStage.built());
+        assert!(!MediaPaths::default().is_new(CaptureStage));
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureWait, CaptureStage]));
+        assert!(s.is_new(CaptureWait) && s.is_new(CaptureStage));
+        assert!(s.refused_wire().is_empty());
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureStage]));
+        assert!(!s.is_new(CaptureStage));
+        assert_eq!(
+            s.refused_wire(),
+            vec!["capture_stage:requires:capture_wait"]
+        );
+
+        for legacy in [CaptureWait, CaptureStage] {
+            let s = resolve(&entries(&[legacy]), &entries(&[CaptureWait, CaptureStage]));
+            assert!(!s.is_new(CaptureStage), "{legacy}");
+            assert!(
+                s.refused_wire()
+                    .contains(&"capture_stage:legacy".to_string())
+            );
+        }
+    }
+
+    /// FR-135 R17 (D19 = C): `cross_adapter` and `copy_readback` are built and
+    /// off by default. A device's canary turns either on, and a pushed legacy
+    /// entry sends it back and wins, each name alone.
+    #[test]
+    fn the_r17_names_are_built_and_off_until_a_device_s_canary_asks() {
+        for p in [CrossAdapter, CopyReadback] {
+            assert!(p.built(), "{p}");
+            assert!(!MediaPaths::default().is_new(p), "{p} is off by default");
+            let s = resolve(&Entries::default(), &entries(&[p]));
+            assert!(s.is_new(p), "{p}");
+            assert_eq!(s.canary, vec![p]);
+            let s = resolve(&entries(&[p]), &entries(&[p]));
+            assert!(!s.is_new(p), "{p}: legacy wins");
+            assert_eq!(s.refused_wire(), vec![format!("{p}:legacy")]);
+        }
+        let s = resolve(&Entries::default(), &parse(Some("cross_adapter")));
+        assert!(!s.is_new(CopyReadback), "one name turns on one path");
+        assert_eq!(parse(Some("cross_adapters")).paths, vec![]);
+        assert_eq!(parse(Some("copy_read")).paths, vec![]);
+    }
+
     /// On a build where a path has new code but a path under it is still old
     /// by default, its canary entry is refused for that requirement, and a
-    /// default stands on its requirements: neither branch can fire in this
-    /// build, where only `media_plan` has new code and it stands on nothing.
+    /// default stands on its requirements. In this build only the first can
+    /// fire, for `capture_stage` over `capture_wait`
+    /// (`capture_stage_is_built_and_off_until_a_device_s_canary_asks_with_the_wait`):
+    /// no path that is new by default stands on another.
     #[test]
     fn a_requirement_on_the_old_path_holds_a_canary_and_a_default_back() {
         let built_all = Rules {
@@ -620,9 +742,9 @@ mod tests {
     /// §7.1: "A unit test walks every combination." Under this build's rules and
     /// under three builds that do not exist yet (every path built and none on,
     /// every path built and on, and one where a path flips before the paths it
-    /// stands on): every legacy subset of the twelve, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About
-    /// 230,000 sessions, each held to the rules.
+    /// stands on): every legacy subset of the fourteen, against no canary, each
+    /// single canary entry, and every canary subset against no legacy. About a
+    /// million sessions, each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -687,7 +809,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u16..(1 << 12) {
+        for mask in 0u16..(1 << 14) {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {
