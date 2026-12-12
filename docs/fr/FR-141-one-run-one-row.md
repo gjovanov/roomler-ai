@@ -116,7 +116,7 @@ What each layer has to do. The daemon needs nothing new: FR-43 P3a, P3b and P3d 
 | Pages (`app.js`, `index.html`) | "both" = two rows; a second token field | "Screen and private network" = one row while `wizard_macos_one_row` is on; one token field; Done names one row |
 | Roles and tokens (`role.rs`, `commands.rs`, `pairing.rs`) | `wants_root_half` → `halves: 2`, a root token and a person's token | a third shape beside "screen only" and "two rows": one token, `halves: 1`, which enrolls the ROOT half |
 | Enrollment (`orchestrator_unix.rs:1017-1118`) | the root half as `<name>-daemon`, overlay on | the root half under the person's own name, overlay on, with `macos_supervise_gui_worker` and `macos_one_row` set as `enroll --one-row` sets them (`agents/roomlerd/src/app.rs:9402-9408`); no person's enrollment, no `--user-steps` |
-| Privileged half (`install.sh --privileged-steps --config-from`) | marker, package, config placed, daemon started | as built (#4152), `--privileged-steps --one-row --config-from FILE`, in `install_macos_one_row_half` (`install.sh:1139-1184`): a root config there already stops it, unless it holds this attempt's own `agent_id` (a Retry's); the marker; root's config placed, or the Retry's kept; ONE package run, whose guard reads the switch, removes the LaunchAgent and starts the root half (`postinstall:380-432`); then the binary's `enroll --help` must list `--one-row`, the belt the terminal's form has too (`install.sh:1077-1082`). The terminal's `--one-row` on a Mac that is one row already runs the package only (`install.sh:1047-1065`). The two-row form stops on a root config that is one row already (the 2026-11-21 line below) |
+| Privileged half (`install.sh --privileged-steps --config-from`) | marker, package, config placed, daemon started | as built (#4152), `--privileged-steps --one-row --config-from FILE`, in `install_macos_one_row_half` (`install.sh:1302-1347`): a root config there already stops it, unless it holds this attempt's own `agent_id` (a Retry's); the marker; root's config placed, or the Retry's kept; ONE package run, whose guard reads the switch, removes the LaunchAgent and starts the root half (`postinstall:380-432`); then the binary's `enroll --help` must list `--one-row`, the belt the terminal's form has too (`install.sh:1232-1245`). The terminal's `--one-row` on a Mac that is one row already runs the package only (`install.sh:1204-1220`). The two-row form stops on a root config that is one row already (the 2026-11-21 line below) |
 | Server pairing (`crates/modules/fleet/src/pairing.rs:326-334`) | `halves: 2` for a macOS daemon only | no change: `halves: 1` is accepted for every OS. `halves: 2` stays for two-row installs and older wizards. The `/pair` page shows its two-entries note only for `halves === 2` (`ui/src/views/pair/PairView.vue:110-111`) |
 | Server features (`/api/setup/features`) | `wizard_macos_daemon` | a new key, `wizard_macos_one_row`, default off |
 | Devices page (`ui/src/components/admin/AgentsSection.vue`) | the per-user row has no overlay address; the `-daemon` row has one | expected no change: the Overlay column reads the row's own address (`:325-333`) and Connect is the row's (`:898-901`), and a one-row Mac's row holds the node and reports the worker's capabilities (FR-43 P2c). Inferred: the field read confirms it |
@@ -133,13 +133,13 @@ one row does not hold, the switch stays off and the wizard installs today's two 
   it) is 0.4.201 or later. That floor (D4-A) is the first release whose served `install.sh --one-row` made a fresh Mac
   one row (FR-43 P3d, field-verified 2026-11-05) and whose `roomlerd enroll --help` lists `--one-row`. An older one
   would stop only after the token is spent, so the wizard compares first, and the script's own `enroll --help` check
-  stays as the belt (`scripts/install.sh:1179`). Closed, the page says why under the card and the box makes today's
+  stays as the belt (`scripts/install.sh:1342`). Closed, the page says why under the card and the box makes today's
   two rows: a Mac whose root is enrolled is pointed to `sudo roomlerd one-row` (D1), and one with a person's
   enrollment to the install script's `--one-row` with a new token. Open, the box makes one device. One token, pasted
   or paired (`halves: 1`), enrolls root's config under the device's own name (D9-A, no `-daemon`), with the overlay on
   and both FR-43 switches. The privileged half, `install.sh --privileged-steps --one-row --config-from FILE`, places
   that config before the one package run, whose guard removes the LaunchAgent and starts root
-  (`scripts/install.sh:1139-1184`), and no person's enrollment and no user half run. Before root's enroll the wizard
+  (`scripts/install.sh:1302-1347`), and no person's enrollment and no user half run. Before root's enroll the wizard
   makes the person's folders as the person and writes into each (D5-A); one it cannot write stops the run, naming the
   folder and its owner, with nothing enrolled and the token not spent. Nothing as root makes or changes a folder in a
   home (FR-147). On the pasted path the page sends the form it showed, and an install whose fresh read differs is
@@ -149,12 +149,12 @@ one row does not hold, the switch stays off and the wizard installs today's two 
   lists the review's other notes as open (the last item).
   - **A two-row install never folds into a Mac that is one row already (F1).** B2's privileged half
     (`--privileged-steps --config-from`, no `--one-row`) reads root's config as root, before its marker and its package
-    run, and stops when both one-row switches are on, with nothing changed (`scripts/install.sh:898-909`). Before, a
+    run, and stops when both one-row switches are on, with nothing changed (`scripts/install.sh:944-955`). Before, a
     one-row attempt left half-placed (its package run failed, then the window was closed, which drops the kept attempt)
     read as unknown to the reinstall guard and closed the one-row form, so B2 ran: its marker and package run started
     root as the Mac's one row and removed the per-user LaunchAgent the second row needs, the fold kept both switches, and
     the Done page said two devices. The refusal names two roads: `--role daemon --one-row` with no token, which installs
-    the package only and so finishes the Mac as one row (`install.sh:1047-1065`), or `--uninstall`. The wizard says a
+    the package only and so finishes the Mac as one row (`install.sh:1204-1220`), or `--uninstall`. The wizard says a
     Retry will not help, gives both as commands for the server the person chose, and names the `<name>-daemon` device
     the enrollment before the steps made, to delete if it stays offline: over a one row the wizard made, in the same
     organization, that enrollment took the Mac's own row (both use the hardware's machine id), which comes back online
@@ -228,7 +228,7 @@ P0 decides its shape. What the code already gives: the root half's hardware id a
 (`orchestrator_unix.rs:1017-1025`), and the warning a Linux re-install gets from `root_identity`
 (`orchestrator_unix.rs:974-1012`). What it lacks on a Mac: any look at the root daemon before the enroll
 (`root_identity.rs:67-79`). The privileged half runs as root and can read the root's config as
-`root_config_says` does (`install.sh:1019-1023`), and the root daemon's `Status` already reports `gui_worker.one_row`
+`root_config_says` does (`install.sh:1172-1176`), and the root daemon's `Status` already reports `gui_worker.one_row`
 (`crates/localapi/src/lib.rs:496`, `:553-565`). So a one-row or supervised Mac is told apart, and the wizard enrolls no
 person's half on it and says why.
 
@@ -293,7 +293,7 @@ on the Devices page.
 - [ ] **AC1**: macOS 15 or later, the released wizard, **pairing**, the default choice, one-row switch on: **one**
   row, online. From that row on the Devices page: its overlay address(es) shown, a remote-desktop session that
   streams and takes input; `sudo roomler peers` lists the mesh; a ping over the overlay both ways; `roomler ssh`
-  once the device's `ssh_enabled` is on (`docs/installation.md:3465-3466`).
+  once the device's `ssh_enabled` is on (`docs/installation.md:3529-3530`).
 - [ ] **AC2**: the same with a **pasted** token: one field, one token, one row.
   P0 read, cell M2 ([the read](https://github.com/gjovanov/roomler-ai/issues/3679#issuecomment-6803951312)): the
   paste path with the default choice still asks for two tokens and leaves two rows, so AC2 is not held yet.

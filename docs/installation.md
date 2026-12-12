@@ -2536,11 +2536,11 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2291` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2454` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
-| The last line, `main "$@"`, is its only call, and nothing follows it | `:2292` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
-| Its last statement is `exit` | `:2290` | a byte after the last line never runs, whatever path `main` takes |
-| `main` is called as a plain command | `:2292` | `main \|\| …`, `if main` and `! main` each turn `set -e` off for the whole script |
+| The last line, `main "$@"`, is its only call, and nothing follows it | `:2455` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
+| Its last statement is `exit` | `:2453` | a byte after the last line never runs, whatever path `main` takes |
+| `main` is called as a plain command | `:2455` | `main \|\| …`, `if main` and `! main` each turn `set -e` off for the whole script |
 
 What the script asks a person goes to the terminal device, never to stdin: `sudo` asks for its
 password there, and so does the pairing's *"Join …?"* (see [Pairing from a terminal](#pairing-from-a-terminal)).
@@ -3023,7 +3023,7 @@ run started root as the Mac's one row and removed the per-user LaunchAgent the s
 needs, its fold kept both switches, and the Done page said two devices. Now the two-row
 half (`--privileged-steps --config-from`) reads root's config as root before its marker
 and its package run, and when both switches are on it stops with nothing changed, naming
-the two roads (`scripts/install.sh:898-909`):
+the two roads (`scripts/install.sh:944-955`):
 
 | To | Run in Terminal |
 |---|---|
@@ -5335,7 +5335,7 @@ keeps them in memory only. The scripts that strip the codes with `sed`
 README's grep of the relay's log (`scripts/relay-pop/README.md:285`) matches message
 text, which was never coloured. `scripts/install-sh-output-check.sh` counts every
 control byte but newline and tab in the script's output
-(`scripts/install-sh-output-check.sh:475`) against a stand-in daemon (`:315`), so it
+(`scripts/install-sh-output-check.sh:514`) against a stand-in daemon (`:334`), so it
 never saw the real daemon's codes.
 
 Each place has a test that writes one event with a field through the function its
