@@ -89,20 +89,21 @@ export interface RcConnectUploadContext {
   mobile?: boolean | null
 }
 
-/** FR-135 R13 — what painted the first frame: the data-channel decode worker,
- *  the `<video>` element, or the RTP transform worker
- *  (`rc-webcodecs-worker.ts`). The transform's share is the number its
- *  retirement waits on (design §5). */
-export type RcPaintedBy = 'dc' | 'video' | 'transform'
-/** FR-135 R13 — `one` is R13's rank; `legacy` is the rank before it, under
- *  `roomler-rc-rank-legacy=1`. */
-export type RcRankArm = 'one' | 'legacy'
+/** FR-135 R13 — what painted the first frame: the data-channel decode worker
+ *  or the `<video>` element. Records from pages before R13's second PR may
+ *  also hold `transform`, the RTP transform worker that PR deleted, whose
+ *  share its retirement waited on (design §5). */
+export type RcPaintedBy = 'dc' | 'video'
+/** FR-135 R13 — the rank that picked the row: `one`, R13's rank, the only
+ *  one a page has. Records from pages before R13's second PR may also hold
+ *  `legacy`, the rank before R13, which a per-browser switch brought back. */
+export type RcRankArm = 'one'
 /** FR-135 R13 — the browser family. The record never carries the user-agent
  *  string, a version or a device model (35's ruling on Q7). */
 export type RcUaFamily = 'chromium' | 'firefox' | 'webkit' | 'other'
 
-const PAINTED_BY: readonly string[] = ['dc', 'video', 'transform']
-const RANK_ARMS: readonly string[] = ['one', 'legacy']
+const PAINTED_BY: readonly string[] = ['dc', 'video']
+const RANK_ARMS: readonly string[] = ['one']
 const UA_FAMILIES: readonly string[] = ['chromium', 'firefox', 'webkit', 'other']
 const PICK = /^(dc:(h264|hevc|av1|vp9):(yuv420|yuv444)|rtp:h264)$/
 const DECODE_ANSWERS = /^[YNU]{12}$/
@@ -182,13 +183,15 @@ export interface RcConnectRecordFields {
    *  a stale viewer from a bug directly; absent where the page has none (the
    *  dev server, a shell built before #3582). Compare with `/version.json`. */
   build?: string
-  /** 3 — who painted the first frame (`dc`, `video` or `transform`); absent
-   *  when nothing did. A `<video>` session has no first-frame mark, so its
-   *  `video` rides the record that closes its attempt. */
+  /** 3 — who painted the first frame (`dc` or `video`; records from pages
+   *  before R13's second PR may hold `transform`); absent when nothing did. A
+   *  `<video>` session has no first-frame mark, so its `video` rides the
+   *  record that closes its attempt. */
   painted_by?: RcPaintedBy
   /** 3 — the row the attempt ran: `dc:<codec>:<chroma>` or `rtp:h264`. */
   pick?: string
-  /** 3 — `one` (R13's rank) or `legacy` (`roomler-rc-rank-legacy=1`). */
+  /** 3 — `one`, R13's rank (records from pages before R13's second PR may
+   *  hold `legacy`). */
   rank?: RcRankArm
   /** 3 — this browser's twelve decode answers, W1-W7, M1-M4, then R: each
    *  `Y`, `N` or `U`. */

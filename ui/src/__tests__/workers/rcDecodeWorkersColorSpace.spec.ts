@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 /**
- * FR-130 P2 — every decode worker tells its decoder the colour space the agent
+ * FR-130 P2 — the decode worker tells its decoder the colour space the agent
  * converted with, and never costs the picture for it.
  *
- * Black-box: each real worker module is driven through the messages the
- * composable sends it (`init-canvas`, `chunk`, the RTP transform event), with
+ * Black-box: the real worker module is driven through the messages the
+ * composable sends it (`init-canvas`, `chunk`), with
  * WebCodecs replaced by a recording fake. What is asserted is the argument of
  * every `configure()` and what the worker tells the main thread.
  */
@@ -96,7 +96,6 @@ function dcFrame(key: boolean, timestampUs: number): ArrayBuffer {
 type Scope = {
   postMessage: (msg: unknown) => void
   onmessage: ((ev: { data: unknown }) => void) | null
-  onrtctransform: ((ev: unknown) => Promise<void>) | null
 }
 const scope = self as unknown as Scope
 let originalPost: Scope['postMessage']
@@ -128,7 +127,6 @@ beforeEach(() => {
 afterEach(() => {
   scope.postMessage = originalPost
   scope.onmessage = null
-  scope.onrtctransform = null
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -239,106 +237,5 @@ describe.each(DC_CODECS)('FR-130 P2 — rc-dc-worker (the data channel) on $name
     // Still one decoder, still told set S.
     expect(FakeDecoder.instances).toHaveLength(1)
     expect(FakeDecoder.instances[0]!.configs[0]!.colorSpace).toEqual(SET_S)
-  })
-})
-
-describe('FR-130 P2 — rc-webcodecs-worker (the RTP transform)', () => {
-  const codecString = 'avc1.42E01F'
-
-  /** Start the transform the composable installs, with a readable the test
-   *  feeds and a writable that collects what goes on to the default path. */
-  async function start(options: Record<string, unknown>) {
-    await import('@/workers/rc-webcodecs-worker')
-    let ctl!: ReadableStreamDefaultController<unknown>
-    const readable = new ReadableStream<unknown>({
-      start(c) {
-        ctl = c
-      },
-    })
-    const passedOn: unknown[] = []
-    const writable = new WritableStream<unknown>({
-      write(v) {
-        passedOn.push(v)
-      },
-    })
-    await scope.onrtctransform!({ transformer: { readable, writable, options } })
-    const feed = async (type: 'key' | 'delta', timestamp: number) => {
-      ctl.enqueue({ type, timestamp, data: new ArrayBuffer(8) })
-      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0))
-    }
-    return { feed, passedOn }
-  }
-
-  it('probes codec-only, then configures with set S', async () => {
-    const { feed } = await start({ codec: 'h264', colorSpace: true })
-    for (const [cfg] of FakeDecoder.isConfigSupported.mock.calls) {
-      expect('colorSpace' in cfg).toBe(false)
-    }
-    expect(FakeDecoder.instances[0]!.configs).toEqual([
-      { codec: codecString, optimizeForLatency: true, colorSpace: SET_S },
-    ])
-    expect(ofType('transform-active')[0]).toMatchObject({ configured: true, colorSpace: SET_S })
-    await feed('key', 1)
-    expect(FakeDecoder.instances[0]!.chunks).toHaveLength(1)
-  })
-
-  it('configures as before FR-130 without the flag', async () => {
-    const { feed } = await start({ codec: 'h264' })
-    expect(FakeDecoder.instances[0]!.configs).toEqual([{ codec: codecString, optimizeForLatency: true }])
-    expect(ofType('transform-active')[0]!.colorSpace).toBeNull()
-    await feed('key', 1)
-  })
-
-  it('retries a configure() that threw on the colour space without it', async () => {
-    FakeDecoder.throwOnColorSpace = true
-    const { feed } = await start({ codec: 'h264', colorSpace: true })
-    expect(FakeDecoder.instances[0]!.configs).toEqual([
-      { codec: codecString, optimizeForLatency: true, colorSpace: SET_S },
-      { codec: codecString, optimizeForLatency: true },
-    ])
-    expect(ofType('colorspace-dropped')[0]).toMatchObject({ stage: 'configure', codec: codecString })
-    expect(ofType('decoder-configure-error')).toEqual([])
-    expect(ofType('transform-active')[0]).toMatchObject({ configured: true, colorSpace: null })
-    await feed('key', 1)
-    expect(FakeDecoder.instances[0]!.chunks).toHaveLength(1)
-  })
-
-  it('rebuilds once without it when the decoder fails before its first frame, and waits for a key frame', async () => {
-    const { feed, passedOn } = await start({ codec: 'h264', colorSpace: true })
-    await feed('key', 1)
-    FakeDecoder.instances[0]!.fail(new DOMException('Unsupported configuration', 'NotSupportedError'))
-
-    // No error reaches the main thread (it would drop to <video>).
-    expect(ofType('decoder-error')).toEqual([])
-    expect(FakeDecoder.instances).toHaveLength(2)
-    expect(FakeDecoder.instances[1]!.configs).toEqual([{ codec: codecString, optimizeForLatency: true }])
-    expect(ofType('colorspace-dropped')[0]).toMatchObject({ stage: 'decode' })
-    expect(ofType('request-keyframe').length).toBeGreaterThan(0)
-
-    // A delta still reaches the default path, but not the new decoder.
-    await feed('delta', 2)
-    expect(FakeDecoder.instances[1]!.chunks).toEqual([])
-    expect(passedOn).toHaveLength(2)
-    await feed('key', 3)
-    expect(FakeDecoder.instances[1]!.chunks.map((c) => c.type)).toEqual(['key'])
-
-    // The first frame says what the decoder produced.
-    FakeDecoder.instances[1]!.init.output(fakeFrame(3, { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: false }))
-    expect(ofType('first-frame')[0]).toMatchObject({
-      colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: false },
-    })
-
-    // One retry a session.
-    FakeDecoder.instances[1]!.fail(new Error('again'))
-    expect(ofType('decoder-error')).toHaveLength(1)
-    expect(FakeDecoder.instances).toHaveLength(2)
-  })
-
-  it("asks for the key frame at once after the rebuild, even in the worker's first 250 ms", async () => {
-    vi.mocked(performance.now).mockReturnValue(10)
-    const { feed } = await start({ codec: 'h264', colorSpace: true })
-    await feed('key', 1)
-    FakeDecoder.instances[0]!.fail(new DOMException('Unsupported configuration', 'NotSupportedError'))
-    expect(ofType('request-keyframe')).toHaveLength(1)
   })
 })

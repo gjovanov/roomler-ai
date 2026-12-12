@@ -8,7 +8,7 @@
 //
 // Pure functions, no Vue, so vitest covers every rule without mounting.
 import type { AgentCapabilities } from '@/stores/agents'
-import type { RcCodecChoice, RcPriority, RcVideoTransport } from '@/composables/useRemoteControl'
+import type { RcCodecChoice, RcPriority } from '@/composables/useRemoteControl'
 
 export const CELL_CODECS = ['h264', 'hevc', 'av1', 'vp9'] as const
 export type CellCodec = (typeof CELL_CODECS)[number]
@@ -243,36 +243,6 @@ export function resolveChroma(chroma: PickerChroma, priority: RcPriority, pairCa
 
 // ── Validity: the matrix the two dropdowns grey against ───────────────────
 
-export interface BrowserDecode {
-  /** WebCodecs decodes AV1 (dav1d is universal in Chromium). */
-  av1: boolean
-  /** HEVC decodes AND is hardware-smooth — the double gate the HEVC pick has
-   *  always needed (no software HEVC exists in Chrome). */
-  hevc: boolean
-  /** WebCodecs accepts the HEVC RExt (4:4:4) codec string. Chromium keeps one
-   *  RExt profile for every chroma form, so this cannot distinguish 4:4:4
-   *  from 4:2:2 — only a real-bytes trial proves it, and a failed trial is
-   *  remembered (see `failed`). */
-  hevcRext: boolean
-  /** FR-77 P3b — VideoDecoder accepts an avc1 High 4:4:4 string (software decode). */
-  h264High444?: boolean
-  /** WebCodecs accepts VP9 profile 1 (4:4:4); implies profile 0 too. */
-  vp9: boolean
-}
-
-export interface AvailabilityInputs {
-  cells: Cell[]
-  /** False until the device record has arrived: AV1 / HEVC / VP9 4:2:0 are
-   *  then OPTIMISTIC (`transportForSession` holds the pick to that record at
-   *  connect, #3167), while every 4:4:4 cell demands positive proof from both
-   *  ends, because a chroma mismatch is a black screen. */
-  capsLoaded: boolean
-  browser: BrowserDecode
-  /** `${codec}:${chroma}` keys of cells whose decoder failed on real bytes
-   *  for THIS device in this browser (page-scoped and remembered). */
-  failed: ReadonlySet<string>
-}
-
 export interface CellVerdict {
   ok: boolean
   /** i18n key under `remote.codec.reason.*` explaining the verdict. */
@@ -284,61 +254,6 @@ export interface CellVerdict {
 export type Availability = Record<CellCodec, Record<CellChroma, CellVerdict>>
 
 export const cellKey = (codec: CellCodec, chroma: CellChroma): string => `${codec}:${chroma}`
-
-/** The whole matrix at once, one verdict per cell, so the codec dropdown can
- *  grey an entry against the chosen chroma and the chroma dropdown against
- *  the chosen codec, both from the same truth. */
-export function cellAvailability(i: AvailabilityInputs): Availability {
-  const verdict = (codec: CellCodec, chroma: CellChroma): CellVerdict => {
-    const agent = agentCan(i.cells, codec, chroma)
-    const hw = i.capsLoaded ? agent.hw : undefined
-    if (i.failed.has(cellKey(codec, chroma))) {
-      return { ok: false, reason: 'failedBefore', hw }
-    }
-    if (chroma === 'yuv444' && !SESSION_SUPPORTS_444[codec]) {
-      return { ok: false, reason: 'av1NoHw444', hw }
-    }
-    switch (codec) {
-      case 'av1': {
-        if (!i.browser.av1) return { ok: false, reason: 'browserNoAv1', hw }
-        if (i.capsLoaded && !agent.ok) return { ok: false, reason: 'agentNoAv1', hw }
-        return { ok: true, reason: 'av1', hw }
-      }
-      case 'hevc': {
-        if (!i.browser.hevc) return { ok: false, reason: 'browserNoHevc', hw }
-        if (chroma === 'yuv444') {
-          if (!i.browser.hevcRext) return { ok: false, reason: 'browserNoHevcRext', hw }
-          if (!agent.ok) return { ok: false, reason: 'agentNoHevc444', hw }
-          return { ok: true, reason: 'hevc444', hw }
-        }
-        if (i.capsLoaded && !agent.ok) return { ok: false, reason: 'agentNoHevc', hw }
-        return { ok: true, reason: 'hevc', hw }
-      }
-      case 'vp9': {
-        if (!i.browser.vp9) return { ok: false, reason: 'browserNoVp9', hw }
-        if (i.capsLoaded && !agent.ok) return { ok: false, reason: 'agentNoVp9', hw }
-        return { ok: true, reason: chroma === 'yuv444' ? (agent.hw ? 'vp9444hw' : 'vp9444') : 'vp9420', hw }
-      }
-      case 'h264':
-      default: {
-        if (chroma === 'yuv444') {
-          // FR-77 P3b — High 4:4:4 Predictive: hardware encode (NVENC) on
-          // the agent, software decode here; both ends must say yes.
-          if (!i.browser.h264High444) return { ok: false, reason: 'browserNoH264High444', hw }
-          if (!agent.ok) return { ok: false, reason: 'agentNoH264_444', hw }
-          return { ok: true, reason: 'h264444', hw }
-        }
-        return { ok: true, reason: 'h264', hw }
-      }
-        return { ok: true, reason: 'h264', hw }
-    }
-  }
-  const out = {} as Availability
-  for (const codec of CELL_CODECS) {
-    out[codec] = { yuv420: verdict(codec, 'yuv420'), yuv444: verdict(codec, 'yuv444') }
-  }
-  return out
-}
 
 /** Is a codec entry selectable given the chroma dropdown's value? */
 export function codecSelectable(a: Availability, codec: PickerCodec, chroma: PickerChroma): CellVerdict {
@@ -362,8 +277,7 @@ export function chromaSelectable(a: Availability, codec: PickerCodec, chroma: Pi
     const verdicts = CELL_CODECS.map((c) => a[c][chroma])
     const any = verdicts.find((v) => v.ok)
     // FR-135 R13 — before the device record a cell may still exist (an
-    // external page never gets one): say so, not that none does. The legacy
-    // feed never yields `deviceUnknown`.
+    // external page never gets one): say so, not that none does.
     if (!any && verdicts.some((v) => v.reason === 'deviceUnknown')) return { ok: false, reason: 'deviceUnknown' }
     if (!any) return { ok: false, reason: chroma === 'yuv444' ? 'no444Anywhere' : 'no420Anywhere' }
     // Under codec Auto the 4:2:0 entry describes the FORMAT, not whichever codec happened to pass first.
@@ -451,52 +365,14 @@ export function agentOffersDcTransport(
   }
 }
 
-/** #3167 — the transport a session runs on for the viewer's stored pick. A pick
- *  can name a transport this device never had: the picker greys what the device
- *  lacks, but a choice made on one device is also the browser's default for the
- *  next, and an override outlives the agent losing a cell.
- *
- *  Asking anyway cannot work. The agent honours `preferred_transport` only when
- *  it offers it and otherwise drops to the RTP track without saying so, while
- *  `pc.ontrack` leaves that track alone because this session holds a DataChannel
- *  transport. The session reads connected, a hidden `<video>` plays, and the
- *  canvas stays black for good: the watchdog sees frames on a healthy track.
- *
- *  So such a pick runs the auto rank, for this session only: the pick stays
- *  stored, and works again if the device gains the cell. It does not take the
- *  RTP track the way H.264's does. That one is safe because the pick forces
- *  `preferredCodec: 'h264'`. These carry no codec, so the agent binds the track
- *  to the best one both ends list, and AV1 from an FFmpeg-only host cannot open
- *  there at all.
- *
- *  No caps means the device record has not arrived, and the pick stands, as it
- *  does in the picker. */
-export function transportForSession(
-  picked: RcVideoTransport,
-  caps: Pick<AgentCapabilities, 'transports' | 'hw_encoders'> | null | undefined,
-): RcVideoTransport {
-  if (
-    !caps
-    || (picked !== 'data-channel-av1'
-      && picked !== 'data-channel-hevc'
-      && picked !== 'data-channel-vp9-444')
-  ) {
-    return picked
-  }
-  return agentOffersDcTransport(picked, caps.transports ?? [], caps.hw_encoders ?? [])
-    ? picked
-    : 'auto'
-}
-
 // ── FR-135 R13: what this browser decodes, asked once a page ──────────────
 //
 // One table of the browser's own answers, read by the one rank below. It asks
 // the exact string the decode worker configures for each cell, and nothing
 // else: the picker used to ask VP9 profile 1 for a profile-0 cell, and the
 // rank asked MediaCapabilities alone on two rungs (R13's RED, causes R-A and
-// R-C). The strings are the legacy probes' (`useRemoteControl.ts`), moved and
-// not changed; a test locks the two copies together until R13's second PR
-// deletes the legacy ones.
+// R-C). Each string is the one the decode worker is configured with, and a
+// test locks each to its literal, so none can change silently.
 
 /** The twelve questions, in the order the `rc.connect` record writes them:
  *  W = `VideoDecoder.isConfigSupported({ codec })`; M = MediaCapabilities'
@@ -524,7 +400,7 @@ export const DECODE_QUESTIONS: Readonly<Record<CellCodec, Readonly<Record<CellCh
   },
   hevc: {
     yuv420: { id: 'W3', ladder: ['hev1.1.6.L153.B0'], hw: 'M1' },
-    // The Main-profile grade, as the legacy rank pairs Rext with it.
+    // The Main-profile grade, as the rank before R13 paired Rext with it.
     yuv444: { id: 'W4', ladder: ['hev1.4.10.L153.B0'], hw: 'M1' },
   },
   av1: {
@@ -538,8 +414,8 @@ export const DECODE_QUESTIONS: Readonly<Record<CellCodec, Readonly<Record<CellCh
   },
 }
 
-/** The string each hardware question asks MediaCapabilities, with the legacy
- *  probes' fixed query: a file, 1920x1200 at 60 fps, 8 Mbit/s, read as
+/** The string each hardware question asks MediaCapabilities, with one fixed
+ *  query: a file, 1920x1200 at 60 fps, 8 Mbit/s, read as
  *  `supported && smooth && powerEfficient`. */
 export const HARDWARE_QUESTIONS: Readonly<Record<HardwareQuestion, string>> = {
   M1: 'hev1.1.6.L153.B0',
@@ -561,8 +437,8 @@ export interface DecodeTable {
 type IsConfigSupported = (cfg: { codec: string }) => Promise<{ supported?: boolean } | undefined>
 type DecodingInfo = (cfg: unknown) => Promise<{ supported?: boolean; smooth?: boolean; powerEfficient?: boolean } | undefined>
 
-// One question in flight per string, for the life of the page (module scope,
-// as `memoProbe` keeps the legacy probes): the answers describe this browser's
+// One question in flight per string, for the life of the page (module
+// scope): the answers describe this browser's
 // decoders and this machine's GPU, and a reload asks again. A question that
 // throws answers no and is forgotten, so the next connect asks it again.
 const webCodecsAsked = new Map<string, Promise<boolean>>()
@@ -573,7 +449,7 @@ function askWebCodecs(codec: string): Promise<boolean> {
   if (held) return held
   const vd = (globalThis as unknown as { VideoDecoder?: { isConfigSupported?: IsConfigSupported } }).VideoDecoder
   if (typeof vd?.isConfigSupported !== 'function') return Promise.resolve(false)
-  // The codec alone, as the legacy probes ask: the colour space goes to
+  // The codec alone: the colour space goes to
   // `configure()` only (`rc-decoder-config.ts`).
   const asked = Promise.resolve()
     .then(() => vd.isConfigSupported!({ codec }))
@@ -639,8 +515,8 @@ export function receiverH264(): DecodeTable['r'] {
 }
 
 /** Ask this browser the twelve questions (11 `isConfigSupported` calls, 4
- *  `decodingInfo` calls and one `getCapabilities`, once a page). No timeout,
- *  as the legacy probes have none: a bound would turn a slow first GPU-process
+ *  `decodingInfo` calls and one `getCapabilities`, once a page). No timeout:
+ *  a bound would turn a slow first GPU-process
  *  start into a worse codec. */
 export async function probeDecodes(): Promise<DecodeTable> {
   const wIds: WebCodecsQuestion[] = []
@@ -714,7 +590,7 @@ export function decodeHw(t: DecodeTable | null, codec: CellCodec, chroma: CellCh
 }
 
 /** Can the RTP track's H.264 decode here? An empty list is `unknown`, which
- *  the rank reads as yes (the legacy reading). */
+ *  the rank reads as yes, as it was read before R13. */
 export function rtpH264(t: DecodeTable | null): DecodeTable['r'] {
   return t ? t.r : 'unknown'
 }
@@ -874,7 +750,7 @@ function dcRow(i: RankInputs, codec: CellCodec, chroma: CellChroma): RankRow {
     string: d.string ?? null,
     optimistic: !i.capsLoaded,
   }
-  // The legacy picker's gate order: a failure, the session, the browser, the device.
+  // The gate order of the picker before R13: a failure, the session, the browser, the device.
   let reason: string | null = null
   if (i.failed.has(cellKey(codec, chroma))) reason = 'failedBefore'
   else if (chroma === 'yuv444' && !SESSION_SUPPORTS_444[codec]) reason = 'av1NoHw444'
@@ -965,7 +841,7 @@ export interface RankPick {
 
 const RESCUE_ORDER: readonly CellCodec[] = ['av1', 'hevc', 'vp9', 'h264']
 
-/** Codec Auto: the legacy rank's order rung for rung (`pickAutoTransport`),
+/** Codec Auto: the order of the rank before R13, rung for rung,
  *  with each gate now the row's `decodes()` plus the cell's `hw` (R13's design
  *  §2.2). */
 function autoOrder(rows: readonly RankRow[], chroma: PickerChroma, priority: RcPriority): RankPick {

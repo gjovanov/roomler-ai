@@ -10,8 +10,8 @@
  * that as "no gap above 500 ms in the frames the viewer paints across the
  * roll". The cut is the moment the page starts to hold (its own socket's loss,
  * or `rc:session.detached`). Only the paint path knows when it painted, so each
- * keeps one of these: the data-channel worker and the RTP-transform worker,
- * each on its own `performance.now()`, and the page for the `<video>` path.
+ * keeps one of these: the data-channel worker, on its own `performance.now()`,
+ * and the page for the `<video>` path.
  *
  * | Message | Direction | Carries |
  * |---|---|---|

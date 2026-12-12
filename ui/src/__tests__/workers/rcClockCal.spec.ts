@@ -6,11 +6,11 @@
  *
  * The numbers are the Windows dev box's: a worker made 162 s after its page
  * read 7.25 ms behind it. The arithmetic and the page's half are pure and are
- * tested here, and so is the RTP transform worker's bench stamp, and #3596's
- * band, inside which a relayed hop that reads below zero counts as 0. The
- * data-channel worker is driven in `rcDcWorker.spec.ts`.
+ * tested here, and so is #3596's band, inside which a relayed hop that reads
+ * below zero counts as 0. The data-channel worker is driven in
+ * `rcDcWorker.spec.ts`.
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   CAL_MAX_RTT_MS,
   CAL_PING_TIMEOUT_MS,
@@ -427,119 +427,5 @@ describe("#3566 — the page's half", () => {
     h.advance(60_000)
     expect(h.results).toEqual([])
     expect(h.timers.size).toBe(0)
-  })
-})
-
-// ── the RTP transform worker ────────────────────────────────────────────────
-
-type Scope = {
-  postMessage: (msg: unknown) => void
-  onmessage: ((ev: { data: unknown }) => void) | null
-  onrtctransform: ((ev: unknown) => Promise<void>) | null
-}
-const scope = self as unknown as Scope
-
-class FakeDecoder {
-  static instances: FakeDecoder[] = []
-  static isConfigSupported = async () => ({ supported: true })
-  constructor(readonly init: { output: (frame: unknown) => void; error: (err: unknown) => void }) {
-    FakeDecoder.instances.push(this)
-  }
-  configure(): void {}
-  decode(): void {}
-  close(): void {}
-}
-
-/** A decoded frame the bench can clone. */
-const frame = () => ({
-  displayWidth: 64,
-  displayHeight: 64,
-  colorSpace: { toJSON: () => ({}) },
-  clone: () => ({ close: () => {} }),
-  close: () => {},
-})
-
-describe('#3566 — the RTP transform worker', () => {
-  let originalPost: Scope['postMessage']
-  let posted: Record<string, unknown>[] = []
-  let clock = 0
-  const ofType = (t: string) => posted.filter((m) => m.type === t)
-  const flush = async () => {
-    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0))
-  }
-
-  beforeEach(() => {
-    vi.resetModules()
-    FakeDecoder.instances = []
-    vi.stubGlobal('VideoDecoder', FakeDecoder)
-    vi.stubGlobal('EncodedVideoChunk', class {
-      constructor(readonly init: unknown) {}
-    })
-    clock = 100_000
-    vi.spyOn(performance, 'now').mockImplementation(() => clock)
-    posted = []
-    originalPost = scope.postMessage
-    scope.postMessage = (msg) => {
-      posted.push(msg as Record<string, unknown>)
-    }
-    // Every probe read answers probe 7: the paint stamp is what is under test.
-    vi.doMock('@/workers/rc-bench-sampler', async (importOriginal) => {
-      const mod = await importOriginal<typeof import('@/workers/rc-bench-sampler')>()
-      return {
-        ...mod,
-        createBenchSampler: (deps: Parameters<typeof mod.createBenchSampler>[0]) =>
-          mod.createBenchSampler({ ...deps, read: async () => 7 }),
-      }
-    })
-  })
-
-  afterEach(() => {
-    vi.doUnmock('@/workers/rc-bench-sampler')
-    scope.postMessage = originalPost
-    scope.onmessage = null
-    scope.onrtctransform = null
-    vi.unstubAllGlobals()
-    vi.restoreAllMocks()
-  })
-
-  async function boot() {
-    await import('@/workers/rc-webcodecs-worker')
-    const send = (msg: Record<string, unknown>) => scope.onmessage!({ data: msg })
-    send({ type: 'init-canvas', canvas: { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }) }, bench: true })
-    let ctl!: ReadableStreamDefaultController<unknown>
-    const readable = new ReadableStream<unknown>({
-      start(c) {
-        ctl = c
-      },
-    })
-    const writable = new WritableStream<unknown>()
-    await scope.onrtctransform!({ transformer: { readable, writable, options: { codec: 'h264' } } })
-    // One encoded frame through the transform, which also clears its 3 s watchdog.
-    ctl.enqueue({ type: 'key', timestamp: 1, data: new ArrayBuffer(8) })
-    await flush()
-    return send
-  }
-
-  it('answers a ping with its own clock, stamped on arrival', async () => {
-    const send = await boot()
-    send({ type: 'clock-cal-ping', seq: 3 })
-    expect(ofType('clock-cal-pong')).toEqual([{ type: 'clock-cal-pong', seq: 3, tw: performance.timeOrigin + clock }])
-  })
-
-  it("stamps a bench paint on its own clock until the skew arrives, then on the page's", async () => {
-    const send = await boot()
-    send({ type: 'bench-arm', seq: 7 })
-    FakeDecoder.instances[0]!.init.output(frame())
-    await flush()
-    send({ type: 'clock-cal', skewMs: SKEW })
-    send({ type: 'bench-arm', seq: 7 })
-    FakeDecoder.instances[0]!.init.output(frame())
-    await flush()
-    const probes = ofType('bench-probe')
-    expect(probes).toHaveLength(2)
-    expect(probes[0]!.paintedAt, 'as before').toBe(performance.timeOrigin + clock)
-    expect(probes[1]!.paintedAt).toBeCloseTo(performance.timeOrigin + clock - SKEW, 3)
-    // A closed session forgets it.
-    send({ type: 'close' })
   })
 })

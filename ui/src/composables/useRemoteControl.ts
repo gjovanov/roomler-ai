@@ -26,9 +26,7 @@ import {
 } from '@/utils/peerAuth'
 import { friendlyExtauthRefusal } from './useExternalLogin'
 import {
-  agentOffersDcTransport,
   availabilityFromRows,
-  cellAvailability,
   cellCodecOfTransport,
   cellKey,
   cellsFromCaps,
@@ -41,13 +39,10 @@ import {
   rankRows,
   rememberCellFailure,
   rememberedCellFailures,
-  resolveChroma,
-  transportForSession,
   type Availability,
   type CellChroma,
   type CellCodec,
   type DecodeTable,
-  type RankPick,
   type RankTransport,
 } from '@/composables/videoCells'
 import {
@@ -113,7 +108,6 @@ import {
   uaFamily,
   type RcConnectOutcome,
   type RcPaintedBy,
-  type RcRankArm,
 } from './rcConnectTimingUpload'
 import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
 import { createResumeRecordUploader } from './rcResumeRecord'
@@ -2701,17 +2695,18 @@ export function decodeStatWireMessage(
 }
 
 /** FR-132 P1 (§3b) — the stage a decode worker's error message names: the
- *  decoder's `configure()` (`configure`), a frame it could not decode
- *  (`decode`: the decoder's error callback, or `decode()` throwing), or the
- *  stream feeding it (`pipe`: the RTP transform's reader or pipe). The agent
+ *  decoder's `configure()` (`configure`), or a frame it could not decode
+ *  (`decode`: the decoder's error callback, or `decode()` throwing). The agent
  *  matches these spellings by equality. FR-148 P4b-6 step 6b — `restart`: the
  *  data-channel worker restarted its decode path in place (`decode-restarted`),
- *  which an agent that knows only the three reads as `other`. */
-export type DecodeErrorStage = 'configure' | 'decode' | 'pipe' | 'restart'
+ *  which an agent that knows only `configure`, `decode` and `pipe` reads as
+ *  `other`. `pipe`, the stream feeding the RTP transform, went with the
+ *  transform in FR-135 R13's second PR; records from pages before it may
+ *  hold it. */
+export type DecodeErrorStage = 'configure' | 'decode' | 'restart'
 
 export function decodeErrorStage(type: string): DecodeErrorStage {
   if (type === 'decoder-configure-error') return 'configure'
-  if (type === 'reader-error' || type === 'pipe-error') return 'pipe'
   if (type === 'decode-restarted') return 'restart'
   return 'decode'
 }
@@ -2720,13 +2715,14 @@ export function decodeErrorStage(type: string): DecodeErrorStage {
  *  before the viewer falls back to `<video>`: the agent counts it for the
  *  session's `rc:session.stats` (`decode_errors`), which is how a fleet week
  *  of a GPU-input cell can be read for decode errors without anyone watching
- *  a viewer. `path` is the decode worker (`webcodecs` = the RTP transform,
- *  `vp9-444` and `hevc` = the data-channel worker, on VP9/AV1/H.264 and on
- *  HEVC: the names it kept from its two workers, `DcPathLabel`). The codec and the
+ *  a viewer. `path` names the data-channel worker's path (`DcPathLabel`):
+ *  `vp9-444` on VP9, AV1 and H.264, `hevc` on HEVC, the names it kept from its
+ *  two workers. The agent also knows `webcodecs`, the RTP transform, which
+ *  FR-135 R13's second PR deleted. The codec and the
  *  decoder's message are cut short; the agent bounds them again. Pure so the
  *  wire shape is unit-tested. */
 export function decodeErrorWireMessage(
-  path: 'webcodecs' | 'vp9-444' | 'hevc',
+  path: 'vp9-444' | 'hevc',
   type: string,
   error?: unknown,
   codec?: unknown,
@@ -2736,40 +2732,6 @@ export function decodeErrorWireMessage(
   const text = typeof error === 'string' ? error : error == null ? '' : String(error)
   if (text !== '') msg.error = text.slice(0, 160)
   return msg
-}
-
-/** Which render path the viewer uses for the inbound video track.
- *  - `video`: classic `<video>` element bound to a MediaStream. Goes
- *    through Chrome's built-in jitter buffer (~80 ms soft floor).
- *  - `webcodecs`: a Web Worker receives encoded RTP frames via
- *    `RTCRtpScriptTransform`, decodes them with `VideoDecoder`, and
- *    paints the results to an `OffscreenCanvas`. Bypasses the jitter
- *    buffer for measurable latency savings. Chrome-only in practice;
- *    falls back to `video` when `RTCRtpScriptTransform` or
- *    `VideoDecoder` are unavailable. Takes effect on the next
- *    `connect()` — live sessions keep whatever path they started
- *    with, since swapping receiver transforms mid-session tears
- *    down the decoder. */
-export type RcRenderPath = 'video' | 'webcodecs'
-
-const RENDER_PATH_STORAGE_KEY = 'roomler-rc-render-path'
-
-function readStoredRenderPath(): RcRenderPath {
-  try {
-    const raw = globalThis.localStorage?.getItem(RENDER_PATH_STORAGE_KEY)
-    if (raw === 'webcodecs' || raw === 'video') return raw
-  } catch {
-    /* privacy mode → default */
-  }
-  return 'video'
-}
-
-function persistRenderPath(p: RcRenderPath) {
-  try {
-    globalThis.localStorage?.setItem(RENDER_PATH_STORAGE_KEY, p)
-  } catch {
-    /* best-effort */
-  }
 }
 
 // P1 (Parsec-class plan) — viewer-pipeline diagnosis knobs. All localStorage,
@@ -3088,19 +3050,6 @@ export type RcDecodeDiag = {
   longTaskMsPerSec: number
 }
 
-/** Feature-detect WebCodecs + RTCRtpScriptTransform. Returns true only
- *  when both pieces are present — Firefox has VideoDecoder but exposes
- *  insertable streams via a different API, so the toggle stays off
- *  there until we add that path too. Exported for vitest. */
-export function isWebCodecsSupported(): boolean {
-  const g = globalThis as unknown as {
-    RTCRtpScriptTransform?: unknown
-    VideoDecoder?: unknown
-  }
-  return typeof g.RTCRtpScriptTransform === 'function'
-    && typeof g.VideoDecoder === 'function'
-}
-
 /** Which video transport the viewer prefers for inbound frames. `auto` (the
  *  default since rc.190) ranks them at connect by what is hardware on both
  *  ends. `webrtc` is the RTP video track, which every browser plays. Each
@@ -3226,165 +3175,6 @@ export function audioRequestFields(audioEnabled: boolean): Record<string, unknow
   return audioEnabled ? { audio_enabled: true } : {}
 }
 
-/** Feature-detect VP9 profile 1 (8-bit 4:4:4) decode via WebCodecs.
- *  Returns `false` synchronously when the browser has no
- *  `VideoDecoder` at all; otherwise calls `isConfigSupported` and
- *  awaits the answer. Codec string is the WebCodecs canonical form
- *  for VP9 profile 1, bit depth 8 (`vp09.<profile>.<level>.<bit>`).
- *
- *  Exported for tests so the codec string is locked alongside the
- *  worker's `VideoDecoder.configure` call. */
-export async function isVp9_444DecodeSupported(): Promise<boolean> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return false
-  try {
-    const res = await isConfigSupported({ codec: 'vp09.01.10.08' })
-    return res?.supported === true
-  } catch {
-    return false
-  }
-}
-
-/** #2231 — the same probe for VP9 profile 0 (`vp09.00.10.08`, 4:2:0, 8-bit),
- *  the string the worker configures when the session runs at 4:2:0. Firefox's
- *  WebCodecs decodes profile 0 but not profile 1, so this is what lets it
- *  take the VP9 DataChannel instead of the RTP track. Exported for tests. */
-export async function isVp9_420DecodeSupported(): Promise<boolean> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return false
-  try {
-    const res = await isConfigSupported({ codec: 'vp09.00.10.08' })
-    return res?.supported === true
-  } catch {
-    return false
-  }
-}
-
-/** The HEVC codec string the data-channel worker configures for a Main-profile
- *  session, and the one `isHevcDecodeSupported` probes: HEVC Main, Level
- *  **5.1**, no decoder description (Annex-B). One constant, so the probe
- *  declares the level the decoder is then configured with: a probe at another
- *  level would green-light a stream the decoder rejects on real bytes.
- *  rc.94 — bumped from L3.1 (`L93`). L3.1 maxes at 983,040 luma samples
- *  (~1280×720); the field SystemContext host (WINHOST-E) captures 1920×1200 =
- *  2,304,000 samples, which exceeds even L4.1 (2,228,224), so Chromium's HW
- *  HEVC decoder rejected the stream and rendered a BLACK screen. L5.1
- *  (`L153`, 8,912,896 samples, up to 4K@64) covers every realistic desktop
- *  resolution and is HW-decodable on Iris Xe / RTX 5090 (the Gate 0 hosts).
- *  The level is a declared MAX; a smaller stream decodes fine under it.
- *  FR-135 R3 moved it here from the HEVC worker's default when the two
- *  data-channel workers became one. */
-export const HEVC_MAIN_CODEC_STRING = 'hev1.1.6.L153.B0'
-
-/** rc.78 — feature-detect HEVC decode via WebCodecs, at
- *  {@link HEVC_MAIN_CODEC_STRING}. The composable probes once on construction
- *  + caches in `hevcSupported`; `connect()` re-probes on the off-chance the
- *  cache hasn't resolved yet.
- *
- *  Unlike VP9, HEVC has NO software fallback in WebCodecs - Chromium
- *  only enables HEVC decode when the OS provides a HW decoder.
- *  Returns false on:
- *  - any pre-WebCodecs browser (no `VideoDecoder` at all)
- *  - Linux Chromium without HW HEVC (typical default)
- *  - corporate Chrome with HEVC policy disabled
- *  - very old GPUs without HW HEVC
- *
- *  Exported for tests so the codec string is locked alongside the
- *  worker's `VideoDecoder.configure` call. */
-export async function isHevcDecodeSupported(): Promise<boolean> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return false
-  try {
-    const res = await isConfigSupported({ codec: HEVC_MAIN_CODEC_STRING })
-    return res?.supported === true
-  } catch {
-    return false
-  }
-}
-
-/** P7 — HEVC Rext (Range extensions) 8-bit 4:4:4 codec string, Level 5.1.
- *  The Annex-B no-description contract is identical to the Main-profile
- *  string ({@link HEVC_MAIN_CODEC_STRING}); only the profile fields differ
- *  (profile_idc 4 + the Rext compatibility flag). */
-export const HEVC_REXT_CODEC_STRING = 'hev1.4.10.L153.B0'
-
-/** P7 — Rext 4:4:4 decode probe. Chrome support is NARROW and there is no
- *  software HEVC fallback at all: Windows NVIDIA needs Chrome ≥137 +
- *  driver ≥572.16; Windows Intel Gen11+ has it since 117; most other
- *  combinations return false. The 4:4:4 picker entry AND the connect-time
- *  chroma_pref are both gated on this probe — a mismatch would black-screen
- *  (the exact VP9-profile-1 prefer-hardware lesson). */
-export async function isHevcRextDecodeSupported(): Promise<boolean> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return false
-  try {
-    const res = await isConfigSupported({ codec: HEVC_REXT_CODEC_STRING })
-    return res?.supported === true
-  } catch {
-    return false
-  }
-}
-
-/** rc.186 — HARDWARE-and-smooth HEVC decode probe.
- *
- *  `isHevcDecodeSupported()` (VideoDecoder.isConfigSupported) returns `true`
- *  even when the browser can only decode HEVC in SOFTWARE or via a HW path
- *  too slow for real-time — the comment above assumed "no SW fallback", but
- *  the field disproved it: a weak Intel iGPU (Iris Xe) reports HEVC support,
- *  picks HEVC-over-DC, then its decode queue backs up at 1080p+/40fps →
- *  periodic keyframe-request spiral → the 1-2 s hang. The SAME viewer is
- *  perfectly smooth on VP9 4:2:0 (universal fixed-function HW decode).
- *
- *  `MediaCapabilities.decodingInfo()` exposes the two signals that matter:
- *  `smooth` (can sustain the target framerate) + `powerEfficient` (uses
- *  fixed-function silicon, not the CPU / GPU shaders). We require BOTH at a
- *  representative 1920×1200@60 before PREFERRING HEVC; otherwise the caller
- *  falls back to VP9 4:2:0. Biasing toward VP9 is cheap (it's HW-decoded
- *  everywhere) and avoids the software-HEVC hang. Decoding is still probed
- *  via `isHevcDecodeSupported()` for the worker — this only gates the
- *  transport *preference*. */
-export async function isHevcHwDecodeSupported(): Promise<boolean> {
-  const mc = (
-    navigator as Navigator & {
-      mediaCapabilities?: {
-        decodingInfo?: (cfg: unknown) => Promise<{
-          supported?: boolean
-          smooth?: boolean
-          powerEfficient?: boolean
-        }>
-      }
-    }
-  ).mediaCapabilities
-  if (typeof mc?.decodingInfo !== 'function') return false
-  try {
-    const info = await mc.decodingInfo({
-      type: 'file',
-      video: {
-        contentType: 'video/mp4; codecs="hev1.1.6.L153.B0"',
-        width: 1920,
-        height: 1200,
-        bitrate: 8_000_000,
-        framerate: 60,
-      },
-    })
-    return info.supported === true && info.smooth === true && info.powerEfficient === true
-  } catch {
-    return false
-  }
-}
-
 /** rc.191 — wire shape for the display-match request (the agent switches
  *  its display to the largest mode fitting the viewer's stage, making the
  *  pixel chain 1:1 — see the agent's `display_match` module). `null` dims
@@ -3422,469 +3212,6 @@ export class HeldRequest<T> {
     this.held = null
     return h
   }
-}
-
-/** rc.190 — the AV1 codec string for the `data-channel-av1` transport.
- *  Main profile (0), seq_level_idx 13 = Level 5.1 (covers 4K@60 — the
- *  HEVC L3.1 lesson: the declared level is a MAX, a smaller stream
- *  decodes fine under it, but a level BELOW the stream's resolution
- *  hard-rejects), Main tier, 8-bit. Shared by the probe + the decode
- *  worker `configure()` so they can't drift. */
-export const AV1_CODEC_STRING = 'av01.0.13M.08'
-
-/** rc.190 — feature-detect AV1 decode via WebCodecs. Chromium ships an
- *  in-tree dav1d SOFTWARE decoder, so unlike HEVC this is ~always true
- *  on Chrome — it gates the explicit user pick, not the auto-rank
- *  (which requires `isAv1HwDecodeSupported`). */
-export async function isAv1DecodeSupported(): Promise<boolean> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return false
-  try {
-    const res = await isConfigSupported({ codec: AV1_CODEC_STRING })
-    return res?.supported === true
-  } catch {
-    return false
-  }
-}
-
-/** rc.190 — HARDWARE-and-smooth AV1 decode probe (MediaCapabilities
- *  `smooth` + `powerEfficient`, same contract as the HEVC HW probe).
- *  dav1d SW decode exists everywhere, so `powerEfficient` is what
- *  separates a Gen12-Iris-Xe/RTX/RDNA2 viewer (fixed-function AV1
- *  decode) from a weak CPU grinding 4K AV1 in software. */
-export async function isAv1HwDecodeSupported(): Promise<boolean> {
-  const mc = (
-    navigator as Navigator & {
-      mediaCapabilities?: {
-        decodingInfo?: (cfg: unknown) => Promise<{
-          supported?: boolean
-          smooth?: boolean
-          powerEfficient?: boolean
-        }>
-      }
-    }
-  ).mediaCapabilities
-  if (typeof mc?.decodingInfo !== 'function') return false
-  try {
-    const info = await mc.decodingInfo({
-      type: 'file',
-      video: {
-        contentType: `video/mp4; codecs="${AV1_CODEC_STRING}"`,
-        width: 1920,
-        height: 1200,
-        bitrate: 8_000_000,
-        framerate: 60,
-      },
-    })
-    return info.supported === true && info.smooth === true && info.powerEfficient === true
-  } catch {
-    return false
-  }
-}
-
-/** rc.190 — HARDWARE-and-smooth VP9 profile-0 decode probe, for the
- *  auto-rank + the viewer-decode HUD badge. Profile 0 (4:2:0 8-bit) is
- *  the universally-HW-decoded VP9; profile 1 (4:4:4) is software
- *  everywhere and intentionally NOT probed here. */
-export async function isVp9HwDecodeSupported(): Promise<boolean> {
-  const mc = (
-    navigator as Navigator & {
-      mediaCapabilities?: {
-        decodingInfo?: (cfg: unknown) => Promise<{
-          supported?: boolean
-          smooth?: boolean
-          powerEfficient?: boolean
-        }>
-      }
-    }
-  ).mediaCapabilities
-  if (typeof mc?.decodingInfo !== 'function') return false
-  try {
-    const info = await mc.decodingInfo({
-      type: 'file',
-      video: {
-        contentType: 'video/mp4; codecs="vp09.00.10.08"',
-        width: 1920,
-        height: 1200,
-        bitrate: 8_000_000,
-        framerate: 60,
-      },
-    })
-    return info.supported === true && info.smooth === true && info.powerEfficient === true
-  } catch {
-    return false
-  }
-}
-
-/** P2 (Parsec-class plan) — H.264-over-DC codec-string probe ladder.
- *  Declared-max levels (a smaller stream decodes under them — the rc.94
- *  HEVC L93→L153 lesson): High@L5.2 (4K60), High@L5.1, High@L4.2. The
- *  agent ships Annex-B with in-band SPS/PPS; per the WebCodecs AVC
- *  registry an `avc1.*` config WITHOUT `description` means Annex-B —
- *  the same description-less contract the `hev1` path has shipped for
- *  months. */
-export const H264_DC_CODEC_CANDIDATES = ['avc1.640034', 'avc1.640033', 'avc1.64002A'] as const
-
-/** P2 — first Annex-B avc1 codec string this browser's VideoDecoder
- *  accepts, or null when none (→ the caller stays on the RTP track). */
-export async function isH264DcDecodeSupported(): Promise<string | null> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return null
-  for (const codec of H264_DC_CODEC_CANDIDATES) {
-    try {
-      const res = await isConfigSupported({ codec })
-      if (res?.supported === true) return codec
-    } catch {
-      /* try the next level down */
-    }
-  }
-  return null
-}
-
-/** FR-77 P3b — H.264 High 4:4:4 Predictive (profile_idc 244 = 0xF4) over the
- *  same Annex-B, description-less contract as the 4:2:0 DC path, at the same
- *  declared-max level ladder. Chrome decodes it in SOFTWARE only (no D3D11 /
- *  VT profile for High 4:4:4), which the auto-rank prices in. */
-export const H264_HIGH444_CODEC_CANDIDATES = ['avc1.F40034', 'avc1.F40033', 'avc1.F4002A'] as const
-
-/** FR-77 P3b — first High 4:4:4 avc1 codec string this browser's
- *  VideoDecoder accepts, or null (the caller keeps the session on 4:2:0). */
-export async function isH264High444DecodeSupported(): Promise<string | null> {
-  const g = globalThis as unknown as {
-    VideoDecoder?: { isConfigSupported?: (cfg: { codec: string }) => Promise<{ supported?: boolean }> }
-  }
-  const isConfigSupported = g.VideoDecoder?.isConfigSupported
-  if (typeof isConfigSupported !== 'function') return null
-  for (const codec of H264_HIGH444_CODEC_CANDIDATES) {
-    try {
-      const res = await isConfigSupported({ codec })
-      if (res?.supported === true) return codec
-    } catch {
-      /* try the next level down */
-    }
-  }
-  return null
-}
-
-/** P2 — HARDWARE-and-smooth H.264 decode probe (MediaCapabilities
- *  `smooth` + `powerEfficient`, same contract as the HEVC/AV1 HW probes).
- *  H.264 HW decode is near-universal, but the gate keeps the auto-rank
- *  honest on exotic viewers. */
-export async function isH264HwDecodeSupported(): Promise<boolean> {
-  const mc = (
-    navigator as Navigator & {
-      mediaCapabilities?: {
-        decodingInfo?: (cfg: unknown) => Promise<{
-          supported?: boolean
-          smooth?: boolean
-          powerEfficient?: boolean
-        }>
-      }
-    }
-  ).mediaCapabilities
-  if (typeof mc?.decodingInfo !== 'function') return false
-  try {
-    const info = await mc.decodingInfo({
-      type: 'file',
-      video: {
-        contentType: 'video/mp4; codecs="avc1.64002A"',
-        width: 1920,
-        height: 1200,
-        bitrate: 8_000_000,
-        framerate: 60,
-      },
-    })
-    return info.supported === true && info.smooth === true && info.powerEfficient === true
-  } catch {
-    return false
-  }
-}
-
-/**
- * FR-22 — memoise a capability probe for the lifetime of the page.
- *
- * ⚠️ Measured, not assumed. Driving a real session through the browser
- * caught `probes_ready: +1878 ms` on a reconnect — **45 % of that
- * connect's entire 4216 ms time-to-first-frame** — while other connects
- * in the same page showed 7-8 ms for identical work. `connect()` fires
- * seven of these concurrently on EVERY attempt and nothing cached them,
- * so every reconnect paid it again.
- *
- * Sound to cache because the answers cannot change while the page lives:
- * they describe this browser's decoders and this machine's GPU. A driver
- * change needs at minimum a reload, which clears this.
- *
- * The PROMISE is memoised, not the value. `connect()` launches these in
- * a `Promise.all`, so a value-only cache would still let a second caller
- * start a second probe while the first was in flight — precisely the
- * case that is slow.
- *
- * ⚠️ A rejection is NOT cached: every probe resolves `false` on failure
- * rather than throwing, so a cached rejection would be a permanent false
- * negative. Re-probing next call is the safe direction.
- *
- * ⚠️ Applied at the CALL SITE, not to the exported probes. The exported
- * `isXxxSupported` stay pure so they remain individually testable
- * against a stubbed `VideoDecoder` / `mediaCapabilities` — memoising
- * those directly made one existing test fail by serving a previous
- * test's stub, which is the same staleness this would cause for anyone
- * re-probing after an environment change.
- */
-export function memoProbe<T>(fn: () => Promise<T>): () => Promise<T> {
-  let inflight: Promise<T> | null = null
-  return () => {
-    if (inflight) return inflight
-    const p = fn().catch((e) => {
-      inflight = null
-      throw e
-    })
-    inflight = p
-    return p
-  }
-}
-
-/** The probe set `connect()` runs on every attempt, cached per page. */
-const probeAv1Hw = memoProbe(isAv1HwDecodeSupported)
-const probeHevcHw = memoProbe(isHevcHwDecodeSupported)
-const probeHevcDec = memoProbe(isHevcDecodeSupported)
-const probeVp9Hw = memoProbe(isVp9HwDecodeSupported)
-const probeVp9_444 = memoProbe(isVp9_444DecodeSupported)
-const probeVp9_420 = memoProbe(isVp9_420DecodeSupported)
-const probeH264Hw = memoProbe(isH264HwDecodeSupported)
-const probeH264Dc = memoProbe(isH264DcDecodeSupported)
-const probeAv1Dec = memoProbe(isAv1DecodeSupported)
-const probeHevcRext = memoProbe(isHevcRextDecodeSupported)
-const probeH264High444 = memoProbe(isH264High444DecodeSupported)
-
-/** rc.190 — inputs to the pure transport auto-rank. `agentTransports` /
- *  `agentHwEncoders` come from `Agent.capabilities` (the agent's caps
- *  probe truth); the `viewer*` bits are this browser's MediaCapabilities
- *  probes. P2 adds `viewerH264Hw` (HW decode AND an accepted Annex-B
- *  avc1 config — see `isH264DcDecodeSupported`). */
-export interface AutoTransportInputs {
-  agentTransports: string[]
-  agentHwEncoders: string[]
-  viewerAv1Hw: boolean
-  viewerHevcHw: boolean
-  /** Whether WebCodecs `VideoDecoder.isConfigSupported('hev1…')` passed —
-   *  the contract the HEVC-DC worker actually configures against.
-   *  `viewerHevcHw` alone is a MediaCapabilities probe of the `<video>`
-   *  pipeline, and the two DIVERGE on Edge: platform HEVC (HEVC Video
-   *  Extensions) makes MC report supported+smooth while WebCodecs still
-   *  refuses `hev1`, so the rank picked a transport whose worker then
-   *  failed `configure()` — a black session the watchdog re-picked
-   *  forever (field: CORPLAP-3, 2026-08-25). Same shape as P2's
-   *  `viewerH264Hw = MC && accepted avc1 config`. */
-  viewerHevcDecodable: boolean
-  viewerVp9Hw: boolean
-  viewerVp9Decodable: boolean
-  /** #2231 — WebCodecs decodes VP9 profile 0 (`vp09.00.10.08`, 4:2:0).
-   *  `viewerVp9Decodable` is the profile-1 probe; Firefox decodes profile 0
-   *  only, and without this the VP9 DataChannel was never offered to it.
-   *  Optional: absent reads as "not known", which changes nothing. */
-  viewerVp9_420Decodable?: boolean
-  /** #2231 — this browser can decode the RTP track's universal fallback,
-   *  H.264: its receiver caps list H.264, or list nothing at all (which the
-   *  agent reads as H.264). Optional: absent reads as "yes", the old
-   *  assumption, so the profile-0 rung below stays off. */
-  viewerRtpH264?: boolean
-  viewerH264Hw: boolean
-  /** The viewer's Priority dial. Only `sharper` changes the outcome, and
-   *  only on the libvpx SW rung — see the chroma note on `pickAutoTransport`.
-   *  Optional so existing callers/tests keep their meaning (absent =
-   *  `balanced` = the pre-existing 4:2:0 behaviour). */
-  priority?: RcPriority
-  /** FR-77 — the chroma dropdown. `yuv444` puts the 4:4:4 cells first (HEVC
-   *  Rext on a HW×HW pair, then VP9 profile 1) and falls back to the normal
-   *  rank when the pair has none; `yuv420` pins every rung to 4:2:0; `auto`
-   *  (or absent) lets the Priority dial decide — `sharper` then takes the
-   *  HEVC 4:4:4 cell when the pair has it. */
-  chromaPref?: 'auto' | 'yuv420' | 'yuv444'
-  /** FR-77 — the agent advertises an HEVC 4:4:4 cell (`video_cells`, or the
-   *  legacy `hevc_chroma`). Never optimistic: a chroma mismatch is a black
-   *  screen. */
-  agentHevc444?: boolean
-  /** FR-77 — WebCodecs accepts the HEVC Rext codec string here. */
-  viewerHevcRext?: boolean
-  /** FR-77 P3b — the agent opened H.264 4:4:4 (NVENC High 4:4:4). */
-  agentH264_444?: boolean
-  /** FR-77 P3b — this browser decodes H.264 High 4:4:4 (software). */
-  viewerH264High444?: boolean
-  /** FR-77 P3b — the agent opened a HARDWARE VP9 4:4:4 cell (vp9_qsv profile 1). */
-  agentVp9Hw444?: boolean
-}
-
-/** rc.190 — pure HW×HW transport rank for `videoTransport === 'auto'`.
- *
- *  Field lesson (2026-07-16, WINHOST-H/DEVBOX → WINHOST-A): VP9 is
- *  software-ENCODED on almost every host (only Intel Gen11+ iGPUs have
- *  VP9 encode silicon; NVIDIA/AMD never shipped it), and HEVC/AV1 can be
- *  software-DECODED on the viewer — a codec is only smooth when it's
- *  hardware on BOTH ends. Rank:
- *    1. AV1-DC   — agent HW av1 encoder  × viewer HW AV1 decode
- *    2. HEVC-DC  — agent HW hevc encoder × viewer HW HEVC decode
- *    3. VP9-DC 4:2:0 — agent HW vp9 encoder (vp9_qsv) × viewer HW VP9
- *    4. H264-DC  — agent HW h264 encoder × viewer HW H.264 decode (P2:
- *       HW×HW beats the SW-encode tier below on CPU cost and its ≤1920
- *       cap; H.264's poorer compression only matters on constrained
- *       links, which the relay clamps already govern)
- *    5. VP9-DC 4:2:0 — agent libvpx SW encode (the agent's rc.190 SW cap
- *       keeps it ≤1920 long edge) × viewer HW VP9 decode
- *    6. webrtc   — the REMB-adaptive H.264 track (universal fallback)
- *  Returns the transport (null = webrtc) + a chroma override ('yuv420'
- *  for the VP9 picks so the fallback never lands on software-decoded
- *  profile 1). Exported for vitest.
- *
- *  Chroma vs. the Priority dial: 4:2:0 is the right DEFAULT (it is the
- *  universally HW-decoded VP9 profile), but it subsamples exactly the
- *  colour edges that make TEXT legible, so a Mac streaming a terminal on
- *  Auto looked soft for a reason the picker never surfaced. `sharper`
- *  therefore buys full chroma at the cost of SW decode — which is the
- *  trade that dial already means everywhere else. Deliberately narrow:
- *  ONLY rung 5, because that rung's encoder is libvpx (profile 1 always
- *  available) and its own guard is `isVp9_444DecodeSupported()`, i.e. it
- *  has already proven this browser decodes profile 1. Rung 3 is
- *  `vp9_qsv`, whose 4:4:4 support is not established — forcing it there
- *  risks failing the encoder open, so it stays 4:2:0 whatever the dial
- *  says. HEVC stays untouched: its Rext 4:4:4 pick is double-gated on a
- *  browser probe AND agent caps precisely because a mismatch is a black
- *  screen, and the auto-rank must not guess at it. */
-export function pickAutoTransport(inputs: AutoTransportInputs): {
-  transport: Exclude<RcVideoTransport, 'auto' | 'webrtc'> | null
-  chromaOverride: string | null
-  reason: string
-} {
-  const t = inputs.agentTransports
-  const enc = inputs.agentHwEncoders
-  const hasAv1Dc = agentOffersDcTransport('data-channel-av1', t, enc)
-  const hasHevcDc = agentOffersDcTransport('data-channel-hevc', t, enc)
-  const hasVp9Dc = agentOffersDcTransport('data-channel-vp9-444', t, enc)
-  const agentVp9Hw = enc.includes('ffmpeg-vp9_qsv')
-  // P2 — transport-advertisement ONLY (no hw_encoders fallback like AV1/HEVC:
-  // `ffmpeg-h264_*` entries and the transport shipped in the same release, so
-  // there are no older agent rows with the encoder but not the transport).
-  const hasH264Dc = t.includes('data-channel-h264')
-
-  // FR-77 — chroma before codec. An explicit 4:4:4 (or Sharper with chroma on
-  // Auto) reaches for the one 4:4:4 cell that is hardware on BOTH ends —
-  // HEVC Rext — ahead of every 4:2:0 pair, because that is what the dropdown
-  // (or the dial) asked for. An explicit 4:4:4 then settles for VP9 profile 1
-  // (software encode, software decode) before giving up on full chroma;
-  // Sharper-on-Auto does NOT, since the SW rung below already knows how to
-  // trade for it. Both gates are the picker's: the agent must have OPENED the
-  // cell and this browser must accept the Rext string.
-  const want444 = inputs.chromaPref === 'yuv444'
-    || (inputs.chromaPref !== 'yuv420' && inputs.priority === 'sharper')
-  const force420 = inputs.chromaPref === 'yuv420'
-  const hevc444Pair = hasHevcDc
-    && inputs.viewerHevcHw
-    && inputs.viewerHevcDecodable
-    && inputs.viewerHevcRext === true
-    && inputs.agentHevc444 === true
-  if (want444 && hevc444Pair) {
-    return {
-      transport: 'data-channel-hevc',
-      chromaOverride: 'yuv444',
-      reason: 'HEVC 4:4:4: HW Rext encode on agent + HW Rext decode here',
-    }
-  }
-  // FR-77 P3b — an EXPLICIT 4:4:4 keeps reaching for hardware-ENCODED full
-  // chroma before the software-encoded libvpx cell: H.264 High 4:4:4 on
-  // NVENC, then VP9 profile 1 on vp9_qsv. Both decode in software here, which
-  // is why Sharper-on-Auto does not take them (it trades decode for chroma
-  // only at the libvpx rung, where nothing is lost).
-  if (inputs.chromaPref === 'yuv444' && hasH264Dc && inputs.agentH264_444 === true
-    && inputs.viewerH264High444 === true) {
-    return {
-      transport: 'data-channel-h264',
-      chromaOverride: 'yuv444',
-      reason: 'H.264 4:4:4: HW High 4:4:4 encode on agent + software decode here',
-    }
-  }
-  if (inputs.chromaPref === 'yuv444' && hasVp9Dc && inputs.agentVp9Hw444 === true
-    && inputs.viewerVp9Decodable) {
-    return {
-      transport: 'data-channel-vp9-444',
-      chromaOverride: 'yuv444',
-      reason: 'VP9 4:4:4: HW profile-1 encode (vp9_qsv) on agent + software decode here',
-    }
-  }
-  if (inputs.chromaPref === 'yuv444' && hasVp9Dc && inputs.viewerVp9Decodable) {
-    return {
-      transport: 'data-channel-vp9-444',
-      chromaOverride: 'yuv444',
-      reason: 'VP9 4:4:4: the only full-chroma cell this pair has (SW encode, SW decode)',
-    }
-  }
-
-  if (hasAv1Dc && inputs.viewerAv1Hw) {
-    return {
-      transport: 'data-channel-av1',
-      chromaOverride: null,
-      reason: 'AV1: HW encode on agent + HW decode here',
-    }
-  }
-  // Both halves required: MC says the DECODE is hardware-smooth, WebCodecs
-  // says the worker's configure() will actually be accepted. See the
-  // `viewerHevcDecodable` doc — MC alone lies on Edge.
-  if (hasHevcDc && inputs.viewerHevcHw && inputs.viewerHevcDecodable) {
-    return {
-      transport: 'data-channel-hevc',
-      chromaOverride: null,
-      reason: 'HEVC: HW encode on agent + HW decode here',
-    }
-  }
-  if (hasVp9Dc && agentVp9Hw && inputs.viewerVp9Hw) {
-    return {
-      transport: 'data-channel-vp9-444',
-      chromaOverride: 'yuv420',
-      reason: 'VP9 4:2:0: HW encode (vp9_qsv) + HW decode here',
-    }
-  }
-  if (hasH264Dc && inputs.viewerH264Hw) {
-    return {
-      transport: 'data-channel-h264',
-      chromaOverride: null,
-      reason: 'H.264-DC: HW encode on agent + HW decode here (beats the SW-encode tier)',
-    }
-  }
-  if (hasVp9Dc && inputs.viewerVp9Decodable) {
-    // Sharper => full chroma. Safe here and ONLY here: libvpx always has
-    // profile 1, and this rung's own guard IS the profile-1 decode probe.
-    // FR-77 — an explicit 4:2:0 in the chroma dropdown overrides the dial.
-    if (inputs.priority === 'sharper' && !force420) {
-      return {
-        transport: 'data-channel-vp9-444',
-        chromaOverride: 'yuv444',
-        reason: 'VP9 4:4:4: SW encode on agent - Sharper trades HW decode for full-chroma text',
-      }
-    }
-    return {
-      transport: 'data-channel-vp9-444',
-      chromaOverride: 'yuv420',
-      reason: 'VP9 4:2:0: SW encode on agent (capped ≤1920) — no HW×HW codec pair available',
-    }
-  }
-  // #2231 — a browser that decodes VP9 profile 0 but not profile 1 (Firefox's
-  // WebCodecs) takes the VP9 DataChannel at 4:2:0 when the RTP track below
-  // cannot work for it: no H.264 to decode (a Firefox without OpenH264), so an
-  // agent that offers the track only as H.264 has no codec in common with it.
-  // A browser that does decode H.264 keeps the track it has always used: this
-  // rung rescues the broken case and moves no working one.
-  if (hasVp9Dc && inputs.viewerVp9_420Decodable === true && inputs.viewerRtpH264 === false) {
-    return {
-      transport: 'data-channel-vp9-444',
-      chromaOverride: 'yuv420',
-      reason: 'VP9 4:2:0: SW encode on agent - this browser decodes VP9 profile 0 only',
-    }
-  }
-  return { transport: null, chromaOverride: null, reason: 'webrtc H.264 fallback' }
 }
 
 /** rc.199 — the viewer "Priority" dial (`rc:priority` control message). A
@@ -3948,24 +3275,20 @@ export function priorityWireMessage(mode: RcPriority): { t: 'rc:priority'; mode:
 
 /** rc.199 — the single "Codec" picker that replaces the four transport
  *  toggle buttons + the codec-override + VP9-chroma dropdowns. Each choice
- *  maps to a full (transport, chroma, preferredCodec, renderPath) tuple so the
- *  picker fully determines the previously-scattered controls. */
+ *  maps to a full (transport, chroma, preferredCodec) tuple so the picker
+ *  fully determines the previously-scattered controls. */
 export type RcCodecChoice = (typeof RC_CODEC_CHOICES)[number]
 
 export interface CodecChoiceSettings {
   videoTransport: RcVideoTransport
   chroma: Vp9ChromaPref
   preferredCodec: RcPreferredCodec | null
-  renderPath: RcRenderPath
 }
 
 /** Map a Codec-picker choice to the underlying settings. Pure + exported so
- *  the tests lock it. `renderPath` is auto-managed here (this is what lets us
- *  drop the old standalone WebCodecs toggle): everything uses the low-latency
- *  WebCodecs path. The DC transports decode via the worker→canvas regardless
- *  of `renderPath`, so setting it for them is harmless and keeps the mapping
- *  total. `setRenderPath` clamps `webcodecs`→`video` on browsers without
- *  WebCodecs.
+ *  the tests lock it. No choice names a render path: the RTP track paints
+ *  with `<video>` and every data-channel transport with the data-channel
+ *  worker (FR-135 R13's second PR deleted the RTP transform and its setting).
  *
  *  P2 — the explicit H.264 choice now maps to `data-channel-h264` (the same
  *  reliable-DC + WebCodecs pipeline as the other three codecs; connect()
@@ -3979,9 +3302,9 @@ export function codecChoiceToSettings(
 ): CodecChoiceSettings {
   switch (choice) {
     case 'av1':
-      return { videoTransport: 'data-channel-av1', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-av1', chroma: 'auto', preferredCodec: null }
     case 'hevc':
-      return { videoTransport: 'data-channel-hevc', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-hevc', chroma: 'auto', preferredCodec: null }
     case 'hevc-420':
       // #3651 — HEVC with "Standard (4:2:0)": plain HEVC with the chroma pinned.
       return { ...codecChoiceToSettings('hevc'), chroma: 'yuv420' }
@@ -3994,16 +3317,14 @@ export function codecChoiceToSettings(
         videoTransport: 'data-channel-hevc',
         chroma: 'yuv444',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'vp9-444':
-      return { videoTransport: 'data-channel-vp9-444', chroma: 'yuv444', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'data-channel-vp9-444', chroma: 'yuv444', preferredCodec: null }
     case 'vp9-420':
       return {
         videoTransport: 'data-channel-vp9-444',
         chroma: 'yuv420',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'vp9':
       // FR-77 — VP9 with chroma "Auto": connect() resolves the chroma from
@@ -4013,39 +3334,36 @@ export function codecChoiceToSettings(
         videoTransport: 'data-channel-vp9-444',
         chroma: 'auto',
         preferredCodec: null,
-        renderPath: 'webcodecs',
       }
     case 'auto-444':
-      // FR-77 — codec "Auto" + chroma 4:4:4: the auto-rank tries the 4:4:4
-      // cells first (HEVC Rext on a HW×HW pair, then VP9 profile 1) and
-      // falls back to the normal rank when this pair has none.
-      return { videoTransport: 'auto', chroma: 'yuv444', preferredCodec: null, renderPath: 'webcodecs' }
+      // FR-77 — codec "Auto" + chroma 4:4:4: the rank tries the 4:4:4 rows
+      // first (HEVC 4:4:4 with hardware on both ends, H.264 4:4:4, then VP9
+      // profile 1) and falls back to its 4:2:0 order when the device has none.
+      return { videoTransport: 'auto', chroma: 'yuv444', preferredCodec: null }
     case 'auto-420':
       // FR-77 — codec "Auto" + chroma 4:2:0: the normal rank, with the
       // libvpx rung pinned to profile 0 whatever the Priority dial says.
-      return { videoTransport: 'auto', chroma: 'yuv420', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'auto', chroma: 'yuv420', preferredCodec: null }
     case 'h264-444':
       return {
         videoTransport: 'data-channel-h264',
         chroma: 'yuv444',
         preferredCodec: 'h264',
-        renderPath: 'webcodecs',
       }
     case 'h264':
       if (opts?.h264Rtp) {
-        return { videoTransport: 'webrtc', chroma: 'auto', preferredCodec: 'h264', renderPath: 'video' }
+        return { videoTransport: 'webrtc', chroma: 'auto', preferredCodec: 'h264' }
       }
       return {
         videoTransport: 'data-channel-h264',
         chroma: 'auto',
         preferredCodec: 'h264',
-        renderPath: 'webcodecs',
       }
     case 'h264-420':
       // #3651 — likewise; with `h264Rtp` that is the RTP track, 4:2:0 only anyway.
       return { ...codecChoiceToSettings('h264', opts), chroma: 'yuv420' }
     case 'auto': // no `default`: a choice added to RC_CODEC_CHOICES with no case here fails the type check
-      return { videoTransport: 'auto', chroma: 'auto', preferredCodec: null, renderPath: 'webcodecs' }
+      return { videoTransport: 'auto', chroma: 'auto', preferredCodec: null }
   }
 }
 
@@ -4576,28 +3894,6 @@ export function storedDcWorker(): boolean {
     /* storage unreadable: the default */
   }
   return DC_WORKER_DEFAULT
-}
-
-/** FR-135 R13 — the per-browser switch back to the codec rank as it was
- *  before R13. `localStorage.setItem('roomler-rc-rank-legacy', '1')`, then
- *  reconnect, restores `pickAutoTransport`, connect's five readings and the
- *  picker's feed from the eager probes, byte for byte; a page loaded with it
- *  set asks none of the one rank's questions (`probeDecodes`). Anything but
- *  exactly `1`, no value, or storage that cannot be read is the one rank
- *  over the device's cells (`rankRows` and `pickRow` in `videoCells.ts`). The
- *  pill's HW/SW and the admin page's codec chips read the cells under both
- *  (ledger `view:M21`, `view:C18`). The transform path is
- *  the same under both. Read at each connect, and by the picker. Retires with
- *  R13's second PR (ledger `r13:RANK-1`). Pure + exported for tests. */
-export const RANK_LEGACY_STORAGE_KEY = 'roomler-rc-rank-legacy'
-
-export function storedRankLegacy(): boolean {
-  try {
-    // Exactly `1`, as `roomler-rc-h264-rtp` is read (`storedH264Rtp`).
-    return globalThis.localStorage?.getItem(RANK_LEGACY_STORAGE_KEY) === '1'
-  } catch {
-    return false
-  }
 }
 
 /** FR-135 R13 — why a session does not run what the picker shows, for the
@@ -5135,43 +4431,6 @@ function persistClipboardAutoSync(on: boolean) {
   }
 }
 
-/** Chrome 148+ regressed `RTCRtpScriptTransform`: the transform attaches,
- *  `configure()` reports success, but encoded frames are never delivered
- *  to the transformer's readable AND the default `<video>` path stays
- *  starved too (Chrome holds frames on neither pipe). Field repro on
- *  Chrome 148 (Chromium 148): worker's 3 s watchdog fires + auto-fallback
- *  to `<video>` doesn't render either, viewer stays blank 1-2 min.
- *
- *  We pre-empt the broken activation: when this returns `true`,
- *  `installWebCodecsTransform()` returns false immediately and the
- *  default `<video>` element renders normally.
- *
- *  Exported for tests. Tracked upstream — once a Chromium fix lands
- *  and ships, bump the upper bound or remove the gate entirely. */
-export function isChromeWithBrokenScriptTransform(): boolean {
-  const nav = globalThis.navigator as
-    | (Navigator & { userAgentData?: { brands?: { brand: string; version: string }[] } })
-    | undefined
-  if (!nav) return false
-  const brands = nav.userAgentData?.brands
-  if (brands && brands.length) {
-    for (const b of brands) {
-      if (b.brand === 'Chromium' || b.brand === 'Google Chrome') {
-        const v = parseInt(b.version, 10)
-        if (Number.isFinite(v) && v >= 148) return true
-      }
-    }
-    return false
-  }
-  const ua = nav.userAgent ?? ''
-  const m = /Chrome\/(\d+)/.exec(ua)
-  if (m) {
-    const v = parseInt(m[1], 10)
-    if (Number.isFinite(v) && v >= 148) return true
-  }
-  return false
-}
-
 /** Wire-format constants for the `video-bytes` DataChannel. The label
  *  must match the agent's `on_data_channel` arm at peer.rs:1359, which
  *  matches every label by equality. The channel is reliable + ordered
@@ -5240,82 +4499,6 @@ export function videoDcOptions(): RTCDataChannelInit {
 export function videoDeadlineDcOptions(chunkFraming: boolean): RTCDataChannelInit | null {
   if (!chunkFraming) return null
   return { ordered: false, maxRetransmits: 0 }
-}
-
-/** Short codec name to pass into `new RTCRtpScriptTransform(worker,
- *  { codec })`. Reads the first negotiated codec off
- *  `RTCRtpReceiver.getParameters().codecs` and maps it back to our
- *  protocol's short name. Defaults to 'h264' when nothing has
- *  negotiated yet or the mime type is unrecognised. Exported for tests. */
-export function shortCodecFromReceiver(
-  receiver: Pick<RTCRtpReceiver, 'getParameters'> | null | undefined,
-): RcPreferredCodec {
-  if (!receiver) return 'h264'
-  let mime = ''
-  try {
-    const params = receiver.getParameters()
-    const codecs = (params as { codecs?: Array<{ mimeType?: string }> }).codecs
-    if (codecs && codecs.length > 0 && codecs[0]?.mimeType) {
-      mime = codecs[0].mimeType.toLowerCase()
-    }
-  } catch {
-    return 'h264'
-  }
-  if (mime.includes('h265') || mime.includes('hevc')) return 'h265'
-  if (mime.includes('av1')) return 'av1'
-  if (mime.includes('vp9')) return 'vp9'
-  if (mime.includes('vp8')) return 'vp8'
-  return 'h264'
-}
-
-/** Inspect the negotiated codec by reading the remote SDP answer.
- *  More reliable than `RTCRtpReceiver.getParameters()` at
- *  `pc.ontrack` time — Chrome populates that lazily and it's often
- *  empty on first read, which silently defaulted us to H.264 even
- *  when HEVC was negotiated. The SDP, in contrast, is fully settled
- *  by the time ontrack fires (it fires as a consequence of SRD).
- *
- *  Parses the first video m-line's first payload type, then finds
- *  the matching a=rtpmap entry. Returns `null` when nothing could
- *  be parsed — the caller falls back to the receiver-based detector.
- *  Exported for tests so the parse rule is locked. */
-export function codecFromSdp(sdp: string | null | undefined): RcPreferredCodec | null {
-  if (!sdp) return null
-  const lines = sdp.split(/\r?\n/)
-  let videoPt: string | null = null
-  for (const line of lines) {
-    if (line.startsWith('m=video')) {
-      // m=video <port> <proto> <pt1> <pt2> ...
-      const parts = line.split(' ')
-      videoPt = parts[3] ?? null
-      break
-    }
-  }
-  if (!videoPt) return null
-  const rtpmapPrefix = `a=rtpmap:${videoPt} `
-  for (const line of lines) {
-    if (!line.startsWith(rtpmapPrefix)) continue
-    // a=rtpmap:<pt> <codec>/<rate>[/<params>]
-    const rest = line.slice(rtpmapPrefix.length).trim()
-    const codec = (rest.split('/')[0] ?? '').toLowerCase()
-    switch (codec) {
-      case 'h264':
-        return 'h264'
-      case 'h265':
-      case 'hevc':
-        return 'h265'
-      case 'av1':
-      case 'av1x':
-        return 'av1'
-      case 'vp9':
-        return 'vp9'
-      case 'vp8':
-        return 'vp8'
-      default:
-        return null
-    }
-  }
-  return null
 }
 
 /** Given the full set of browser-supported codecs and an optional
@@ -5611,7 +4794,7 @@ export function useRemoteControl(
       // answers, and the browser family only (no user-agent string).
       paintedBy: sessionPaintedBy,
       pick: sessionPick,
-      rank: rankArm.value,
+      rank: 'one',
       decodes: decodeAnswers(decodeTable.value),
       ua: uaFamily(ua),
       // A phone or a tablet: the platform and the touch points tell an
@@ -5731,7 +4914,7 @@ export function useRemoteControl(
   /** `rc.resume`'s `gap_ms` for the hold in progress, and the paint path that
    *  answers for it. */
   let holdGap: RcHoldPaintGap | null = null
-  let holdGapPath: 'dc' | 'webcodecs' | 'video' | null = null
+  let holdGapPath: 'dc' | 'video' | null = null
   let holdHiddenAtCut = false
   /** The `<video>` path's frames, as the view's frame callback reports them. */
   const videoPaintMark = createPaintGapMark()
@@ -5765,9 +4948,6 @@ export function useRemoteControl(
       if (dcWorker && dcActive.value) {
         holdGapPath = 'dc'
         dcWorker.postMessage({ type: PAINT_GAP_MARK })
-      } else if (webcodecsWorker && webcodecsActive.value) {
-        holdGapPath = 'webcodecs'
-        webcodecsWorker.postMessage({ type: PAINT_GAP_MARK })
       } else {
         holdGapPath = 'video'
         holdGap.marked(videoPaintMark.mark(now))
@@ -5914,8 +5094,8 @@ export function useRemoteControl(
    * Detect the silent-wedge failure mode: pc still reports
    * 'connected' but no media has advanced for seconds (agent-side
    * pipeline death, WS displacement with a zombie peer, one-way
-   * network failure). Progress = ANY of: inbound RTP bytes (classic
-   * <video> + WebCodecs paths), VP9-444 DC frames, HEVC DC frames.
+   * network failure). Progress = ANY of: inbound RTP bytes (the
+   * <video> path), VP9-444 DC frames, HEVC DC frames.
    * Static desktops legitimately go flat → probe with rc:keyframe
    * first (see nextStallAction) and only reconnect when the probe
    * goes unanswered.
@@ -5949,8 +5129,8 @@ export function useRemoteControl(
         reconnectAttempt.value = 0
         // FR-135 R13 (v3) — `<video>` marks no first frame of its own: the
         // track's first media is its paint, and it rides the record that
-        // closes the attempt. A transform or a decode worker says its own.
-        if (sessionPaintedBy === null && sessionDcTransport === null && !webcodecsActive.value) {
+        // closes the attempt. The data-channel worker says its own.
+        if (sessionPaintedBy === null && sessionDcTransport === null) {
           sessionPaintedBy = 'video'
         }
       }
@@ -6335,10 +5515,8 @@ export function useRemoteControl(
   let codecAgentId: string | null = null
   let codecUserPickedThisSession = false
   /** The DC transport this session REQUESTED (agent-caps-gated), or null for
-   *  the legacy RTP track. Set per connect(); gates the RTP-track WebCodecs
-   *  transform machinery, whose "webcodecs path skipped" warnings are
-   *  misleading noise on DC sessions (the track is a dormant placeholder
-   *  there — the DC worker path IS WebCodecs; field 2026-07-28). */
+   *  the RTP track. Set per connect(). On a DC session the track is a dormant
+   *  placeholder, so its media is no `<video>` paint (field 2026-07-28). */
   let sessionDcTransport: string | null = null
   /** FR-77 — the chroma format the current session's cell runs in, so a
    *  decode failure is remembered against the right cell (`hevc:yuv444`
@@ -6364,7 +5542,7 @@ export function useRemoteControl(
    *  the agent converted with (set S: BT.601 matrix, limited range;
    *  `workers/rc-decoder-config.ts`). Resolved beside `sessionChunkFraming`,
    *  before any worker is started: the data-channel worker gets it in its
-   *  `init-canvas`, the RTP WebCodecs worker in its transform's options. */
+   *  `init-canvas`. */
   let sessionColorSpace = false
   /** FR-135 R1 — true when THIS session recovers a decode error in place
    *  (`workers/rc-decode-recovery.ts`), which is all of them unless this
@@ -6383,11 +5561,9 @@ export function useRemoteControl(
    *  every session unless this browser set `0`. Resolved beside
    *  `sessionChunkFraming`, before any worker starts. */
   let sessionClockCal = false
-  /** #3566 — the measurement of the data-channel worker's clock, and of the RTP
-   *  WebCodecs worker's (`startWorkerClockCal`). Null with no worker, or with
-   *  the switch off. */
+  /** #3566 — the measurement of the data-channel worker's clock
+   *  (`startWorkerClockCal`). Null with no worker, or with the switch off. */
   let dcClockCal: ClockCalibration | null = null
-  let webcodecsClockCal: ClockCalibration | null = null
   /** FR-135 R3 — true while the active path's channel is in the worker: the
    *  browser took the transfer. False on the relay, the default. */
   let dcChannelInWorker = false
@@ -6410,11 +5586,6 @@ export function useRemoteControl(
   // connect()'s per-agent restore doesn't clobber a pre-connect pick.
   let resolutionUserPickedThisSession = false
 
-  /** Viewer render path. `video` goes through `<video>` + the browser's
-   *  jitter buffer; `webcodecs` uses the Worker + VideoDecoder + canvas
-   *  path that bypasses it. Persisted per-browser; defaults to `video`
-   *  so the feature stays opt-in while we bed it in. */
-  const renderPath = ref<RcRenderPath>(readStoredRenderPath())
   /** Preferred video transport. `webrtc` is the legacy default; the
    *  user opts in to `data-channel-vp9-444` when they want crystal-
    *  clear 4:4:4 text rendering. The actual negotiation is done on
@@ -6450,58 +5621,19 @@ export function useRemoteControl(
    *  `'auto'` (default), the field is omitted and the agent uses its
    *  own configured default. */
   const vp9Chroma = ref<Vp9ChromaPref>(readStoredVp9Chroma())
-  /** Whether VP9 profile 1 (8-bit 4:4:4) decode is supported on this
-   *  browser. Resolved asynchronously by `isVp9_444DecodeSupported()`
-   *  in `connect()` (and re-checked once on first composable use, so
-   *  the UI can disable the toolbar toggle when unsupported). The UI
-   *  reads this; an unset/false value means the data-channel transport
-   *  is unavailable regardless of the user's stored preference. */
-  const vp9_444Supported = ref<boolean>(false)
-  // Kick off the async probe immediately. We only need the answer at
-  // connect() time so the await isn't latency-critical, but resolving
-  // it eagerly lets the UI disable the toolbar toggle on browsers
-  // that lack VP9 profile 1 support.
-  void isVp9_444DecodeSupported().then((ok) => { vp9_444Supported.value = ok })
-  /** rc.190 — whether WebCodecs AV1 decode is available here (dav1d SW
-   *  ships in Chromium, so ~always true on Chrome). Gates the AV1
-   *  toggle; the HW-vs-SW truth is `viewerDecodeHw` below. */
-  const av1Supported = ref<boolean>(false)
-  void isAv1DecodeSupported().then((ok) => { av1Supported.value = ok })
   /** rc.190 — whether THIS viewer decodes the active session's codec in
    *  hardware (MediaCapabilities `smooth && powerEfficient` at pick
    *  time). `null` = unknown / webrtc path. Surfaces the viewer half of
    *  the HW×HW story in the stats HUD, next to the agent-side
    *  `hardware` flag from `rc:video-info`. */
   const viewerDecodeHw = ref<boolean | null>(null)
-  /** Whether this browser actually supports the WebCodecs path. UI
-   *  reads this to disable the toggle when the APIs aren't present
-   *  (Firefox, Safari < 17, old Chromium). */
-  const webcodecsSupported = ref<boolean>(isWebCodecsSupported())
-  /** The `<canvas>` the view renders into when `renderPath === 'webcodecs'`
-   *  and the session is active. The view writes this ref on mount; the
-   *  composable reads it in `pc.ontrack` to transfer control to the
-   *  worker. Null in `video` mode. */
-  const webcodecsCanvasEl = ref<HTMLCanvasElement | null>(null)
   /** Unified intrinsic dimensions of the rendered remote frame. Driven
-   *  by `<video>.onresize` in classic mode and by worker `first-frame`
-   *  messages in webcodecs mode. The view reads this for `custom`/`original`
+   *  by `<video>.onresize` on the RTP track and by the data-channel worker's
+   *  `first-frame` messages. The view reads this for `custom`/`original`
    *  scale styling + input coord math — one source of truth that works
    *  across both paths. */
   const mediaIntrinsicW = ref(0)
   const mediaIntrinsicH = ref(0)
-  // WebCodecs runtime handles. Created on track-attach, destroyed in
-  // teardown(). Tracked here rather than scoped inside ontrack so
-  // teardown() can reliably stop the worker on disconnect.
-  let webcodecsWorker: Worker | null = null
-  /** `true` once the WebCodecs transform is successfully installed
-   *  on the receiver AND we're committed to painting to the canvas.
-   *  Stays `false` when we fall back (HEVC, missing API, worker
-   *  ctor failure, transferControlToOffscreen throw). The VIEW
-   *  reads this (not the `renderPath` preference) to decide which
-   *  element to mount — so an HEVC session under renderPath='webcodecs'
-   *  correctly renders the `<video>` rather than a permanent black
-   *  canvas. */
-  const webcodecsActive = ref(false)
 
   // P7 — FSR sharpening (see rc-fsr-render.ts). `sharpenMode` is the live
   // setting (persisted + posted to whichever DC worker is active);
@@ -6538,7 +5670,7 @@ export function useRemoteControl(
 
   // FR-135 R3 — the one data-channel video path: `rc-dc-worker.ts`, fed off
   // the `video-bytes` DataChannel, for every codec the agent sends there (VP9,
-  // AV1, H.264, HEVC). Independent of the RTCRtpScriptTransform path above.
+  // AV1, H.264, HEVC).
   // Only one DC video transport is active per session, so there is one worker,
   // one canvas and one set of numbers (Phase Y.3 and rc.78 each had their own
   // until R3).
@@ -6553,8 +5685,7 @@ export function useRemoteControl(
   let dcPathTransport: string | null = null
   /** `true` once the worker has been spun up and the DC opened. The
    *  view (Y.4) reads this to swap a `<canvas>` in for the `<video>`
-   *  element, mirroring how `webcodecsActive` drives the WebCodecs
-   *  path. Stays `false` when the user didn't opt in OR the agent
+   *  element. Stays `false` when the user didn't opt in OR the agent
    *  doesn't honour the transport (no DC ever arrives, so the flag never
    *  flips). */
   const dcActive = ref(false)
@@ -6587,15 +5718,6 @@ export function useRemoteControl(
    *  synthetic OffscreenCanvas. */
   const dcCanvasEl = ref<HTMLCanvasElement | null>(null)
 
-  /** Whether HEVC decode is supported on this browser. Probe runs
-   *  once on composable construction (and re-checks in connect()).
-   *  HEVC has NO software fallback in WebCodecs — Linux Chromium
-   *  and corporate-policy boxes return false here, and the connect
-   *  path falls back to VP9-444-DC or webrtc. */
-  const hevcSupported = ref<boolean>(false)
-  void isHevcDecodeSupported().then((ok) => {
-    hevcSupported.value = ok
-  })
   /** DC transports whose worker FAILED before decoding a single frame this
    *  page-lifetime — i.e. the pre-connect probe said yes and the real
    *  decoder said no (`isConfigSupported` can lie: Chrome 148 accepted
@@ -6603,45 +5725,24 @@ export function useRemoteControl(
    *  enterprise policy later refuses). Without this memory the reconnect
    *  ladder re-ran the SAME rank, re-picked the SAME transport and went
    *  black forever — the probe result hadn't changed, only reality had.
-   *  Consulted by connect() (auto-rank inputs AND the explicit picks, which
-   *  fall through to their existing fallback chains). Deliberately never
+   *  Read by the rank through `failedCells`, for connect and the picker.
+   *  Deliberately never
    *  cleared: a decoder that rejected real bytes once will reject them
    *  after the next probe too; a page reload starts fresh.
    *  `Set<string>` (not RcVideoTransport): the vp9-worker ban site keys by
    *  `sessionDcTransport`, which is a plain string. */
   const failedDcTransports = new Set<string>()
-  /** P7 — whether this browser decodes HEVC Rext 4:4:4 (narrow: Chrome ≥137
-   *  + NV driver ≥572.16, or Intel Gen11+ ≥117). Gates the "HEVC · crisp
-   *  text (4:4:4)" picker entry together with the agent's `hevc_chroma`. */
-  const hevcRextSupported = ref<boolean>(false)
-  void isHevcRextDecodeSupported().then((ok) => {
-    hevcRextSupported.value = ok
-  })
-  /** FR-77 P3b — whether this browser's VideoDecoder accepts H.264 High 4:4:4 (software decode). */
-  const h264High444Supported = ref<boolean>(false)
-  void isH264High444DecodeSupported().then((codec) => {
-    h264High444Supported.value = codec !== null
-  })
-
-  /** FR-135 R13 — which rank this browser runs. Read now for the picker, and
-   *  again at each connect. */
-  const rankArm = ref<RcRankArm>(storedRankLegacy() ? 'legacy' : 'one')
   /** FR-135 R13 — this browser's twelve decode answers (`probeDecodes`),
    *  asked once a page, now, so the picker has them before a person opens it.
-   *  `null` until they arrive, which the picker shows as "checking". Asked
-   *  under the one rank only: a page loaded with `roomler-rc-rank-legacy=1`
-   *  asks none of them (the legacy arm decides from its own probes), and its
-   *  `rc.connect` records carry twelve `U`s. A connect under the one rank asks
-   *  them itself. */
+   *  `null` until they arrive, which the picker shows as "checking". A connect
+   *  asks them itself and waits for the whole table. */
   const decodeTable = ref<DecodeTable | null>(null)
-  if (rankArm.value === 'one') {
-    void probeDecodes().then(
-      (t) => {
-        decodeTable.value = t
-      },
-      () => {},
-    )
-  }
+  void probeDecodes().then(
+    (t) => {
+      decodeTable.value = t
+    },
+    () => {},
+  )
   /** FR-135 R13 — bumped by each ban this page makes, so the picker reads the
    *  failure it has just learned. */
   const failedCellsSeen = ref(0)
@@ -6654,24 +5755,6 @@ export function useRemoteControl(
       : new Set<string>()
     return failedCellKeys(remembered, failedDcTransports)
   }
-  /** FR-135 R13 — the picker's feed before R13, moved here from
-   *  RemoteControl.vue unchanged: what `cellVerdicts` is under the switch. */
-  const legacyCellVerdicts = computed<Availability>(() =>
-    cellAvailability({
-      cells: cellsFromCaps(agent?.value?.capabilities),
-      capsLoaded: !!agent?.value?.capabilities,
-      browser: {
-        av1: av1Supported.value,
-        hevc: hevcSupported.value,
-        hevcRext: hevcRextSupported.value,
-        h264High444: h264High444Supported.value,
-        vp9: vp9_444Supported.value,
-      },
-      failed: agent?.value?.id
-        ? rememberedCellFailures(agent.value.id, globalThis.navigator?.userAgent ?? '')
-        : new Set<string>(),
-    }),
-  )
   /** FR-135 R13 — an external page's device, by the key connect files its
    *  failed cells under (`ext:<code>`, set by `connectExternal`): the page
    *  reads no device row, so it has no agent id. */
@@ -6691,12 +5774,10 @@ export function useRemoteControl(
   })
   /** FR-135 R13 — the picker's verdicts, one per cell. The view binds this;
    *  connect picks from the same rows (`pickRow`), so a cell the picker offers
-   *  is a cell connect runs. Under the switch it is the feed before R13. */
-  const cellVerdicts = computed<Availability>(() =>
-    rankArm.value === 'legacy' ? legacyCellVerdicts.value : availabilityFromRows(rankRowsNow.value),
-  )
+   *  is a cell connect runs. */
+  const cellVerdicts = computed<Availability>(() => availabilityFromRows(rankRowsNow.value))
   /** FR-135 R13 — why the last connect does not run what was chosen, for the
-   *  page to say; `null` when it does (and always under the switch). */
+   *  page to say; `null` when it does. */
   const rankNote = ref<RcRankNote | null>(null)
   /** FR-135 R13 (`rc.connect` v3) — who painted this attempt's first frame,
    *  and the row it ran (`dc:<codec>:<chroma>` or `rtp:h264`). */
@@ -7891,7 +6972,6 @@ export function useRemoteControl(
       maxSeq: target ? PROBE_TARGET.cells : undefined,
       arm: (seq) => {
         dcWorker?.postMessage({ type: 'bench-arm', seq })
-        webcodecsWorker?.postMessage({ type: 'bench-arm', seq })
         videoBench?.arm(seq)
       },
       flush: (batch, final) => {
@@ -8166,7 +7246,7 @@ export function useRemoteControl(
    *  control channel is the session's, not the video's, so it is still open
    *  here. No-op while it is closed. */
   function reportDecodeError(
-    path: 'webcodecs' | 'vp9-444' | 'hevc',
+    path: 'vp9-444' | 'hevc',
     type: string,
     error: unknown,
     codec: unknown,
@@ -8483,27 +7563,10 @@ export function useRemoteControl(
    *  from an agent without `fps-high`. */
   const frameRateAnswer = computed(() => frameRateAnswerOf(videoInfo.value))
 
-  /** Switch render path. Only takes effect on the next `connect()` —
-   *  switching mid-session would require tearing down the receiver
-   *  transform and replacing the DOM element the video paints into,
-   *  which is more disruption than "reconnect to apply". Persisted
-   *  per-browser. If WebCodecs isn't supported on this browser and
-   *  the caller asks for `webcodecs`, we clamp to `video` silently so
-   *  a stored preference from a different browser doesn't brick the
-   *  viewer. */
-  function setRenderPath(p: RcRenderPath) {
-    const next = p === 'webcodecs' && !webcodecsSupported.value ? 'video' : p
-    renderPath.value = next
-    persistRenderPath(next)
-  }
-
-  /** Switch video transport. Only takes effect on the next `connect()`
-   *  — the choice is baked into the rc:session.request payload. If the
-   *  caller asks for `data-channel-vp9-444` but `vp9_444Supported` is
-   *  false (older browser, or the async probe hasn't resolved yet),
-   *  we still persist the preference so the toggle reflects the user
-   *  intent; the actual transport negotiation falls back to webrtc
-   *  on the agent side when its caps don't include the field. */
+  /** Switch video transport. Only takes effect on the next `connect()`,
+   *  whose rank reads it with the device's cells and this browser's
+   *  answers. Persisted whatever this browser decodes, so the picker
+   *  reflects the person's intent. */
   function setVideoTransport(t: RcVideoTransport) {
     videoTransport.value = t
     persistVideoTransport(t)
@@ -8577,7 +7640,7 @@ export function useRemoteControl(
     persistThisDevices(next)
   }
 
-  /** The unified Codec picker as a computed over the four underlying refs.
+  /** The unified Codec picker as a computed over the three underlying refs.
    *  `get` derives the current choice; `set` applies the full tuple through
    *  the existing setters (so persistence + connect-time wiring are unchanged).
    *  Takes effect on the next `connect()`, like the transport/chroma refs it
@@ -8590,7 +7653,6 @@ export function useRemoteControl(
       setVideoTransport(s.videoTransport)
       setVp9Chroma(s.chroma)
       setPreferredCodec(s.preferredCodec)
-      setRenderPath(s.renderPath)
       codecUserPickedThisSession = true
       if (codecAgentId) persistCodecChoice(codecAgentId, choice)
     },
@@ -8607,237 +7669,14 @@ export function useRemoteControl(
   )
 
   /** Persist-free twin of the `codecChoice` setter, used ONLY by the
-   *  connect-time per-agent restore: writes the four refs directly so a
-   *  stored override for agent X never leaks into the four GLOBAL
-   *  localStorage keys (which stay the cross-agent default). Mirrors
-   *  `setRenderPath`'s webcodecs-support fallback. */
+   *  connect-time per-agent restore: writes the three refs directly so a
+   *  stored override for agent X never leaks into the three GLOBAL
+   *  localStorage keys (which stay the cross-agent default). */
   function applyCodecChoiceSettings(choice: RcCodecChoice) {
     const s = codecChoiceToSettings(choice, { h264Rtp: storedH264Rtp() })
     videoTransport.value = s.videoTransport
     vp9Chroma.value = s.chroma
     preferredCodec.value = s.preferredCodec
-    renderPath.value =
-      s.renderPath === 'webcodecs' && !webcodecsSupported.value ? 'video' : s.renderPath
-  }
-
-  /** Install the receiver transform EAGERLY (at pc.ontrack time) so
-   *  Chrome routes encoded frames to the worker from the very first
-   *  RTP packet. The worker decodes into a null sink until a canvas
-   *  arrives via `attachCanvasToWorker()`; once the canvas lands, it
-   *  transfers control + the worker starts painting. Previously we
-   *  waited for the canvas before installing the transform, which
-   *  looked like a race — some Chrome builds seem to lock frames
-   *  onto the default decoder when the transform is assigned after
-   *  the track has already started producing. */
-  function installWebCodecsTransform(receiver: RTCRtpReceiver): boolean {
-    const g = globalThis as unknown as {
-      RTCRtpScriptTransform?: new (worker: Worker, opts: unknown) => unknown
-    }
-    const TransformCtor = g.RTCRtpScriptTransform
-    if (typeof TransformCtor !== 'function') return false
-    // Chrome (≤ 131 at least) installs RTCRtpScriptTransform on an
-    // HEVC receiver without complaint but bypasses it — frames go
-    // straight to the default decoder and our TransformStream never
-    // sees them. Observed 2026-04-24 on Intel UHD + real HEVC track:
-    // `receiver.getStats()` showed framesReceived + framesDecoded
-    // climbing normally while the worker's `first-encoded-frame`
-    // message never fired. Until Chrome closes that gap, auto-fall-
-    // back to the `<video>` path for HEVC so the user sees video
-    // instead of a black canvas.
-    const sdpCodec = codecFromSdp(pc?.currentRemoteDescription?.sdp)
-    const receiverCodec = shortCodecFromReceiver(receiver)
-    const codec = sdpCodec ?? receiverCodec
-    if (codec === 'h265') {
-      console.warn(
-        '[rc] webcodecs path skipped — Chrome does not forward HEVC frames to RTCRtpScriptTransform. Falling back to <video>. Use the Codec toolbar to force H.264 for a guaranteed WebCodecs path.',
-      )
-      return false
-    }
-    // rc.43 — Chrome 148+ regression: RTCRtpScriptTransform attaches +
-    // configure() reports success but encoded frames are never delivered
-    // to the transformer's readable; the worker's 3 s watchdog catches it
-    // and tears down, but Chrome also holds frames off the default path
-    // so the <video> fallback renders blank for 1-2 min. Pre-empt the
-    // broken activation so the <video> path stays unobstructed from the
-    // start.
-    if (isChromeWithBrokenScriptTransform()) {
-      console.warn(
-        '[rc] webcodecs path skipped — Chrome 148+ regressed RTCRtpScriptTransform frame delivery. Falling back to <video>. See useRemoteControl.ts::isChromeWithBrokenScriptTransform for details.',
-      )
-      return false
-    }
-    let worker: Worker
-    try {
-      worker = new Worker(
-        new URL('../workers/rc-webcodecs-worker.ts', import.meta.url),
-        { type: 'module' },
-      )
-    } catch (err) {
-      console.warn('[rc] worker construction failed', err)
-      return false
-    }
-    // #3566 — this worker's own measurement, so an answer from an older worker
-    // can never reach a newer one's.
-    let clockCal: ClockCalibration | null = null
-    worker.onmessage = (ev) => {
-      const msg = ev.data as Record<string, unknown>
-      if (!msg || typeof msg.type !== 'string') return
-      if (clockCal?.onWorkerMessage(msg)) return
-      if (msg.type === 'bench-probe') {
-        onBenchProbe(msg.seq, msg.paintedAt, 'webcodecs')
-        return
-      }
-      // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
-      if (msg.type === PAINT_GAP_MARKED || msg.type === PAINT_GAP_CLOSED) {
-        if (holdGapPath === 'webcodecs' && worker === webcodecsWorker) {
-          if (msg.type === PAINT_GAP_MARKED) holdGap?.marked(msg.sinceMs)
-          else holdGap?.closed(msg.gapMs)
-        }
-        return
-      }
-      if (msg.type === 'request-keyframe') {
-        // FR-130 P2 — the worker rebuilt its decoder without the colour
-        // space and waits for a key frame to start it.
-        requestKeyframe()
-        return
-      }
-      if (msg.type === 'first-frame' && typeof msg.width === 'number' && typeof msg.height === 'number') {
-        mediaIntrinsicW.value = msg.width
-        mediaIntrinsicH.value = msg.height
-        // FR-135 R13 (v3) — the transform's reach is what its retirement waits on.
-        sessionPaintedBy ??= 'transform'
-        markConnect('first_frame')
-        logConnectTiming('first-frame')
-        // FR-130 P2 — what the decoder says it produced (P3 reads it per session).
-        console.info('[rc] webcodecs first frame', msg.width, 'x', msg.height, '| decoded colour space', colorSpaceLabel(msg.colorSpace))
-      } else if (msg.type === 'colorspace-dropped') {
-        warnColorSpaceDropped('webcodecs', msg)
-      } else if (msg.type === 'transform-active') {
-        console.info('[rc] webcodecs transform active', msg)
-      } else if (msg.type === 'first-encoded-frame' || msg.type === 'early-encoded-frame') {
-        console.info('[rc] webcodecs encoded frame', msg)
-      } else if (msg.type === 'reader-heartbeat') {
-        console.info('[rc] webcodecs heartbeat', msg)
-      } else if (msg.type === 'watchdog') {
-        // Chrome's RTCRtpScriptTransform silently drops frames for
-        // some codec/version combos (HEVC ≤ Chrome 131, also H.264
-        // in some 2026-04-26 builds). The default decoder still gets
-        // the frames via our pipeThrough → writable, so the
-        // <video> element would render fine — we just need to swap
-        // the DOM. Tear down the worker; webcodecsActive flips to
-        // false; the view's `isWebCodecsRender` computed reverts;
-        // Vue mounts <video> and the existing srcObject watcher
-        // wires the stream. No reconnect needed.
-        console.warn('[rc] webcodecs watchdog fired — auto-fallback to <video>', msg)
-        stopWebCodecsPath()
-      } else if (
-        msg.type === 'decoder-error'
-        || msg.type === 'decoder-configure-error'
-        || msg.type === 'decode-error'
-        || msg.type === 'reader-error'
-        || msg.type === 'pipe-error'
-      ) {
-        // FR-132 P1 — counted on the agent, before the fallback below.
-        reportDecodeError('webcodecs', msg.type, msg.error, msg.codec ?? codec)
-        // rc.43 — pre-rc.43 we only logged. Decoder errors after a
-        // successful configure() (Chrome 148 VP9 profile-1 path,
-        // mid-session codec change) would leave the canvas blank with
-        // no recovery. Tear down so the view re-mounts <video> and the
-        // standard RTP path takes over.
-        console.warn('[rc] webcodecs worker error — auto-fallback to <video>', msg)
-        stopWebCodecsPath()
-      }
-    }
-    console.info('[rc] webcodecs path activating; codec:', codec, '(sdp:', sdpCodec, ' receiver:', receiverCodec, ')')
-    try {
-      ;(receiver as unknown as { transform: unknown }).transform = new TransformCtor(
-        worker,
-        // FR-130 P2 — `colorSpace` rides the options, not `init-canvas`: the
-        // worker configures its decoder when the transform starts, which can
-        // be before the canvas mounts. See `sessionColorSpace`.
-        { codec, colorSpace: sessionColorSpace },
-      )
-    } catch (err) {
-      console.warn('[rc] setting receiver.transform failed', err)
-      worker.terminate()
-      return false
-    }
-    webcodecsWorker = worker
-    webcodecsActive.value = true
-    // #3566 — its bench paint stamps go back on the page's clock.
-    clockCal = startWorkerClockCal(worker, 'webcodecs')
-    webcodecsClockCal = clockCal
-    // If the canvas is already mounted, attach it now; otherwise
-    // the watcher picks it up when it lands.
-    if (webcodecsCanvasEl.value) {
-      attachCanvasToWorker(webcodecsCanvasEl.value)
-    }
-    // Kick a getStats diagnostic to confirm whether RTP is actually
-    // flowing to this receiver — if bytesReceived rises but the
-    // worker never posts `first-encoded-frame`, Chrome is dropping
-    // frames before the transform.
-    scheduleInboundRtpDiagnostic(receiver)
-    return true
-  }
-
-  /** Hand an OffscreenCanvas to the worker so it can start painting.
-   *  Returns false on transfer failure. Called immediately from
-   *  `installWebCodecsTransform` when the canvas is already there,
-   *  or later from the `webcodecsCanvasEl` watcher. */
-  function attachCanvasToWorker(canvasEl: HTMLCanvasElement): boolean {
-    if (!webcodecsWorker) return false
-    let offscreen: OffscreenCanvas
-    try {
-      offscreen = canvasEl.transferControlToOffscreen()
-    } catch (err) {
-      console.warn('[rc] transferControlToOffscreen failed', err)
-      return false
-    }
-    try {
-      webcodecsWorker.postMessage(
-        { type: 'init-canvas', canvas: offscreen, bench: sessionBench },
-        [offscreen],
-      )
-      console.info('[rc] webcodecs: canvas attached to worker')
-      return true
-    } catch (err) {
-      console.warn('[rc] worker init-canvas post failed', err)
-      return false
-    }
-  }
-
-  function scheduleInboundRtpDiagnostic(receiver: RTCRtpReceiver) {
-    let ticks = 0
-    const interval = setInterval(async () => {
-      ticks += 1
-      if (ticks > 5 || !webcodecsActive.value) {
-        clearInterval(interval)
-        return
-      }
-      try {
-        const stats = await receiver.getStats()
-        stats.forEach((r: { type?: string; bytesReceived?: number; framesReceived?: number; framesDecoded?: number }) => {
-          if (r.type === 'inbound-rtp') {
-            console.info('[rc] webcodecs diag inbound-rtp', {
-              tick: ticks,
-              bytesReceived: r.bytesReceived,
-              framesReceived: r.framesReceived,
-              framesDecoded: r.framesDecoded,
-            })
-          }
-        })
-      } catch { /* ignore */ }
-    }, 1000)
-  }
-
-  function stopWebCodecsPath() {
-    webcodecsActive.value = false
-    webcodecsClockCal?.stop()
-    webcodecsClockCal = null
-    if (!webcodecsWorker) return
-    try { webcodecsWorker.postMessage({ type: 'close' }) } catch { /* ignore */ }
-    try { webcodecsWorker.terminate() } catch { /* ignore */ }
-    webcodecsWorker = null
   }
 
   // ── 2026-07-24 freeze triangulation (round 3) ─────────────────────────────
@@ -8978,24 +7817,6 @@ export function useRemoteControl(
       longTasksPerSec: lt.perSec,
       longTaskMsPerSec: lt.msPerSec,
     }
-  }
-
-  /** rc.61, rc.62, rc.190 — the VP9 codec string for the worker: an explicit
-   *  override wins (the auto-rank's or the HEVC fallback's forced 4:2:0, and
-   *  the AV1 and H.264 transports' own strings); else the user's `vp9Chroma`
-   *  when it is not `auto` (it went to the agent as `chroma_pref` in
-   *  `rc:session.request`, so the agent emits that format); else the agent's
-   *  advertised default. `yuv420` is profile 0 (`vp09.00.10.08`), anything
-   *  else, pre-rc.61 agents included, profile 1 (`vp09.01.10.08`). A mismatch
-   *  with the bitstream the agent actually sends leaves the canvas blank. */
-  function vp9DcCodec(codecOverride?: string): string {
-    let effectiveChroma: string | undefined
-    if (vp9Chroma.value === 'yuv420' || vp9Chroma.value === 'yuv444') {
-      effectiveChroma = vp9Chroma.value
-    } else {
-      effectiveChroma = agent?.value?.capabilities?.vp9_chroma
-    }
-    return codecOverride ?? (effectiveChroma === 'yuv420' ? 'vp09.00.10.08' : 'vp09.01.10.08')
   }
 
   /** FR-135 R3 — boot the one data-channel decode worker
@@ -9460,16 +8281,6 @@ export function useRemoteControl(
     } catch (err) {
       console.warn(`[rc] ${dcPathLabel ?? 'dc'}: transferControlToOffscreen failed`, err)
     }
-  })
-
-  // Late-canvas watcher. The transform is installed eagerly in
-  // pc.ontrack, but the canvas is gated on phase === 'connected'
-  // so it mounts after ontrack fires. When it mounts, hand the
-  // OffscreenCanvas to the already-running worker so it can start
-  // painting what it's been decoding.
-  watch(webcodecsCanvasEl, (el) => {
-    if (!el || !webcodecsWorker) return
-    attachCanvasToWorker(el)
   })
 
   function startStatsPoll() {
@@ -10437,7 +9248,6 @@ export function useRemoteControl(
     resetClockSync()
     // FR-16 L4 — the run's last batch, filed under what named it at its start (#4664).
     stopBench()
-    stopWebCodecsPath()
     stopDcPath()
     for (const ch of Object.values(channels)) {
       try { ch.close() } catch { /* ignore */ }
@@ -10778,7 +9588,7 @@ export function useRemoteControl(
       // `remoteAudioStream` to a hidden <audio autoplay> element; if
       // the browser blocks autoplay-with-sound we flip
       // `audioAutoplayBlocked` so the view can offer a one-click unmute.
-      // Return early — none of the video/WebCodecs plumbing below
+      // Return early — none of the video plumbing below
       // applies to an audio track.
       if (ev.track.kind === 'audio') {
         remoteAudioStream.value = new MediaStream([ev.track])
@@ -10793,46 +9603,6 @@ export function useRemoteControl(
       // single-track case we have today.
       remoteStream.value = new MediaStream([ev.track])
       hasMedia.value = true
-      // Try the WebCodecs bypass first when the user opted in AND the
-      // browser supports it. If the canvas hasn't mounted yet (common
-      // — ontrack fires in 'negotiating' while the canvas is gated on
-      // 'connected'), stash the receiver; the watcher on
-      // webcodecsCanvasEl below picks it up as soon as the canvas
-      // mounts.
-      // DC sessions: the video track is a dormant placeholder (frames ride
-      // the data channel into the DC worker — already WebCodecs); skip the
-      // RTP-track transform machinery SILENTLY so its 'webcodecs path
-      // skipped' warnings stop crying wolf. Rare legacy combo (explicit DC
-      // pick vs an old agent that silently falls back to RTP) renders via
-      // <video> — video still plays, only the canvas bypass is skipped.
-      const wantsWebCodecs =
-        sessionDcTransport == null
-        && renderPath.value === 'webcodecs'
-        && webcodecsSupported.value
-        && ev.track.kind === 'video'
-      if (wantsWebCodecs) {
-        // Hint the default receiver path toward low-latency so the
-        // brief window before the transform lands doesn't buffer.
-        try {
-          const receiver = ev.receiver as RTCRtpReceiver & {
-            jitterBufferTarget?: number | null
-            playoutDelayHint?: number | null
-          }
-          receiver.jitterBufferTarget = 0
-          receiver.playoutDelayHint = 0
-        } catch { /* best-effort */ }
-        // Install the transform EAGERLY — canvas is attached later
-        // when it mounts. This gets Chrome's RTP pipeline routing
-        // frames to our worker from the first packet; waiting for
-        // the canvas mount (phase === 'connected') meant the default
-        // decoder locked in first on some Chrome builds and the
-        // transform stopped receiving anything.
-        if (installWebCodecsTransform(ev.receiver)) {
-          return
-        }
-        // Install failed (no RTCRtpScriptTransform, worker throw,
-        // etc.) — fall through to classic <video> path.
-      }
       // Tell the browser we care about latency, not playback smoothness.
       // Chromium enforces a soft ~80 ms floor regardless, but asking
       // for zero still shaves ~30-50 ms off the previous 50 ms setting
@@ -11821,35 +10591,19 @@ export function useRemoteControl(
     // teardown() stops + clears it.
     startStatsPoll()
 
-    // Resolve VP9-444 decode support before sending the request so
-    // we only advertise `data-channel-vp9-444` when the browser can
-    // actually decode it. The eager probe in the composable ctor
-    // has likely already resolved by now, but await once more in
-    // case `connect()` runs on first paint. Falling back silently
-    // to webrtc when the user opted in but the browser lacks
-    // support keeps the UX boring rather than broken.
     sessionDcTransport = null
     let preferredTransport: RcVideoTransport | null = null
-    // rc.186 — set to 'yuv420' when we fall back from software-HEVC to VP9
-    // so the fallback lands on VP9 profile 0 (hardware-decoded), overriding
-    // the user's chroma choice for the fallback session only.
+    // The row's chroma, sent as `chroma_pref` on every VP9 request, and whether
+    // an HEVC or an H.264 row runs at 4:4:4 (`chroma_pref` there too).
     let chromaOverride: string | null = null
-    // P2 — the avc1 codec string the H.264-DC worker should configure with
-    // (probe-ladder result); null when H.264-DC isn't in play.
-    let h264DcCodec: string | null = null
-    // P7 — true when the hevc-444 pick passed BOTH Rext gates (browser
-    // probe + agent hevc_chroma); drives the worker codec override + the
-    // chroma_pref field.
     let hevcRextPick = false
-    // FR-77 P3b — the H.264 High 4:4:4 pick (both gates passed).
     let h264_444Pick = false
     viewerDecodeHw.value = null
     // FR-77 — cells whose decoder failed on real bytes for THIS device in
-    // this browser build stay out of every rank and pick, across page loads
-    // (the page-scoped `failedDcTransports` alone re-picked a proven-bad
-    // decoder on the next visit). A 4:2:0 failure bans the transport; a
-    // 4:4:4 failure only bans the 4:4:4 cell, since 4:2:0 on the same codec
-    // is a different decoder path.
+    // this browser build stay out of the rank, across page loads
+    // (`failedCells`: a 4:2:0 failure covers both chromas of its codec, a
+    // 4:4:4 failure only its own cell). A remembered 4:2:0 failure also bans
+    // its transport for the rest of this page, as it always has.
     const remembered = codecAgentId
       ? rememberedCellFailures(codecAgentId, globalThis.navigator?.userAgent ?? '')
       : new Set<string>()
@@ -11857,321 +10611,47 @@ export function useRemoteControl(
     if (remembered.has('hevc:yuv420')) failedDcTransports.add('data-channel-hevc')
     if (remembered.has('h264:yuv420')) failedDcTransports.add('data-channel-h264')
     if (remembered.has('vp9:yuv420')) failedDcTransports.add('data-channel-vp9-444')
-    const hevc444Remembered = remembered.has('hevc:yuv444')
-    const vp9_444Remembered = remembered.has('vp9:yuv444')
-    const h264_444Remembered = remembered.has('h264:yuv444')
-    const sessionTransport = transportForSession(videoTransport.value, agent?.value?.capabilities)
-    if (sessionTransport !== videoTransport.value) {
-      console.info(
-        `[rc] ${videoTransport.value} not advertised by this agent — running the auto rank for this session.`,
-      )
-    }
     // FR-135 R13 — one rank over the device's cells: the picker's rows, so a
     // pick the picker offers is the pick that runs, and the row carries the
-    // decoder's string and the request's chroma. Under this browser's
-    // `roomler-rc-rank-legacy=1` the readings below run as they always have.
-    const rankLegacy = storedRankLegacy()
-    rankArm.value = rankLegacy ? 'legacy' : 'one'
+    // decoder's string and the request's chroma.
     rankNote.value = null
-    let rankPick: RankPick | null = null
-    if (!rankLegacy) {
-      // Awaited whole, as the legacy probes are, so the rank never reads a
-      // pending answer.
-      const table = await probeDecodes()
-      decodeTable.value = table
-      const rankCaps = agent?.value?.capabilities
-      const chosen = pickerFromChoice(codecChoice.value)
-      rankPick = pickRow(
-        rankRows({
-          cells: cellsFromCaps(rankCaps),
-          dc: dcCodecsFromCaps(rankCaps),
-          table,
-          failed: failedCells(codecAgentId),
-          capsLoaded: !!rankCaps,
-        }),
-        {
-          codec: chosen.codec,
-          chroma: chosen.chroma,
-          priority: priority.value,
-          // `roomler-rc-h264-rtp` maps a plain H.264 pick to the track.
-          rtpOnly: sessionTransport === 'webrtc',
-        },
-      )
-      const row = rankPick.row
-      if (row.transport !== 'webrtc') {
-        preferredTransport = row.transport
-        // The request's chroma is the row's, sent where it always has been:
-        // always for VP9, and for HEVC and H.264 at 4:4:4.
-        if (row.codec === 'vp9') chromaOverride = row.chroma
-        hevcRextPick = row.codec === 'hevc' && row.chroma === 'yuv444'
-        h264_444Pick = row.codec === 'h264' && row.chroma === 'yuv444'
-        if (row.codec === 'h264') h264DcCodec = row.string
-      }
-      viewerDecodeHw.value = row.decHw
-      console.info(
-        `[rc] one rank → ${row.transport === 'webrtc' ? 'webrtc' : `${row.transport} ${row.chroma} ${row.string}`} (rung ${rankPick.rung})`,
-      )
-      if (rankPick.reason) {
-        rankNote.value = { transport: row.transport, codec: row.codec, chroma: row.chroma, reason: rankPick.reason }
-        console.info(`[rc] the session does not run the pick (${codecChoice.value}): ${rankPick.reason}`)
-      }
-    } else if (sessionTransport === 'auto') {
-      // rc.190 (A3) — HW×HW auto-rank. A codec is only smooth when it's
-      // hardware on BOTH ends (field: VP9 is SW-encoded on non-Intel
-      // hosts; HEVC/AV1 can be SW-decoded on weak viewers). Cross the
-      // agent's advertised encoders with this browser's MediaCapabilities
-      // and pick the best pair; explicit user picks skip this entirely.
-      const caps = agent?.value?.capabilities
-      const [av1Hw, hevcHw, hevcDec, vp9Hw, vp9Dec, h264Hw, h264Codec, hevcRext, h264High444, vp9Dec420] = await Promise.all([
-        probeAv1Hw(),
-        probeHevcHw(),
-        probeHevcDec(),
-        probeVp9Hw(),
-        probeVp9_444(),
-        probeH264Hw(),
-        probeH264Dc(),
-        probeHevcRext(),
-        probeH264High444(),
-        probeVp9_420(),
-      ])
-      vp9_444Supported.value = vp9Dec
-      hevcSupported.value = hevcDec
-      hevcRextSupported.value = hevcRext
-      h264High444Supported.value = h264High444 !== null
-      // FR-77 — the agent's HEVC 4:4:4 cell, read through the one derivation
-      // (new `video_cells` or the legacy `hevc_chroma`), never optimistic.
-      const agentHevc444 = cellsFromCaps(caps).some(
-        (c) => c.codec === 'hevc' && c.chroma.includes('yuv444'),
-      )
-      // FR-77 P3b — the H.264 4:4:4 cell (NVENC High 4:4:4) and a HARDWARE
-      // VP9 4:4:4 cell (vp9_qsv profile 1), for the explicit-4:4:4 rungs.
-      const cellsNow = cellsFromCaps(caps)
-      const agentH264_444 = cellsNow.some((c) => c.codec === 'h264' && c.chroma.includes('yuv444'))
-      const agentVp9Hw444 = cellsNow.some((c) => c.codec === 'vp9' && c.hw && c.chroma.includes('yuv444'))
-      const pick = pickAutoTransport({
-        chromaPref: vp9_444Remembered && vp9Chroma.value !== 'yuv420' ? 'auto' : vp9Chroma.value,
-        agentHevc444: agentHevc444 && !hevc444Remembered,
-        viewerHevcRext: hevcRext && !hevc444Remembered,
-        agentH264_444: agentH264_444 && !h264_444Remembered,
-        viewerH264High444: h264High444 !== null && !h264_444Remembered,
-        agentVp9Hw444: agentVp9Hw444 && !vp9_444Remembered,
-        agentTransports: caps?.transports ?? [],
-        agentHwEncoders: caps?.hw_encoders ?? [],
-        viewerAv1Hw: av1Hw && !failedDcTransports.has('data-channel-av1'),
-        viewerHevcHw: hevcHw && !failedDcTransports.has('data-channel-hevc'),
-        // The WebCodecs config probe — the contract the worker configures
-        // against; MC (`hevcHw` above) alone diverges on Edge.
-        viewerHevcDecodable: hevcDec,
-        viewerVp9Hw: vp9Hw && !failedDcTransports.has('data-channel-vp9-444'),
-        viewerVp9Decodable: vp9Dec && !failedDcTransports.has('data-channel-vp9-444'),
-        // #2231 — profile 0 alone (Firefox) takes the VP9 DataChannel at 4:2:0
-        // when the RTP track has no H.264 for it.
-        viewerVp9_420Decodable: vp9Dec420 && !failedDcTransports.has('data-channel-vp9-444'),
-        viewerRtpH264: allBrowserCaps.length === 0 || allBrowserCaps.includes('h264'),
-        // P2— H.264-DC needs both the HW-smooth verdict AND an accepted
-        // Annex-B avc1 config (the worker configures with the latter).
-        viewerH264Hw: h264Hw && h264Codec !== null
-          && !failedDcTransports.has('data-channel-h264'),
-        // Sharper can upgrade the SW VP9 rung to full chroma - see the
-        // chroma note on `pickAutoTransport`.
+    // Awaited whole, so the rank never reads a pending answer.
+    const table = await probeDecodes()
+    decodeTable.value = table
+    const rankCaps = agent?.value?.capabilities
+    const chosen = pickerFromChoice(codecChoice.value)
+    const rankPick = pickRow(
+      rankRows({
+        cells: cellsFromCaps(rankCaps),
+        dc: dcCodecsFromCaps(rankCaps),
+        table,
+        failed: failedCells(codecAgentId),
+        capsLoaded: !!rankCaps,
+      }),
+      {
+        codec: chosen.codec,
+        chroma: chosen.chroma,
         priority: priority.value,
-      })
-      preferredTransport = pick.transport
-      chromaOverride = pick.chromaOverride
-      if (pick.transport === 'data-channel-h264') {
-        // FR-77 P3b — the High 4:4:4 pick configures the worker with the
-        // High 4:4:4 string and sends chroma_pref yuv444.
-        h264_444Pick = pick.chromaOverride === 'yuv444'
-        h264DcCodec = h264_444Pick ? h264High444 : h264Codec
-      }
-      // FR-77 — the rank picked the HEVC Rext cell: the request carries
-      // chroma_pref yuv444 exactly as an explicit hevc-444 pick would.
-      if (pick.transport === 'data-channel-hevc' && pick.chromaOverride === 'yuv444') {
-        hevcRextPick = true
-      }
-      viewerDecodeHw.value =
-        pick.transport === 'data-channel-av1'
-          ? av1Hw
-          : pick.transport === 'data-channel-hevc'
-            ? hevcHw
-            : pick.transport === 'data-channel-vp9-444'
-              ? // Profile 1 has no fixed-function decode anywhere - claiming
-                // `dec HW` on a 4:4:4 pick would make the badge lie, which is
-                // the exact thing rc.87's real-encoder plumbing exists to stop.
-                pick.chromaOverride === 'yuv444'
-                ? false
-                : vp9Hw
-              : pick.transport === 'data-channel-h264'
-                ? (h264_444Pick ? false : h264Hw)
-                : null
-      console.info(`[rc] auto transport → ${pick.transport ?? 'webrtc'} (${pick.reason})`)
-    } else if (sessionTransport === 'data-channel-h264') {
-      // P2 — explicit H.264 pick. Prefer the DC + WebCodecs pipeline when
-      // BOTH ends support it: the agent must advertise the transport (old
-      // agents don't → the legacy RTP track + <video> is exactly what they
-      // will send), and this browser must accept a description-less
-      // Annex-B avc1 config (probe ladder). On either miss we stay on the
-      // RTP path silently — same behaviour as before P2.
-      const h264Caps = agent?.value?.capabilities
-      const agentHasH264Dc = (h264Caps?.transports ?? []).includes('data-channel-h264')
-      const codec = agentHasH264Dc ? await probeH264Dc() : null
-      if (agentHasH264Dc && codec && !failedDcTransports.has('data-channel-h264')) {
-        preferredTransport = 'data-channel-h264'
-        h264DcCodec = codec
-        viewerDecodeHw.value = await probeH264Hw()
-        // FR-77 P3b — explicit 4:4:4 (or Sharper on chroma Auto) on H.264:
-        // High 4:4:4 Predictive when this browser's VideoDecoder accepts the
-        // string AND the agent opened the cell. Either missing → the normal
-        // 4:2:0 session, said so in the console.
-        if (
-          resolveChroma(vp9Chroma.value, priority.value, true) === 'yuv444'
-          && !h264_444Remembered
-        ) {
-          const high444 = await probeH264High444()
-          h264High444Supported.value = high444 !== null
-          const agent444 = cellsFromCaps(h264Caps).some(
-            (c) => c.codec === 'h264' && c.chroma.includes('yuv444'),
-          )
-          if (high444 && agent444) {
-            h264DcCodec = high444
-            h264_444Pick = true
-            viewerDecodeHw.value = false
-          } else {
-            console.info(
-              high444
-                ? '[rc] H.264 4:4:4 dropped — the agent has no H.264 4:4:4 cell (non-NVENC host / older agent). Running H.264 4:2:0.'
-                : '[rc] H.264 4:4:4 dropped — this browser lacks WebCodecs High 4:4:4 decode. Running H.264 4:2:0.',
-            )
-          }
-        }
-      } else if (failedDcTransports.has('data-channel-h264')) {
-        console.info(
-          '[rc] data-channel-h264 dropped — its decoder failed on real bytes earlier this page. Falling back to the RTP track.',
-        )
-      } else {
-        console.info(
-          agentHasH264Dc
-            ? '[rc] data-channel-h264 dropped — WebCodecs Annex-B avc1 decode unsupported here. Falling back to the RTP track.'
-            : '[rc] data-channel-h264 not advertised by this agent — using the legacy RTP track.',
-        )
-      }
-    } else if (sessionTransport === 'data-channel-av1') {
-      // rc.190 — explicit AV1 pick. Chromium always has dav1d SW decode,
-      // so gate only on decodability; the badge surfaces HW vs SW truth.
-      const decodable = av1Supported.value || (await probeAv1Dec())
-      av1Supported.value = decodable
-      if (decodable && !failedDcTransports.has('data-channel-av1')) {
-        preferredTransport = 'data-channel-av1'
-        viewerDecodeHw.value = await isAv1HwDecodeSupported()
-      } else if (failedDcTransports.has('data-channel-av1')) {
-        console.info(
-          '[rc] data-channel-av1 dropped — its decoder failed on real bytes earlier this page. Falling back to webrtc.',
-        )
-      } else {
-        console.info(
-          '[rc] preferred_transport=data-channel-av1 dropped — WebCodecs AV1 decode unsupported here. Falling back to webrtc.',
-        )
-      }
-    } else if (sessionTransport === 'data-channel-vp9-444') {
-      const supported = vp9_444Supported.value || (await probeVp9_444())
-      vp9_444Supported.value = supported
-      // #2231 — profile 0 only (Firefox): the DataChannel still runs, at 4:2:0.
-      const profile0Only = !supported && (await probeVp9_420())
-      if ((supported || profile0Only) && !failedDcTransports.has('data-channel-vp9-444')) {
-        preferredTransport = 'data-channel-vp9-444'
-        viewerDecodeHw.value = await isVp9HwDecodeSupported()
-        // FR-77 — chroma "Auto" on an explicit VP9 pick follows the Priority
-        // dial (it used to send nothing, which the agent reads as profile 1);
-        // a remembered profile-1 decode failure pins 4:2:0, and so does a
-        // browser that decodes only profile 0.
-        if (vp9_444Remembered || profile0Only) {
-          chromaOverride = 'yuv420'
-        } else if (vp9Chroma.value === 'auto') {
-          chromaOverride = resolveChroma('auto', priority.value, true)
-        }
-        if ((chromaOverride ?? vp9Chroma.value) === 'yuv444') {
-          // Profile 1 has no fixed-function decode anywhere.
-          viewerDecodeHw.value = false
-        }
-      } else if (failedDcTransports.has('data-channel-vp9-444')) {
-        console.info(
-          '[rc] data-channel-vp9-444 dropped — its decoder failed on real bytes earlier this page. Falling back to webrtc.',
-        )
-      } else {
-        console.info(
-          '[rc] preferred_transport=data-channel-vp9-444 dropped — VideoDecoder.isConfigSupported(vp09.01.10.08) returned false. Falling back to webrtc.',
-        )
-      }
-    } else if (sessionTransport === 'data-channel-hevc') {
-      // rc.78 — HEVC over DataChannel (Option B). rc.186 — require
-      // HARDWARE + real-time-smooth decode, not just "decodable":
-      // `isConfigSupported` returns true even for software / too-slow HEVC,
-      // and a weak iGPU then hangs at 1080p+/40fps (field: Iris Xe backs up
-      // → keyframe spiral → 1-2 s hang, while VP9 4:2:0 is smooth on the
-      // same device). `isHevcHwDecodeSupported()` gates on MediaCapabilities
-      // `smooth` + `powerEfficient`. On failure we fall back to VP9 4:2:0
-      // (profile 0 = universal fixed-function HW decode) — NOT VP9-444
-      // (profile 1), which is ALSO software-decoded and would hang too.
-      const decodable = hevcSupported.value || (await probeHevcDec())
-      hevcSupported.value = decodable
-      const hwSmooth = decodable
-        && !failedDcTransports.has('data-channel-hevc')
-        && (await probeHevcHw())
-      if (hwSmooth) {
-        preferredTransport = 'data-channel-hevc'
-        viewerDecodeHw.value = true
-        // P7 — the hevc-444 pick (chroma yuv444 on the HEVC transport):
-        // honour it only when BOTH ends do Rext — this browser's probe AND
-        // the agent's advertised hevc_chroma. Either missing → silently run
-        // the normal 4:2:0 HEVC session (no chroma_pref sent).
-        // FR-77 — chroma "Auto" on an explicit HEVC pick follows the Priority
-        // dial (Sharper ⇒ try Rext); a remembered Rext decode failure keeps
-        // the session on 4:2:0 without re-trying the broken cell.
-        if (
-          resolveChroma(vp9Chroma.value, priority.value, true) === 'yuv444'
-          && !hevc444Remembered
-        ) {
-          const rext = hevcRextSupported.value || (await probeHevcRext())
-          hevcRextSupported.value = rext
-          const agentRext = cellsFromCaps(agent?.value?.capabilities).some(
-            (c) => c.codec === 'hevc' && c.chroma.includes('yuv444'),
-          )
-          if (rext && agentRext) {
-            hevcRextPick = true
-          } else {
-            console.info(
-              rext
-                ? '[rc] HEVC 4:4:4 dropped — agent does not advertise hevc_chroma yuv444 (non-nvenc host / older agent). Running HEVC 4:2:0.'
-                : '[rc] HEVC 4:4:4 dropped — this browser lacks WebCodecs Rext decode (Chrome ≥137 + NV driver ≥572.16, or Intel Gen11+). Running HEVC 4:2:0.',
-            )
-          }
-        }
-      } else {
-        const profile1 = vp9_444Supported.value || (await probeVp9_444())
-        vp9_444Supported.value = profile1
-        // #2231 — this fallback always runs at 4:2:0, so profile 0 is enough.
-        const vp9Ok = profile1 || (await probeVp9_420())
-        // #3167 — a fallback the agent does not offer is the same black session.
-        const fallback = vp9Ok
-          && !failedDcTransports.has('data-channel-vp9-444')
-          && transportForSession('data-channel-vp9-444', agent?.value?.capabilities) !== 'auto'
-        if (fallback) {
-          console.info(
-            decodable
-              ? '[rc] data-channel-hevc dropped — HEVC decode is software / not real-time-smooth here (MediaCapabilities.smooth/powerEfficient). Falling back to VP9 4:2:0 (hardware).'
-              : '[rc] data-channel-hevc dropped — HEVC decode unsupported. Falling back to VP9 4:2:0.',
-          )
-          preferredTransport = 'data-channel-vp9-444'
-          // Force 4:2:0 (VP9 profile 0, hardware-decoded); 4:4:4 (profile 1)
-          // would be software again and defeat the fallback.
-          chromaOverride = 'yuv420'
-          viewerDecodeHw.value = await isVp9HwDecodeSupported()
-        } else {
-          console.info(
-            '[rc] data-channel-hevc dropped + VP9 also unsupported. Falling back to webrtc.',
-          )
-        }
-      }
+        // `roomler-rc-h264-rtp` maps a plain H.264 pick to the track.
+        rtpOnly: videoTransport.value === 'webrtc',
+      },
+    )
+    const row = rankPick.row
+    if (row.transport !== 'webrtc') {
+      preferredTransport = row.transport
+      // The request's chroma is the row's, sent where it always has been:
+      // always for VP9, and for HEVC and H.264 at 4:4:4.
+      if (row.codec === 'vp9') chromaOverride = row.chroma
+      hevcRextPick = row.codec === 'hevc' && row.chroma === 'yuv444'
+      h264_444Pick = row.codec === 'h264' && row.chroma === 'yuv444'
+    }
+    viewerDecodeHw.value = row.decHw
+    console.info(
+      `[rc] one rank → ${row.transport === 'webrtc' ? 'webrtc' : `${row.transport} ${row.chroma} ${row.string}`} (rung ${rankPick.rung})`,
+    )
+    if (rankPick.reason) {
+      rankNote.value = { transport: row.transport, codec: row.codec, chroma: row.chroma, reason: rankPick.reason }
+      console.info(`[rc] the session does not run the pick (${codecChoice.value}): ${rankPick.reason}`)
     }
 
     // #1631 - the decode probes above suspend too. Nothing else does between
@@ -12245,31 +10725,10 @@ export function useRemoteControl(
     // an agent with a plan says so, and `onMediaPlan` shows the track (FR-135 R2).
     // FR-135 R3 — one worker for every DC transport; what differs is the
     // codec string and the name the path goes by (`DcPathLabel`).
-    if (rankPick && preferredTransport !== null && rankPick.row.string !== null) {
+    if (preferredTransport !== null && rankPick.row.string !== null) {
       // FR-135 R13 — the row's string: the profile the worker configures is
       // the chroma the request asks for, by construction.
       startDcPath(preferredTransport === 'data-channel-hevc' ? 'hevc' : 'vp9-444', rankPick.row.string, preferredTransport)
-    } else if (preferredTransport === 'data-channel-vp9-444') {
-      // rc.190 - when the pick forced 4:2:0 (auto-rank / HEVC fallback),
-      // configure the worker for profile 0 explicitly so the codec
-      // string matches the bitstream the agent will emit, instead of
-      // deriving from the user's chroma pref (which may say 4:4:4).
-      startDcPath('vp9-444', vp9DcCodec(chromaOverride === 'yuv420' ? 'vp09.00.10.08' : undefined), preferredTransport)
-    } else if (preferredTransport === 'data-channel-hevc') {
-      // P7 — the Rext pick reconfigures the worker's VideoDecoder with the
-      // Rext codec string (same Annex-B no-description contract; only the
-      // profile fields differ).
-      startDcPath('hevc', hevcRextPick ? HEVC_REXT_CODEC_STRING : HEVC_MAIN_CODEC_STRING, preferredTransport)
-    } else if (preferredTransport === 'data-channel-av1') {
-      // rc.190 - AV1 rides the SAME wire format + worker as VP9-over-DC
-      // (13-byte length-prefix framing; the worker's VideoDecoder just
-      // gets the AV1 codec string).
-      startDcPath('vp9-444', AV1_CODEC_STRING, preferredTransport)
-    } else if (preferredTransport === 'data-channel-h264') {
-      // P2 - H.264 rides the same worker via the avc1 codec string (the AV1
-      // precedent). The probe ladder already picked the codec string this
-      // browser accepts.
-      startDcPath('vp9-444', h264DcCodec ?? H264_DC_CODEC_CANDIDATES[0], preferredTransport)
     }
 
     // Kick off the rc:* handshake. browser_caps lets the agent pick
@@ -12325,11 +10784,11 @@ export function useRemoteControl(
       requestPayload.replaces = replacesId
     }
     sessionDcTransport = preferredTransport
-    // FR-77 — which chroma cell this session runs in (mirrors the chroma_pref
-    // logic below; an unstated VP9 chroma is profile 1 on the agent).
+    // FR-77 — which chroma cell this session runs in: the row's, which the
+    // request's `chroma_pref` below names (a VP9 row's is `chromaOverride`).
     sessionCellChroma =
       preferredTransport === 'data-channel-vp9-444'
-        ? (chromaOverride ?? (vp9Chroma.value !== 'auto' ? vp9Chroma.value : 'yuv444')) === 'yuv444'
+        ? chromaOverride === 'yuv444'
           ? 'yuv444'
           : 'yuv420'
         : preferredTransport === 'data-channel-hevc' && hevcRextPick
@@ -12337,25 +10796,17 @@ export function useRemoteControl(
           : preferredTransport === 'data-channel-h264' && h264_444Pick
             ? 'yuv444'
             : 'yuv420'
-    // FR-135 R13 (`rc.connect` v3) — the row this attempt runs, under either rank.
+    // FR-135 R13 (`rc.connect` v3) — the row this attempt runs.
     const pickedCodec = cellCodecOfTransport(preferredTransport)
     sessionPick = pickedCodec ? `dc:${pickedCodec}:${sessionCellChroma}` : 'rtp:h264'
     if (preferredTransport) {
       requestPayload.preferred_transport = preferredTransport
-      // rc.62 — chroma_pref is only meaningful on the
-      // data-channel-vp9-444 transport (rc.190 narrowed the send to it —
-      // HEVC/AV1 sessions are 4:2:0 by construction and ignore it). Omit
-      // when the user picks `'auto'` (= let agent decide via its env
-      // var). rc.186 — a `chromaOverride` (from the software-HEVC → VP9
-      // 4:2:0 fallback OR the rc.190 auto-rank) wins unconditionally so
-      // the pick lands on the hardware-decoded profile 0 even if the
-      // user left chroma on 'auto' or '4:4:4'.
-      if (preferredTransport === 'data-channel-vp9-444') {
-        if (chromaOverride) {
-          requestPayload.chroma_pref = chromaOverride
-        } else if (vp9Chroma.value !== 'auto') {
-          requestPayload.chroma_pref = vp9Chroma.value
-        }
+      // rc.62 — chroma_pref on the data-channel-vp9-444 transport. FR-135
+      // R13 — a VP9 row always sets `chromaOverride` to its chroma, so the
+      // request asks for the profile the worker is configured with, whatever
+      // the person's chroma says.
+      if (preferredTransport === 'data-channel-vp9-444' && chromaOverride) {
+        requestPayload.chroma_pref = chromaOverride
       }
       // P7 — the HEVC transport now honours chroma_pref too (Rext 4:4:4 via
       // hevc_nvenc). Sent ONLY when both ends passed the Rext gate above;
@@ -12591,16 +11042,12 @@ export function useRemoteControl(
       // `first-frame` message. Use that instead - without it the
       // letterbox math hits divide-by-zero and every pointer event
       // gets mapped to NaN, dropping all clicks/moves silently.
-      // Same shape applies to the WebCodecs render path (the canvas
-      // there also reports via `first-frame`), but in that path the
-      // `<video>` is also fed the RTP track so videoWidth is non-zero
-      // anyway - falling through to the canvas path is harmless.
       // rc.95 - HEVC-over-DC is a canvas path too; it was once MISSING
       // here, so HEVC sessions mapped input against the now-hidden
       // `<video>`'s videoWidth=0 (the sibling of the RemoteControl.vue
       // `<video>` v-show omission that black-screened HEVC). Since FR-135
       // R3 every data-channel codec is the one `dcActive`.
-      const useCanvasDims = dcActive.value || webcodecsActive.value
+      const useCanvasDims = dcActive.value
       const intrinsicW = useCanvasDims
         ? mediaIntrinsicW.value
         : (video?.videoWidth ?? 0)
@@ -12615,9 +11062,9 @@ export function useRemoteControl(
       // the stage rect + aspect-ratio math.
       //
       // Pick the live render surface for the direct-bounding-rect
-      // path: video in legacy mode, canvas in VP9-444 / WebCodecs
-      // modes. (The `<video>` is `display: none` in the latter two,
-      // so getBoundingClientRect() would report a zero rect.)
+      // path: video on the RTP track, canvas on a data-channel path.
+      // (The `<video>` is `display: none` there, so
+      // getBoundingClientRect() would report a zero rect.)
       const renderEl: HTMLElement | null = useCanvasDims
         ? (surface.querySelector('canvas.remote-video') as HTMLElement | null)
         : video
@@ -12671,7 +11118,6 @@ export function useRemoteControl(
           intrinsicH,
           dcActive: dcActive.value,
           dcPath: dcPathLabel,
-          webcodecsActive: webcodecsActive.value,
           renderElTag: renderEl?.tagName ?? null,
           renderRectW: renderRect?.width ?? null,
           renderRectH: renderRect?.height ?? null,
@@ -14922,17 +13368,10 @@ export function useRemoteControl(
     frameRateChoices,
     frameRateAnswer,
     setFrameRate,
-    renderPath,
-    setRenderPath,
-    webcodecsSupported,
-    webcodecsActive,
-    webcodecsCanvasEl,
     mediaIntrinsicW,
     mediaIntrinsicH,
     videoTransport,
     setVideoTransport,
-    /** rc.190 — WebCodecs AV1 decode availability (gates the AV1 toggle). */
-    av1Supported,
     /** rc.191 — display-match sender (agent switches its display mode to
      *  fit the viewer's stage; null restores). View owns the toggle. */
     sendDisplayMatch,
@@ -14953,9 +13392,9 @@ export function useRemoteControl(
     audioAutoplayBlocked,
     resumeAudioPlayback,
     /** rc.62 — user's VP9 chroma preference ('auto' | 'yuv420' |
-     *  'yuv444'). Drives the `chroma_pref` field of
-     *  `rc:session.request` AND the VP9 codec string the data-channel
-     *  worker is given (`vp9DcCodec`). */
+     *  'yuv444'): the picker's chroma (`codecChoice`), which the rank reads
+     *  for the row a session runs, and so for its `chroma_pref` and the
+     *  string the data-channel worker is given. */
     vp9Chroma,
     setVp9Chroma,
     /** rc.199 — the viewer "Priority" dial + its setter (live; sent over the
@@ -14969,15 +13408,13 @@ export function useRemoteControl(
     setSharpenMode,
     renderInfo,
     /** rc.199 — the unified Codec picker (computed over transport+chroma+
-     *  preferredCodec+renderPath). Read for the picker's value; assign to
-     *  apply a choice. Replaces the 4 transport toggles + 2 dropdowns. */
+     *  preferredCodec). Read for the picker's value; assign to apply a
+     *  choice. Replaces the 4 transport toggles + 2 dropdowns. */
     codecChoice,
     /** FR-135 R13 — the picker's verdicts, one per cell, from the rows connect
-     *  picks from (the feed before R13 under `roomler-rc-rank-legacy=1`); the
-     *  arm in force; why the last connect does not run the pick; and this
+     *  picks from; why the last connect does not run the pick; and this
      *  browser's twelve decode answers. */
     cellVerdicts,
-    rankArm,
     rankNote,
     decodeTable,
     /** loopback-TURN corp-relay opt-in (Phase 2, default OFF) + its setter.
@@ -14988,20 +13425,12 @@ export function useRemoteControl(
     thisDevices,
     setThisDevices,
     localRelayRefused,
-    vp9_444Supported,
     /** FR-135 R3 — the one data-channel path, whatever its codec: whether it
      *  is up, its decoded frames, its 1 s stats, and the canvas it paints. */
     dcActive,
     dcFramesDecoded,
     dcStats,
     dcCanvasEl,
-    /** P7 — whether this browser decodes HEVC Rext 4:4:4 (gates the
-     *  "HEVC · crisp text (4:4:4)" picker entry with the agent's
-     *  hevc_chroma caps). */
-    hevcRextSupported,
-    h264High444Supported,
-    /** rc.78 — whether this browser decodes HEVC over the data channel. */
-    hevcSupported,
     /** P1 — per-hop pipeline diagnostics for the diag HUD
      *  (localStorage roomler-rc-diag-hud=1). */
     decodeDiag,

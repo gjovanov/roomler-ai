@@ -45,7 +45,6 @@ flowchart LR
     CAP --> CVT --> ENC --> RTP & DC
     RCTL -.-> ENC
     RTP --> VID
-    RTP -->|RTCRtpScriptTransform| WCK
     DC --> WCK
     WCK -.->|"rc:decodestat feedback"| RCTL
 ```
@@ -295,12 +294,12 @@ read the same functions.
 
 ⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
 over these cells and one table of what the browser decodes (`rankRows`,
-`ui/src/composables/videoCells.ts:916`), described in
+`ui/src/composables/videoCells.ts:792`), described in
 [remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
 The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
-probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
-browser until R13's second PR deletes them. The stored choice (#3651) below is read
-by both.
+probes, `pickAutoTransport`), which R13's second PR deleted with its switch; they stay
+as the record of what R13 replaced. The stored choice (#3651) below is what the one
+rank reads.
 
 A stored pick is held to the device again at connect, because the picker only greys
 what a person is about to choose. A choice also becomes this browser's default for
@@ -308,10 +307,11 @@ every other device, and a per-device override outlives an agent losing a cell. T
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
 and telling nobody (`agents/roomlerd/src/signaling.rs:5253`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:10809`). The session reads connected, with a
+(`ui/src/views/remote/RemoteControl.vue:1335`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
-watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
-runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
+watchdog quiet. So the rank holds the pick to the device's cells (`pickRow`,
+`ui/src/composables/videoCells.ts:902`): a pick the device lacks runs the Auto order for
+that session and leaves the pick stored (#3167). H.264 keeps
 its own fallback to the RTP track, which is safe only because that pick also forces
 `preferredCodec: 'h264'`. HEVC, AV1 and VP9 carry no codec, so their RTP track would
 take the best codec both ends list, whether or not the host can open it there.
@@ -357,7 +357,7 @@ mistaken for the cell that was asked for.
 ### The stored choice: one value per pair (#3651)
 
 The two dropdowns are two axes, and the page stores one flat value for them, from
-one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2482`). The
+one list: `RC_CODEC_CHOICES` (`ui/src/composables/useRemoteControl.ts:2476`). The
 type `RcCodecChoice` and the per-device allow-list both derive from it. Every pair the
 picker offers has a value of its own there, so a pair keeps its chroma through
 storage and a reload, except on AV1, which has one chroma in a session.
@@ -370,7 +370,7 @@ property over `PICKER_CODECS` × `PICKER_CHROMAS`
 
 ⚠️ Until #3651, HEVC and H.264 had no 4:2:0 value. "Standard (4:2:0)" was stored as
 plain `hevc` / `h264`, which follows the Priority dial: the dropdown snapped back to
-"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3906`), a pair that can
+"Auto (follows Priority)", and on Sharper, the default dial (`useRemoteControl.ts:3233`), a pair that can
 do 4:4:4 opened in 4:4:4. A plain `hevc` / `h264` stored before still means chroma
 Auto and still follows the dial.
 
@@ -378,14 +378,14 @@ Auto and still follows the dial.
 flowchart LR
     PK["the two dropdowns<br/>codec × colour detail"] -->|choiceFromPicker| CH["one stored value<br/>from RC_CODEC_CHOICES"]
     CH -->|"at connect"| PD["per device<br/>roomler-rc-codec.v1:agent-id"]
-    CH -->|codecChoiceToSettings| ST["four refs, also the per-browser default<br/>transport · chroma · preferred codec · render path"]
+    CH -->|codecChoiceToSettings| ST["three refs, also the per-browser default<br/>transport · chroma · preferred codec"]
     PD -->|"the next connect"| ST
     ST -->|settingsToCodecChoice| SH["the value shown"]
     SH -->|pickerFromChoice| PK
     ST -->|"connect: resolveChroma(chroma, dial, pairCan444)"| RQ["rc:session.request<br/>preferred_transport · chroma_pref"]
 ```
 
-| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3975`) | What the request carries |
+| Codec × colour detail | Stored value | Settings: transport · chroma (`codecChoiceToSettings`, `useRemoteControl.ts:3299`) | What the request carries |
 |---|---|---|---|
 | HEVC × Auto | `hevc` | `data-channel-hevc` · `auto` | `chroma_pref: yuv444` on Sharper when both ends do HEVC 4:4:4, else none (4:2:0) |
 | HEVC × Standard (4:2:0) | `hevc-420` | `data-channel-hevc` · `yuv420` | no `chroma_pref` (4:2:0), whatever the dial: the request HEVC × Auto sends on Balanced |
@@ -394,29 +394,30 @@ flowchart LR
 | H.264 × Standard (4:2:0) | `h264-420` | `data-channel-h264` · `yuv420` | no `chroma_pref`: the 4:2:0 cell, which the browser decodes in hardware |
 | H.264 × Crisp text (4:4:4) | `h264-444` | `data-channel-h264` · `yuv444` | `chroma_pref: yuv444` when both ends do it |
 | VP9 × Auto / 4:2:0 / 4:4:4 | `vp9` / `vp9-420` / `vp9-444` | `data-channel-vp9-444` · `auto` / `yuv420` / `yuv444` | Auto follows the dial; an explicit chroma is sent as `chroma_pref` |
-| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the auto rank; an explicit chroma pins it (`pickAutoTransport`, `useRemoteControl.ts:3781`) |
+| Auto × Auto / 4:2:0 / 4:4:4 | `auto` / `auto-420` / `auto-444` | `auto` · `auto` / `yuv420` / `yuv444` | the Auto order; an explicit chroma pins it (`autoOrder`, `ui/src/composables/videoCells.ts:847`) |
 | AV1 × any | `av1` | `data-channel-av1` · `auto` | none: AV1 has one chroma in a session |
 
-With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3050`), `h264` and
+With the legacy H.264 mapping (`roomler-rc-h264-rtp=1`, `useRemoteControl.ts:3013`), `h264` and
 `h264-420` take the RTP track and `<video>` (`webrtc` · `auto` / `yuv420`). That track
 is 4:2:0 only, so both send the same request. `h264-444` ignores the flag, because the
 RTP track cannot carry 4:4:4.
 
 A choice that cannot run on the device keeps its chroma through the fallback:
-`hevc-420` on a device without HEVC runs the auto rank pinned to 4:2:0
-(`transportForSession`, `ui/src/composables/videoCells.ts:474`), software HEVC decode
-falls back to VP9 4:2:0, and H.264 without its data channel takes the RTP track.
+`hevc-420` on a device without HEVC runs the Auto order at 4:2:0 (`pickRow`,
+`ui/src/composables/videoCells.ts:902`), and so does HEVC that this browser cannot
+decode smoothly in hardware, with a caption that says why; H.264 without its data
+channel takes the RTP track.
 
 Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2529`; `persistCodecChoice`, `:2513`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2501`; `applyCodecChoiceSettings`, `:8609`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8581`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4056`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2524`; `persistCodecChoice`, `:2508`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2496`; `applyCodecChoiceSettings`, `:7675`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in three keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec` (a fourth, `roomler-rc-render-path`, went with FR-135 R13's second PR) | by the picker's setter (`codecChoice`, `useRemoteControl.ts:7649`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3375`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
-(`ui/src/composables/useRemoteControl.ts:3161`), checks the stored value against the one
-list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3118`).
+(`ui/src/composables/useRemoteControl.ts:3110`), checks the stored value against the one
+list of transports, `RC_VIDEO_TRANSPORTS` (`ui/src/composables/useRemoteControl.ts:3067`).
 The type `RcVideoTransport` derives from that list, as `RcCodecChoice` derives from
 `RC_CODEC_CHOICES`, so a transport added to the list is read back after a reload with
 no second edit. A value not in the list, or a page whose storage the browser refuses,
@@ -430,15 +431,15 @@ as transport `auto` on a device with no override of its own: the chroma, a key o
 own, survived, and the codec did not. #4101 stores nothing new. A stored
 `data-channel-h264` is the value every H.264 pick has written, and it now reads as
 itself, so after the upgrade such a device opens on H.264 instead of the auto rank. The
-key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3132`),
+key stays `roomler-rc-video-transport.v2` (`ui/src/composables/useRemoteControl.ts:3081`),
 because a new key would reset every stored pick.
 
 A page from before #3651 that reads what a newer page stored (a tab in a session does
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
-page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12131` for HEVC, `:12027` for H.264),
-and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
+page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because that
+page's connect reads the chroma key directly, as connect's explicit HEVC and H.264 arms
+did until FR-135 R13's second PR deleted them, and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
 ## The probe lifecycle
@@ -2630,9 +2631,10 @@ run `cargo clippy … --all-targets -- -D warnings` under WSL before pushing it.
 
 The browser probes per-codec **software and hardware** decode support and exposes
 the render paths documented in [ui.md](ui.md#the-remote-desktop-viewer-useremotecontrolts):
-classic `<video>`, WebCodecs-over-RTP (`RTCRtpScriptTransform`, decoded in
-`rc-webcodecs-worker`), and the data-channel path, one worker for every codec there
-(`rc-dc-worker`; `rc-hevc-worker` and `rc-vp9-444-worker` until FR-135 R3). Per-hop
+`<video>` for the RTP track, and the data-channel path, one worker for every codec there
+(`rc-dc-worker`; `rc-hevc-worker` and `rc-vp9-444-worker` until FR-135 R3). A third,
+WebCodecs over RTP (`RTCRtpScriptTransform`, decoded in `rc-webcodecs-worker`), went
+with FR-135 R13's second PR. Per-hop
 timings (forward / decode / paint) are instrumented by `rc-hop-stats` and shown in
 the opt-in diagnostics HUD. Decoder stats flow back to the agent and close the
 rate-control loop.

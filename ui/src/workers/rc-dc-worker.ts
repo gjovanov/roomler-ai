@@ -18,8 +18,7 @@
  * each `RTCDataChannel` message as a `chunk` (the relay, and the default), or,
  * where the browser can transfer the channel and `roomler-rc-dc-worker` says
  * so, the page moves the channel itself here (`video-channel`, FR-135 R3) and
- * the main thread is out of the path. No `RTCRtpScriptTransform` involvement —
- * this worker is independent of the broken-in-Chrome 131 RTP transform path.
+ * the main thread is out of the path. No `RTCRtpScriptTransform` involvement.
  *
  * Wire format (`frame_video_bytes`, `agents/roomlerd/src/peer.rs`):
  *
@@ -118,9 +117,9 @@ type InitCanvasMessage = {
    *  stream, which is what every agent below 0.4.14 still sends. */
   chunkFraming?: boolean
   /** The `VideoDecoder` codec string for this session's cell. The composable
-   *  names one for every session: `vp09.01.10.08` / `vp09.00.10.08` (VP9
-   *  4:4:4 / 4:2:0), `AV1_CODEC_STRING`, the H.264 string its probe ladder
-   *  picked, `HEVC_MAIN_CODEC_STRING` or `HEVC_REXT_CODEC_STRING`. Absent, it
+   *  names one for every session: the string of the row the rank picked
+   *  (`DECODE_QUESTIONS` in `videoCells.ts`), which for H.264 is the first
+   *  rung of its level ladder this browser accepts. Absent, it
    *  is VP9 profile 1 ({@link DEFAULT_CODEC}): the e2e harness, which has no
    *  4:4:4 *encoder* in current Chromium WebCodecs, names VP9 profile 0 to
    *  exercise the wire, the channel and the decoder. */

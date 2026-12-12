@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 /**
- * FR-138 P1c (#3604) — both decode workers answer the page's `paint-gap-mark`:
- * at once with how long ago they last painted, and at the first frame painted
+ * FR-138 P1c (#3604) — the decode worker answers the page's `paint-gap-mark`:
+ * at once with how long ago it last painted, and at the first frame painted
  * after it with the gap across the mark, both on the worker's own clock. That
- * is `rc.resume`'s `gap_ms` on the data channel and on the RTP transform.
+ * is `rc.resume`'s `gap_ms` on the data channel.
  *
- * Black-box, as `rcDcWorker.spec.ts` drives them: the real worker module, the
+ * Black-box, as `rcDcWorker.spec.ts` drives it: the real worker module, the
  * messages the composable sends it, WebCodecs and the canvas faked.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -78,7 +78,6 @@ function dcFrame(key: boolean, timestampUs: number): ArrayBuffer {
 type Scope = {
   postMessage: (msg: unknown) => void
   onmessage: ((ev: { data: unknown }) => void) | null
-  onrtctransform: ((ev: unknown) => Promise<void>) | null
 }
 const scope = self as unknown as Scope
 let originalPost: Scope['postMessage']
@@ -107,7 +106,6 @@ beforeEach(() => {
 afterEach(() => {
   scope.postMessage = originalPost
   scope.onmessage = null
-  scope.onrtctransform = null
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -159,37 +157,5 @@ describe('FR-138 P1c — rc-dc-worker answers the paint-gap mark', () => {
     }
     expect(ofType('paint-gap')).toEqual([])
     expect(ofType('paint-gap-marked')).toEqual([])
-  })
-})
-
-describe('FR-138 P1c — rc-webcodecs-worker answers the paint-gap mark', () => {
-  async function start() {
-    await import('@/workers/rc-webcodecs-worker')
-    const onmessage = scope.onmessage!
-    onmessage({ data: { type: 'init-canvas', canvas: fakeCanvas() } })
-    const readable = new ReadableStream<unknown>({ start() {} })
-    const writable = new WritableStream<unknown>({ write() {} })
-    await scope.onrtctransform!({ transformer: { readable, writable, options: { codec: 'h264' } } })
-    const send = (msg: Record<string, unknown>) => onmessage({ data: msg })
-    let ts = 0
-    const paintOne = () => {
-      ts += 1
-      FakeDecoder.instances[0]!.init.output(frame(ts))
-    }
-    return { send, paintOne }
-  }
-
-  it('says how long ago it painted, then the gap at the first frame painted after the mark, once', async () => {
-    const { send, paintOne } = await start()
-    paintOne()
-    clock += 25
-    send({ type: 'paint-gap-mark' })
-    expect(ofType('paint-gap-marked')).toEqual([{ type: 'paint-gap-marked', sinceMs: 25 }])
-    clock += 2_411
-    paintOne()
-    expect(ofType('paint-gap')).toEqual([{ type: 'paint-gap', gapMs: 2_436 }])
-    clock += 16
-    paintOne()
-    expect(ofType('paint-gap')).toHaveLength(1)
   })
 })

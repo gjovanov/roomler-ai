@@ -1326,14 +1326,13 @@
         @dragleave.prevent.stop="onStageDragLeave"
         @drop.prevent.stop="onStageDrop"
       >
-        <!-- Classic render path: <video> bound to the remote MediaStream.
-             Used unless the viewer opted into the WebCodecs path AND
-             the browser supports it. We still render the <video>
-             element in WebCodecs mode but hide it — input + cursor
-             math hang off `rc.mediaIntrinsicW/H` which the composable
-             keeps in sync either way. -->
+        <!-- The RTP track's render path: <video> bound to the remote
+             MediaStream. Hidden on a data-channel path, whose canvas
+             paints instead; input + cursor math hang off
+             `rc.mediaIntrinsicW/H`, which the composable keeps in sync
+             either way. -->
         <video
-          v-show="!isWebCodecsRender && !isDcRender"
+          v-show="!isDcRender"
           ref="videoEl"
           autoplay
           playsinline
@@ -1353,22 +1352,9 @@
           autoplay
           style="display: none;"
         />
-        <!-- Low-latency render path: canvas fed by the Worker-driven
-             VideoDecoder. transferControlToOffscreen() happens once
-             per session in the composable; this element is the main-
-             thread handle we bind the canvas ref on. Same scale
-             classes + style as the video so the existing layout +
-             cursor overlays keep working. -->
-        <canvas
-          v-if="isWebCodecsRender"
-          :ref="bindWebcodecsCanvas"
-          class="remote-video webcodecs-canvas"
-          :class="`scale-${rc.scaleMode.value}`"
-          :style="videoScaleStyle"
-        />
         <!-- Phase Y.4 render path: canvas fed by the data-channel worker
-             over a `video-bytes` DataChannel (no WebRTC video track,
-             no RTCRtpScriptTransform), one for every codec there since
+             over a `video-bytes` DataChannel (no WebRTC video track), one
+             for every codec there since
              FR-135 R3 (rc.80 gave HEVC a canvas of its own). Mounts when
              the composable's `dcActive` flag flips true (DC opened +
              worker initialised). The composable's watcher transfers
@@ -3708,28 +3694,12 @@ const scalePercent = computed<number>({
 })
 
 // Intrinsic remote-frame dimensions. The composable is the source of
-// truth — it's fed by `<video>.onresize` in classic mode and by the
-// WebCodecs worker's `first-frame` message in the low-latency path.
-// That way any consumer downstream (scale style, coord math, cursor
-// overlay) reads one set of refs regardless of render path.
+// truth — it's fed by `<video>.onresize` on the RTP track and by the
+// data-channel worker's `first-frame` message. That way any consumer
+// downstream (scale style, coord math, cursor overlay) reads one set of
+// refs regardless of render path.
 const videoIntrinsicW = rc.mediaIntrinsicW
 const videoIntrinsicH = rc.mediaIntrinsicH
-
-// Render-path toggle. The composable persists the preference across
-// reloads; `webcodecsSupported` is true only when the browser exposes
-// both RTCRtpScriptTransform + VideoDecoder (Chrome 94+). The
-// `isWebCodecsRender` computed drives template rendering — it's only
-// true when the session is actively using the WebCodecs path (the
-// user opted in AND the browser supports it). We read `rc.renderPath`
-// directly so the UI state matches what the next Connect would do.
-// Which element the viewer actually mounts — driven by the runtime
-// `webcodecsActive` flag that the composable flips to true ONLY when
-// the RTCRtpScriptTransform is successfully installed for this
-// session. A user preference of `renderPath === 'webcodecs'` on a
-// session where we fall back (HEVC, browser without the API,
-// transferControlToOffscreen throwing) flips to `<video>` transparently
-// instead of mounting an empty canvas.
-const isWebCodecsRender = computed<boolean>(() => rc.webcodecsActive.value)
 
 // FR-77 — what the AGENT can encode is read through the ONE cell derivation
 // (`cellsFromCaps`: the agent's `video_cells`, or the legacy fields for an
@@ -3754,8 +3724,8 @@ const sessionLive = computed<boolean>(
 // `AgentCaps.audio` (mirrored onto `Agent.capabilities.audio` server-
 // side and returned by GET /tenant/{id}/agent). When the list is
 // present but doesn't contain 'opus', the agent can't stream audio, so
-// we disable the toggle with an explanatory tooltip — mirroring how
-// Crystal-Clear disables on `!vp9_444Supported`. When caps haven't
+// we disable the toggle with an explanatory tooltip, as the codec picker
+// greys a cell this device lacks. When caps haven't
 // loaded yet (agent === null) we DON'T block: the toggle stays enabled
 // and the agent ignores `audio_enabled` if it can't honour it (graceful
 // no-op). An empty/absent list on an already-loaded agent means "no
@@ -4147,10 +4117,8 @@ function onRemoteLayoutPick(hkl: unknown) {
 // setter applies the full tuple through the existing setters), so this is a
 // thin binding.
 const codecChoice = rc.codecChoice
-// Per-choice availability + one-line "why". Reuses the same support flags the
-// old toggles gated on (`av1Supported`+`agentHasAv1`, `hevcSupported`,
-// `vp9_444Supported`); an unsupported choice is disabled with the reason as a
-// subtitle. `props` is spread onto the v-list-item Vuetify renders.
+// Per-choice availability + one-line "why": an unsupported choice is disabled
+// with the reason as a subtitle. `props` is spread onto the v-list-item Vuetify renders.
 // FR-77 — the validity matrix behind the two dropdowns: the agent's cells
 // (one derivation for new and old agents) crossed with what this browser
 // decodes and the decode failures remembered for this device. 4:2:0 cells stay
@@ -4298,13 +4266,6 @@ const resolutionSettingHint = computed<string>(() => {
     ? `Host native ${native} — custom target exceeds this; capped at native`
     : `Host native ${native}`
 })
-
-/** Bind callback for the webcodecs canvas ref. Vue calls this with
- *  the element (or null on unmount) — we forward to the composable's
- *  writable canvas ref so `pc.ontrack` can see it. */
-function bindWebcodecsCanvas(el: Element | unknown) {
-  rc.webcodecsCanvasEl.value = (el as HTMLCanvasElement | null) ?? null
-}
 
 // Phase Y.4 view-side render gate. Flips true when the composable
 // has opened the `video-bytes` DC AND spun up the data-channel worker
@@ -4878,9 +4839,9 @@ const statsFpsLabel = computed(() => {
 })
 /** rc.35 — source resolution pill. Shown on every render path that
  *  exposes intrinsic dims (the data-channel worker emits them in `stats`;
- *  WebRTC/WebCodecs paths set `mediaIntrinsicW/H` from `first-frame`
- *  or `<video>.onresize`). Useful when verifying that rc:resolution
- *  / auto-downscale / DPI flips landed at the dims you expect. */
+ *  on the RTP track `<video>.onresize` sets `mediaIntrinsicW/H`). Useful
+ *  when verifying that rc:resolution / auto-downscale / DPI flips landed
+ *  at the dims you expect. */
 const statsResolutionLabel = computed(() => {
   const w = rc.dcActive.value
     ? rc.dcStats.value.width
@@ -4997,7 +4958,7 @@ const remoteCursorY = computed(() => {
  *  are the view's reactive copies: the stage's CSS box (`stageCss`,
  *  measured by the stage's ResizeObserver) and the decoded frame's
  *  size (`rc.mediaIntrinsicW/H`: the worker's `first-frame` on the
- *  data-channel and WebCodecs paths, the `<video>` element's
+ *  data-channel path, the `<video>` element's
  *  `loadedmetadata` / `resize` on its own path). A layout change
  *  then re-places the drawn pointer by itself; reading the page's
  *  sizes left it where the last `cursor:pos` put it. */
@@ -5512,14 +5473,8 @@ let rvfcHandle: number | null = null
 // Keep our intrinsic-dimension refs in sync with the actual video
 // element. `resize` fires on every resolution change from the agent
 // (docking, DPI flip, rc:resolution control message in Phase 2);
-// `loadedmetadata` covers the first-frame bootstrap. In WebCodecs
-// mode the <video> element never receives decoded frames (the
-// receiver transform swallows them), so `videoWidth` stays 0 — we
-// skip writing zeros here to avoid clobbering the worker's first-
-// frame dims. The worker's `first-frame` message is the authoritative
-// source in that mode.
+// `loadedmetadata` covers the first-frame bootstrap.
 function refreshVideoDims(el: HTMLVideoElement) {
-  if (isWebCodecsRender.value) return
   videoIntrinsicW.value = el.videoWidth || 0
   videoIntrinsicH.value = el.videoHeight || 0
 }
@@ -6068,7 +6023,6 @@ onBeforeUnmount(() => {
  * Chrome 79+ picks a lanczos-like algorithm under `high-quality`;
  * browsers without the hint fall back silently to `auto` (bilinear).
  * For pixel-perfect 1:1 viewing, switch the scale mode to Original. */
-.remote-video.webcodecs-canvas,
 .remote-video.dc-canvas {
   image-rendering: high-quality;
 }

@@ -2,13 +2,19 @@
 // Copyright (C) 2026 G ROX EOOD
 //
 // FR-135 R13 (#4897): does the viewer's codec rank agree, row by row, with
-// what this browser can decode? This file was the RED (19 of 70 cells
-// disagreed on the code before R13); it is now the GREEN, in two passes:
-//   - the switch unset, R13's one rank: every cell agrees;
-//   - `roomler-rc-rank-legacy=1`, the rank before R13: exactly the 19 cells of
-//     the truth table's §8 disagree and the other 51 agree, asserted inverted,
-//     so the pass shows the switch restores the code before R13 cell for cell.
-//     `RC_RANK_RED=1` asserts this pass plainly, which reproduces the RED.
+// what this browser can decode? This file was the RED, commit `8c525add7`: on
+// the rank before R13, 19 of its 70 cells disagreed, from six causes:
+//   R-A  VP9 4:2:0 asked as profile 1: rows 4a, 4b, 7a and 7b on `firefox`
+//        and `firefox-noh264`;
+//   R-B  HEVC that is not smooth in hardware: rows 2 and 6 on `chrome-hevc-slow`;
+//   R-C  MediaCapabilities alone: rows 3 and 4b on `mc-wc-split`;
+//   R-D  profile against chroma: row 7b on the four Chromium answer sets;
+//   R-E  H.264 with no browser gate: rows 1 and 8 on `firefox-noh264`;
+//   R-F  a last resort that skipped AV1: row 3 on `firefox-noh264`.
+// R13's first PR made it the GREEN, R13's one rank, every cell agreeing, and
+// kept the rank before it behind a per-browser switch, which a second pass
+// checked cell for cell. R13's second PR deleted that rank, the switch and
+// the pass. Every cell agrees.
 //
 // A row is one (transport, codec, chroma, profile string) the viewer can run,
 // on a device that offers that row's codec and nothing the auto rank puts
@@ -30,15 +36,15 @@
 //   P  the picker's verdict for the row's cell is decodes() for that cell;
 //   F  a pick the picker offers runs that pick (its codec, and the chroma it names);
 //   C  whatever a session runs is a cell the picker offers, unless nothing this
-//      device offers decodes here; then, under the one rank, the session runs
-//      the RTP track and the page says why (the rank's last row);
+//      device offers decodes here; then the session runs the RTP track and the
+//      page says why (the rank's last row);
 //   D  whatever a session runs decodes here, unless nothing this device offers does;
 //   E  the decoder is configured with the profile of the chroma the request asks for.
 // Three picks for each row, all on the Priority dial's default (Sharper): the
 // row's cell, its codec with chroma Auto, and codec Auto.
 //
-// The connect path memoises its probes per page (module scope), so each answer
-// set gets its own copy of the composable's module: one page load per browser.
+// The page asks each question once (module scope), so each answer set gets its
+// own copy of the composable's module: one page load per browser.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
@@ -49,6 +55,7 @@ import type { RcCodecChoice } from '@/composables/useRemoteControl'
 import {
   choiceFromPicker,
   codecSelectable,
+  decodeAnswers,
   rememberCellFailure,
   type Availability,
   type CellChroma,
@@ -151,29 +158,8 @@ const SETS: AnswerSet[] = [
 /** R13 Q1, decided yes: decodes(HEVC) also needs MediaCapabilities'
  *  hardware-smooth answer, as connect's explicit HEVC pick has demanded since
  *  rc.186 (Chromium has no software HEVC decoder). The RED ran with `false`;
- *  the rc.186 rows are red on the legacy rank under either reading, and with
- *  `true` P catches them as well as F. */
+ *  with `true` P catches the rc.186 rows as well as F. */
 const HEVC_DECODES_NEEDS_HW = true
-
-/** The 19 cells the truth table's §8 records red on the rank before R13:
- *  row id to answer-set ids. The legacy pass asserts exactly these disagree. */
-const RED_CELLS: Readonly<Record<string, readonly string[]>> = {
-  '1': ['firefox-noh264'],
-  '2': ['chrome-hevc-slow'],
-  '3': ['firefox-noh264', 'mc-wc-split'],
-  '4a': ['firefox', 'firefox-noh264'],
-  '4b': ['firefox', 'firefox-noh264', 'mc-wc-split'],
-  '6': ['chrome-hevc-slow'],
-  '7a': ['firefox', 'firefox-noh264'],
-  '7b': ['chrome-hw', 'chrome-nohevc', 'chrome-hevc-slow', 'edge-hev1', 'firefox', 'firefox-noh264'],
-  '8': ['firefox-noh264'],
-}
-
-/** `RC_RANK_RED=1`: the legacy pass asserts plainly, and reproduces the RED. */
-const RED_RUN = process.env.RC_RANK_RED === '1'
-
-/** Which rank a pass runs: R13's, or the one before it under the switch. */
-type Arm = 'one' | 'legacy'
 
 function webcodecs(a: Answers, codec: string): boolean {
   const q = WEBCODECS[codec]
@@ -550,8 +536,7 @@ async function settle() {
   for (let i = 0; i < 50; i++) await Promise.resolve()
 }
 
-/** The picker's verdicts: what RemoteControl.vue binds. Under the switch they
- *  are the feed the view built before R13, moved into the composable. */
+/** The picker's verdicts: what RemoteControl.vue binds. */
 function pickerOf(rc: Rc): Availability {
   return rc.cellVerdicts.value
 }
@@ -574,42 +559,14 @@ async function session(set: AnswerSet, caps: AgentCapabilities, choice: RcCodecC
     req: requests[0]!,
     worker: typeof init?.codec === 'string' ? init.codec : null,
     note: p.rc.rankNote.value?.reason ?? null,
-    arm: p.rc.rankArm.value,
   }
-}
-
-/** A row's three picks, as `disagreements` makes them: the row's cell, its
- *  codec with chroma Auto (when that is another choice), and codec Auto. */
-function choicesOf(row: Row): RcCodecChoice[] {
-  const cellPick = choiceFromPicker(row.codec, row.codec === 'av1' ? 'auto' : row.chroma)
-  const codecPick = choiceFromPicker(row.codec, 'auto')
-  return codecPick !== cellPick ? [cellPick, codecPick, 'auto'] : [cellPick, 'auto']
-}
-
-/** What each of a row's picks asks the agent for and configures the decoder
- *  with, on one arm of the switch: `preferred_transport` (absent: the RTP
- *  track), `chroma_pref`, and the decode worker's string. */
-async function sessionsOf(row: Row, set: AnswerSet, arm: Arm) {
-  if (arm === 'legacy') localStorage.setItem('roomler-rc-rank-legacy', '1')
-  else localStorage.removeItem('roomler-rc-rank-legacy')
-  const out: Record<string, { preferred_transport: unknown; chroma_pref: unknown; worker: string | null }> = {}
-  for (const choice of choicesOf(row)) {
-    const s = await session(set, capsOf(row.device), choice)
-    if (s.arm !== arm) throw new Error(`harness: "${choice}" ran the ${s.arm} rank, and this side is the ${arm} one`)
-    out[choice] = {
-      preferred_transport: s.req.preferred_transport ?? null,
-      chroma_pref: s.req.chroma_pref ?? null,
-      worker: s.worker,
-    }
-  }
-  return out
 }
 
 // ── The checks ──────────────────────────────────────────────────────────────
 
 /** Every disagreement of the picker and the connect path with decodes() for
- *  one row on one answer set, on one arm of the switch. */
-async function disagreements(row: Row, set: AnswerSet, arm: Arm): Promise<string[]> {
+ *  one row on one answer set. */
+async function disagreements(row: Row, set: AnswerSet): Promise<string[]> {
   const a = set.a
   const d = row.device
   const caps = capsOf(d)
@@ -617,9 +574,6 @@ async function disagreements(row: Row, set: AnswerSet, arm: Arm): Promise<string
 
   const first = page(set, caps)
   await settle()
-  if (first.rc.rankArm.value !== arm) {
-    throw new Error(`harness: the page runs the ${first.rc.rankArm.value} rank, and this pass is the ${arm} one`)
-  }
   const avail = pickerOf(first.rc)
   // What this device offers that decodes here: C and D read it.
   const alternatives = decodableHere(d, a)
@@ -660,14 +614,14 @@ async function disagreements(row: Row, set: AnswerSet, arm: Arm): Promise<string
     }
 
     // C. Where nothing this device offers decodes here, the picker greys every
-    // cell (P), so no session could run one it offers; the one rank's last
-    // row runs the RTP track there, so the agent's `no_common_codec` sentence
+    // cell (P), so no session could run one it offers; the rank's last row
+    // runs the RTP track there, so the agent's `no_common_codec` sentence
     // follows, and the page says why.
     const ran = avail[out.codec][out.chroma]
     if (!ran.ok && alternatives.length > 0) {
       found.push(`C · ${label}: the session runs ${outName(out)}, a cell the picker greys ("${ran.reason}")`)
     }
-    if (alternatives.length === 0 && arm === 'one') {
+    if (alternatives.length === 0) {
       if (out.transport !== null) {
         found.push(`C · ${label}: nothing this device offers decodes here, and the session asks for ${out.transport}, not the RTP track`)
       }
@@ -740,18 +694,15 @@ afterEach(() => {
 
 describe('FR-135 R13: the stand-ins reach the code', () => {
   for (const set of SETS) {
-    it(`${set.id}: the page's probes and the request's browser_caps read back the answer set`, async () => {
+    it(`${set.id}: the page's twelve questions and the request's browser_caps read back the answer set`, async () => {
       standIns(set.a)
       const caps = capsOf(DEV.vp9Sw)
       const p = page(set, caps)
       await settle()
-      expect({
-        W1: p.rc.vp9_444Supported.value,
-        W3: p.rc.hevcSupported.value,
-        W4: p.rc.hevcRextSupported.value,
-        W5: p.rc.av1Supported.value,
-        W7: p.rc.h264High444Supported.value,
-      }).toEqual({ W1: set.a.W1, W3: set.a.W3, W4: set.a.W4, W5: set.a.W5, W7: set.a.W7 })
+      const asked = (['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7', 'M1', 'M2', 'M3', 'M4', 'R'] as const)
+        .map((q) => (set.a[q] ? 'Y' : 'N'))
+        .join('')
+      expect(decodeAnswers(p.rc.decodeTable.value), 'W1-W7, M1-M4, R').toBe(asked)
       expect(p.rc.priority.value, "the Priority dial's default").toBe('sharper')
       const { req } = await session(set, caps, 'auto')
       expect((req.browser_caps as string[]).includes('h264')).toBe(set.a.R)
@@ -759,58 +710,21 @@ describe('FR-135 R13: the stand-ins reach the code', () => {
   }
 })
 
-describe.each([
-  { arm: 'one' as Arm, title: 'the one rank (roomler-rc-rank-legacy unset)' },
-  { arm: 'legacy' as Arm, title: 'the rank before R13 (roomler-rc-rank-legacy=1)' },
-])('FR-135 R13, $title', ({ arm }) => {
-  beforeEach(() => {
-    if (arm === 'legacy') localStorage.setItem('roomler-rc-rank-legacy', '1')
-  })
-
+describe('FR-135 R13, the one rank', () => {
   for (const row of ROWS) {
     describe(`row ${row.id}: ${row.what}`, () => {
       for (const set of SETS) {
-        const red = arm === 'legacy' && (RED_CELLS[row.id] ?? []).includes(set.id)
-        const title = red && !RED_RUN
-          ? `on ${set.id} (${set.what}): disagrees with decodes(), as it did before R13`
-          : `on ${set.id} (${set.what}): the picker and the rank agree with decodes()`
-        it(title, async () => {
+        it(`on ${set.id} (${set.what}): the picker and the rank agree with decodes()`, async () => {
           standIns(set.a)
-          const found = await disagreements(row, set, arm)
-          if (red && !RED_RUN) {
-            expect(
-              found,
-              `row ${row.id} on ${set.id}: the rank before R13 disagreed here (truth table §8), and the switch must restore it`,
-            ).not.toEqual([])
-          } else {
-            expect(found, `row ${row.id} (${row.what}) on ${set.id}: the ${arm} rank disagrees with decodes()`).toEqual([])
-          }
+          const found = await disagreements(row, set)
+          expect(found, `row ${row.id} (${row.what}) on ${set.id}: the rank disagrees with decodes()`).toEqual([])
         })
       }
     })
   }
 })
 
-// The two passes above show each of the other 51 cells agreeing with
-// decodes() under both ranks. This shows each runs the same session under
-// both: every pick asks the agent for the same transport and chroma, and
-// configures the same decoder. Each device here offers one data-channel codec
-// (and the RTP track), so a fallback from one codec to another is not driven.
-describe('FR-135 R13: the 51 cells outside the RED run the same session under both ranks', () => {
-  for (const row of ROWS) {
-    for (const set of SETS) {
-      if ((RED_CELLS[row.id] ?? []).includes(set.id)) continue
-      it(`row ${row.id} on ${set.id}: each pick, the same request and decoder under both`, async () => {
-        standIns(set.a)
-        const one = await sessionsOf(row, set, 'one')
-        const legacy = await sessionsOf(row, set, 'legacy')
-        expect(one, `row ${row.id} on ${set.id}, by pick: the one rank, then the rank before R13`).toEqual(legacy)
-      })
-    }
-  }
-})
-
-describe('FR-135 R13: what the switch and the caption leave behind', () => {
+describe('FR-135 R13: what the caption and the record leave behind', () => {
   const set = SETS.find((s) => s.id === 'chrome-hevc-slow')!
 
   /** A connect whose pick (HEVC) does not run here: the page says why. */
@@ -849,24 +763,19 @@ describe('FR-135 R13: what the switch and the caption leave behind', () => {
     expect(p.rc.rankNote.value).toBeNull()
   })
 
-  it('a page loaded with the switch set asks none of the one rank\'s questions, and its record says so', async () => {
-    for (const arm of ['legacy', 'one'] as Arm[]) {
-      localStorage.clear()
-      localStorage.setItem('roomler-rc-local-relay', '0')
-      if (arm === 'legacy') localStorage.setItem('roomler-rc-rank-legacy', '1')
-      standIns(SETS[0]!.a)
-      const p = page(SETS[0]!, capsOf(DEV.vp9Sw))
-      const upload = globalThis.fetch as unknown as MockInstance
-      await settle()
-      expect(p.rc.decodeTable.value === null, `${arm}: no table`).toBe(arm === 'legacy')
-      await p.rc.connect(AGENT, PERMS, false, TENANT)
-      await settle()
-      p.rc.disconnect()
-      const records = upload.mock.calls
-        .filter((c) => c[0] === '/api/log/browser')
-        .map((c) => JSON.parse(String((c[1] as RequestInit).body)).lines[0].fields as Msg)
-      expect(records.map((f) => [f.rank, f.decodes]), arm).toEqual([[arm, arm === 'legacy' ? 'U'.repeat(12) : 'Y'.repeat(12)]])
-    }
+  it('a page asks the twelve questions at load, and its record carries the one rank and the answers', async () => {
+    standIns(SETS[0]!.a)
+    const p = page(SETS[0]!, capsOf(DEV.vp9Sw))
+    const upload = globalThis.fetch as unknown as MockInstance
+    await settle()
+    expect(p.rc.decodeTable.value, 'the table, before any connect').not.toBeNull()
+    await p.rc.connect(AGENT, PERMS, false, TENANT)
+    await settle()
+    p.rc.disconnect()
+    const records = upload.mock.calls
+      .filter((c) => c[0] === '/api/log/browser')
+      .map((c) => JSON.parse(String((c[1] as RequestInit).body)).lines[0].fields as Msg)
+    expect(records.map((f) => [f.rank, f.decodes])).toEqual([['one', 'Y'.repeat(12)]])
   })
 
   it('an external page reads its remembered failures under the key connect files them under', async () => {
