@@ -1643,7 +1643,7 @@ person's permissions and roles (`get_member_permissions_on_the_primary`,
 `member_live_role_ids_on_the_primary`,
 [`:879`](../crates/services/src/dao/tenant.rs#L879)) and the device's row
 (`find_live_in_tenant_on_the_primary`,
-[`agent.rs:550`](../crates/services/src/dao/agent.rs#L550)). It decides at
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). It decides at
 most 10 000 people and devices (`MAX_PAIRS_PER_PASS`,
 [`access.rs:82`](../crates/modules/network/src/access.rs#L82); reaching it is a
 WARN, and the rest are decided at a later pass) and reads at most 20 000 grants

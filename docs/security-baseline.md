@@ -420,9 +420,9 @@ admitted ends with it, on every pod.** The spec is
   `exec_request`; an SSH grant's: `ssh_grant`; a forward's flow: `session`, `flow`,
   `proto` and `dst`), `cause` (`member_removed`, `right_removed` or `recheck`) and
   `why`.
-- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1269`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1291`, default `true`) those of Fleet RPC calls, roomler
+  `rc.device_access_ends` (`:1298`, default `true`) those of Fleet RPC calls, roomler
   SSH sessions and tunnel forwards' flows; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
@@ -1277,7 +1277,7 @@ mint asked, whether that person holds `MANAGE_AGENTS` in the credential's org
 `require_permission`, which nobody outside the org passes):
 
 - **Both doors ask it**: `POST /api/agent/enroll`, for a token and a key alike
-  (`crates/modules/fleet/src/agent.rs:383`), and `POST /api/agent/anchor`
+  (`crates/modules/fleet/src/agent.rs:400`), and `POST /api/agent/anchor`
   (`crates/modules/fleet/src/exec_service.rs:151`). They ask after the archived-org
   gate and before the token's spend or the key's claim
   ([above](#an-enrollment-token-is-spent-once-through-one-owner-3328)). A token a

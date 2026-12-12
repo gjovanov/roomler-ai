@@ -409,7 +409,7 @@ can name a person.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
   (`signaling.rs:9285`, `:9286`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
-  `crates/services/src/dao/agent.rs:650`), so a word stamped in the hello alone
+  `crates/services/src/dao/agent.rs:665`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
   `Announced` whole (`if now == last.0`, `signaling.rs:9244`), so the
@@ -437,9 +437,9 @@ can name a person.
   version's title and in a card's Details.
 - The server has no code of its own for either word: the hello and the
   heartbeat store the parsed caps (`update_hello`,
-  `crates/services/src/dao/agent.rs:671`), and the
+  `crates/services/src/dao/agent.rs:686`), and the
   device list serves them as stored (`caps_as_served`,
-  `crates/modules/fleet/src/agent.rs:3080`, which takes out `gui_worker`
+  `crates/modules/fleet/src/agent.rs:3103`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse
   drops a key the struct does not know
   (`the_caps_keep_the_install_verdict_and_the_crash_health`).

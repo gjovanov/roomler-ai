@@ -354,11 +354,17 @@ fn came_back(row: &Agent, enroller: ObjectId, name: &str) -> Vec<String> {
         row.exec_policy != ExecPolicy::default(),
         format!("{:?}", row.exec_policy),
     );
-    // No `PartialEq` on `AccessPolicy`: compare what is stored.
+    // No `PartialEq` on `AccessPolicy`: compare what is stored. A new
+    // enrollment's is not the type's default: it starts on `rc_overlay = auto`
+    // (#3357), which every app here runs with (`rc.new_device_rc_overlay_auto`).
     let access = serde_json::to_value(&row.access_policy).unwrap();
+    let new_device = AccessPolicy {
+        rc_overlay_auto: Some(true),
+        ..AccessPolicy::default()
+    };
     check(
         "access_policy",
-        access != serde_json::to_value(AccessPolicy::default()).unwrap(),
+        access != serde_json::to_value(new_device).unwrap(),
         access.to_string(),
     );
     check(
@@ -778,6 +784,7 @@ async fn a_revive_that_read_an_earlier_removal_writes_nothing() {
                 OsKind::Linux,
                 EnrollingProgram::new(EnrollingProgramName::Roomlerd, "0.4.207"),
                 None,
+                AccessPolicy::default(),
             )
             .await
             .unwrap()

@@ -341,6 +341,23 @@ pub struct EnrollResponse {
     pub ephemeral: bool,
 }
 
+/// #3357 (FR-128 D2) — the access policy a NEW device row starts on: `auto`,
+/// unless `rc.new_device_rc_overlay_auto` says otherwise. Only `rc_overlay_auto`
+/// is stamped, and `rc_overlay` stays null. The Devices page writes both, so a
+/// read of the fleet can tell this default from a person's `auto`.
+///
+/// ⚠️ A default at WRITE time, on purpose. `None` keeps meaning `off` wherever a
+/// policy is read: read as `auto`, it would flip every row that never chose. A
+/// known machine that is live never comes here, because `AgentDao::rehydrate`
+/// keeps its row. A removed one that enrolls again does: `AgentDao::revive`
+/// makes it a new device (#3627), which starts where a new device starts.
+fn new_device_policy(state: &FleetState) -> AccessPolicy {
+    AccessPolicy {
+        rc_overlay_auto: state.settings.rc.new_device_rc_overlay_auto.then_some(true),
+        ..AccessPolicy::default()
+    }
+}
+
 /// POST /api/agent/enroll — public (no user JWT); authenticates via the
 /// enrollment token instead. Creates or rehydrates the Agent row and returns
 /// a long-lived agent JWT.
@@ -557,6 +574,7 @@ async fn enroll_row(
                         program,
                         String::new(), // agent_token_hash unused in JWT-only scheme
                         install,
+                        new_device_policy(state),
                     )
                     .await?);
             }
@@ -606,13 +624,14 @@ async fn enroll_row(
                         body.os,
                         program.clone(),
                         install.clone(),
+                        new_device_policy(state),
                     )
                     .await?
                 {
                     tracing::info!(
                         tenant = %tid, agent_id = %id, removed_at = ?removed.deleted_at,
                         previous_owner = %removed.owner_user_id, owner = %enroller,
-                        reset = ?grants_held(&removed),
+                        reset = ?grants_held(&removed, &new_device_policy(state)),
                         "enroll: a removed device enrolled again and starts from a new device's settings"
                     );
                     return Ok(agent);
@@ -661,16 +680,19 @@ fn refuse_live_ephemeral(row: &Agent, spent: bool) -> Result<(), ApiError> {
 /// reset all the same. Names only, never a value (a connect code or an
 /// authorized key does not belong in a log).
 ///
+/// `new_device` is the access policy the revived row starts on (#3357). A
+/// removed row that held that one, or the one nobody chose, held no grant.
+///
 /// [`AgentDao::revive`]: roomler_ai_services::dao::agent::AgentDao::revive
-fn grants_held(a: &Agent) -> Vec<&'static str> {
-    let access_default = serde_json::to_value(AccessPolicy::default()).ok();
+fn grants_held(a: &Agent, new_device: &AccessPolicy) -> Vec<&'static str> {
+    let access = serde_json::to_value(&a.access_policy).ok();
+    let access_unset = [&AccessPolicy::default(), new_device]
+        .into_iter()
+        .any(|p| serde_json::to_value(p).ok() == access);
     [
         ("ssh_policy", a.ssh_policy != SshPolicy::default()),
         ("exec_policy", a.exec_policy != ExecPolicy::default()),
-        (
-            "access_policy",
-            serde_json::to_value(&a.access_policy).ok() != access_default,
-        ),
+        ("access_policy", !access_unset),
         (
             "peer_relay_policy",
             a.peer_relay_policy != PeerRelayPolicy::default(),
@@ -771,6 +793,7 @@ async fn enroll_agent_ephemeral(
             key_id,
             key.ephemeral_ttl_secs,
             install,
+            new_device_policy(state),
         )
         .await
     {

@@ -223,7 +223,7 @@ each on the primary, whatever the connection string prefers
 `member_live_role_ids_on_the_primary`,
 [`:879`](../crates/services/src/dao/tenant.rs#L879);
 `find_live_in_tenant_on_the_primary`,
-[`agent.rs:550`](../crates/services/src/dao/agent.rs#L550)). A unit cell for
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). A unit cell for
 each read shows it does not go by a preference the connection string names
 (`dao::tenant::tests::an_access_pass_reads_a_members_permissions_on_the_primary`,
 `an_access_pass_reads_a_members_roles_on_the_primary`,

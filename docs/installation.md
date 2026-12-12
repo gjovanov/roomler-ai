@@ -286,7 +286,7 @@ token. A Retry that the server refuses as the token's second use, after a
 timeout that came once the request was sent, is fixed with a new token, or with
 a new pairing, as the words above say. A lost answer leaves nothing to clean up:
 an enroll with a new token for the same machine refreshes the row the lost one
-made (`crates/modules/fleet/src/agent.rs:404-410`). The server does not answer a
+made (`crates/modules/fleet/src/agent.rs:421-427`). The server does not answer a
 repeat of a spent token as it answered the first: without a binding to the
 client that sent the first request, a spent token would work again for anyone
 who holds it and knows the machine id, which is no secret.
@@ -352,7 +352,7 @@ before what its command returns (`agents/roomler-desktop/src/front/onboarding.js
 `:177`), so the command no longer says it too. The server refuses a second use
 of a token with 401 "This enrollment token has already been used"
 (`crates/core/src/error.rs:178`), and an enrollment with a new token for the same
-machine finds the row the lost answer made (`crates/modules/fleet/src/agent.rs:404-410`),
+machine finds the row the lost answer made (`crates/modules/fleet/src/agent.rs:421-427`),
 so a new token is all `roomlerd enroll` and the companion need. A pushed join has
 no token the device could send again: each push mints a new one, and the
 picker greys out an organization that already holds the device's live row
@@ -4485,7 +4485,7 @@ sequenceDiagram
 ```
 
 The deadline the frame carries (`push_deadline`,
-`crates/modules/fleet/src/agent.rs:2424`):
+`crates/modules/fleet/src/agent.rs:2447`):
 
 | The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
 |---|---|---|
@@ -4496,7 +4496,7 @@ The deadline the frame carries (`push_deadline`,
 | anything | off | 0: every push at once, as before P2a |
 
 Each target's result (`TriggerUpdateResult`,
-`crates/modules/fleet/src/agent.rs:2345`; `Push::to`, `:2464`), and the line
+`crates/modules/fleet/src/agent.rs:2368`; `Push::to`, `:2487`), and the line
 the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 
 | `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
@@ -4523,11 +4523,11 @@ The device's word for the push (`UpdateWaitWord`,
 
 | What | Where |
 |---|---|
-| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2491`; `trigger_agents_update`, `:2585` |
-| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2435` |
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2514`; `trigger_agents_update`, `:2608` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2458` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2870` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1496`) |
-| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
+| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1249` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
 | the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1344` |
 

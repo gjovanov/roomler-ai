@@ -120,7 +120,7 @@ flowchart LR
   `crates/modules/fleet/src/access.rs:184`; the answer, `wire_recheck`, `crates/modules/remote/src/access.rs:190`).
   A pod asked answers at once and queues its pass the same way, one per org, person and cause, and that pass decides
   its own sessions alone. The org's devices are read by id alone, with a projection
-  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:474`). A pod that does not answer is logged
+  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:489`). A pod that does not answer is logged
   with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
   from the database (`spawn_recheck`, `access.rs:224`), so a session ends even when the message about a change never
@@ -132,7 +132,7 @@ flowchart LR
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
   permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
-  (`crates/modules/fleet/src/agent.rs:2129`, `:2179`): right after that write is tried, whatever the edit answers
+  (`crates/modules/fleet/src/agent.rs:2152`, `:2202`): right after that write is tried, whatever the edit answers
   after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
@@ -143,7 +143,7 @@ flowchart LR
 
 | Switch | Default | Turns off |
 |---|---|---|
-| `rc.access_ends` (`crates/config/src/settings.rs:1262`) | `true` | the ends at a change and at the re-check |
+| `rc.access_ends` (`crates/config/src/settings.rs:1269`) | `true` | the ends at a change and at the re-check |
 | `rc.access_recheck_secs` (`:1269`) | `60` | (the period, not a switch) |
 
 The admission rule at every gate has no switch. `rc.access_bus_drop` (`:1275`) is a test's: `serde(skip)`, so no
@@ -215,7 +215,7 @@ flowchart LR
   person's membership, permissions and roles, the device's row and the grants, goes to the primary, whatever the
   connection string prefers (`get_member_permissions_on_the_primary`, `member_live_role_ids_on_the_primary`,
   `crates/services/src/dao/tenant.rs:808`, `:879`; `find_live_in_tenant_on_the_primary`,
-  `crates/services/src/dao/agent.rs:550`; `granted_pairs`, `granted_rows`).
+  `crates/services/src/dao/agent.rs:565`; `granted_pairs`, `granted_rows`).
 - **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
   `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
   allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH

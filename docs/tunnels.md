@@ -1433,7 +1433,7 @@ it on, whatever the setting says ([FR-158](fr/FR-158-tunnel-session-outlives-con
 
 | Switch | Where it lives | Default | Off |
 |---|---|---|---|
-| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:496`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
+| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1149`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:496`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`GET` / `PUT /api/admin/rc-resume-scope`) | `rc_resume_scope` | empty | a `PUT` without the device or org: each connection it covered is told a window of 0, which withdraws it |
 | **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` in `AgentCaps.rpc` | the device's config, read at each connection's hello (`tunnel_sessions_survive_enabled`, `agents/roomlerd/src/signaling.rs:8380`); the device's own, never pushed ([remote-config.md](remote-config.md#6-shape)) | off | off on the device, then a restart: a connection without the verb is never told a window |
 
@@ -2477,7 +2477,7 @@ each once per pass (`Reads`, `flows.rs:606`):
 
 | What it reads | The flow ends when | The read |
 |---|---|---|
-| a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:564`) |
+| a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:579`) |
 | a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:646`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
 | the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
@@ -2845,7 +2845,7 @@ Today's clients ignore fields they do not know.
 
 | switch | default | off means |
 |---|---|---|
-| `rc.tunnel_instance_id` (`ROOMLER__RC__TUNNEL_INSTANCE_ID`, `crates/config/src/settings.rs:1163`) | on | every request is looked up as an older client's, by `machine_id` alone; no `instance_id` is written and none is refused 400; a request that carried one is answered `keyed_by: machine_id`. A row keyed by an instance id is then not found by the legacy hash, so its client gets a new row at its next enrollment: the switch is for a fault, not a setting to leave off |
+| `rc.tunnel_instance_id` (`ROOMLER__RC__TUNNEL_INSTANCE_ID`, `crates/config/src/settings.rs:1170`) | on | every request is looked up as an older client's, by `machine_id` alone; no `instance_id` is written and none is refused 400; a request that carried one is answered `keyed_by: machine_id`. A row keyed by an instance id is then not found by the legacy hash, so its client gets a new row at its next enrollment: the switch is for a fault, not a setting to leave off |
 
 The tests: the decision's table in `tunnel_enrollment.rs`, and the integration tests from
 `two_installs_with_one_legacy_hash_get_two_rows` on in
@@ -3114,7 +3114,7 @@ which reads the deletion before the status.
   401 before the upgrade (`:2056-2064`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
-  (`crates/services/src/dao/agent.rs:377-378`). A temporary device's removal deletes its
+  (`crates/services/src/dao/agent.rs:392-393`). A temporary device's removal deletes its
   row outright, so its open in that window is answered `origin_lookup_failed`.
 - **A server that predates this** answers a refused row and an unreadable one alike,
   `origin_unavailable`, which every client retries.
@@ -3305,8 +3305,8 @@ no route writes its `status` after that: only a write to the database sets
 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2952`), beside
-`derive_agent_presence` (`:2750`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2975`), beside
+`derive_agent_presence` (`:2773`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -3327,8 +3327,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2790`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2918`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2813`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2941`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -3342,7 +3342,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2982`, and its table test).
+`agent.rs:3005`, and its table test).
 
 ### The record its sockets write
 
@@ -3361,12 +3361,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1049`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2808`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2831`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2868`).
+  the last one releases the record (`leave`, `:2891`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the
@@ -3427,7 +3427,7 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
   last, so a client whose frames waited while a handler ran is not ended for the wait.
 - The integration tests run the keepalive at 1 s through `rc.tunnel_ping_every`, a
   `serde(skip)` field (`crates/config/src/settings.rs:987`), and the send deadline's base
-  at 0.5 s through `rc.tunnel_send_deadline` (`:1182`), another: no environment variable
+  at 0.5 s through `rc.tunnel_send_deadline` (`:1189`), another: no environment variable
   or file can set either, so a deployment always runs 30 s, 90 s, and a send deadline of
   30 s plus each write's size at 32 KiB/s.
 

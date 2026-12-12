@@ -1146,7 +1146,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1689`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1704`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1159,7 +1159,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1737`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1752`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -1640,7 +1640,7 @@ says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1269`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
 `crates/remote_control/src/signaling.rs:2762`; the send, `socket.rs:411`). The level is
-the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1181`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
 | The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |
@@ -1707,7 +1707,7 @@ so in any order of a removal and a registration the device's connection ends the
 
 The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
-`crates/services/src/dao/agent.rs:671`), so on a removed or quarantined row it writes nothing,
+`crates/services/src/dao/agent.rs:686`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
@@ -1811,10 +1811,10 @@ stateDiagram-v2
   device's is `ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4. A tunnel
   client's is `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`: unset by default, which counts its
   sockets against no number, and never under 8 (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`,
-  `crates/config/src/settings.rs:1858`), since each forward and SOCKS5 process holds a
+  `crates/config/src/settings.rs:1866`), since each forward and SOCKS5 process holds a
   socket and they all dial again at once after a roll. A device's on the relay is
   `ROOMLER__WS__SOCKET_BUDGET_RELAY`: unset by default, and never under 4
-  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1870`). At `shadow` the
+  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1878`). At `shadow` the
   number decides which sockets the record marks. At `act` it decides which are ended:
   for each socket over the number, the oldest that still waits, and never the one just
   let in.
@@ -2024,7 +2024,7 @@ stateDiagram-v2
   a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
-  `crates/config/src/settings.rs:1908`). With no number, nothing is held against one.
+  `crates/config/src/settings.rs:1916`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
   `crates/core/src/ws/budget.rs:406`). Its page reads the line

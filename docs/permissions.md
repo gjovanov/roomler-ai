@@ -140,7 +140,7 @@ of a grant, never the lookup.
 | add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:566`) |
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
-| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
+| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2133`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
 | a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1161`, `:1245`) |
 | an overlay ACL rule's `RoleId` source, `POST`/`PUT …/overlay-acl` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/overlay_policy.rs:203`, `:262`) |
 
@@ -176,7 +176,7 @@ are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
 `HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
 as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
-device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2152`, `:2202`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too
 (`crates/modules/network/src/membership.rs:107`).
 The network module's hook (`crates/modules/network/src/membership.rs:87`) re-fans the

@@ -55,6 +55,9 @@ impl AgentDao {
     /// `enrolling_program` (#3565) is the program that enrolled, already
     /// clamped by the route. The row takes no version: only its daemon's
     /// hello writes one ([`Self::update_hello`]).
+    ///
+    /// `access_policy` is the caller's, because what a NEW row starts on is the
+    /// server's setting (`fleet::agent::new_device_policy`, #3357).
     #[allow(clippy::too_many_arguments)]
     pub async fn create(
         &self,
@@ -66,6 +69,7 @@ impl AgentDao {
         enrolling_program: EnrollingProgram,
         agent_token_hash: String,
         install: Option<InstallInfo>,
+        access_policy: AccessPolicy,
     ) -> DaoResult<Agent> {
         let agent = Self::new_row(
             tenant_id,
@@ -76,6 +80,7 @@ impl AgentDao {
             enrolling_program,
             agent_token_hash,
             install,
+            access_policy,
         );
         let id = self.base.insert_one(&agent).await?;
         self.base.find_by_id(id).await
@@ -99,6 +104,7 @@ impl AgentDao {
         key_id: ObjectId,
         ttl_secs: Option<u64>,
         install: Option<InstallInfo>,
+        access_policy: AccessPolicy,
     ) -> DaoResult<Agent> {
         let mut agent = Self::new_row(
             tenant_id,
@@ -109,6 +115,7 @@ impl AgentDao {
             enrolling_program,
             String::new(),
             install,
+            access_policy,
         );
         agent.ephemeral = true;
         agent.ephemeral_ttl_secs = ttl_secs;
@@ -129,6 +136,7 @@ impl AgentDao {
         enrolling_program: EnrollingProgram,
         agent_token_hash: String,
         install: Option<InstallInfo>,
+        access_policy: AccessPolicy,
     ) -> Agent {
         let now = DateTime::now();
         Agent {
@@ -180,7 +188,10 @@ impl AgentDao {
             warm_relay_endpoint: None,
             displays: Vec::new(),
             capabilities: AgentCaps::default(),
-            access_policy: AccessPolicy::default(),
+            // #3357 — the caller's. Only a row being created, or revived as
+            // a new device, gets one here: `rehydrate` leaves a live known
+            // machine's policy as it is.
+            access_policy,
             // Fleet RPC off on a new device — enabling it is a deliberate
             // admin act, never a side effect of enrollment.
             exec_policy: ExecPolicy::default(),
@@ -335,7 +346,8 @@ impl AgentDao {
     /// device last reported. That holds by construction: the document is
     /// REPLACED with [`Self::new_row`]'s, so a field added to `Agent` later
     /// comes back at its new-enrollment default too, with no list here to
-    /// forget it in.
+    /// forget it in. `access_policy` is the caller's, as for [`Self::create`]:
+    /// what a new device starts on is the server's setting (#3357).
     ///
     /// The write is a compare-and-swap on THIS tombstone: `deleted_at` must
     /// still be the removal time the caller read. A concurrent revive (the row
@@ -343,6 +355,7 @@ impl AgentDao {
     /// a higher `token_gen`) makes it match nothing, and the answer is `None`:
     /// the caller reads the row again and decides again. A stale read can
     /// therefore never write a lower generation back.
+    #[allow(clippy::too_many_arguments)]
     pub async fn revive(
         &self,
         tombstone: &Agent,
@@ -351,6 +364,7 @@ impl AgentDao {
         os: OsKind,
         enrolling_program: EnrollingProgram,
         install: Option<InstallInfo>,
+        access_policy: AccessPolicy,
     ) -> DaoResult<Option<Agent>> {
         let (Some(id), Some(removed_at)) = (tombstone.id, tombstone.deleted_at) else {
             return Err(DaoError::Validation(
@@ -368,6 +382,7 @@ impl AgentDao {
             enrolling_program,
             String::new(),
             install,
+            access_policy,
         );
         row.id = Some(id);
         row.created_at = tombstone.created_at;

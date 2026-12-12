@@ -84,7 +84,7 @@ staged by the mode.
 
 | Limit | Checked at | Refusal |
 |---|---|---|
-| devices | enrollment (`crates/modules/fleet/src/agent.rs:421`) | 403, before the single-use token is claimed |
+| devices | enrollment (`crates/modules/fleet/src/agent.rs:472`) | 403, before the single-use token is claimed |
 | tunnel clients | `crates/modules/network/src/routes/tunnel.rs:453` | 403, before the single-use token is claimed (#3328) |
 | members | invite and admin add (`crates/api/src/routes/invite.rs:241`) | 403 naming the counts |
 | storage | upload (`crates/modules/chat/src/file.rs:312`) | 403; the check is `current + incoming`, so a file that exactly fills the quota fits |
@@ -135,9 +135,11 @@ cannot hold `/derp` (`derp_mux_failed`, #2992). An agent says so when it has no 
 open, or when its `/derp` has been down for 60 s. The server keeps the report per node, on
 the pod that heard it, for 30 min or until that node's next request finds `/derp` up, and
 each change re-stamps the node's pairs at once. Remote
-desktop, meetings and tunnels keep TURN: a browser's WebRTC has no DERP path, and a
+desktop, meetings and tunnels keep TURN: a browser's WebRTC has no DERP path of its own, and a
 tunnel's TURN leg cannot be steered from the server. The plan's session and meeting caps bound
-them instead, and their bytes still count (FR-115 *P4c, as proposed*).
+them instead, and their bytes still count (FR-115 *P4c, as proposed*). A remote-desktop session
+that rides the mesh is the exception: over DERP it meets the throttle too
+(`docs/remote-control.md` §4.4).
 
 ```mermaid
 flowchart LR

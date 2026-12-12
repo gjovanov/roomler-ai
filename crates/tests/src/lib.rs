@@ -370,6 +370,8 @@ mod rc_idle_limit_tests;
 #[cfg(test)]
 mod rc_no_common_codec_tests;
 #[cfg(test)]
+mod rc_overlay_default_tests;
+#[cfg(test)]
 mod rc_request_ceiling_tests;
 /// FR-138 P1b-1 — the device's half of the server's resume: the announce, the
 /// durable detach, the claim on either pod with the gate run again, fencing,
