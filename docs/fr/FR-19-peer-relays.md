@@ -118,7 +118,7 @@ Ansible in `~/k8s-cluster-multi`. FR-4 (#776) is the cautionary tale, verbatim f
 without also fixing the vars, or the next playbook run reverts it."* Conference media was
 dead on zeus for **weeks**, silently, for a hash-determined subset of tenants.
 The quote is `CLAUDE.md` as it was then; the rule now lives, shorter, at
-`.claude/rules/deployment.md:46-48`.
+`.claude/rules/deployment.md:46-47`.
 
 **Provisioning is therefore a phase (P5), not a manual prerequisite** — with the disruption
 that phase itself causes stated honestly in [§10c](#10c-e2e-on-the-real-fleet--mars-zeus-jupiter).
@@ -371,7 +371,7 @@ arrival, on its own clock (`docs/roomler-ssh.md:1438-1442`).
 
 ### 1. The relay is a role of `roomlerd`, offered by the server, never assumed by a node
 
-`CLAUDE.md` commitment #1 (now `.claude/rules/networking.md:36-39`): *"Best carrier that
+`CLAUDE.md` commitment #1 (now `.claude/rules/networking.md:33-35`): *"Best carrier that
 works, always measured, never assumed… chosen by a **server verdict over measured
 `CapVector`s**. Heuristics may detect; they never decide."*
 
@@ -787,7 +787,7 @@ on by default.
 **Docs that must change with P4**, because each states the cascade as a closed list:
 `docs/overlay-communication.md`, `docs/overlay-nat-traversal.md`, `CLAUDE.md` (the cascade
 appeared in **two** places; it now lives once, with the org relay in it, at
-`.claude/rules/networking.md:36-38`), and the customer-facing install docs (§12).
+`.claude/rules/networking.md:33-35`), and the customer-facing install docs (§12).
 
 ---
 

@@ -571,7 +571,7 @@ until it breaks a run.
 | Rail | Why |
 |---|---|
 | **The hub merges and deploys a READY PR, and closes an FR once it is complete; workers never merge or close.** The operator keeps scope, priority, money and accounts, risk to a host they use, operator-only ACs, and the design choices a spec leaves open. | A ready PR that waits goes stale as master moves (§11, lesson 2). Ready means verified on the surface, because a worker's report is a claim until someone has looked. Complete means every criterion `[x]` with its evidence and the docs merged; a `[~]`, an open AC or an operator-only AC keeps the issue open. The rest are decisions about the product. |
-| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:57-61`](../.claude/agents/fr-worker.md)). |
+| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:51-52`](../.claude/agents/fr-worker.md)). |
 | **The only commit the hub pushes to master is an FR claim**: the spec and its ledger row in one commit, made back to back with the issue, and only while no release-bump PR is open | Only master arbitrates a number ([`fr/README.md`](fr/README.md)). Only the hub claims, one claim at a time, so its workers never race each other for N. |
 | **Public text names no hostnames, local paths, session ids or account names** | The repo is public. A name edited out later stays in the edit history. The hub issue lives in the private docs repo for this reason. |
 | **Every brief has a live-systems line** | "Prove it in the field" left open once became live network manipulation on the dev box. |
@@ -1414,6 +1414,175 @@ Cache Keeper 0.5.2 closed two limits that this table listed before:
 | Condition 6 has no pack path | A coordinator's cold tick whose `hub-handoff.md` is older than the last person turn is let in at condition 6 (§12.5) and re-reads the whole context, though a pack built from the transcript would hold that turn. Seen once in 0.7.2's first week, on 2026-12-03, at 197k ([#4830](https://github.com/roomler/roomler-ai/issues/4830)). |
 | A press during hub-guard's rotation | hub-guard drops a cold tick, runs `/clear`, then sends `/hub resume <hub> cold`. A Pack & Clear pressed on the same terminal in those seconds runs a second clear, and its pointer reaches the newest context first, which resumes the hub from the pack. hub-guard's resume waits behind that turn and goes in as a second, warm resume, and its `cold: rotated` line comes when it returns. Seen once, on 2026-12-07: nothing was re-read, the second resume cost one warm turn, and the line came 221 s after the tick. |
 | A stop leaves the view on the agent | Over an agent's transcript, Cache Keeper 0.5.5 stops a clear and leaves the view where the person put it. A person who works in an agent's view meets a stop at every press, and the built-in `/clear` still clears the main conversation with no pack: twice on 2026-12-06 and 12-07, at 121k and 157k. Returning the view to the main conversation on a stopped press is not built. |
+
+### 12.7 The session tools' journal
+
+The session tools of §12.4 to §12.6 act many times a day without being asked: Cache Keeper's clears, gate and
+holds, handoff-guard's handoff before `/exit`, `/clear` and `/resume`, hub-guard's idle handoff and cold rotation,
+crestore's restores ([FR-8](fr/FR-8-claude-session-restore.md)), and acct-sync's packs and wakes. Until 2026-11-25
+most of what they decided left no record. Only the cold rotation logged every decision, in the hub's `events.log`
+([FR-152](fr/FR-152-cold-hub-continues-from-handoff.md)). An audit of 2026-11-24 found that 45 of the 75 sessions
+active in six hours kept no transcript: a `claude` started inside another session inherits
+`CLAUDE_CODE_CHILD_SESSION`, and Claude Code then saves none. So nobody could say how often a tool fired, what it
+saved, where it failed, or what it cost. [FR-154](fr/FR-154-session-tools-journal.md) (#4443) is the answer:
+
+- every session keeps its transcript: `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1` in the user settings' `env`
+  overrides the child rule (P0);
+- every action or decision of the five tools leaves one line in one journal, on the model of `events.log` (P2 to
+  P4);
+- a report reads the journal beside the transcripts, and each defect its fix list finds becomes its own issue (P5,
+  P6).
+
+```mermaid
+flowchart LR
+    subgraph W["the writers"]
+        direction TB
+        SL["Cache Keeper's status line"]
+        CK["Cache Keeper's module"]
+        HO["handoff-guard"]
+        HG["hub-guard"]
+        CR["crestore"]
+        AS["acct-sync"]
+    end
+    W -- "one JSON line for each<br/>action or decision,<br/>never a prompt's text" --> J[("journal/DAY/<br/>a file per writer<br/>and session,<br/>kept 30 days")]
+    T[("the transcripts:<br/>entry types, times<br/>and usage only")] --> R
+    J --> R["journal-report<br/>over a range of days"]
+    R --> REP["the report and its JSON,<br/>beside the journal,<br/>never published"]
+    REP --> FL["section 9, the fix list:<br/>defect · check · info"]
+    FL -- "each line ruled,<br/>beside the rows<br/>found by hand" --> I["an issue for each defect,<br/>with no session id,<br/>fingerprint or account"]
+    I -- "a fix ships, and<br/>the next read checks it" --> W
+```
+
+Like FR-152 and FR-161, FR-154 changes the operator's tooling and no product code. The names below are the tools'
+own files, relative to each tool's folder. `journal/` is a folder of the Claude config folder: the home folder's
+`.claude`, or `$CLAUDE_CONFIG_DIR` when that is set, which is how a test points the journal at a scratch folder.
+
+**Where the lines go.** One folder per UTC day, such as `journal/2026-12-10/`, and a line goes in the folder of its
+own time, so a session that runs past midnight UTC has a file in both days. A writer that runs in a session, a status
+line or a plugin's module, writes its own file, named for the writer and then the first eight characters of the
+session's id: `status-…`, `cache-keeper-…`, `handoff-guard-…` or `hub-guard-…`. A script appends to one file a day,
+named for the tool: `crestore` or `acct-sync`. With one writer per file, no line is lost to another writer. The
+contract is `journal/README.md`. Every writer follows it, and a tool adds its events there when it starts writing
+them. Beside the contract, the journal's folder holds only the off switch, the day folders and the reports.
+
+| Part of a line | Rule |
+|---|---|
+| Its form | One JSON object, UTF-8, at most 4 KB, ending in a newline. A reader skips a line that does not parse: a module's file can be read mid-write, and two status lines that run at the same moment can, rarely, write the same line twice. |
+| Every line | `at` (when, in UTC with milliseconds), `tool`, `ver` (the tool's version), `ev` (the event) and `sid` (the full id of the session the event is about; `null` only for an event about no session, such as a script's own start or end). |
+| Where they apply | `next` (the session a clear, handoff, restore or switch started), `hub`, `outcome` (one word per event, such as `ok`, `skipped`, `held` or `failed`), `why` (a short code the tool wrote, never a prompt's text) and `tokens` (the context the event saw) mean the same in every tool. Any other field belongs to its event, and a field that does not apply is left out rather than written as null. |
+| Never written | An account's address or id, a token, an API key, a cookie or any other credential. The text of a prompt, reply, question, answer, handoff or pack, a file's contents, or a search pattern. A login appears only as acct-sync's 8-hex fingerprint. Paths, session ids, hub names, model ids, versions, token counts, costs and times may appear, because the journal stays on the machine. |
+
+**The writer's rules.** A writer never throws: every journal call is wrapped, and a failed write loses the line,
+never the tool's work. It never waits on the journal (no lock, no retry, no poll), never changes what its tool does
+or shows, and writes only its own file. A plugin's module cannot append, because the engine's `$.fs` has no append and
+refuses a write over 4 MiB. So Cache Keeper's, handoff-guard's and hub-guard's modules keep the day's lines in memory
+and write their file whole, and a module loaded again (any save in the plugin's folder) reads the day's file back
+before its first line. handoff-guard and hub-guard never write over a file they cannot read.
+
+| Writer | File | Its lines | Live since |
+|---|---|---|---|
+| Cache Keeper's status line (`bin/statusline.mjs`) | `status-…` | `status`: a change of the session's figures. Those are the context and its window, the last request's usage, the cost so far, the cache's expiry, TTL and cold re-read, the model, and the 5-hour and 7-day readings. Two or three lines a request, and an idle session writes none | 2026-11-25 12:27Z (0.4.5) |
+| Cache Keeper's module (`hooks/register.ts`, `hooks/core.mjs`) | `cache-keeper-…` | `clear-start` and `clear-end` for Handoff & Clear, Use Latest Handoff and Pack & Clear; `gate`, `replay` and `view-wait` (§12.6); `hold` and `hold-end` for the cold-send guard; `warn`, `cold-notice` and `usage`; and since 0.5.4 `status-missing`, when the status line stopped keeping the session's snapshot | 2026-11-25 14:35Z (0.4.6) |
+| handoff-guard | `handoff-guard-…` | `session-start` and `session-end`; `hold`, `hold-end` and `pass` for a typed `/exit`, `/clear` or `/resume`; `handoff-start` and `handoff-end` for each handoff it asked for, for a command, a usage window or a restart; `limit`, a usage window at its mark; `request`, each answer to crestore's `-Prepare`; `idle`, its answer to hub-guard's idle run | 2026-11-25 17:31Z (0.2.4) |
+| hub-guard | `hub-guard-…` | `idle-check` and `idle-end` for the idle handoff, its gate and its re-check (§12.4); since 0.7.0 `agent-cold`, and since 0.7.2 `cold-gate` (§12.6). The cold rotation keeps its own record in the hub's `events.log` (§12.5) | 2026-11-30 18:40Z (0.7.0) |
+| crestore (`Restore-ClaudeSessions.ps1`, `Start-HandoffSession.ps1`, `hook.ps1`, `bring-back.mjs`, and since 2026.12.02 `vscode-ext/extension.js`) | `crestore` | `run`, then a `session` line for each session the run offered, started, queued or left out, and why; `prepare`; `handoff-start`, a start from a handoff; `session-start` and `session-end`, with the session a start carries on; `bring-back` and `bring-back-session`; `vscode-session`, what came of a request queued for a VS Code window | 2026-11-25 |
+| acct-sync (`acct-sync.mjs`) | `acct-sync` | a line for each command as it ends, whichever way, after its own output: a pack's kind and what it was made from, `plan`'s counts, a look-up of an old conversation by its view, never its pattern; `wake-session` and `sync-session`, one for each session a `wake` or `sync` decided on; `login`, a change of the login in use | 2026-11-25 |
+
+**Transcripts and fragments (P0, P1).** The flag reached running sessions within about 30 s, because Claude Code
+applies the user settings' environment again when the file changes. Claude Code never backfills, so a session that had
+saved nothing began its transcript at that moment: a fragment, whose first entry names a parent the file does not
+hold. No tool takes a fragment for the whole conversation. acct-sync's clear refuses one, so Pack & Clear packs the
+engine's export of the conversation. acct-sync's restart packs say where the saved part begins, and its `wake` routes a
+fragment to a handoff, never to a resume. crestore and `bring-back.mjs` never resume one. A fragment heals at its next
+compaction, when Claude Code writes the unsaved part back into the file. No transcript has begun mid-session since
+2026-11-26.
+
+**The report (P5).** `journal-report`, kept with the tools and not in this repository, reads a range of days and
+writes one report, with its JSON twin, in `journal/reports/`. It writes nothing else, and its reports are not
+published. The day-14 read:
+
+```bash
+node report.mjs --from 2026-11-25 --to 2026-12-08 --label day14 --full-scan-until 2026-12-01
+```
+
+`--full-scan-until` reads the whole transcript of each session with lines up to that day, where the idle runs from
+before hub-guard's own lines are found. `--exclusions` names the coordinator's list of lab lines and sessions, which
+the report leaves out with only their rule's count. `--no-transcripts` reads the journal and the records alone.
+Besides the journal it reads the transcripts (entry types, times, command tags and usage, never a message's text),
+crestore's registry, hub-guard's `cold.log` and the hubs' `events.log` (codes and ids), Claude Code's notices of a
+plugin's hooks unloaded or reloaded, the VS Code extension's log, and the times and kinds of the host's boots and
+shutdowns. It prints no prompt, reply, handoff or pack text, no path, title or file content, and no account value or
+fingerprint. A session appears only as its first eight characters, for the coordinator.
+
+| # | Section | What it holds |
+|---|---|---|
+| 1 | Coverage | per day and writer the files, lines, unparsable and excluded lines and size; day folders past 30 days (AC6); the writers' versions; the sessions that made a request, with a transcript, a fragment or status lines (AC1, AC3) |
+| 2 | Outages | what explains missing lines without being a tool's defect. A plugin's install outage comes from the notices Claude Code writes into each transcript, and a host outage from the boot times and the journal's gaps, with each session it cut and how that session came back |
+| 3 | Events | per tool and event, the count and the outcomes, and every failure, refusal and error with its why |
+| 4 | Latency | clears, holds, handoff turns, crestore's runs and acct-sync's commands |
+| 5 | Tokens | avoided against spent: a re-read a hold or a fresh start avoided, the context a pack replaced, what a resume sent |
+| 6 | Session chains | each session to the one that carried it on, from every source of a link, and how each session ended |
+| 7 | The idle handoff | hub-guard's runs, handoff-guard's answers to them, and FR-152's cold part |
+| 8 | Day-7 checks | the falls of the 7-day figure, lines without a context size, cold re-reads with no hold by what started the turn, `continues` links over a day old, and fragments begun since 2026-11-26 |
+| 9 | Fix list draft | one line each, `[defect]`, `[check]` or `[info]`, with its evidence |
+| 10 | AC5 scan | every line read, the excluded ones too, checked for an e-mail or credential shape, an id outside the fields that hold one, free text, a field or event outside the contract, and an oversize line. A finding names the tool, event, field and count, never the value |
+
+**The reads (P6).** A read is the report over the days since P0. The coordinator then rules each line of its fix
+list, beside the rows found by hand in the day-to-day reads: a new defect, one an open issue already holds, one
+another FR covers, one that is fixed, or no defect. Each new defect becomes its own issue, written without session
+ids, fingerprints, accounts or paths, and its fix ships as the tool's next version for the next read to check.
+
+| Read | The report | Its fix list | Issues |
+|---|---|---|---|
+| Day 7, 2026-12-02 | 0.2.0 over 2026-11-25 to 12-01: 201,100 lines and 4,054 MB of transcripts in 19.1 s, 452 sessions with a request | 43 lines, and 13 rows by hand | one for each of 10 defects: handoff-guard #4790 to #4793, Cache Keeper #4794 and #4797, crestore #4795 and #4796, acct-sync #4799, and the report's own miscounts #4798 |
+| Day 14, 2026-12-10 | 0.2.3 over 2026-11-25 to 12-08: 339,365 lines and 7,689 MB in 29.9 s, 754 sessions | 51 lines, and 16 rows by hand | 6 new: handoff-guard #4931, Cache Keeper #4932, hub-guard #4933 and #4934, acct-sync #4935, and the report's #4936. #4791, #4792 and #4796 were closed as fixed, and #4793 was re-scoped |
+
+Day 7's fixes were all live before day 14: handoff-guard 0.2.5 (#4790 to #4793), Cache Keeper 0.5.4 (#4794 and
+#4797), crestore 2026.12.02 (#4795 and #4796), acct-sync 2026.12.02.1 (#4799), and the report's 0.2.1 to 0.2.3
+(#4798, and the tools' new lines). #4797 to #4799 closed with their fixes. The other seven waited for the day-14 read
+to show their fixes in the field, and three closed on it. #4790 and #4795 wait for a case their fix covers. #4794
+waits for a fix that also tells a status line that stops inside a turn. #4793, re-scoped, holds two cases of the limit
+handoff that day 14 found. Day 14's six are open:
+
+| Issue | Tool | What it found |
+|---|---|---|
+| #4931 | handoff-guard | a limit handoff that finds the handoff current is recorded failed when its turn runs a read-only shell check outside the quiet list |
+| #4932 | Cache Keeper | a clear recorded as given up still clears when its queued `/clear` runs later, and the fresh session gets no pointer |
+| #4933 | hub-guard | an idle run that wrote its handoff is recorded failed, with no file, when the API's synthetic error answer ends its turn |
+| #4934 | hub-guard | an idle handoff turn that auto-compacts after writing its handoff carries on with the session's earlier work, unprompted, for up to 95 minutes |
+| #4935 | acct-sync | a restart pack lists a schedule its session deleted, and misses the live ones an earlier session of the same process created |
+| #4936 | journal-report | three lines of the day-14 fix list count or classify wrongly |
+
+**The off switch and the kill switches.**
+
+| Switch | Turns off |
+|---|---|
+| the file `journal/off`, with any content or none, or `CLAUDE_JOURNAL=off` in a writer's environment | every writer at once, and the prune: nothing is written and nothing is deleted. Each writer checks both before each write. Deleting the file turns the journal back on |
+| a writer's previous version | what that writer's last change brought, its lines included. Cache Keeper, handoff-guard and hub-guard are git checkouts, so a rollback is the previous commit. acct-sync and crestore keep a dated backup folder beside the live copy |
+| removing P0's flag from the user settings' `env` | the transcripts of sessions with the child marker. Plan it, and never use it as a quick off switch: the removal reaches running sessions at once, such a session stops saving mid-conversation, and acct-sync and crestore would then take a stale transcript for the current one |
+| the word `stale` in Cache Keeper's `off` file (§12.6) | the `status-missing` line, and the transcript's figure on a line where the status line stopped (0.5.4) |
+
+> **The journal's `off` file has no words.** An empty `cache-keeper/off` turns off nothing, and an empty
+> `hub-guard/off` turns off the whole guard (§12.5). A `journal/off` with any content, or none, stops every writer
+> of the journal and nothing else: the tools work on as before.
+
+**Kept 30 days** (D3: both reads, with room for a late one). On UTC day D, Cache Keeper's status line deletes every
+day folder named before D minus 30 days, at most once an hour, and stamps `cache-keeper/journal-pruned` when it
+looks. It deletes only real folders named as a date, never a file, a link or any other name. So a line stays 30 to 31
+days, and the first folder, 2026-11-25's, goes on 2026-12-26 (AC6). The 16 folders to 2026-12-10 hold 123 MiB, 3.0 to
+17.5 MiB a day, and 98 % of it is the status line's, so 30 days come to about 230 MiB. D4 kept every status line, with
+no trimming before the reads.
+
+**Known limits.**
+
+| Limit | What happens |
+|---|---|
+| A read's schedule lives with its session | The day-14 read ran from a one-shot schedule in a session, and a session's schedule ends with its process. The host restart of 2026-12-08 ended it, and acct-sync's restart pack, which names the schedules a restored session may need again, missed it (#4935). The restored session waited for its first prompt by design, so the read ran on 2026-12-10, 36.5 h late. |
+| The report's counts are rules | Its counts come from rules over the journal and the transcripts' structure, and a case no rule knows is counted wrong. On day 14 those were a session that never got a message, a fork's copied history, and a fall of the 7-day figure on the account's side (#4936). So each line of a fix list is ruled before anything is filed. |
+| Some kinds have not fired | Cache Keeper's `view-wait`; acct-sync's `label`, `sync`, `share`, `unshare`, `shared` and `sync-session`; crestore's `bring-back` and `bring-back-session`. None was written in the first two weeks, so no read has shown their lines (AC4). |
+| A tool's tests are outside the report | AC7 asks that a journal write never fail or slow a tool. Its evidence is each tool's tests and the writes the tools dropped, and the report reads neither. |
+
+The spec's [field log](fr/FR-154-session-tools-journal.md#field-log) holds every install and both reads.
 
 ## 13. Field log
 

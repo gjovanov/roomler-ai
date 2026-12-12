@@ -4,8 +4,14 @@
         "CLAUDE_CODE_EFFORT_LEVEL": "max"
     },
     "permissions": {
-        "defaultMode": "bypassPermissions"
+        "defaultMode": "bypassPermissions",
+        "deny": [
+            "Workflow",
+            "ScheduleWakeup",
+            "ReportFindings"
+        ]
     },
+    "disableClaudeAiConnectors": true,
     "hooks": {
         "PreToolUse": [
             {
@@ -18,5 +24,20 @@
                 ]
             }
         ]
+    },
+    "skillOverrides": {
+        "claude-api": "user-invocable-only",
+        "claude-approvals": "user-invocable-only",
+        "code-review": "user-invocable-only",
+        "dataviz": "user-invocable-only",
+        "fewer-permission-prompts": "user-invocable-only",
+        "init": "user-invocable-only",
+        "keybindings-help": "user-invocable-only",
+        "loop": "user-invocable-only",
+        "run": "user-invocable-only",
+        "schedule": "user-invocable-only",
+        "security-review": "user-invocable-only",
+        "simplify": "user-invocable-only",
+        "workflow-authoring": "user-invocable-only"
     }
 }
