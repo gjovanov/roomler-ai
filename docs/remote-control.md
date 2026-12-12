@@ -1449,7 +1449,7 @@ Who asks, what each asks, and what each does when nothing answers:
 | keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:88`](../agents/roomlerd/src/keep_busy/host_win.rs#L88)) | waits as `locked` |
 | presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:345`](../agents/roomlerd/src/presence.rs#L345)) | `Locked`: display match refuses and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (§11.2) | the console is locked | `console_lock` ([`signaling.rs:5774`](../agents/roomlerd/src/signaling.rs#L5774)), on a task of its own (`tell_if_locked`, [`signaling.rs:10191`](../agents/roomlerd/src/signaling.rs#L10191)) | no notice: it is advisory |
-| the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:432`](../agents/roomlerd/src/system_context/gpu_cross.rs#L432)) | waits: `the console's lock cannot be read (source=none)` |
+| the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:423`](../agents/roomlerd/src/system_context/gpu_cross.rs#L423)) | waits: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:886`](../agents/roomlerd/src/lock_state.rs#L886)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
 
 The three callers that ask about a secure desktop too read `console_lock_or_secure_desktop`
@@ -2564,8 +2564,8 @@ at each of the five opens). The arm reads the verdict for the adapter its device
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
 under this boot's key
-([`gpu_cross.rs:822-836`](../agents/roomlerd/src/system_context/gpu_cross.rs#L822-L836),
-[`gpu_cross.rs:819-846`](../agents/roomlerd/src/encode/gpu_cross.rs#L819-L846)).
+([`gpu_cross.rs:979-993`](../agents/roomlerd/src/system_context/gpu_cross.rs#L979-L993),
+[`gpu_cross.rs:827-854`](../agents/roomlerd/src/encode/gpu_cross.rs#L827-L854)).
 
 | `copy_readback` | The verdict for the panel's adapter, under this boot's key | A native BGRA8 frame |
 |---|---|---|
@@ -2579,7 +2579,7 @@ whose open carries no readback.
 
 **The move (D19's C1).** A session whose own `gpu-cross` child still runs starts on `Map`.
 The worker counts the verdicts it writes
-([`gpu_cross.rs:811-813`](../agents/roomlerd/src/encode/gpu_cross.rs#L811-L813)). A
+([`gpu_cross.rs:819-821`](../agents/roomlerd/src/encode/gpu_cross.rs#L819-L821)). A
 capture on `Map` reads that count before each native frame, and reads the verdict again
 only when the count moved. A proven verdict moves that frame onto the COPY queue, with
 no reopen, because its frames are CPU frames either way
@@ -2707,8 +2707,8 @@ sequenceDiagram
 ([`dxgi_direct.rs:515-533`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L515-L533),
 [`cross_adapter.rs:464-516`](../agents/roomlerd/src/system_context/cross_adapter.rs#L464-L516)),
 under this boot's key, as `copy_readback`'s is
-([`gpu_cross.rs:844-857`](../agents/roomlerd/src/system_context/gpu_cross.rs#L844-L857),
-[`gpu_cross.rs:864-883`](../agents/roomlerd/src/encode/gpu_cross.rs#L864-L883)):
+([`gpu_cross.rs:1001-1014`](../agents/roomlerd/src/system_context/gpu_cross.rs#L1001-L1014),
+[`gpu_cross.rs:872-891`](../agents/roomlerd/src/encode/gpu_cross.rs#L872-L891)):
 
 | `cross_adapter` | `zero_copy` at the open | Class | Any cell's `cross_adapter` verdict under this boot's key | Frames |
 |---|---|---|---|---|
@@ -2740,7 +2740,7 @@ CPU frames until its route opens.
 
 **The move.** A claimed session with no proof at its open starts on CPU frames, and its
 encoder opens on them (`cpu_frames`). The worker counts the verdicts it writes
-([`gpu_cross.rs:811-813`](../agents/roomlerd/src/encode/gpu_cross.rs#L811-L813)). The arm
+([`gpu_cross.rs:819-821`](../agents/roomlerd/src/encode/gpu_cross.rs#L819-L821)). The arm
 reads that count before each frame, and reads the verdict again only when the count moved
 ([`cross_adapter.rs:200-290`](../agents/roomlerd/src/system_context/cross_adapter.rs#L200-L290)),
 as the readback's gate does. The first landed frame reaches the encoder on the NVIDIA device,
@@ -2752,7 +2752,7 @@ encoder that opens its GPU input on a marked device needs its own cell's `cross_
 verdict under that key, besides the `gpu` phase's proof
 ([`gpu_input.rs:151-157`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L151-L157),
 [`:171-182`](../agents/roomlerd/src/encode/ffmpeg/gpu_input.rs#L171-L182),
-[`gpu_cross.rs:889-902`](../agents/roomlerd/src/encode/gpu_cross.rs#L889-L902)). A cell
+[`gpu_cross.rs:897-910`](../agents/roomlerd/src/encode/gpu_cross.rs#L897-L910)). A cell
 the child refused reads `unproven`, keeps its CPU input, and reads the landed frames back. A
 process that never made a landing device reads no mark at all.
 

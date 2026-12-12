@@ -46,7 +46,7 @@ use webrtc::data_channel::RTCDataChannel;
 /// this the steps are dropped, and `stopped` still says how it ended.
 const MAX_LADDER: usize = 24;
 /// The most characters of a backend's error text, in `why` and `detail`.
-const MAX_WHY: usize = 160;
+pub(crate) const MAX_WHY: usize = 160;
 /// FR-135 R17 PR 2 — the most form moves ([`capture_step`]) one session's
 /// ladder carries: the SYSTEM arm's readback (PR 2) and its route across
 /// adapters (PR 3) together. A form refused at every retry moves twice a
