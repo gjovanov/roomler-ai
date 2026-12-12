@@ -26,10 +26,12 @@ Suites, harnesses and the nightly lane: `docs/testing.md`. The counts below were
 - Set `RUST_LOG` and `--nocapture`: without a subscriber every `info!`/`warn!` explaining a refusal is discarded.
 
 **CI runs this lane**: `.github/workflows/integration-tests.yml`, on master pushes touching `crates/**` or `agents/roomlerd/**`, on PRs touching its `pull_request.paths`, and on dispatch (optional `filter`).
-- Deliberately not on every PR: a ~20 min job on every push trains people to ignore it.
+- Deliberately not on every PR: a job of 11 to 21 minutes (twelve green runs read on 2026-12-12, most about 12) on every push trains people to ignore it.
 - ⚠️ The lane asserts a minimum test count and a leaked-database ceiling, because a job that silently runs nothing is indistinguishable from a passing one: `cargo test` reports success for a filter matching no test.
   - Treat the count as approximate: `pull_request` checks out the branch merged with master while a dispatch checks out the branch alone, so two green runs of one commit differ.
-- ⚠️ The two skips were measured on the runner, not inherited from the build host: `conference_tests::call_leave_cleans_up_participant_media` (no mediasoup worker there) and `rate_limit_tests::rate_limit_returns_429_after_burst` (timing-sensitive). A third skip should feel expensive.
+- ⚠️ There is ONE skip, measured on the runner and not inherited from the build host: `conference_tests::call_leave_cleans_up_participant_media` (no mediasoup worker there).
+  - `rate_limit_tests::rate_limit_returns_429_after_burst` was the second and is gone (#696). It was not environmental: the test sent its requests one after another against a limiter that refills one a second, and it now sends them at once.
+  - Another skip should feel expensive.
 
 **E2E** (`ui/e2e/`, Playwright, 24 specs).
 - Set `E2E_API_URL` (defaults to the dev port `:5001`) or every API-driven spec fails ECONNREFUSED. Mailpit specs need `E2E_MAILPIT_URL`.

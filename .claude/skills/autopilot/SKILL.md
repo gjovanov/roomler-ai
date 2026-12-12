@@ -5,7 +5,7 @@ description: Drive the open FR backlog toward closure — admit issues by label,
 
 # Autopilot — the FR backlog, worked toward closure
 
-44 FR issues are open. Most are stalled not for want of code but because nobody has carried the last mile: the field read, the docs, the tick.
+44 FR issues were open when this skill was written (2026-09-10). Most are stalled not for want of code but because nobody has carried the last mile: the field read, the docs, the tick.
 This drives that last mile, one card at a time, and **stops one step short of closing anything.**
 
 ## The key insight
@@ -23,7 +23,7 @@ The resolution is a split: **every acceptance criterion is either agent-reachabl
   - FR-1 was verified by "WINHOST-J works nicely".
 
 A card is **Ready to close** when every agent criterion is ticked with linked evidence.
-The board's top section then answers the question that exists nowhere else today: what, across 44 FRs, is waiting on you personally?
+The board's top section then answers the question that exists nowhere else today: what, across every open FR, is waiting on you personally?
 
 ⚠️ **Measuring a number is `agent`. Deciding what the number should be is `operator`.** That line is the whole classification.
 
@@ -107,7 +107,7 @@ cd /c/dev/gjovanov/roomler-ai-docs && git add kanban && git commit -m "kanban: <
    - Cards are therefore written incrementally and carry `run.heartbeat`.
    - A card with a heartbeat and no PR is a *crashed* worker, not a finished one.
 3. **Phase tables are not parseable and nothing may depend on them.** Only 41 of 79 specs have `## Phases`, the tables under it use 15+ distinct header shapes, and FR-70 has prose instead.
-   - Acceptance criteria are the spine: all 43 open cards parsed theirs.
+   - Acceptance criteria are the spine: all 43 cards open on 2026-09-10 parsed theirs.
    - ⚠️ **Do not normalise the specs to suit the parser**: they are the record of decisions.
 4. **`git fetch origin master` can leave `origin/master` stale.** Use the explicit refspec above before any assertion about master, including the collision check.
 5. **`gh` writes pass through `.claude/hooks/gh-account-guard.sh`**, which matches the payload as text: a command that merely mentions `gh issue create` in a heredoc trips it. Reads always pass.

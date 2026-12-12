@@ -103,15 +103,15 @@ The updater runs what it downloads as the daemon identity: root under systemd; o
     - To rescue it, run `roomlerd enable-system-context`.
     - From #1727 on, leaving the property out keeps the host's mode.
 - 🔒 **`0.4.106` is RESERVED** for the FR-85 Windows canary (branch `fr85-canary-0.4.106`, never merged; the operator, 2026-09-26).
-  - **Never tag `agent-v0.4.106`: the next fleet release is `0.4.107`.**
+  - **Never tag `agent-v0.4.106`.** The fleet release after it was `0.4.107`, and no `agent-v0.4.106` tag exists.
   - A fleet build and a canary that share a version cannot upgrade into each other: the MSI's `MajorUpgrade` refuses the same version, and the updater calls it "up to date".
 - 🔒 **`0.4.109` is RESERVED** for the FR-85 macOS canary (branch `fr85-canary-0.4.109`, never merged; `recording` in the macOS build line only; reserved 2026-09-27, after 0.4.108).
-  - **Never tag `agent-v0.4.109`: the next fleet release is `0.4.110`.**
+  - **Never tag `agent-v0.4.109`.** The fleet release after it was `0.4.110`, and no `agent-v0.4.109` tag exists.
   - **A canary takes the NEXT number, never one past it**: re-enabling `auto_update` on the canary host must carry it to the very next fleet release. A canary numbered above a fleet release cut later from a newer master strands the host (the updater only moves up), and the version order stops matching source age.
-  - The macOS canary PASSED on 2026-09-27 and stays installed on the supervised MacBook. Its update helper was left intact, so `0.4.110` replaces it when it publishes.
+  - The macOS canary PASSED on 2026-09-27. Its update helper was left intact so that `0.4.110` would replace it, and `agent-v0.4.110` has since been published.
 - 📜 **The LGPL offer must describe what the tag ships.** release-agent's FR-24 gate refuses a tag while the `…corresponding-source.inputs.txt` on `vendored-ffmpeg-9.0.1` disagrees with the checkout's FFmpeg patches, vcpkg baseline, or vendor recipe (`vendor-ffmpeg-windows.yml`, `vendor-ffmpeg-macos.yml`, which carry the configure options; checked since FR-85 P4c).
   - **After any change to one of them, dispatch `lgpl-source-offer.yml` on master before tagging.**
-  - `0.4.110` is the first tag that needs it: P4c changed the recipe and brought the recorder into `full`.
+  - `0.4.110` was the first tag that needed it: P4c changed the recipe and brought the recorder into `full`.
 
 ## 4 · Break-glass: the build-host path
 
